@@ -185,7 +185,7 @@ test "active_mirror_serials uses hydraulics session JSON IPC" {
     }
 }
 
-test "mirror_target builds safe ssh tunnelled hydraulics for peer android and ios-pilot up for physical ipad" {
+test "mirror_target builds native hydraulics --peer for peer android and ios-pilot up for physical ipad" {
     provide { FakeRunner } {
         let cfg = cradle_core.default_config()
         cfg.peers.push("mac")
@@ -196,34 +196,17 @@ test "mirror_target builds safe ssh tunnelled hydraulics for peer android and io
         let moto = cradle_core.resolve_target(out.targets.view_of(), "moto")?
         let m = mirror_target(moto, cradle_core.ActionOptions { dry_run: true })?
         assert m.ok
-        assert m.command[0] == "sh"
-        assert m.command[1] == "-c"
-        let script = m.command[2]
-        assert !script.contains("sleep 0.6")
-        assert !script.contains("15037")
-        assert !script.contains("mac")
-        assert !script.contains("SERUSB02")
-        assert !script.contains("moto")
-        assert !script.contains("30794")
-        assert script.contains("ssh -f -N")
-        assert script.contains("-o ControlPersist=no")
-        assert script.contains("-- \"$$peer\"")
-        assert script.contains("trap cleanup EXIT")
-        assert script.contains("trap 'exit 143' TERM")
-        assert script.contains("mktemp -d")
-        assert script.contains("ADB_SERVER_SOCKET=")
-        assert script.contains("HYDRAULICS_SESSION_PEER=\"$$peer\"")
-        assert m.command[3] == "_"
-        assert m.command[4] == "mac"
-        assert m.command[5] == "30794"
-        assert m.command[6] == ""
-        assert m.command[7] == "-s"
-        assert m.command[8] == "SERUSB02"
-        assert m.command[9] == "--window-title"
-        assert m.command[10] == "cradle: moto (mac)"
-        assert m.command[11] == "--stay-awake"
-        assert m.message.contains("tunnel ADB from mac (127.0.0.1:30794)")
-        assert m.message.contains("hydraulics")
+        assert m.command[0] == "hydraulics"
+        assert m.command[1] == "--peer"
+        assert m.command[2] == "mac"
+        assert m.command[3] == "-s"
+        assert m.command[4] == "SERUSB02"
+        assert m.command[5] == "--window-title"
+        assert m.command[6] == "cradle: moto (mac)"
+        assert m.command[7] == "--stay-awake"
+        assert !m.command.contains("sh")
+        assert !m.command.contains("-c")
+        assert m.message.contains("native --peer mac")
 
         let ipad = cradle_core.resolve_target(out.targets.view_of(), "ipad")?
         let b = boot_target(ipad, true)?
@@ -260,8 +243,11 @@ test "mirror_target_with forwards custom hydraulics_args, handles empty args, an
         let moto = cradle_core.resolve_target(out.targets.view_of(), "moto")?
         let peer_res = mirror_target_with(moto, cfg, cradle_core.ActionOptions { dry_run: true })?
         assert peer_res.ok
-        assert peer_res.command[0] == "sh"
-        assert !peer_res.command[2].contains("$(echo nope)")
+        assert peer_res.command[0] == "hydraulics"
+        assert peer_res.command[1] == "--peer"
+        assert peer_res.command[2] == "mac"
+        assert !peer_res.command.contains("sh")
+        assert !peer_res.command.contains("-c")
         assert peer_res.command.contains("--max-size=1280")
         assert peer_res.command.contains("--max-fps")
         assert peer_res.command.contains("60")
@@ -821,7 +807,7 @@ layer FakeMuxRunner(move saw_mux_probe: std.sync.Shared<std.sync.Atomic<u64>>, m
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
 }
 
-test "ssh_control_dir enables ControlMaster multiplexing and -O forward/-O cancel in peer tunnel" {
+test "ssh_control_dir enables ControlMaster multiplexing in peer discovery and mirror_target uses native --peer" {
     let saw_mux = std.sync.Shared.new_atomic(0u64)
     let saw_par = std.sync.Shared.new_atomic(0u64)
     let mux_layer = std.sync.Shared.share(saw_mux)
@@ -841,22 +827,14 @@ test "ssh_control_dir enables ControlMaster multiplexing and -O forward/-O cance
             assert m_opt.is_some()
             if m_opt is .Some(m) {
                 assert m.ok
-                assert m.command[0] == "sh"
-                assert m.command[1] == "-c"
-                let script = m.command[2]
-                assert script.starts_with("set -e\n")
-                let forward_idx: Option<u64> = try { script.find("-O forward -L")? }
-                assert forward_idx.is_some()
-                assert script.contains("if ! ssh -o \"ControlPath=$$ctldir/%C\" -O forward -L")
-                assert script.contains("-- \"$$peer\" true")
-                assert !script.contains("-f -N -o BatchMode=yes -o ConnectTimeout=3 -o ControlMaster=auto")
-                assert script.contains("-O cancel -L")
-                assert script.contains("ControlMaster=auto")
-                assert script.contains("ControlPersist=60")
-                assert m.command[3] == "_"
-                assert m.command[4] == "mac"
-                assert m.command[5] == "30794"
-                assert m.command[6] == "/run/user/1000/cradle-ssh"
+                assert m.command[0] == "hydraulics"
+                assert m.command[1] == "--peer"
+                assert m.command[2] == "mac"
+                assert m.command[3] == "-s"
+                assert m.command[4] == "SERUSB02"
+                assert !m.command.contains("sh")
+                assert !m.command.contains("-c")
+                assert m.message.contains("native --peer mac")
             }
         }
     }
@@ -2260,9 +2238,11 @@ test "mirror_target isolates local vs peer emulator-5554 sessions" {
     provide { FakeLocalPeerEmulatorRunner(false, std.sync.Shared.share(l1), std.sync.Shared.share(m1), std.sync.Shared.share(s1)) } {
         let res = mirror_target(mac_emu, cradle_core.ActionOptions {})?
         assert res.ok
-        assert res.command[0] == "sh"
-        assert res.command[2].contains("HYDRAULICS_SESSION_PEER=\"$$peer\"")
-        assert res.message.contains("tunnelled ADB from mac")
+        assert res.command[0] == "hydraulics"
+        assert res.command[1] == "--peer"
+        assert res.command[2] == "mac"
+        assert !res.command.contains("sh")
+        assert res.message.contains("native --peer mac")
     }
     assert std.sync.Shared.with(l1, |a| a.load(.SeqCst)) == 0
     assert std.sync.Shared.with(m1, |a| a.load(.SeqCst)) == 0
@@ -2482,8 +2462,11 @@ test "mirror_target never calls hydraulics --focus-serial when peer direct IPC i
     provide { FakePeerDirectUnavailableRunner(std.sync.Shared.share(focus_cli), std.sync.Shared.share(direct), std.sync.Shared.share(spawns)) } {
         let res = mirror_target(mac_emu, cradle_core.ActionOptions {})?
         assert res.ok
-        assert res.command[0] == "sh"
-        assert res.message.contains("tunnelled ADB from mac")
+        assert res.command[0] == "hydraulics"
+        assert res.command[1] == "--peer"
+        assert res.command[2] == "mac"
+        assert !res.command.contains("sh")
+        assert res.message.contains("native --peer mac")
     }
     assert std.sync.Shared.with(focus_cli, |a| a.load(.SeqCst)) == 0
     assert std.sync.Shared.with(direct, |a| a.load(.SeqCst)) == 1
@@ -2679,4 +2662,316 @@ test "resolve_hydraulics_sessions_dir normalizes trailing slashes via std.path.j
     provide { FakeMacSessionsRunner(std.sync.Shared.share(dummy_calls), std.sync.Shared.share(dummy_pings), std.sync.Shared.share(dummy_dead)) } {
         assert resolve_hydraulics_sessions_dir() == .Some("/tmp/mac-run/hydraulics/sessions")
     }
+}
+
+layer FakeIpcV2Runner(
+    has_session: bool,
+    snap_reply: str,
+    snap_file_exists: bool,
+    input_reply: str,
+    open_reply: str,
+    stats_reply: str,
+    move ipc_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move adb_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move shelf_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "shelf" {
+            std.sync.Shared.with(shelf_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 0, stdout: "stored\n", stderr: "", timed_out: false, missing: false }
+        }
+        if program == "adb" {
+            let _ = args
+            std.sync.Shared.with(adb_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" {
+            std.sync.Shared.with(adb_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/run/user/1000") }
+        .None
+    }
+    fn file_exists(path: str) -> bool {
+        if path == "/proc/self/stat" { return true }
+        if path == "/tmp/fast.png" { return snap_file_exists }
+        false
+    }
+    fn list_dir(path: str) -> Vec<str> {
+        if has_session && path == "/run/user/1000/hydraulics/sessions" {
+            return ["session-SERIPC-555.json"]
+        }
+        Vec.new<str>()
+    }
+    fn read_file(path: str) -> Option<str> {
+        if has_session && path == "/run/user/1000/hydraulics/sessions/session-SERIPC-555.json" {
+            return .Some(r#"{"serial":"SERIPC","pid":555,"window_title":"live","transport":"usb","started_at_ms":100,"backend":"vulkan","peer":""}"#)
+        }
+        if has_session && path == "/proc/555/stat" {
+            return .Some("555 (hydraulics) S 1 1 1 0 -1 0 0 0 0 0")
+        }
+        .None
+    }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(socket_path: str, payload: str, _timeout_ms: u64) -> Option<str> {
+        if socket_path != "/run/user/1000/hydraulics/sessions/SERIPC.555.sock" {
+            return .None
+        }
+        std.sync.Shared.with(ipc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        if payload == cradle_core.format_hydraulics_snapshot_request("/tmp/fast.png", "png") {
+            return if snap_reply.is_empty() { .None } else { .Some(snap_reply.clone()) }
+        }
+        if payload == cradle_core.format_hydraulics_input_key_request(82) {
+            return if input_reply.is_empty() { .None } else { .Some(input_reply.clone()) }
+        }
+        if payload == cradle_core.format_hydraulics_open_url_request("https://example.com/q=\"1\"") {
+            return if open_reply.is_empty() { .None } else { .Some(open_reply.clone()) }
+        }
+        if payload == cradle_core.format_hydraulics_stats_request() {
+            return if stats_reply.is_empty() { .None } else { .Some(stats_reply.clone()) }
+        }
+        .None
+    }
+}
+
+priv fn make_ipc_target() -> cradle_core.Target {
+    cradle_core.Target {
+        name: "ipc-phone",
+        serial: "SERIPC",
+        platform: "android",
+        location: "local",
+        transport: "usb",
+        state: "ready",
+        owner: "idle",
+        model: "Pixel 9",
+        peer: "",
+        capabilities: ["mirror", "shot", "debug", "open"],
+        limitations: Vec.new<str>(),
+    }
+}
+
+test "capture_screenshot, send_debug_menu, open_deeplink, and active_mirror_stats use hydraulics IPC v2 first" {
+    let t = make_ipc_target()
+    let stats_ok = "{\"ok\":true,\"serial\":\"SERIPC\",\"peer\":\"\",\"pid\":555,\"width\":1080,\"height\":2340,\"codec\":\"h264\",\"fps\":59.8,\"bitrate_bps\":8000000,\"decode_p50_us\":210,\"present_p50_us\":165,\"total_p50_us\":380,\"dropped\":0,\"suspended\":false,\"recording\":false,\"audio\":true}\n"
+    let snap_ok = "{\"ok\":true,\"path\":\"/tmp/fast.png\",\"width\":1080,\"height\":2340,\"bytes\":12345,\"elapsed_ms\":6}\n"
+    let act_ok = "{\"ok\":true,\"status\":\"ok\"}\n"
+
+    let ipc = std.sync.Shared.new_atomic(0u64)
+    let adb = std.sync.Shared.new_atomic(0u64)
+    let shelf = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc)
+        std.sync.Shared.release_atomic(move adb)
+        std.sync.Shared.release_atomic(move shelf)
+    }
+    provide { FakeIpcV2Runner(true, snap_ok, true, act_ok, act_ok, stats_ok, std.sync.Shared.share(ipc), std.sync.Shared.share(adb), std.sync.Shared.share(shelf)) } {
+        let shot = capture_screenshot(t, "/tmp/fast.png", true)?
+        assert shot.ok
+        assert shot.command[0] == "hydraulics-ipc"
+        assert shot.message.contains("via hydraulics IPC in 6ms")
+        assert shot.message.contains("added to shelf")
+
+        let dbg = send_debug_menu(t, cradle_core.ActionOptions {})?
+        assert dbg.ok
+        assert dbg.command[0] == "hydraulics-ipc"
+        assert dbg.message.contains("via hydraulics IPC")
+
+        let opened = open_deeplink(t, "https://example.com/q=\"1\"", cradle_core.ActionOptions {})?
+        assert opened.ok
+        assert opened.command[0] == "hydraulics-ipc"
+        assert opened.message.contains("via hydraulics IPC")
+
+        let stats = active_mirror_stats()
+        assert stats.len() == 1
+        assert stats[0].serial == "SERIPC"
+        assert stats[0].codec == "h264"
+        assert stats[0].total_p50_us == 380
+    }
+    assert std.sync.Shared.with(ipc, |a| a.load(.SeqCst)) == 4
+    assert std.sync.Shared.with(adb, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(shelf, |a| a.load(.SeqCst)) == 1
+}
+
+test "capture_screenshot, send_debug_menu, and open_deeplink fall back to adb on IPC error or missing file" {
+    let t = make_ipc_target()
+    let snap_ok = "{\"ok\":true,\"path\":\"/tmp/fast.png\",\"width\":1080,\"height\":2340,\"bytes\":12345,\"elapsed_ms\":6}\n"
+    let act_err = "{\"ok\":false,\"error\":\"control disabled\"}\n"
+
+    // 1. Live session present, but snapshot file missing and input/open rejected -> fall back to adb.
+    let ipc1 = std.sync.Shared.new_atomic(0u64)
+    let adb1 = std.sync.Shared.new_atomic(0u64)
+    let shelf1 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc1)
+        std.sync.Shared.release_atomic(move adb1)
+        std.sync.Shared.release_atomic(move shelf1)
+    }
+    provide { FakeIpcV2Runner(true, snap_ok, false, act_err, act_err, "{\"ok\":false,\"error\":\"busy\"}\n", std.sync.Shared.share(ipc1), std.sync.Shared.share(adb1), std.sync.Shared.share(shelf1)) } {
+        let shot = capture_screenshot(t, "/tmp/fast.png", false)?
+        assert shot.command[0] == "adb"
+        assert !shot.message.contains("via hydraulics IPC")
+
+        let dbg = send_debug_menu(t, cradle_core.ActionOptions {})?
+        assert dbg.command[0] == "adb"
+        assert !dbg.message.contains("via hydraulics IPC")
+
+        let opened = open_deeplink(t, "https://example.com/q=\"1\"", cradle_core.ActionOptions {})?
+        assert opened.command[0] == "adb"
+        assert !opened.message.contains("via hydraulics IPC")
+
+        let stats = active_mirror_stats()
+        assert stats.len() == 0
+    }
+    assert std.sync.Shared.with(ipc1, |a| a.load(.SeqCst)) == 4
+    assert std.sync.Shared.with(adb1, |a| a.load(.SeqCst)) == 3
+
+    // 2. No live session -> straight to adb with zero IPC calls.
+    let ipc2 = std.sync.Shared.new_atomic(0u64)
+    let adb2 = std.sync.Shared.new_atomic(0u64)
+    let shelf2 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc2)
+        std.sync.Shared.release_atomic(move adb2)
+        std.sync.Shared.release_atomic(move shelf2)
+    }
+    provide { FakeIpcV2Runner(false, "", false, "", "", "", std.sync.Shared.share(ipc2), std.sync.Shared.share(adb2), std.sync.Shared.share(shelf2)) } {
+        let shot = capture_screenshot(t, "/tmp/fast.png", false)?
+        assert shot.command[0] == "adb"
+        let dbg = send_debug_menu(t, cradle_core.ActionOptions {})?
+        assert dbg.command[0] == "adb"
+        let opened = open_deeplink(t, "https://example.com/q=\"1\"", cradle_core.ActionOptions {})?
+        assert opened.command[0] == "adb"
+        assert active_mirror_stats().len() == 0
+    }
+    assert std.sync.Shared.with(ipc2, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(adb2, |a| a.load(.SeqCst)) == 3
+}
+
+priv layer FakeAdbAmStartRunner(
+    am_stdout: str,
+    am_stderr: str,
+    ipc_reply: str,
+    has_session: bool,
+    adb_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner {
+    fn run(program: str, move _args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" || program.ends_with("/adb") {
+            std.sync.Shared.with(adb_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 0, stdout: am_stdout.clone(), stderr: am_stderr.clone(), timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 1u32 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/run/user/1000") }
+        .None
+    }
+    fn file_exists(path: str) -> bool {
+        path == "/proc/self/stat"
+    }
+    fn read_file(path: str) -> Option<str> {
+        if has_session && path == "/run/user/1000/hydraulics/sessions/session-SERIPC-555.json" {
+            return .Some("{\"serial\":\"SERIPC\",\"pid\":555,\"window_title\":\"cradle\",\"transport\":\"usb\",\"started_at_ms\":1000,\"backend\":\"wayland\",\"peer\":\"\"}\n")
+        }
+        if has_session && path == "/proc/555/stat" {
+            return .Some("555 (hydraulics) S 1 1 1 0 -1 0 0 0 0 0")
+        }
+        .None
+    }
+    fn list_dir(path: str) -> Vec<str> {
+        if has_session && path == "/run/user/1000/hydraulics/sessions" {
+            let v: Vec<str> = ["session-SERIPC-555.json"]
+            return v
+        }
+        Vec.new<str>()
+    }
+    fn ensure_private_dir(_path: str) -> bool { true }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(pid: u32) -> bool { has_session && pid == 555u32 }
+    fn unix_roundtrip(socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> {
+        if has_session && socket_path == "/run/user/1000/hydraulics/sessions/SERIPC.555.sock" && !ipc_reply.is_empty() {
+            return .Some(ipc_reply.clone())
+        }
+        .None
+    }
+}
+
+test "open_deeplink propagates definitive Android IPC failure without adb retry and validates adb stdout (B3)" {
+    let t = make_ipc_target()
+
+    // 1. Definitive Android error from Hydraulics IPC must fail immediately with 0 adb fallback calls.
+    let adb1 = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move adb1)
+    let ipc_definitive = "{\"ok\":false,\"error\":\"Error: Activity not started, unable to resolve Intent\"}\n"
+    provide { FakeAdbAmStartRunner("", "", ipc_definitive, true, adb1) } {
+        let res: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(open_deeplink(t, "badscheme://x", cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("target", message))
+            e => .Err(e)
+        }
+        assert res.is_err()
+        if res is .Err(e) {
+            assert e.message.contains("Activity not started")
+        }
+    }
+    assert std.sync.Shared.with(adb1, |a| a.load(.SeqCst)) == 0
+
+    // 2. Fallback adb exit 0 with Android "Error: Activity not started" must fail instead of returning ok.
+    let adb2 = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move adb2)
+    provide { FakeAdbAmStartRunner("Starting: Intent { act=android.intent.action.VIEW }\nError: Activity not started, unable to resolve Intent\n", "", "", false, adb2) } {
+        let res: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(open_deeplink(t, "badscheme://x", cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("target", message))
+            e => .Err(e)
+        }
+        assert res.is_err()
+        if res is .Err(e) {
+            assert e.message.contains("Activity not started")
+        }
+    }
+    assert std.sync.Shared.with(adb2, |a| a.load(.SeqCst)) == 1
+
+    // 3. Fallback adb exit 0 with benign bring-to-front warning must succeed.
+    let adb3 = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move adb3)
+    provide { FakeAdbAmStartRunner("Starting: Intent { act=android.intent.action.VIEW }\nWarning: Activity not started, its current task has been brought to the front\n", "", "", false, adb3) } {
+        let out = open_deeplink(t, "https://example.com", cradle_core.ActionOptions {})?
+        assert out.ok
+    }
+    assert std.sync.Shared.with(adb3, |a| a.load(.SeqCst)) == 1
+
+    // 4. Fallback adb exit 0 with non-benign "Warning: Activity not started, ..." failure must fail.
+    let adb4 = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move adb4)
+    provide { FakeAdbAmStartRunner("Warning: Activity not started, unable to resolve Intent\n", "", "", false, adb4) } {
+        let res: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(open_deeplink(t, "badscheme://x", cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("target", message))
+            e => .Err(e)
+        }
+        assert res.is_err()
+    }
+    assert std.sync.Shared.with(adb4, |a| a.load(.SeqCst)) == 1
 }

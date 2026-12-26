@@ -72,7 +72,7 @@ pub service Runner {
 }
 
 const UNIX_IPC_POLL_TOKEN: u64 = 1
-const UNIX_IPC_MAX_REPLY_BYTES: u64 = 64
+const UNIX_IPC_MAX_REPLY_BYTES: u64 = 4096
 
 priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
     if deadline_ns > now_ns { deadline_ns - now_ns } else { 0 }

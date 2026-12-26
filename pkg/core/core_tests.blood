@@ -452,3 +452,114 @@ test "resolve_target_with_route gives exact serial strict precedence over genera
     assert hit_any.serial == "pixel-9-2"
     assert hit_any.peer == "mac"
 }
+
+test "hydraulics IPC v2 request formatters produce valid escaped newline-terminated JSON" {
+    assert format_hydraulics_stats_request() == "{\"op\":\"stats\"}\n"
+    assert format_hydraulics_subscribe_request() == "{\"op\":\"subscribe\"}\n"
+    assert format_hydraulics_input_key_request(82) == "{\"op\":\"input\",\"kind\":\"key\",\"keycode\":82}\n"
+    assert format_hydraulics_snapshot_request("/tmp/shot \"a\"\\b\nc.png", "png") == "{\"op\":\"snapshot\",\"path\":\"/tmp/shot \\\"a\\\"\\\\b\\nc.png\",\"format\":\"png\"}\n"
+    assert format_hydraulics_open_url_request("https://example.com/a?x=\"1\"&y=\\2\n3") == "{\"op\":\"open_url\",\"url\":\"https://example.com/a?x=\\\"1\\\"&y=\\\\2\\n3\"}\n"
+}
+
+test "hydraulics IPC v2 reply parsers handle success, error, edge, and malformed payloads" {
+    let stats_raw = "{\"ok\":true,\"serial\":\"SERUSB01\",\"peer\":\"mac\",\"pid\":1234,\"width\":1080,\"height\":2340,\"codec\":\"h264\",\"fps\":59.8,\"bitrate_bps\":8000000,\"decode_p50_us\":210,\"present_p50_us\":165,\"total_p50_us\":380,\"dropped\":0,\"suspended\":false,\"recording\":false,\"audio\":true}\n"
+    let st_opt = parse_hydraulics_stats_reply(stats_raw)
+    assert st_opt.is_some()
+    if st_opt is .Some(st) {
+        assert st.serial == "SERUSB01"
+        assert st.peer == "mac"
+        assert st.pid == 1234
+        assert st.width == 1080
+        assert st.height == 2340
+        assert st.codec == "h264"
+        assert st.fps > 59.7 && st.fps < 59.9
+        assert st.bitrate_bps == 8000000
+        assert st.decode_p50_us == 210
+        assert st.present_p50_us == 165
+        assert st.total_p50_us == 380
+        assert st.dropped == 0
+        assert !st.suspended
+        assert !st.recording
+        assert st.audio
+    }
+
+    // Integer FPS and empty peer decode cleanly.
+    let int_fps = "{\"ok\":true,\"serial\":\"SER2\",\"pid\":9,\"fps\":60}\n"
+    assert parse_hydraulics_stats_reply(int_fps).is_some()
+
+    // Error replies, missing required fields, oversized u32, and trailing garbage return None.
+    assert parse_hydraulics_stats_reply("{\"ok\":false,\"error\":\"busy\"}\n").is_none()
+    assert parse_hydraulics_stats_reply("{\"ok\":true,\"serial\":\"\",\"pid\":9}\n").is_none()
+    assert parse_hydraulics_stats_reply("{\"ok\":true,\"serial\":\"SER\",\"pid\":0}\n").is_none()
+    assert parse_hydraulics_stats_reply("{\"ok\":true,\"serial\":\"SER\",\"pid\":4294967296}\n").is_none()
+    assert parse_hydraulics_stats_reply("{\"ok\":true,\"serial\":\"SER\",\"pid\":9} garbage\n").is_none()
+    assert parse_hydraulics_stats_reply("not json\n").is_none()
+
+    let snap_ok = parse_hydraulics_snapshot_reply("{\"ok\":true,\"path\":\"/tmp/a.png\",\"width\":1080,\"height\":2340,\"bytes\":123456,\"elapsed_ms\":6}\n")
+    assert snap_ok.is_some()
+    if snap_ok is .Some(sn) {
+        assert sn.ok
+        assert sn.path == "/tmp/a.png"
+        assert sn.width == 1080
+        assert sn.height == 2340
+        assert sn.bytes == 123456
+        assert sn.elapsed_ms == 6
+        assert sn.error == ""
+    }
+    let snap_err = parse_hydraulics_snapshot_reply("{\"ok\":false,\"error\":\"no frame\"}\n")
+    assert snap_err.is_some()
+    if snap_err is .Some(sn) {
+        assert !sn.ok
+        assert sn.error == "no frame"
+    }
+    assert parse_hydraulics_snapshot_reply("{\"path\":\"/tmp/a.png\"}\n").is_none()
+    assert parse_hydraulics_snapshot_reply("[]\n").is_none()
+
+    let act_ok = parse_hydraulics_action_reply("{\"ok\":true,\"status\":\"ok\"}\n")
+    assert act_ok.is_some()
+    if act_ok is .Some(a) {
+        assert a.ok
+        assert a.status == "ok"
+        assert a.error == ""
+    }
+    let act_err = parse_hydraulics_action_reply("{\"ok\":false,\"error\":\"control disabled\"}\n")
+    assert act_err.is_some()
+    if act_err is .Some(a) {
+        assert !a.ok
+        assert a.error == "control disabled"
+    }
+    assert parse_hydraulics_action_reply("{\"status\":\"ok\"}\n").is_none()
+    assert parse_hydraulics_action_reply("{bad").is_none()
+}
+
+test "parse_hydraulics_sub_event decodes subscribed, stats, closing, and unknown events" {
+    assert parse_hydraulics_sub_event("{\"ok\":true,\"event\":\"subscribed\",\"serial\":\"SER1\",\"pid\":10}\n") == .Subscribed
+    assert parse_hydraulics_sub_event("{\"ok\":false,\"event\":\"subscribed\"}\n") == .Unknown
+
+    let ev_stats = parse_hydraulics_sub_event("{\"event\":\"stats\",\"serial\":\"SER1\",\"peer\":\"\",\"pid\":10,\"codec\":\"hevc\",\"fps\":59.5,\"total_p50_us\":420}\n")
+    match ev_stats {
+        .Stats(st) => {
+            assert st.serial == "SER1"
+            assert st.peer == ""
+            assert st.pid == 10
+            assert st.codec == "hevc"
+            assert st.fps > 59.4 && st.fps < 59.6
+            assert st.total_p50_us == 420
+        }
+        _ => assert false
+    }
+
+    let ev_close = parse_hydraulics_sub_event("{\"event\":\"closing\",\"serial\":\"SER1\",\"peer\":\"mac\",\"pid\":10}\n")
+    match ev_close {
+        .Closing { serial, peer, pid } => {
+            assert serial == "SER1"
+            assert peer == "mac"
+            assert pid == 10
+        }
+        _ => assert false
+    }
+
+    assert parse_hydraulics_sub_event("{\"event\":\"stats\",\"serial\":\"SER1\",\"pid\":0}\n") == .Unknown
+    assert parse_hydraulics_sub_event("{\"event\":\"other\"}\n") == .Unknown
+    assert parse_hydraulics_sub_event("not json\n") == .Unknown
+}

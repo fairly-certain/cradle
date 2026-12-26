@@ -21,6 +21,7 @@ pub enum GuiMsg {
     BeginPoll
     PollWorker
     PollLiveSessions
+    PollLivePush
     QueryChanged { text: str }
     FocusSearch
     SelectDevice { id: str }
@@ -83,12 +84,161 @@ pub struct DiscoveryBatch {
     pub gen: u64 = 0
 }
 
+@derive(Show)
+pub enum LiveIpcPush {
+    Subscribed { active: bool }
+    Stats { stats: cradle_core.HydraulicsLiveStats }
+    Closing { serial: str, peer: str, pid: u32 }
+    Reconcile { live_serials: Vec<str>, live_stats: Vec<cradle_core.HydraulicsLiveStats> }
+}
+
+pub fn session_stats_key(serial: str, peer: str) -> str {
+    "$peer/$serial"
+}
+
+priv fn remove_str_value(mut xs: Vec<str>, needle: str) {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] != needle {
+            out.push(xs[i].clone())
+        }
+        i += 1
+    }
+    xs = out
+}
+
+priv fn has_stats_for_serial(stats_map: Map<str, cradle_core.HydraulicsLiveStats>, serial: str) -> bool {
+    let keys = stats_map.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        if stats_map.get_view(keys[i]) is .Some(st) {
+            if st.serial == serial {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn apply_live_ipc_push(mut state: GuiState, move ev: LiveIpcPush) {
+    match ev {
+        .Subscribed { active } => {
+            state.live_subscribed = active
+        }
+        .Stats { stats } => {
+            let serial = stats.serial.clone()
+            let key = session_stats_key(stats.serial, stats.peer)
+            state.live_stats.insert(key, stats)
+            if !serial.is_empty() && !state.live_serials.contains(serial) {
+                state.live_serials.push(serial)
+            }
+        }
+        .Closing { serial, peer, pid } => {
+            let key = session_stats_key(serial, peer)
+            let remove_key = match state.live_stats.get_view(key) {
+                .Some(existing) => pid == 0 || existing.pid == 0 || existing.pid == pid
+                .None => false
+            }
+            if remove_key {
+                let _ = state.live_stats.remove(key)
+            }
+            if !has_stats_for_serial(state.live_stats, serial) {
+                remove_str_value(mut state.live_serials, serial)
+            }
+        }
+        .Reconcile { live_serials, live_stats } => {
+            if state.loading {
+                return ()
+            }
+            let next_map = Map.new<str, cradle_core.HydraulicsLiveStats>()
+            let keys = state.live_stats.keys_view()
+            let i: u64 = 0
+            while i < keys.len() {
+                let k = keys[i]
+                if state.live_stats.lookup(k) is .Some(existing) {
+                    if live_serials.contains(existing.serial) {
+                        next_map.insert(k.clone(), existing)
+                    }
+                }
+                i += 1
+            }
+            let j: u64 = 0
+            while j < live_stats.len() {
+                let st = live_stats[j]
+                let key = session_stats_key(st.serial, st.peer)
+                next_map.insert(key, st.clone())
+                j += 1
+            }
+            state.live_serials = live_serials
+            state.live_stats = next_map
+        }
+    }
+}
+
+pub fn active_live_stats(
+    d: cradle_core.Device,
+    active_route: cradle_core.Route,
+    live_stats: Map<str, cradle_core.HydraulicsLiveStats>,
+) -> Option<cradle_core.HydraulicsLiveStats> {
+    let active_key = session_stats_key(active_route.serial, active_route.peer)
+    if live_stats.lookup(active_key) is .Some(st) {
+        return .Some(st)
+    }
+    let r: u64 = 0
+    while r < d.routes.len() {
+        let rt = d.routes[r]
+        let key = session_stats_key(rt.serial, rt.peer)
+        if live_stats.lookup(key) is .Some(st) {
+            return .Some(st)
+        }
+        r += 1
+    }
+    .None
+}
+
+pub fn format_mirror_status(stats_opt: Option<cradle_core.HydraulicsLiveStats>) -> str {
+    let .Some(s) = stats_opt else { return "Mirroring" }
+    let fps_int = if s.fps > 0.0 { (s.fps + 0.5).to_u64() } else { 0u64 }
+    if fps_int > 0 && !s.codec.is_empty() {
+        "Mirroring · ${fps_int} fps · ${s.codec}"
+    } else if fps_int > 0 {
+        "Mirroring · ${fps_int} fps"
+    } else if !s.codec.is_empty() {
+        "Mirroring · ${s.codec}"
+    } else {
+        "Mirroring"
+    }
+}
+
+pub fn format_inspector_live_line(s: cradle_core.HydraulicsLiveStats) -> str {
+    let parts = Vec.new<str>()
+    let fps_int = if s.fps > 0.0 { (s.fps + 0.5).to_u64() } else { 0u64 }
+    if fps_int > 0 {
+        parts.push("${fps_int} fps")
+    }
+    if !s.codec.is_empty() {
+        parts.push(s.codec.clone())
+    }
+    if s.total_p50_us > 0 {
+        if s.total_p50_us < 50 {
+            parts.push("<0.1 ms")
+        } else {
+            let tenths = (s.total_p50_us + 50) / 100
+            parts.push("${tenths / 10}.${tenths % 10} ms")
+        }
+    }
+    std.text.join(parts, " · ")
+}
+
 pub struct GuiState {
     pub config: cradle_core.CradleConfig
     pub all_targets: Vec<cradle_core.Target>
     pub devices: Vec<cradle_core.Device>
     pub visible_devices: Vec<u64>
     pub live_serials: Vec<str>
+    pub live_stats: Map<str, cradle_core.HydraulicsLiveStats>
     pub warnings: Vec<str>
     pub preferred_routes: Map<str, str>
     pub selected_id: str = ""
@@ -99,6 +249,8 @@ pub struct GuiState {
     pub discovery_gen: u64 = 0
     pub live_poll_active: bool = false
     pub live_poll_inflight: bool = false
+    pub live_subscribed: bool = false
+    pub live_push_poll_active: bool = false
     pub action_note: str = ""
     pub action_error: str = ""
     pub pending_op: PendingOp = .None
@@ -121,6 +273,7 @@ pub fn new_loading_state(move config: cradle_core.CradleConfig, dry_run: bool) -
         devices: Vec.new<cradle_core.Device>(),
         visible_devices: Vec.new<u64>(),
         live_serials: Vec.new<str>(),
+        live_stats: Map.new<str, cradle_core.HydraulicsLiveStats>(),
         warnings: Vec.new<str>(),
         preferred_routes: Map.new<str, str>(),
         dry_run,
@@ -374,7 +527,16 @@ pub fn on_gui_msg(mut state: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMs
             if !state.loading && state.pending_op == .None && !state.live_poll_inflight {
                 state.pending_op = .RefreshLiveSessions
             }
-            cmds.after(std.time.millis(1000), .PollLiveSessions)
+            let delay_ms: i64 = if state.live_subscribed { 5000 } else { 1000 }
+            cmds.after(std.time.millis(delay_ms), .PollLiveSessions)
+        }
+        .PollLivePush => {
+            if state.live_subscribed {
+                state.live_push_poll_active = true
+                cmds.after(std.time.millis(500), .PollLivePush)
+            } else {
+                state.live_push_poll_active = false
+            }
         }
         .QueryChanged { text } => {
             state.query = text
@@ -579,7 +741,9 @@ pub fn execute_pending(mut state: GuiState) needs { cradle_providers.Runner } {
     }
     if op == .RefreshLiveSessions {
         if !state.loading {
-            state.live_serials = cradle_providers.active_mirror_serials()
+            let live_serials = cradle_providers.active_mirror_serials()
+            let live_stats = cradle_providers.active_mirror_stats()
+            apply_live_ipc_push(mut state, .Reconcile { live_serials, live_stats })
         }
         return ()
     }
@@ -843,7 +1007,8 @@ priv fn draw_device_row(mut v: ui.View<GuiMsg>, d: cradle_core.Device, state: Gu
             })
 
             if is_live {
-                say(mut v, "live", "Mirroring", 12.0, ui.FACE_MEDIUM, c.live)
+                let live_label = format_mirror_status(active_live_stats(d, d.routes[active_r], state.live_stats))
+                say(mut v, "live", live_label, 12.0, ui.FACE_MEDIUM, c.live)
             }
             if !tall {
                 say(mut v, "api", d.detail, 12.0, ui.FACE_REGULAR, c.muted)
@@ -965,6 +1130,14 @@ priv fn draw_inspector(mut v: ui.View<GuiMsg>, d: cradle_core.Device, t: cradle_
     v.col("who", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
         say(mut v, "name", d.title, 20.0, ui.FACE_SEMIBOLD, c.text)
         say(mut v, "what", d.detail, 13.0, ui.FACE_REGULAR, c.muted)
+        if is_live {
+            if active_live_stats(d, d.routes[active_r], state.live_stats) is .Some(st) {
+                let live_line = format_inspector_live_line(st)
+                if !live_line.is_empty() {
+                    say(mut v, "live-stats", live_line, 12.0, ui.FACE_TABULAR_MONO, c.live)
+                }
+            }
+        }
     })
 
     // Connections switcher

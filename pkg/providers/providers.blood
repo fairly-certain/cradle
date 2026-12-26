@@ -616,6 +616,16 @@ priv fn is_linux_pid_alive(pid: u32) -> bool needs { Runner } {
 }
 
 const HYDRAULICS_PING_TIMEOUT_MS: u64 = 250u64
+const HYDRAULICS_STATS_TIMEOUT_MS: u64 = 150u64
+const HYDRAULICS_SNAPSHOT_TIMEOUT_MS: u64 = 2000u64
+const HYDRAULICS_INPUT_TIMEOUT_MS: u64 = 500u64
+const HYDRAULICS_OPEN_URL_TIMEOUT_MS: u64 = 2500u64
+
+@derive(Eq, Show)
+pub struct LiveSessionSocket {
+    pub session: cradle_core.HydraulicsSession
+    pub socket_path: str
+}
 
 priv fn list_hydraulics_sessions_in_dir(dir: str) -> Vec<cradle_core.HydraulicsSession> needs { Runner } {
     let use_proc = Runner.file_exists("/proc/self/stat")
@@ -676,6 +686,63 @@ pub fn list_hydraulics_sessions() -> Vec<cradle_core.HydraulicsSession> needs { 
 pub fn active_mirror_serials() -> Vec<str> needs { Runner } {
     let sessions = list_hydraulics_sessions()
     cradle_core.hydraulics_session_serials(sessions.view_of())
+}
+
+pub fn active_mirror_session_sockets() -> Vec<LiveSessionSocket> needs { Runner } {
+    let out = Vec.new<LiveSessionSocket>()
+    let .Some(dir) = resolve_hydraulics_sessions_dir() else {
+        return out
+    }
+    let sessions = list_hydraulics_sessions_in_dir(dir)
+    let i: u64 = 0
+    while i < sessions.len() {
+        let sess = sessions[i]
+        if cradle_core.hydraulics_session_socket_path(dir, sess.serial, sess.pid) is .Some(sock_path) {
+            out.push(LiveSessionSocket { session: sess.clone(), socket_path: sock_path })
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn active_mirror_stats_for_sockets(sockets: [LiveSessionSocket]) -> Vec<cradle_core.HydraulicsLiveStats> needs { Runner } {
+    let out = Vec.new<cradle_core.HydraulicsLiveStats>()
+    if sockets.is_empty() {
+        return out
+    }
+    let req = cradle_core.format_hydraulics_stats_request()
+    let i: u64 = 0
+    while i < sockets.len() {
+        if Runner.unix_roundtrip(sockets[i].socket_path, req, HYDRAULICS_STATS_TIMEOUT_MS) is .Some(raw) {
+            if cradle_core.parse_hydraulics_stats_reply(raw) is .Some(stats) {
+                out.push(stats)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn active_mirror_stats() -> Vec<cradle_core.HydraulicsLiveStats> needs { Runner } {
+    let sockets = active_mirror_session_sockets()
+    active_mirror_stats_for_sockets(sockets.view_of())
+}
+
+priv fn find_live_hydraulics_socket(serial: str, peer: str) -> Option<(cradle_core.HydraulicsSession, str)> needs { Runner } {
+    let .Some(dir) = resolve_hydraulics_sessions_dir() else {
+        return .None
+    }
+    let sessions = list_hydraulics_sessions_in_dir(dir)
+    if sessions.is_empty() {
+        return .None
+    }
+    let .Some(sess) = cradle_core.find_hydraulics_session_for_target(sessions.view_of(), serial, peer) else {
+        return .None
+    }
+    let .Some(sock_path) = cradle_core.hydraulics_session_socket_path(dir, sess.serial, sess.pid) else {
+        return .None
+    }
+    .Some((sess, sock_path))
 }
 
 pub fn try_focus_running_mirror(_config: cradle_core.CradleConfig, query: str, route_filter: str, options: cradle_core.ActionOptions) -> Option<cradle_core.ActionOutput> needs { Runner } fails { ProviderError } {
@@ -969,13 +1036,6 @@ priv fn focus_hydraulics_session(serial: str) -> DirectFocusResult needs { Runne
         return .Rejected
     }
     .Unavailable
-}
-
-priv fn pick_ephemeral_tunnel_port() -> u64 needs { Runner } {
-    let bytes = Runner.random_bytes(2)
-    let b0: u64 = if bytes.len() > 0 { bytes[0].to_u64() } else { 0u64 }
-    let b1: u64 = if bytes.len() > 1 { bytes[1].to_u64() } else { 0u64 }
-    20000u64 + (((b0 << 8) | b1) % 40000u64)
 }
 
 pub fn connect_wireless(endpoint: str, peer: str, dry_run: bool) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError } {
@@ -1301,6 +1361,10 @@ pub fn mirror_target_with(t: cradle_core.Target, config: cradle_core.CradleConfi
 
     let title_suffix = if !t.peer.is_empty() { t.peer.clone() } else { t.transport.clone() }
     let hyd_args = Vec.new<str>()
+    if !t.peer.is_empty() {
+        hyd_args.push("--peer")
+        hyd_args.push(t.peer.clone())
+    }
     hyd_args.push("-s")
     hyd_args.push(t.serial.clone())
     hyd_args.push("--window-title")
@@ -1317,65 +1381,78 @@ pub fn mirror_target_with(t: cradle_core.Target, config: cradle_core.CradleConfi
         hyd_args.push("--new-display")
     }
 
-    // Peer-hosted Android device -> auto-tunnel ADB over SSH and run local hydraulics
-    if !t.peer.is_empty() {
-        let port = pick_ephemeral_tunnel_port()
-        let ctl_dir = ssh_control_dir().unwrap_or("")
-        let tunnel_script = "set -e\npeer=\"$$1\"\nport=\"$$2\"\nctldir=\"$$3\"\nshift 3\niso_dir=\"\"\nctl=\"\"\nused_mux=0\nhpid=\"\"\ncleanup() {\n  trap - EXIT INT TERM\n  if [ -n \"$$hpid\" ]; then\n    kill \"$$hpid\" 2>/dev/null || true\n    wait \"$$hpid\" 2>/dev/null || true\n  fi\n  if [ \"$$used_mux\" -eq 1 ]; then\n    ssh -o \"ControlPath=$$ctldir/%C\" -O cancel -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" >/dev/null 2>&1 || true\n  elif [ -n \"$$ctl\" ]; then\n    ssh -S \"$$ctl\" -O exit -- \"$$peer\" >/dev/null 2>&1 || true\n  fi\n  if [ -n \"$$iso_dir\" ]; then\n    rm -rf \"$$iso_dir\"\n  fi\n}\ntrap cleanup EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\nif [ -n \"$$ctldir\" ]; then\n  if ! ssh -o \"ControlPath=$$ctldir/%C\" -O forward -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" </dev/null >/dev/null 2>&1; then\n    ssh -o BatchMode=yes -o ConnectTimeout=3 -o ControlMaster=auto -o \"ControlPath=$$ctldir/%C\" -o ControlPersist=60 -- \"$$peer\" true </dev/null >/dev/null\n    ssh -o \"ControlPath=$$ctldir/%C\" -O forward -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" </dev/null >/dev/null\n  fi\n  used_mux=1\nelse\n  iso_dir=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/cradle-adb.XXXXXX\")\"\n  ctl=\"$$iso_dir/ctl\"\n  ssh -f -N -M -S \"$$ctl\" -o BatchMode=yes -o ConnectTimeout=3 -o ExitOnForwardFailure=yes -o ControlPersist=no -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" </dev/null >/dev/null\nfi\nADB_SERVER_SOCKET=\"tcp:127.0.0.1:$$port\" HYDRAULICS_SESSION_PEER=\"$$peer\" hydraulics \"$$@\" &\nhpid=\"$$!\"\nrc=0\nwait \"$$hpid\" || rc=$$?\nhpid=\"\"\nexit \"$$rc\""
-        let args = Vec.new<str>()
-        args.push("-c")
-        args.push(tunnel_script)
-        args.push("_")
-        args.push(t.peer.clone())
-        args.push("$port")
-        args.push(ctl_dir)
-        let hi: u64 = 0
-        while hi < hyd_args.len() {
-            args.push(hyd_args[hi].clone())
-            hi += 1
-        }
-        let preview = format_cmd("sh", args.view_of())
-        if options.dry_run {
-            return cradle_core.ActionOutput {
-                ok: true,
-                action: "mirror",
-                target: t.name.clone(),
-                command: preview,
-                message: "dry-run: would tunnel ADB from ${t.peer} (127.0.0.1:$port) and launch hydraulics for ${t.name}",
-            }
-        }
-        let pid = Runner.spawn_detached("sh", move args)?
-        return cradle_core.ActionOutput {
-            ok: true,
-            action: "mirror",
-            target: t.name.clone(),
-            command: preview,
-            message: "tunnelled ADB from ${t.peer} (127.0.0.1:$port) and launched hydraulics for ${t.name} (pid $pid)",
-        }
-    }
-
     let cmd_preview = format_cmd("hydraulics", hyd_args.view_of())
     if options.dry_run {
+        let dry_msg = if !t.peer.is_empty() {
+            "dry-run: would launch hydraulics via native --peer ${t.peer} for ${t.name}"
+        } else {
+            "dry-run: would launch hydraulics for ${t.name}"
+        }
         return cradle_core.ActionOutput {
             ok: true,
             action: "mirror",
             target: t.name.clone(),
             command: cmd_preview,
-            message: "dry-run: would launch hydraulics for ${t.name}",
+            message: dry_msg,
         }
     }
     let pid = Runner.spawn_detached("hydraulics", move hyd_args)?
+    let ok_msg = if !t.peer.is_empty() {
+        "launched hydraulics via native --peer ${t.peer} for ${t.name} (pid $pid)"
+    } else {
+        "launched hydraulics for ${t.name} (pid $pid)"
+    }
     cradle_core.ActionOutput {
         ok: true,
         action: "mirror",
         target: t.name.clone(),
         command: cmd_preview,
-        message: "launched hydraulics for ${t.name} (pid $pid)",
+        message: ok_msg,
     }
 }
 
 pub fn mirror_target(t: cradle_core.Target, options: cradle_core.ActionOptions) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {
     mirror_target_with(t, cradle_core.default_config(), options)?
+}
+
+priv fn is_recoverable_ipc_open_error(reason: str) -> bool {
+    reason.is_empty()
+        || reason.contains("control disabled")
+        || reason.contains("session closing")
+        || reason.contains("worker queue")
+        || reason.contains("control socket closed")
+        || reason.contains("unknown command")
+        || reason.contains("missing cmd")
+        || reason.contains("missing op")
+}
+
+priv fn adb_am_start_failure_in_text(text: str) -> Option<str> {
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        let benign = trimmed.starts_with("Warning: Activity not started, its current task has been brought to the front")
+            || trimmed.starts_with("Warning: Activity not started, intent has been delivered to currently running top-most instance")
+        if !benign
+            && (trimmed.contains("Error:")
+                || trimmed.contains("Error type")
+                || trimmed.contains("Activity not started")
+                || trimmed.contains("Exception")
+                || trimmed.contains("SecurityException")
+                || trimmed.contains("Permission Denial"))
+        {
+            return .Some(trimmed)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn adb_am_start_failure(stdout: str, stderr: str) -> Option<str> {
+    if adb_am_start_failure_in_text(stdout) is .Some(msg) {
+        return .Some(msg)
+    }
+    adb_am_start_failure_in_text(stderr)
 }
 
 pub fn open_deeplink(t: cradle_core.Target, url: str, options: cradle_core.ActionOptions) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {
@@ -1419,11 +1496,36 @@ pub fn open_deeplink(t: cradle_core.Target, url: str, options: cradle_core.Actio
             message: "dry-run: would open $url on ${t.name}",
         }
     }
+    if t.platform == "android" && t.transport != "ios-usb" {
+        if find_live_hydraulics_socket(t.serial, t.peer) is .Some((_sess, sock_path)) {
+            let req = cradle_core.format_hydraulics_open_url_request(url)
+            if Runner.unix_roundtrip(sock_path, req, HYDRAULICS_OPEN_URL_TIMEOUT_MS) is .Some(raw) {
+                if cradle_core.parse_hydraulics_action_reply(raw) is .Some(reply) {
+                    if reply.ok {
+                        let ipc_cmd: Vec<str> = ["hydraulics-ipc", "open_url", url.clone()]
+                        return cradle_core.ActionOutput {
+                            ok: true,
+                            action: "open",
+                            target: t.name.clone(),
+                            command: ipc_cmd,
+                            message: "opened $url on ${t.name} (via hydraulics IPC)",
+                        }
+                    }
+                    if !is_recoverable_ipc_open_error(reply.error) {
+                        fail err_command_failed("hydraulics-ipc", 1, reply.error)
+                    }
+                }
+            }
+        }
+    }
     let res = run_adb_for(t, sub.view_of(), 5000)
     if res.missing { fail err_not_installed(if t.peer.is_empty() { "adb" } else { "ssh" }) }
     if res.timed_out { fail err_timed_out("adb") }
     if res.exit_code != 0 {
         fail err_command_failed("adb", res.exit_code, res.stderr)
+    }
+    if adb_am_start_failure(res.stdout, res.stderr) is .Some(reason) {
+        fail err_command_failed("adb", 1, reason)
     }
     cradle_core.ActionOutput {
         ok: true,
@@ -1494,6 +1596,25 @@ pub fn send_debug_menu(t: cradle_core.Target, options: cradle_core.ActionOptions
             target: t.name.clone(),
             command: cmd_preview,
             message: "dry-run: would send debug menu keyevent to ${t.name}",
+        }
+    }
+    if t.platform == "android" {
+        if find_live_hydraulics_socket(t.serial, t.peer) is .Some((_sess, sock_path)) {
+            let req = cradle_core.format_hydraulics_input_key_request(82)
+            if Runner.unix_roundtrip(sock_path, req, HYDRAULICS_INPUT_TIMEOUT_MS) is .Some(raw) {
+                if cradle_core.parse_hydraulics_action_reply(raw) is .Some(reply) {
+                    if reply.ok {
+                        let ipc_cmd: Vec<str> = ["hydraulics-ipc", "input", "key", "82"]
+                        return cradle_core.ActionOutput {
+                            ok: true,
+                            action: "debug",
+                            target: t.name.clone(),
+                            command: ipc_cmd,
+                            message: "sent debug menu keyevent to ${t.name} (via hydraulics IPC)",
+                        }
+                    }
+                }
+            }
         }
     }
     let res = run_adb_for(t, sub.view_of(), 3000)
@@ -1585,8 +1706,44 @@ pub fn follow_logs(t: cradle_core.Target) -> i32 needs { Runner } fails { Provid
     Runner.run_inherit("ssh", move args)?
 }
 
+priv fn finish_screenshot(t: cradle_core.Target, out_path: str, to_shelf: bool, move cmd_preview: Vec<str>, move base_msg: str) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError } {
+    let msg = base_msg
+    if to_shelf {
+        let shelf_args: Vec<str> = ["put", "--path", out_path.clone(), "--title", "cradle shot: ${t.name} (${t.location})"]
+        let sres = Runner.run("shelf", move shelf_args, 5000)
+        if sres.missing {
+            msg = "$msg (warning: shelf CLI not found on PATH)"
+        } else if sres.exit_code != 0 {
+            fail err_command_failed("shelf", sres.exit_code, sres.stderr)
+        } else {
+            msg = "$msg and added to shelf"
+        }
+    }
+    cradle_core.ActionOutput {
+        ok: true,
+        action: "shot",
+        target: t.name.clone(),
+        command: cmd_preview,
+        message: msg,
+    }
+}
+
 pub fn capture_screenshot(t: cradle_core.Target, out_path: str, to_shelf: bool) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {
     cradle_core.check_capability(t, "shot")?
+    if t.platform == "android" && t.transport != "ios-usb" && t.transport != "ios-sim" && out_path.starts_with("/") {
+        if find_live_hydraulics_socket(t.serial, t.peer) is .Some((_sess, sock_path)) {
+            let req = cradle_core.format_hydraulics_snapshot_request(out_path, "png")
+            if Runner.unix_roundtrip(sock_path, req, HYDRAULICS_SNAPSHOT_TIMEOUT_MS) is .Some(raw) {
+                if cradle_core.parse_hydraulics_snapshot_reply(raw) is .Some(reply) {
+                    if reply.ok && reply.bytes > 0 && Runner.file_exists(out_path) {
+                        let ipc_cmd: Vec<str> = ["hydraulics-ipc", "snapshot", out_path.clone(), "png"]
+                        let msg = "saved screenshot of ${t.name} to $out_path (via hydraulics IPC in ${reply.elapsed_ms}ms)"
+                        return finish_screenshot(t, out_path, to_shelf, move ipc_cmd, msg)?
+                    }
+                }
+            }
+        }
+    }
     let cmd_preview = Vec.new<str>()
     if t.transport == "ios-usb" {
         let args: Vec<str> = ["shot", out_path.clone()]
@@ -1647,22 +1804,5 @@ pub fn capture_screenshot(t: cradle_core.Target, out_path: str, to_shelf: bool) 
     }
 
     let msg = "saved screenshot of ${t.name} to $out_path"
-    if to_shelf {
-        let shelf_args: Vec<str> = ["put", "--path", out_path.clone(), "--title", "cradle shot: ${t.name} (${t.location})"]
-        let sres = Runner.run("shelf", move shelf_args, 5000)
-        if sres.missing {
-            msg = "$msg (warning: shelf CLI not found on PATH)"
-        } else if sres.exit_code != 0 {
-            fail err_command_failed("shelf", sres.exit_code, sres.stderr)
-        } else {
-            msg = "$msg and added to shelf"
-        }
-    }
-    cradle_core.ActionOutput {
-        ok: true,
-        action: "shot",
-        target: t.name.clone(),
-        command: cmd_preview,
-        message: msg,
-    }
+    finish_screenshot(t, out_path, to_shelf, move cmd_preview, msg)?
 }

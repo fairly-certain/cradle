@@ -138,3 +138,256 @@ pub fn parse_hydraulics_focus_reply(raw: str) -> str {
     }
     "invalid"
 }
+
+@derive(Eq, Show, std.Json)
+pub struct HydraulicsLiveStats {
+    pub serial: str = ""
+    pub peer: str = ""
+    pub pid: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub codec: str = ""
+    pub fps: f64 = 0.0
+    pub bitrate_bps: u64 = 0
+    pub decode_p50_us: u64 = 0
+    pub present_p50_us: u64 = 0
+    pub total_p50_us: u64 = 0
+    pub dropped: u64 = 0
+    pub suspended: bool = false
+    pub recording: bool = false
+    pub audio: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HydraulicsSnapshotReply {
+    pub ok: bool = false
+    pub path: str = ""
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub bytes: u64 = 0
+    pub elapsed_ms: u64 = 0
+    pub error: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HydraulicsActionReply {
+    pub ok: bool = false
+    pub status: str = ""
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
+pub enum HydraulicsSubEvent {
+    Subscribed
+    Stats(HydraulicsLiveStats)
+    Closing { serial: str, peer: str, pid: u32 }
+    Unknown
+}
+
+priv fn first_json_line(raw: str) -> str {
+    let end = loop (i: u64 = 0) {
+        if i >= raw.len() || raw.byte(i) == '\n' {
+            break i
+        }
+        continue(i + 1)
+    }
+    raw[0..end].trim()
+}
+
+priv fn opt_u32_field(c: std.json.Cursor, key: str) -> Option<u32> fails { std.json.Bad } {
+    let v_opt = c.opt_u64(key)?
+    let .Some(v) = v_opt else { return .None }
+    if v > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+priv fn parse_live_stats_cursor(c: std.json.Cursor) -> Option<HydraulicsLiveStats> fails { std.json.Bad } {
+    let serial = c.opt_str("serial")? ?? ""
+    let .Some(pid) = opt_u32_field(c, "pid")? else { return .None }
+    if serial.is_empty() || pid == 0 {
+        return .None
+    }
+    let peer = c.opt_str("peer")? ?? ""
+    let width = opt_u32_field(c, "width")? ?? 0u32
+    let height = opt_u32_field(c, "height")? ?? 0u32
+    let codec = c.opt_str("codec")? ?? ""
+    let fps = c.opt_f64("fps")? ?? 0.0
+    let bitrate_bps = c.opt_u64("bitrate_bps")? ?? 0u64
+    let decode_p50_us = c.opt_u64("decode_p50_us")? ?? 0u64
+    let present_p50_us = c.opt_u64("present_p50_us")? ?? 0u64
+    let total_p50_us = c.opt_u64("total_p50_us")? ?? 0u64
+    let dropped = c.opt_u64("dropped")? ?? 0u64
+    let suspended = c.opt_bool("suspended")? ?? false
+    let recording = c.opt_bool("recording")? ?? false
+    let audio = c.opt_bool("audio")? ?? false
+    .Some(HydraulicsLiveStats {
+        serial,
+        peer,
+        pid,
+        width,
+        height,
+        codec,
+        fps,
+        bitrate_bps,
+        decode_p50_us,
+        present_p50_us,
+        total_p50_us,
+        dropped,
+        suspended,
+        recording,
+        audio,
+    })
+}
+
+priv fn valid_single_json_object(line: str) -> bool {
+    if line.is_empty() {
+        return false
+    }
+    let ok_opt: Option<bool> = try {
+        let c = std.json.Cursor.new(line)
+        if c.kind()? != .Object {
+            return false
+        }
+        c.skip_value()?
+        c.at_end()
+    }
+    ok_opt ?? false
+}
+
+/// Formats `{"op":"stats"}\n`.
+pub fn format_hydraulics_stats_request() -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("op", "stats")
+    }
+    w.newline()
+    w.finish()
+}
+
+/// Formats `{"op":"snapshot","path":"...","format":"..."}\n`.
+pub fn format_hydraulics_snapshot_request(path: str, format: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("op", "snapshot")
+        w.field_str("path", path)
+        w.field_str("format", format)
+    }
+    w.newline()
+    w.finish()
+}
+
+/// Formats `{"op":"open_url","url":"..."}\n`.
+pub fn format_hydraulics_open_url_request(url: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("op", "open_url")
+        w.field_str("url", url)
+    }
+    w.newline()
+    w.finish()
+}
+
+/// Formats `{"op":"input","kind":"key","keycode":<n>}\n`.
+pub fn format_hydraulics_input_key_request(keycode: i32) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("op", "input")
+        w.field_str("kind", "key")
+        w.field_i64("keycode", keycode.to_i64())
+    }
+    w.newline()
+    w.finish()
+}
+
+/// Formats `{"op":"subscribe"}\n`.
+pub fn format_hydraulics_subscribe_request() -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("op", "subscribe")
+    }
+    w.newline()
+    w.finish()
+}
+
+/// Parses a JSON-lines reply to `{"op":"stats"}`. Returns `.None` on error or malformed replies.
+pub fn parse_hydraulics_stats_reply(raw: str) -> Option<HydraulicsLiveStats> {
+    let line = first_json_line(raw)
+    if !valid_single_json_object(line) {
+        return .None
+    }
+    let parsed: Option<Option<HydraulicsLiveStats>> = try {
+        let c = std.json.Cursor.new(line)
+        let .Some(true) = c.opt_bool("ok")? else { return .None }
+        parse_live_stats_cursor(c)?
+    }
+    match parsed {
+        .Some(inner) => inner
+        .None => .None
+    }
+}
+
+/// Parses a JSON-lines reply to `{"op":"snapshot",...}`.
+pub fn parse_hydraulics_snapshot_reply(raw: str) -> Option<HydraulicsSnapshotReply> {
+    let line = first_json_line(raw)
+    if !valid_single_json_object(line) {
+        return .None
+    }
+    try {
+        let c = std.json.Cursor.new(line)
+        let .Some(ok) = c.opt_bool("ok")? else { return .None }
+        let path = c.opt_str("path")? ?? ""
+        let width = opt_u32_field(c, "width")? ?? 0u32
+        let height = opt_u32_field(c, "height")? ?? 0u32
+        let bytes = c.opt_u64("bytes")? ?? 0u64
+        let elapsed_ms = c.opt_u64("elapsed_ms")? ?? 0u64
+        let error = c.opt_str("error")? ?? ""
+        HydraulicsSnapshotReply { ok, path, width, height, bytes, elapsed_ms, error }
+    }
+}
+
+/// Parses a JSON-lines reply to `{"op":"open_url",...}` or `{"op":"input",...}`.
+pub fn parse_hydraulics_action_reply(raw: str) -> Option<HydraulicsActionReply> {
+    let line = first_json_line(raw)
+    if !valid_single_json_object(line) {
+        return .None
+    }
+    try {
+        let c = std.json.Cursor.new(line)
+        let .Some(ok) = c.opt_bool("ok")? else { return .None }
+        let status = c.opt_str("status")? ?? ""
+        let error = c.opt_str("error")? ?? ""
+        HydraulicsActionReply { ok, status, error }
+    }
+}
+
+/// Parses one JSON-lines push message from a `{"op":"subscribe"}` stream.
+pub fn parse_hydraulics_sub_event(raw: str) -> HydraulicsSubEvent {
+    let line = first_json_line(raw)
+    if !valid_single_json_object(line) {
+        return .Unknown
+    }
+    let parsed: Option<HydraulicsSubEvent> = try {
+        let c = std.json.Cursor.new(line)
+        let .Some(ev) = c.opt_str("event")? else { return .Unknown }
+        if ev == "subscribed" {
+            if (c.opt_bool("ok")? ?? true) {
+                return .Subscribed
+            }
+            return .Unknown
+        }
+        if ev == "stats" {
+            let .Some(stats) = parse_live_stats_cursor(c)? else { return .Unknown }
+            return .Stats(stats)
+        }
+        if ev == "closing" {
+            let serial = c.opt_str("serial")? ?? ""
+            let peer = c.opt_str("peer")? ?? ""
+            let pid = opt_u32_field(c, "pid")? ?? 0u32
+            return .Closing { serial, peer, pid }
+        }
+        .Unknown
+    }
+    parsed ?? .Unknown
+}

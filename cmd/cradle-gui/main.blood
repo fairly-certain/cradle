@@ -103,8 +103,584 @@ priv fn render_offscreen_png(mut state: GuiState, out_path: str) -> u8 needs { u
     }
 }
 
+const SUB_POLL_TIMEOUT_NS: u64 = 50_000_000u64
+const SUB_IDLE_WAIT_NS: u64 = 50_000_000u64
+const SUB_SEND_TIMEOUT_NS: u64 = 250_000_000u64
+const SUB_SEND_SLICE_NS: u64 = 50_000_000u64
+const SUB_ACK_TIMEOUT_NS: u64 = 1_500_000_000u64
+const SUB_INACTIVITY_TIMEOUT_NS: u64 = 4_000_000_000u64
+const SUB_RECONNECT_COOLDOWN_NS: u64 = 2_000_000_000u64
+const SUB_RECONCILE_SUBSCRIBED_NS: u64 = 5_000_000_000u64
+const SUB_RECONCILE_IDLE_NS: u64 = 1_000_000_000u64
+const SUB_MAX_LINE_BYTES: u64 = 8192u64
+const SUB_READ_CHUNK_BYTES: u64 = 1024u64
+
+@derive(Copy, Eq, Show)
+pub struct LiveIpcConfig {
+    pub ack_timeout_ns: u64 = SUB_ACK_TIMEOUT_NS
+    pub inactivity_timeout_ns: u64 = SUB_INACTIVITY_TIMEOUT_NS
+    pub reconnect_cooldown_ns: u64 = SUB_RECONNECT_COOLDOWN_NS
+    pub reconcile_subscribed_ns: u64 = SUB_RECONCILE_SUBSCRIBED_NS
+    pub reconcile_idle_ns: u64 = SUB_RECONCILE_IDLE_NS
+    pub poll_timeout_ns: u64 = SUB_POLL_TIMEOUT_NS
+    pub idle_wait_ns: u64 = SUB_IDLE_WAIT_NS
+    pub send_timeout_ns: u64 = SUB_SEND_TIMEOUT_NS
+}
+
+pub fn default_live_ipc_config() -> LiveIpcConfig {
+    LiveIpcConfig {}
+}
+
+linear struct SubConn {
+    token: u64
+    socket_path: str
+    serial: str
+    peer: str
+    pid: u32
+    acknowledged: bool
+    opened_at_ns: u64
+    last_event_ns: u64
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if deadline_ns > now_ns { deadline_ns - now_ns } else { 0u64 }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn is_sub_expired(
+    acknowledged: bool,
+    opened_at_ns: u64,
+    last_event_ns: u64,
+    now_ns: u64,
+    cfg: LiveIpcConfig,
+) -> bool {
+    if !acknowledged {
+        now_ns >= opened_at_ns.saturating_add(cfg.ack_timeout_ns)
+    } else {
+        now_ns >= last_event_ns.saturating_add(cfg.inactivity_timeout_ns)
+    }
+}
+
+priv fn sub_deadline_remaining_ns(
+    acknowledged: bool,
+    opened_at_ns: u64,
+    last_event_ns: u64,
+    now_ns: u64,
+    cfg: LiveIpcConfig,
+) -> u64 {
+    let deadline = if !acknowledged {
+        opened_at_ns.saturating_add(cfg.ack_timeout_ns)
+    } else {
+        last_event_ns.saturating_add(cfg.inactivity_timeout_ns)
+    }
+    remaining_ns(deadline, now_ns)
+}
+
+priv fn drain_live_req(live_req: std.sync.Channel<bool>, mut force_reconcile: bool) -> bool {
+    while true {
+        match live_req.try_recv() {
+            .Ok { value } => {
+                if !value {
+                    return true
+                }
+                force_reconcile = true
+            }
+            .Err { error } => {
+                if error is .Closed {
+                    return true
+                }
+                break
+            }
+        }
+    }
+    false
+}
+
+priv fn signal_stop_live_worker(live_req: std.sync.Channel<bool>) {
+    let _ = live_req.try_recv()
+    let _ = live_req.try_send(false)
+    std.sync.Channel.close(live_req)
+}
+
+priv fn close_sub_conn(mut poller: std.sys.Poller, move sub: SubConn) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+    let SubConn { fd, .. } = move sub
+    std.sys.Poll.deregister_fd(mut poller, fd.borrow()) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound {
+                std.sys.Stdio.eprintln("cradle-gui: poll deregister failed")
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_all_subs(mut poller: std.sys.Poller, move subs: Vec<SubConn>) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+    subs.drain_with { move sub =>
+        close_sub_conn(mut poller, move sub)
+    }
+}
+
+priv fn wait_fd_writable(fd: std.os.BorrowedFd, wait_ns: u64) -> bool needs { std.sys.Poll } {
+    let wp = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut wp, fd)
+        let _ = try std.sys.Poll.close(mut wp)
+    }
+    let interest = std.sys.Interest.of(.Writable)
+    if (try std.sys.Poll.register_fd(mut wp, fd, std.sys.Token { raw: 1u64 }, interest)) is .Err(_) {
+        return false
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    let _ = std.sys.Poll.wait(mut wp, mut events, .Some(wait_ns)) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+priv fn send_subscribe_req(
+    fd: std.os.Fd,
+    req: str,
+    live_req: std.sync.Channel<bool>,
+    timeout_ns: u64,
+    mut stop_out: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
+    let buf = std.bytes.Bytes.from_vec(std.bytes.of_str(req))
+    let sent: u64 = 0
+    while sent < buf.len() {
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, buf, sent)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => return false
+            .Ok(n) => sent += n
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    let ignored_reconcile = false
+                    if drain_live_req(live_req, mut ignored_reconcile) {
+                        stop_out = true
+                        return false
+                    }
+                    let now_ns = std.sys.Clock.now()
+                    if now_ns >= deadline_ns {
+                        return false
+                    }
+                    let wait_ns = min_u64(SUB_SEND_SLICE_NS, remaining_ns(deadline_ns, now_ns))
+                    if !wait_fd_writable(fd.borrow(), wait_ns) {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn try_open_sub_conn(
+    mut poller: std.sys.Poller,
+    token: u64,
+    sess: cradle_core.HydraulicsSession,
+    socket_path: str,
+    live_req: std.sync.Channel<bool>,
+    send_timeout_ns: u64,
+    mut stop_out: bool,
+) -> Option<SubConn> needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = std.os.unix_connect_nonblocking(socket_path) catch {
+        std.os.Errno { .. } => return .None,
+    }
+    let req = cradle_core.format_hydraulics_subscribe_request()
+    if !send_subscribe_req(fd, req, live_req, send_timeout_ns, mut stop_out) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, interest)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let opened_at_ns = std.sys.Clock.now()
+    .Some(SubConn {
+        token,
+        socket_path: socket_path.clone(),
+        serial: sess.serial.clone(),
+        peer: sess.peer.clone(),
+        pid: sess.pid,
+        acknowledged: false,
+        opened_at_ns,
+        last_event_ns: opened_at_ns,
+        fd,
+        rx: std.bytes.Bytes.with_capacity(512),
+    })
+}
+
+priv fn drain_sub_conn(
+    mut sub: SubConn,
+    push_ch: std.sync.Channel<LiveIpcPush>,
+    now_ns: u64,
+) -> (bool, bool) needs { std.sys.Net } {
+    let alive = true
+    let emitted_closing = false
+    loop {
+        if sub.rx.len() >= SUB_MAX_LINE_BYTES {
+            sub.rx.clear()
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(sub.fd, mut sub.rx, SUB_READ_CHUNK_BYTES)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => {
+                alive = false
+                break
+            }
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    break
+                }
+                alive = false
+                break
+            }
+        }
+    }
+
+    let raw = sub.rx.view_of()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '\n' {
+            match try std.text.from_utf8_slice(raw[start..i]) {
+                .Ok(line) => {
+                    match cradle_core.parse_hydraulics_sub_event(line) {
+                        .Subscribed => {
+                            sub.acknowledged = true
+                            sub.last_event_ns = now_ns
+                        }
+                        .Stats(stats) => {
+                            sub.acknowledged = true
+                            sub.last_event_ns = now_ns
+                            let _ = push_ch.try_send(.Stats { stats })
+                        }
+                        .Closing { serial, peer, pid } => {
+                            let use_serial = if serial.is_empty() { sub.serial.clone() } else { serial }
+                            let use_peer = if peer.is_empty() { sub.peer.clone() } else { peer }
+                            let use_pid = if pid == 0 { sub.pid } else { pid }
+                            let _ = push_ch.try_send(.Closing { serial: use_serial, peer: use_peer, pid: use_pid })
+                            emitted_closing = true
+                            alive = false
+                        }
+                        .Unknown => ()
+                    }
+                }
+                .Err(_) => ()
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start > 0 {
+        let rem = std.bytes.Bytes.with_capacity(512)
+        if start < raw.len() {
+            rem.push_bytes(raw[start..raw.len()])
+        }
+        sub.rx = move rem
+    }
+    (alive, emitted_closing)
+}
+
+priv fn has_socket_path(targets: [cradle_providers.LiveSessionSocket], sock_path: str) -> bool {
+    let i: u64 = 0
+    while i < targets.len() {
+        if targets[i].socket_path == sock_path {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn prune_cooldown_map(mut retry_after_ns: Map<str, u64>, discovered: [cradle_providers.LiveSessionSocket]) {
+    let next = Map.new<str, u64>()
+    let keys = retry_after_ns.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        if has_socket_path(discovered, k) {
+            if retry_after_ns.lookup(k) is .Some(until_ns) {
+                next.insert(k.clone(), until_ns)
+            }
+        }
+        i += 1
+    }
+    retry_after_ns = next
+}
+
+pub fn run_live_ipc_worker_with_config(
+    live_req: std.sync.Channel<bool>,
+    push_ch: std.sync.Channel<LiveIpcPush>,
+    cfg: LiveIpcConfig,
+) needs { cradle_providers.Runner, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            // Fallback polling loop if poller cannot open.
+            while true {
+                let req: Option<bool> = try { live_req.recv()? }
+                let .Some(should_scan) = req else { break }
+                if !should_scan { break }
+                let live_serials = cradle_providers.active_mirror_serials()
+                let live_stats = cradle_providers.active_mirror_stats()
+                let _ = push_ch.try_send(.Reconcile { live_serials, live_stats })
+            }
+            return ()
+        }
+    }
+    let subs = Vec.new_linear<SubConn>()
+    let retry_after_ns = Map.new<str, u64>()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
+    let next_token: u64 = 1u64
+    let last_reconcile_ns: u64 = 0u64
+    let last_discovered_count: u64 = 0u64
+    let last_sub_active = false
+    let pending_reconcile = false
+
+    while true {
+        if drain_live_req(live_req, mut pending_reconcile) {
+            break
+        }
+
+        let now_ns = std.sys.Clock.now()
+
+        // Expire unacknowledged or inactive subscriptions without emitting synthetic .Closing.
+        let ack_count: u64 = 0u64
+        let min_deadline_ns = cfg.poll_timeout_ns
+        let kept_after_ttl = Vec.new_linear<SubConn>()
+        let ttl_subs = std.mem.replace(mut subs, Vec.new_linear<SubConn>())
+        ttl_subs.drain_with { move sub =>
+            if is_sub_expired(sub.acknowledged, sub.opened_at_ns, sub.last_event_ns, now_ns, cfg) {
+                retry_after_ns.insert(sub.socket_path.clone(), now_ns.saturating_add(cfg.reconnect_cooldown_ns))
+                pending_reconcile = true
+                close_sub_conn(mut poller, move sub)
+            } else {
+                if sub.acknowledged {
+                    ack_count += 1u64
+                }
+                let rem = sub_deadline_remaining_ns(sub.acknowledged, sub.opened_at_ns, sub.last_event_ns, now_ns, cfg)
+                min_deadline_ns = min_u64(min_deadline_ns, rem)
+                kept_after_ttl.push_linear(move sub)
+            }
+        }
+        let ttl_emptied = std.mem.replace(mut subs, move kept_after_ttl)
+        close_all_subs(mut poller, move ttl_emptied)
+        let ttl_sub_active = last_discovered_count > 0u64 && ack_count == last_discovered_count
+        if ttl_sub_active != last_sub_active {
+            last_sub_active = ttl_sub_active
+            let _ = push_ch.try_send(.Subscribed { active: ttl_sub_active })
+        }
+
+        let interval_ns = if last_sub_active { cfg.reconcile_subscribed_ns } else { cfg.reconcile_idle_ns }
+        if pending_reconcile || last_reconcile_ns == 0u64 || now_ns >= last_reconcile_ns.saturating_add(interval_ns) {
+            pending_reconcile = false
+            last_reconcile_ns = now_ns
+            let discovered = cradle_providers.active_mirror_session_sockets()
+            last_discovered_count = discovered.len()
+            prune_cooldown_map(mut retry_after_ns, discovered.view_of())
+            let serials = Vec.new<str>()
+            let di: u64 = 0
+            while di < discovered.len() {
+                let s = discovered[di].session.serial
+                if !serials.contains(s) {
+                    serials.push(s.clone())
+                }
+                di += 1
+            }
+
+            // Close subscriptions whose session sockets disappeared from reconcile.
+            let kept = Vec.new_linear<SubConn>()
+            let active_paths = Vec.new<str>()
+            let acked_paths = Vec.new<str>()
+            ack_count = 0u64
+            let old_subs = std.mem.replace(mut subs, Vec.new_linear<SubConn>())
+            old_subs.drain_with { move sub =>
+                if has_socket_path(discovered.view_of(), sub.socket_path) {
+                    active_paths.push(sub.socket_path.clone())
+                    if sub.acknowledged {
+                        ack_count += 1u64
+                        acked_paths.push(sub.socket_path.clone())
+                    }
+                    kept.push_linear(move sub)
+                } else {
+                    let _ = retry_after_ns.remove(sub.socket_path)
+                    let _ = push_ch.try_send(.Closing { serial: sub.serial.clone(), peer: sub.peer.clone(), pid: sub.pid })
+                    close_sub_conn(mut poller, move sub)
+                }
+            }
+            let emptied = std.mem.replace(mut subs, move kept)
+            close_all_subs(mut poller, move emptied)
+
+            // Open subscriptions for newly discovered sessions (respecting cooldown and stop requests).
+            let stop_during_open = false
+            let ni: u64 = 0
+            while ni < discovered.len() {
+                if drain_live_req(live_req, mut pending_reconcile) {
+                    stop_during_open = true
+                    break
+                }
+                let item = discovered[ni]
+                if !active_paths.contains(item.socket_path) {
+                    let in_cooldown = match retry_after_ns.lookup(item.socket_path) {
+                        .Some(until_ns) => now_ns < until_ns
+                        .None => false
+                    }
+                    if !in_cooldown {
+                        let _ = retry_after_ns.remove(item.socket_path)
+                        let tok = next_token
+                        next_token += 1u64
+                        if try_open_sub_conn(mut poller, tok, item.session, item.socket_path, live_req, cfg.send_timeout_ns, mut stop_during_open) is .Some(conn) {
+                            subs.push_linear(move conn)
+                        } else if stop_during_open {
+                            break
+                        } else {
+                            retry_after_ns.insert(item.socket_path.clone(), now_ns.saturating_add(cfg.reconnect_cooldown_ns))
+                        }
+                    }
+                }
+                ni += 1
+            }
+            if stop_during_open {
+                break
+            }
+
+            // Only relax polling cadence when EVERY discovered session has an acknowledged
+            // push subscription; poll fallback stats individually for any uncovered session.
+            let uncovered = Vec.new<cradle_providers.LiveSessionSocket>()
+            let ui_idx: u64 = 0
+            while ui_idx < discovered.len() {
+                if !acked_paths.contains(discovered[ui_idx].socket_path) {
+                    uncovered.push(discovered[ui_idx].clone())
+                }
+                ui_idx += 1
+            }
+            let all_covered = discovered.len() > 0u64 && uncovered.is_empty()
+            if all_covered != last_sub_active {
+                last_sub_active = all_covered
+                let _ = push_ch.try_send(.Subscribed { active: all_covered })
+            }
+            let live_stats = cradle_providers.active_mirror_stats_for_sockets(uncovered.view_of())
+            let _ = push_ch.try_send(.Reconcile { live_serials: serials, live_stats })
+        }
+
+        if subs.len() == 0 {
+            if pending_reconcile {
+                continue
+            }
+            let after_ns = std.sys.Clock.now()
+            let until_reconcile = remaining_ns(last_reconcile_ns.saturating_add(cfg.reconcile_idle_ns), after_ns)
+            let wait_ns = min_u64(cfg.idle_wait_ns, until_reconcile)
+            if wait_ns > 0u64 {
+                match std.sync.Channel.recv_timeout(live_req, wait_ns) {
+                    .Ok { value } => {
+                        if !value {
+                            break
+                        }
+                        pending_reconcile = true
+                    }
+                    .Err { error } => {
+                        if error is .Closed {
+                            break
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        if pending_reconcile {
+            continue
+        }
+
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(min_deadline_ns)) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if events.len() == 0 {
+            continue
+        }
+        let drain_now_ns = std.sys.Clock.now()
+        let next_subs = Vec.new_linear<SubConn>()
+        ack_count = 0u64
+        let old_subs = std.mem.replace(mut subs, Vec.new_linear<SubConn>())
+        old_subs.drain_with { move sub =>
+            let touched = false
+            let hung_up = false
+            let ei: u64 = 0
+            while ei < events.len() {
+                if events[ei].token.raw == sub.token {
+                    touched = true
+                    if events[ei].hangup || events[ei].error {
+                        hung_up = true
+                    }
+                }
+                ei += 1
+            }
+            if !touched {
+                if sub.acknowledged {
+                    ack_count += 1u64
+                }
+                next_subs.push_linear(move sub)
+            } else {
+                let (ok, emitted_closing) = drain_sub_conn(mut sub, push_ch, drain_now_ns)
+                if ok && !hung_up {
+                    if sub.acknowledged {
+                        ack_count += 1u64
+                    }
+                    next_subs.push_linear(move sub)
+                } else {
+                    retry_after_ns.insert(sub.socket_path.clone(), drain_now_ns.saturating_add(cfg.reconnect_cooldown_ns))
+                    if !emitted_closing {
+                        // Never emit synthetic .Closing on rejected/legacy/transient disconnects;
+                        // force reconcile so filesystem/PID state remains authoritative.
+                        pending_reconcile = true
+                    }
+                    close_sub_conn(mut poller, move sub)
+                }
+            }
+        }
+        let emptied = std.mem.replace(mut subs, move next_subs)
+        close_all_subs(mut poller, move emptied)
+        let sub_active = last_discovered_count > 0u64 && ack_count == last_discovered_count
+        if sub_active != last_sub_active {
+            last_sub_active = sub_active
+            let _ = push_ch.try_send(.Subscribed { active: sub_active })
+        }
+    }
+
+    close_all_subs(mut poller, move subs)
+    std.sys.Poll.close(mut poller) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("cradle-gui: poll close failed")
+    }
+}
+
+priv fn run_live_ipc_worker(
+    live_req: std.sync.Channel<bool>,
+    push_ch: std.sync.Channel<LiveIpcPush>,
+) needs { cradle_providers.Runner, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    run_live_ipc_worker_with_config(live_req, push_ch, default_live_ipc_config())
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, std.os.Libc } {
         provide { std.sys.Env.Snapshot, cradle_providers.Runner.Live } {
         let args = std.os.args()
         if has_flag(args.view_of(), "--help") || has_flag(args.view_of(), "-h") {
@@ -118,14 +694,18 @@ pub fn main() -> u8 {
         if has_flag(args.view_of(), "--headless-check") {
             let discovered = cradle_providers.discover_all_with(cfg)
             let live = cradle_providers.active_mirror_serials()
+            let stats = cradle_providers.active_mirror_stats()
             let state = new_gui_state(move cfg, move discovered, move live, dry_run)
+            apply_live_ipc_push(mut state, .Reconcile { live_serials: state.live_serials.clone(), live_stats: stats })
             return run_headless_check(state)
         }
 
         if flag_value(args.view_of(), "--screenshot") is .Some(out_path) {
             let discovered = cradle_providers.discover_all_with(cfg)
             let live = cradle_providers.active_mirror_serials()
+            let stats = cradle_providers.active_mirror_stats()
             let state = new_gui_state(move cfg, move discovered, move live, dry_run)
+            apply_live_ipc_push(mut state, .Reconcile { live_serials: state.live_serials.clone(), live_stats: stats })
             if has_flag(args.view_of(), "--pair") {
                 state.pending_op = .StartPairQr
                 execute_pending(mut state)
@@ -145,7 +725,7 @@ pub fn main() -> u8 {
 
         let results = std.sync.Channel.new<DiscoveryBatch>(4)
         let live_req = std.sync.Channel.new<bool>(1)
-        let live_res = std.sync.Channel.new<Vec<str>>(1)
+        let live_push = std.sync.Channel.new<LiveIpcPush>(32)
         let state = new_loading_state(move cfg, dry_run)
 
         scope {
@@ -166,15 +746,7 @@ pub fn main() -> u8 {
 
             let live_job = fork {
                 provide { cradle_providers.Runner.Worker(live_android_home, live_home_dir, live_xdg_runtime_dir) } {
-                    while true {
-                        let req: Option<bool> = try { live_req.recv()? }
-                        let .Some(should_scan) = req else { break }
-                        if !should_scan {
-                            break
-                        }
-                        let polled = cradle_providers.active_mirror_serials()
-                        let _ = live_res.try_send(move polled)
-                    }
+                    run_live_ipc_worker(live_req, live_push)
                 }
             }
 
@@ -184,14 +756,12 @@ pub fn main() -> u8 {
             }
             let sh = ui.Window.open(960.0, 640.0, "Cradle", ui.tokens.Theme.Dark, mode)
             if !sh.is_open() {
-                let _ = live_req.try_recv()
-                let _ = live_req.try_send(false)
-                std.sync.Channel.close(live_req)
-                std.tasks.Task.join_ok(move initial_job)
+                signal_stop_live_worker(live_req)
                 std.tasks.Task.join_ok(move live_job)
+                std.tasks.Task.join_ok(move initial_job)
                 std.sync.Channel.release(move results)
                 std.sync.Channel.release(move live_req)
-                std.sync.Channel.release(move live_res)
+                std.sync.Channel.release(move live_push)
                 return 2
             }
             let _ = sh.set_min_size(760.0, 480.0)
@@ -243,11 +813,17 @@ pub fn main() -> u8 {
                         }
                     }
                     while true {
-                        match live_res.try_recv() {
+                        match live_push.try_recv() {
                             .Ok { value } => {
-                                s.live_poll_inflight = false
-                                if !s.loading {
-                                    s.live_serials = move value
+                                match value {
+                                    .Reconcile { .. } => s.live_poll_inflight = false
+                                    .Stats { .. } => s.live_poll_inflight = false
+                                    _ => ()
+                                }
+                                apply_live_ipc_push(mut s, move value)
+                                if s.live_subscribed && !s.live_push_poll_active {
+                                    s.live_push_poll_active = true
+                                    cmds.after(std.time.millis(500), .PollLivePush)
                                 }
                             }
                             .Err { .. } => break
@@ -258,15 +834,13 @@ pub fn main() -> u8 {
             )
 
             sh.close()
-            let _ = live_req.try_recv()
-            let _ = live_req.try_send(false)
-            std.sync.Channel.close(live_req)
-            std.tasks.Task.join_ok(move initial_job)
+            signal_stop_live_worker(live_req)
             std.tasks.Task.join_ok(move live_job)
+            std.tasks.Task.join_ok(move initial_job)
         }
         std.sync.Channel.release(move results)
         std.sync.Channel.release(move live_req)
-        std.sync.Channel.release(move live_res)
+        std.sync.Channel.release(move live_push)
         0
         }
     }
