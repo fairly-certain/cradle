@@ -48,6 +48,29 @@ fn flag_value(args: [str], flag: str) -> Option<str> {
     .None
 }
 
+fn flag_value_strict(args: [str], flag: str) -> Result<Option<str>, str> {
+    let prefix = "$flag="
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            return .Ok(.None)
+        }
+        if a == flag {
+            if i + 1 >= args.len() || args[i + 1] == "--" {
+                return .Err("missing value for $flag")
+            }
+            return .Ok(.Some(args[i + 1].clone()))
+        }
+        if a.starts_with(prefix) {
+            let val: view str = a[prefix.len()..]
+            return .Ok(.Some(val.to_owned()))
+        }
+        i += 1
+    }
+    .Ok(.None)
+}
+
 priv fn flag_values(args: [str], flag: str) -> Vec<str> {
     let out = Vec.new<str>()
     let i: u64 = 0
@@ -136,8 +159,10 @@ USAGE:
                                               Send Android debug menu keyevent (82)
   cradle logs <target> [--route R] [--peer HOST] [--lines N] [--app FILTER] [--follow]
                                               Read bounded log slice or follow live logcat
-  cradle shot <target> [--route R] [--peer HOST] [--out PATH] [--to-shelf] [--json]
-                                              Capture PNG screenshot (and optionally push to shelf)
+  cradle shot <target> [--route R] [--peer HOST] [--out PATH] [--format png|jpeg|webp] [--max-size N] [--crop X,Y,W,H] [--to-shelf] [--dry-run] [--json]
+                                              Capture screenshot (and optionally resize/crop or push to shelf)
+  cradle mcp [--peer HOST ...] [--allow-control] [--no-mux] [--shot-dir DIR]
+                                              Run native MCP JSON-RPC 2.0 server over stdio
   cradle ui <target> [--route R] [--peer HOST] [--json]
                                               Dump visible UI accessibility hierarchy (daemon JSON or uiautomator XML)
   cradle tap <target> <x> <y> [--route R] [--peer HOST] [--force] [--dry-run] [--json]
@@ -616,13 +641,21 @@ priv fn cmd_logs(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str
     }
 }
 
-priv fn cmd_shot(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, out_path: str, to_shelf: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.FsSys } {
+priv fn cmd_shot(
+    cfg: cradle_core.CradleConfig,
+    target_q: str,
+    route_filter: str,
+    out_path: str,
+    shot_opts: cradle_core.ShotOptions,
+    as_json: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.FsSys } {
     let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
+    let ext = cradle_core.shot_extension(shot_opts.format)
     let dest = if out_path.is_empty() {
-        "/tmp/cradle-shot-${t.name}.png"
+        "/tmp/cradle-shot-${t.name}.$ext"
     } else if out_path.starts_with("/") {
         out_path.clone()
     } else {
@@ -632,12 +665,80 @@ priv fn cmd_shot(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str
         }
     }
     try {
-        let out = cradle_providers.capture_screenshot(t, dest, to_shelf)?
+        let out = cradle_providers.capture_screenshot_with(t, dest, shot_opts)?
         emit_action(out, as_json)
         0
     } catch {
         cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
         cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn write_mcp_frame(mode: cradle_core.McpFrameMode, body: str) -> bool needs { std.sys.Stdio } {
+    let framed = cradle_core.format_mcp_frame(mode, body)
+    try {
+        std.sys.Stdio.write_out_or_broken_pipe(framed)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("cradle mcp: stdout write failed")
+            false
+        }
+    }
+}
+
+fn run_mcp_stdio_loop(srv: cradle_providers.McpServerConfig) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    if srv.auto_mux {
+        if cradle_providers.ensure_hydraulics_mux_warm() is .Some(warn) {
+            std.sys.Stdio.eprintln("cradle mcp: warn: $warn")
+        }
+    }
+    let max_buf = cradle_core.MCP_MAX_MESSAGE_BYTES + cradle_core.MCP_MAX_HEADER_BYTES
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let n_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Stdio.read_in_max(mut buf, 65536u64)?)
+        } catch {
+            e => .Err(e),
+        }
+        let n = match n_res {
+            .Ok(read_n) => read_n
+            .Err(_) => {
+                std.sys.Stdio.eprintln("cradle mcp: stdin read failed")
+                return 1
+            }
+        }
+        if n == 0u64 {
+            if buf.len() > 0u64 {
+                std.sys.Stdio.eprintln("cradle mcp: trailing incomplete input ignored at EOF")
+            }
+            return 0
+        }
+        loop {
+            match cradle_core.try_extract_mcp_frame(mut buf) {
+                .Incomplete => break
+                .Frame { mode, body } => {
+                    if cradle_providers.handle_mcp_message(body, srv) is .Some(reply) {
+                        if !write_mcp_frame(mode, reply) {
+                            return 0
+                        }
+                    }
+                }
+                .ProtocolError { mode, fatal, message } => {
+                    std.sys.Stdio.eprintln("cradle mcp: $message")
+                    let err_json = cradle_core.format_jsonrpc_error(.Null, cradle_core.JSONRPC_PARSE_ERROR, message)
+                    if !write_mcp_frame(mode, err_json) {
+                        return 0
+                    }
+                    if fatal {
+                        return 1
+                    }
+                }
+            }
+        }
+        if buf.len() > max_buf {
+            std.sys.Stdio.eprintln("cradle mcp: buffered frame exceeded maximum allowed size")
+            return 1
+        }
     }
 }
 
@@ -956,11 +1057,88 @@ pub fn main() -> u8 {
             return cmd_logs(cfg, pos[0], route_filter, lines_val, app_filter, has_flag(args.view_of(), "--follow"), as_json)
         }
         if sub == "shot" {
-            let skip: Vec<str> = ["--peer", "--route", "--out"]
+            let skip: Vec<str> = ["--peer", "--route", "--out", "--format", "--max-size", "--crop"]
             let pos = positional_args(args.view_of(), skip.view_of())
-            if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle shot <target> [--route R] [--peer HOST] [--out PATH] [--to-shelf]", as_json); return 2 }
-            let out_path = flag_value(args.view_of(), "--out").unwrap_or("")
-            return cmd_shot(cfg, pos[0], route_filter, out_path, has_flag(args.view_of(), "--to-shelf"), as_json)
+            if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle shot <target> [--route R] [--peer HOST] [--out PATH] [--format png|jpeg|webp] [--max-size N] [--crop X,Y,W,H] [--to-shelf] [--dry-run]", as_json); return 2 }
+            let out_path = match flag_value_strict(args.view_of(), "--out") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let fmt_raw = match flag_value_strict(args.view_of(), "--format") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => "png"
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let .Some(fmt) = cradle_core.parse_shot_format(fmt_raw) else {
+                emit_error("InvalidArgs", "invalid --format '$fmt_raw' (expected png, jpeg, or webp)", as_json)
+                return 2
+            }
+            let max_size: u16 = match flag_value_strict(args.view_of(), "--max-size") {
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+                .Ok(.None) => 0u16
+                .Ok(.Some(raw_ms)) => {
+                    let parsed: Option<u64> = try { std.num.parse_u64(raw_ms)? }
+                    let .Some(v) = parsed else {
+                        emit_error("InvalidArgs", "invalid --max-size '$raw_ms' (expected integer 0..=65535)", as_json)
+                        return 2
+                    }
+                    if v > 65535u64 {
+                        emit_error("InvalidArgs", "--max-size out of range: $v (expected 0..=65535)", as_json)
+                        return 2
+                    }
+                    v.to_u16()
+                }
+            }
+            let crop_norm = match flag_value_strict(args.view_of(), "--crop") {
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+                .Ok(.None) => ""
+                .Ok(.Some(raw_crop)) => {
+                    let .Some(parsed_crop) = cradle_core.parse_shot_crop(raw_crop) else {
+                        emit_error("InvalidArgs", "invalid --crop '$raw_crop' (expected X,Y,W,H with x>=0, y>=0, w>0, h>0)", as_json)
+                        return 2
+                    }
+                    cradle_core.format_shot_crop(parsed_crop)
+                }
+            }
+            let shot_opts = cradle_core.ShotOptions {
+                format: fmt,
+                max_size,
+                crop: crop_norm,
+                to_shelf: has_flag(args.view_of(), "--to-shelf"),
+                dry_run,
+            }
+            return cmd_shot(cfg, pos[0], route_filter, out_path, shot_opts, as_json)
+        }
+        if sub == "mcp" {
+            if has_flag(args.view_of(), "-h") || has_flag(args.view_of(), "--help") {
+                print_help()
+                return 0
+            }
+            let mcp_skip: Vec<str> = ["--peer", "--shot-dir"]
+            let pos = positional_args(args.view_of(), mcp_skip.view_of())
+            if pos.len() > 0 {
+                emit_error("InvalidArgs", "unexpected argument for mcp: ${pos[0]}", as_json)
+                return 2
+            }
+            let shot_dir = match flag_value_strict(args.view_of(), "--shot-dir") {
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+                .Ok(.None) => ""
+                .Ok(.Some(v)) => {
+                    if v.is_empty() || !v.starts_with("/") || cradle_core.has_ascii_ctl_byte(v) {
+                        emit_error("InvalidArgs", "invalid --shot-dir '$v' (must be an absolute path without control characters)", as_json)
+                        return 2
+                    }
+                    v
+                }
+            }
+            let srv = cradle_providers.McpServerConfig {
+                config: cfg,
+                allow_control: has_flag(args.view_of(), "--allow-control"),
+                auto_mux: !has_flag(args.view_of(), "--no-mux"),
+                shot_dir,
+            }
+            return run_mcp_stdio_loop(srv)
         }
         if sub == "ui" {
             let pos = positional_args(args.view_of(), common_skip.view_of())
@@ -1015,4 +1193,89 @@ test "cradle CLI flag scanners stop at -- end-of-options sentinel (N1)" {
     assert pos[2] == "--peer"
     assert pos[3] == "evil"
     assert pos[4] == "--dry-run"
+
+    // Strict flag parsing handles --flag=val and rejects missing flag values.
+    let eq_argv: Vec<str> = ["shot", "pixel-9", "--format=webp", "--max-size=1024", "--crop=10,20,300,400"]
+    assert flag_value_strict(eq_argv.view_of(), "--format") == .Ok(.Some("webp"))
+    assert flag_value_strict(eq_argv.view_of(), "--max-size") == .Ok(.Some("1024"))
+    assert flag_value_strict(eq_argv.view_of(), "--crop") == .Ok(.Some("10,20,300,400"))
+    let missing_argv: Vec<str> = ["shot", "pixel-9", "--format"]
+    assert flag_value_strict(missing_argv.view_of(), "--format").is_err()
+    let before_dd: Vec<str> = ["shot", "pixel-9", "--crop", "--", "10,20,30,40"]
+    assert flag_value_strict(before_dd.view_of(), "--crop").is_err()
+}
+
+priv layer FakeCliMcpRunner(mux_exit: i32, move mux_calls: std.sync.Shared<std.sync.Atomic<u64>>): cradle_providers.Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "mux" {
+            std.sync.Shared.with(mux_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            if mux_exit != 0 {
+                return cradle_providers.CmdResult { exit_code: mux_exit, stdout: "", stderr: "mux boom", timed_out: false, missing: false }
+            }
+            return cradle_providers.CmdResult { exit_code: 0, stdout: "{\"ok\":true}\n", stderr: "", timed_out: false, missing: false }
+        }
+        cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { cradle_providers.ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+}
+
+test "run_mcp_stdio_loop handles Content-Length, newline-delimited, and clean EOF shutdown" {
+    let mux_calls = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move mux_calls)
+
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}"
+    let ping_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+    let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    let idless_ping = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}"
+    let idless_tap = "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"emu\",\"x\":1,\"y\":2}}}"
+    let input = "${cradle_core.format_mcp_frame(.ContentLength, init_req)}${cradle_core.format_mcp_frame(.ContentLength, notif)}${cradle_core.format_mcp_frame(.ContentLength, idless_ping)}${cradle_core.format_mcp_frame(.NewlineDelimited, idless_tap)}${cradle_core.format_mcp_frame(.NewlineDelimited, ping_req)}"
+
+    let srv = cradle_providers.McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control: false,
+        auto_mux: true,
+    }
+    provide { std.sys.Stdio.Capture, FakeCliMcpRunner(0, std.sync.Shared.share(mux_calls)) } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let rc = run_mcp_stdio_loop(srv)
+        assert rc == 0u8
+        let out_txt = std.sys.Stdio.Capture.stdout_text()?
+        assert out_txt.starts_with("Content-Length: ")
+        assert out_txt.contains("\"protocolVersion\":\"2025-03-26\"")
+        assert out_txt.contains("\"id\":2,\"result\":{}}\n")
+        assert !out_txt.contains("requires an 'id'")
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+    assert std.sync.Shared.with(mux_calls, |a| a.load(.SeqCst)) == 1
+
+    // Failing mux auto-start logs warning to stderr only, leaving stdout clean.
+    provide { std.sys.Stdio.Capture, FakeCliMcpRunner(2, std.sync.Shared.share(mux_calls)) } {
+        std.sys.Stdio.Capture.feed_text(cradle_core.format_mcp_frame(.NewlineDelimited, idless_ping))
+        let rc = run_mcp_stdio_loop(srv)
+        assert rc == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        let err_txt = std.sys.Stdio.Capture.stderr_text()?
+        assert err_txt.contains("cradle mcp: warn:")
+        assert err_txt.contains("mux boom")
+    }
+    assert std.sync.Shared.with(mux_calls, |a| a.load(.SeqCst)) == 2
 }

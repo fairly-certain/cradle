@@ -115,6 +115,7 @@ pub struct ActionOptions {
     pub force: bool = false
     pub dry_run: bool = false
     pub new_display: bool = false
+    pub no_mux: bool = false
 }
 
 @derive(Eq, Show, std.Json)

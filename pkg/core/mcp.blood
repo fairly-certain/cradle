@@ -1,0 +1,1527 @@
+namespace cradle_core
+
+pub const MCP_MAX_MESSAGE_BYTES: u64 = 262_144u64
+pub const MCP_MAX_HEADER_BYTES: u64 = 8_192u64
+pub const MCP_PROTOCOL_VERSION_2025: str = "2025-03-26"
+pub const MCP_PROTOCOL_VERSION_2024: str = "2024-11-05"
+
+pub const JSONRPC_PARSE_ERROR: i64 = -32700
+pub const JSONRPC_INVALID_REQUEST: i64 = -32600
+pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601
+pub const JSONRPC_INVALID_PARAMS: i64 = -32602
+pub const JSONRPC_INTERNAL_ERROR: i64 = -32603
+
+const MAX_JSON_NESTING_DEPTH: u64 = 32u64
+
+@derive(Copy, Eq, Show)
+pub struct ShotCrop {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShotOptions {
+    pub format: str = "png"
+    pub max_size: u16 = 0
+    pub crop: str = ""
+    pub to_shelf: bool = false
+    pub dry_run: bool = false
+    pub no_mux: bool = false
+}
+
+pub fn has_nul_byte(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn has_ascii_ctl_byte(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn bytes_to_hex_lower(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let hi = (b >> 4) & 0x0fu8
+        let lo = b & 0x0fu8
+        out.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+        out.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn has_dot_path_segment(path: str) -> bool {
+    let parts = path.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg == "." || seg == ".." {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn normalize_abs_dir(path: str) -> Option<str> {
+    if path.is_empty() || !path.starts_with("/") || has_ascii_ctl_byte(path) {
+        return .None
+    }
+    if has_dot_path_segment(path) {
+        return .None
+    }
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    .Some(path[0..end].clone())
+}
+
+pub fn split_abs_path(path: str) -> Option<(str, str)> {
+    if path.is_empty() || !path.starts_with("/") || path.ends_with("/") || has_ascii_ctl_byte(path) {
+        return .None
+    }
+    if has_dot_path_segment(path) {
+        return .None
+    }
+    let parts = path.split("/")
+    let segs: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i]
+        if !seg.is_empty() {
+            segs.push(seg.clone())
+        }
+        i += 1
+    }
+    if segs.is_empty() {
+        return .None
+    }
+    let last_idx = segs.len() - 1u64
+    let file_name = segs[last_idx].clone()
+    let parent_dir = if last_idx == 0u64 {
+        "/"
+    } else {
+        let parent_segs: Vec<str> = Vec.with_capacity(last_idx)
+        let j: u64 = 0
+        while j < last_idx {
+            parent_segs.push(segs[j].clone())
+            j += 1
+        }
+        "/${std.text.join(parent_segs, "/")}"
+    }
+    .Some((parent_dir, file_name))
+}
+
+pub fn is_safe_mcp_out_path(out_path: str) -> bool {
+    if out_path.is_empty() {
+        return true
+    }
+    split_abs_path(out_path).is_some()
+}
+
+pub fn is_path_strictly_within_dir(canonical_parent: str, canonical_root: str) -> bool {
+    let .Some(parent) = normalize_abs_dir(canonical_parent) else {
+        return false
+    }
+    let .Some(root) = normalize_abs_dir(canonical_root) else {
+        return false
+    }
+    if root == "/" {
+        return true
+    }
+    parent == root || parent.starts_with("$root/")
+}
+
+pub fn format_mcp_default_shot_filename(target_name: str, timestamp_ns: u64, rand_hex: str, ext: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(target_name.len())
+    let i: u64 = 0
+    while i < target_name.len() {
+        let b = target_name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        out.push_byte(if ok { b } else { '_' })
+        i += 1
+    }
+    let sanitised = out.to_str() ?? ""
+    let safe_name = if sanitised.is_empty() { "device" } else { sanitised }
+    "shot-${safe_name}-${timestamp_ns}-${rand_hex}.$ext"
+}
+
+pub fn is_valid_key_spec(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn is_valid_android_package(pkg: str) -> bool {
+    if pkg.is_empty() || pkg.len() > 256 {
+        return false
+    }
+    if pkg.starts_with(".") || pkg.ends_with(".") || pkg.contains("..") {
+        return false
+    }
+    let i: u64 = 0
+    while i < pkg.len() {
+        let b = pkg.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn lower_ascii_mcp(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+        i += 1
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn is_strict_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn parse_shot_format(raw: str) -> Option<str> {
+    let norm = lower_ascii_mcp(raw.trim())
+    if norm == "png" || norm == "jpeg" || norm == "webp" {
+        return .Some(norm)
+    }
+    .None
+}
+
+pub fn shot_extension(format: str) -> str {
+    if format == "jpeg" {
+        return "jpg"
+    }
+    if format == "webp" {
+        return "webp"
+    }
+    "png"
+}
+
+pub fn shot_uses_custom_options(options: ShotOptions) -> bool {
+    options.format != "png" || options.max_size > 0u16 || !options.crop.is_empty()
+}
+
+pub fn format_shot_crop(c: ShotCrop) -> str {
+    "${c.x},${c.y},${c.w},${c.h}"
+}
+
+pub fn parse_shot_crop(raw: str) -> Option<ShotCrop> {
+    if raw.is_empty() {
+        return .None
+    }
+    let parts = raw.split(",")
+    if parts.len() != 4 {
+        return .None
+    }
+    let vals: Vec<u64> = Vec.with_capacity(4)
+    let i: u64 = 0
+    while i < 4 {
+        let part = parts[i]
+        if !is_strict_ascii_digits(part) {
+            return .None
+        }
+        let parsed: Option<u64> = try { std.num.parse_u64(part)? }
+        let .Some(v) = parsed else { return .None }
+        if v > std.i32.MAX.to_u64() {
+            return .None
+        }
+        vals.push(v)
+        i += 1
+    }
+    let x = vals[0]
+    let y = vals[1]
+    let w = vals[2]
+    let h = vals[3]
+    if w == 0u64 || h == 0u64 {
+        return .None
+    }
+    let max_i32 = std.i32.MAX.to_u64()
+    if w > max_i32 - x || h > max_i32 - y {
+        return .None
+    }
+    .Some(ShotCrop { x: x.to_i32(), y: y.to_i32(), w: w.to_i32(), h: h.to_i32() })
+}
+
+@derive(Copy, Eq, Show)
+pub enum McpFrameMode {
+    ContentLength
+    NewlineDelimited
+}
+
+@derive(Eq, Show)
+pub enum McpExtractResult {
+    Incomplete
+    Frame { mode: McpFrameMode, body: str }
+    ProtocolError { mode: McpFrameMode, fatal: bool, message: str }
+}
+
+priv fn consume_prefix(mut buf: std.bytes.Bytes, count: u64) {
+    let total = buf.len()
+    if count == 0u64 {
+        return ()
+    }
+    if count >= total {
+        buf.clear()
+        return ()
+    }
+    let rem = total - count
+    let tail = std.bytes.Bytes.with_capacity(rem)
+    tail.push_bytes(buf.view_range(count, total))
+    buf = move tail
+}
+
+priv fn is_header_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+}
+
+priv fn trim_ows_slice(raw: [u8]) -> [u8] {
+    let start: u64 = 0
+    while start < raw.len() && (raw[start] == ' ' || raw[start] == '\t') {
+        start += 1
+    }
+    let end = raw.len()
+    while end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t') {
+        end -= 1
+    }
+    raw[start..end]
+}
+
+priv fn is_lower_header_name(raw: [u8], want: str) -> bool {
+    if raw.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lb != want.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_ascii_u64_slice(raw: [u8]) -> Option<u64> {
+    if raw.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let s = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return .None }
+    try { std.num.parse_u64(s)? }
+}
+
+priv fn classify_first_line(view: [u8]) -> u8 {
+    // Returns: 0 = incomplete header candidate, 1 = Content-Length header mode, 2 = newline-delimited JSON
+    let first = view[0]
+    if first == '{' || first == '[' || first == '"' || first == '-' || (first >= '0' && first <= '9') {
+        return 2u8
+    }
+    let i: u64 = 0
+    while i < view.len() {
+        let b = view[i]
+        if b == ':' {
+            if i == 0u64 {
+                return 2u8
+            }
+            return 1u8
+        }
+        if b == '\r' || b == '\n' {
+            return 2u8
+        }
+        if !is_header_name_byte(b) {
+            return 2u8
+        }
+        i += 1
+    }
+    if view.len() > MCP_MAX_HEADER_BYTES {
+        return 2u8
+    }
+    0u8
+}
+
+priv fn find_header_end(view: [u8]) -> Option<(u64, u64)> {
+    // Returns (header_body_end, body_start) for \r\n\r\n (strict LSP/MCP header framing).
+    if view.len() < 4u64 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 3u64 < view.len() {
+        if view[i] == '\r' && view[i + 1] == '\n' && view[i + 2] == '\r' && view[i + 3] == '\n' {
+            return .Some((i, i + 4u64))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn extract_content_length_frame(mut buf: std.bytes.Bytes) -> McpExtractResult {
+    let view = buf.view_of()
+    let .Some((hdr_end, body_start)) = find_header_end(view) else {
+        if view.len() > MCP_MAX_HEADER_BYTES {
+            buf.clear()
+            return .ProtocolError {
+                mode: .ContentLength,
+                fatal: true,
+                message: "MCP header exceeds ${MCP_MAX_HEADER_BYTES} bytes",
+            }
+        }
+        return .Incomplete
+    }
+    if hdr_end > MCP_MAX_HEADER_BYTES {
+        consume_prefix(mut buf, body_start)
+        return .ProtocolError {
+            mode: .ContentLength,
+            fatal: true,
+            message: "MCP header exceeds ${MCP_MAX_HEADER_BYTES} bytes",
+        }
+    }
+
+    let content_len: Option<u64> = .None
+    let pos: u64 = 0
+    while pos <= hdr_end {
+        let line_end = loop (k: u64 = pos) {
+            if k >= hdr_end { break hdr_end }
+            if k + 1u64 < hdr_end && view[k] == '\r' && view[k + 1] == '\n' {
+                break k
+            }
+            if view[k] == '\n' {
+                consume_prefix(mut buf, body_start)
+                return .ProtocolError {
+                    mode: .ContentLength,
+                    fatal: true,
+                    message: "header line must end with CRLF",
+                }
+            }
+            continue(k + 1u64)
+        }
+        let line = view[pos..line_end]
+        if line.is_empty() {
+            consume_prefix(mut buf, body_start)
+            return .ProtocolError {
+                mode: .ContentLength,
+                fatal: true,
+                message: "empty header line",
+            }
+        }
+        let colon_opt: Option<u64> = .None
+        let ci: u64 = 0
+        while ci < line.len() {
+            if line[ci] == ':' {
+                colon_opt = .Some(ci)
+                break
+            }
+            ci += 1
+        }
+        let .Some(colon) = colon_opt else {
+            consume_prefix(mut buf, body_start)
+            return .ProtocolError {
+                mode: .ContentLength,
+                fatal: true,
+                message: "malformed header line (missing ':')",
+            }
+        }
+        let name = line[0..colon]
+        if name.is_empty() {
+            consume_prefix(mut buf, body_start)
+            return .ProtocolError {
+                mode: .ContentLength,
+                fatal: true,
+                message: "empty header name",
+            }
+        }
+        let ni: u64 = 0
+        while ni < name.len() {
+            if !is_header_name_byte(name[ni]) {
+                consume_prefix(mut buf, body_start)
+                return .ProtocolError {
+                    mode: .ContentLength,
+                    fatal: true,
+                    message: "invalid character in header name",
+                }
+            }
+            ni += 1
+        }
+        if is_lower_header_name(name, "content-length") {
+            let val_slice = trim_ows_slice(line[colon + 1u64..line.len()])
+            let .Some(parsed_len) = parse_ascii_u64_slice(val_slice) else {
+                consume_prefix(mut buf, body_start)
+                return .ProtocolError {
+                    mode: .ContentLength,
+                    fatal: true,
+                    message: "invalid Content-Length value",
+                }
+            }
+            if parsed_len == 0u64 || parsed_len > MCP_MAX_MESSAGE_BYTES {
+                consume_prefix(mut buf, body_start)
+                return .ProtocolError {
+                    mode: .ContentLength,
+                    fatal: true,
+                    message: "Content-Length $parsed_len out of bounds (1..=$MCP_MAX_MESSAGE_BYTES)",
+                }
+            }
+            if content_len is .Some(prev) {
+                if prev != parsed_len {
+                    consume_prefix(mut buf, body_start)
+                    return .ProtocolError {
+                        mode: .ContentLength,
+                        fatal: true,
+                        message: "conflicting duplicate Content-Length headers",
+                    }
+                }
+            } else {
+                content_len = .Some(parsed_len)
+            }
+        }
+        if line_end >= hdr_end {
+            break
+        }
+        pos = line_end + 2u64
+    }
+
+    let .Some(body_len) = content_len else {
+        consume_prefix(mut buf, body_start)
+        return .ProtocolError {
+            mode: .ContentLength,
+            fatal: true,
+            message: "missing Content-Length header",
+        }
+    }
+    if view.len() - body_start < body_len {
+        return .Incomplete
+    }
+    let body_slice = view[body_start..body_start + body_len]
+    let body_opt: Option<str> = try { std.text.from_utf8_slice(body_slice)? }
+    consume_prefix(mut buf, body_start + body_len)
+    let .Some(body) = body_opt else {
+        return .ProtocolError {
+            mode: .ContentLength,
+            fatal: false,
+            message: "invalid UTF-8 in Content-Length payload",
+        }
+    }
+    .Frame { mode: .ContentLength, body }
+}
+
+pub fn try_extract_mcp_frame(mut buf: std.bytes.Bytes) -> McpExtractResult {
+    while buf.len() > 0u64 {
+        let b0 = buf.view_of()[0]
+        if b0 == '\r' || b0 == '\n' {
+            consume_prefix(mut buf, 1u64)
+        } else {
+            break
+        }
+    }
+    if buf.is_empty() {
+        return .Incomplete
+    }
+    let view = buf.view_of()
+    let mode_tag = classify_first_line(view)
+    if mode_tag == 0u8 {
+        return .Incomplete
+    }
+    if mode_tag == 1u8 {
+        return extract_content_length_frame(mut buf)
+    }
+
+    let nl_opt: Option<u64> = .None
+    let i: u64 = 0
+    while i < view.len() {
+        if view[i] == '\n' {
+            nl_opt = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(nl_pos) = nl_opt else {
+        if view.len() > MCP_MAX_MESSAGE_BYTES {
+            buf.clear()
+            return .ProtocolError {
+                mode: .NewlineDelimited,
+                fatal: true,
+                message: "MCP line exceeds ${MCP_MAX_MESSAGE_BYTES} bytes",
+            }
+        }
+        return .Incomplete
+    }
+    let line_end = if nl_pos > 0u64 && view[nl_pos - 1u64] == '\r' { nl_pos - 1u64 } else { nl_pos }
+    if line_end > MCP_MAX_MESSAGE_BYTES {
+        consume_prefix(mut buf, nl_pos + 1u64)
+        return .ProtocolError {
+            mode: .NewlineDelimited,
+            fatal: false,
+            message: "MCP line exceeds ${MCP_MAX_MESSAGE_BYTES} bytes",
+        }
+    }
+    let line_slice = view[0..line_end]
+    let body_opt: Option<str> = try { std.text.from_utf8_slice(line_slice)? }
+    consume_prefix(mut buf, nl_pos + 1u64)
+    let .Some(body) = body_opt else {
+        return .ProtocolError {
+            mode: .NewlineDelimited,
+            fatal: false,
+            message: "invalid UTF-8 in newline-delimited MCP payload",
+        }
+    }
+    .Frame { mode: .NewlineDelimited, body }
+}
+
+pub fn format_mcp_frame(mode: McpFrameMode, json_body: str) -> str {
+    match mode {
+        .ContentLength => "Content-Length: ${json_body.len()}\r\n\r\n$json_body"
+        .NewlineDelimited => "$json_body\n"
+    }
+}
+
+@derive(Eq, Show)
+pub enum JsonRpcId {
+    Absent
+    Null
+    Int(i64)
+    Str(str)
+}
+
+@derive(Eq, Show)
+pub enum McpToolCall {
+    ListDevices { raw: bool }
+    DeviceInfo { target: str, route: str }
+    UiTree { target: str, route: str }
+    Screenshot { target: str, route: str, out_path: str, options: ShotOptions }
+    Tap { target: str, route: str, x: i32, y: i32, force: bool, dry_run: bool }
+    Swipe { target: str, route: str, x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: u32, force: bool, dry_run: bool }
+    TypeText { target: str, route: str, text: str, force: bool, dry_run: bool }
+    PressKey { target: str, route: str, key: str, force: bool, dry_run: bool }
+    OpenUrl { target: str, route: str, url: str, force: bool, dry_run: bool }
+    LaunchApp { target: str, route: str, package_name: str, force_stop: bool, force: bool, dry_run: bool }
+}
+
+pub fn is_mutating_mcp_tool(call: McpToolCall) -> bool {
+    match call {
+        .ListDevices { .. } => false
+        .DeviceInfo { .. } => false
+        .UiTree { .. } => false
+        .Screenshot { .. } => false
+        .Tap { .. } => true
+        .Swipe { .. } => true
+        .TypeText { .. } => true
+        .PressKey { .. } => true
+        .OpenUrl { .. } => true
+        .LaunchApp { .. } => true
+    }
+}
+
+pub fn mcp_tool_name(call: McpToolCall) -> str {
+    match call {
+        .ListDevices { .. } => "list_devices"
+        .DeviceInfo { .. } => "device_info"
+        .UiTree { .. } => "ui_tree"
+        .Screenshot { .. } => "screenshot"
+        .Tap { .. } => "tap"
+        .Swipe { .. } => "swipe"
+        .TypeText { .. } => "type_text"
+        .PressKey { .. } => "press_key"
+        .OpenUrl { .. } => "open_url"
+        .LaunchApp { .. } => "launch_app"
+    }
+}
+
+pub fn mcp_tool_dry_run(call: McpToolCall) -> bool {
+    match call {
+        .Tap { dry_run, .. } => dry_run
+        .Swipe { dry_run, .. } => dry_run
+        .TypeText { dry_run, .. } => dry_run
+        .PressKey { dry_run, .. } => dry_run
+        .OpenUrl { dry_run, .. } => dry_run
+        .LaunchApp { dry_run, .. } => dry_run
+        .Screenshot { options, .. } => options.dry_run
+        _ => false
+    }
+}
+
+@derive(Eq, Show)
+pub enum McpRequest {
+    Initialize { id: JsonRpcId, protocol_version: str }
+    NoReply
+    Ping { id: JsonRpcId }
+    ToolsList { id: JsonRpcId }
+    ToolsCall { id: JsonRpcId, call: McpToolCall }
+    Error { id: JsonRpcId, code: i64, message: str }
+}
+
+priv fn check_no_dup_keys(c: std.json.Cursor, depth: u64) -> bool {
+    if depth > MAX_JSON_NESTING_DEPTH {
+        return false
+    }
+    let kind_opt: Option<std.json.Kind> = try { c.kind()? }
+    let .Some(kind) = kind_opt else { return false }
+    if kind == .Object {
+        let iter = c
+        let seen: Vec<str> = []
+        loop {
+            let field_res: Result<Option<std.json.Field>, std.json.Bad> = try {
+                .Ok(iter.next_field()?)
+            } catch {
+                e => .Err(e),
+            }
+            let .Ok(field_opt) = field_res else { return false }
+            let .Some(f) = field_opt else { break }
+            let key_opt: Option<str> = try { f.key_str()? }
+            let .Some(key) = key_opt else { return false }
+            let dup = loop (i: u64 = 0) {
+                if i >= seen.len() { break false }
+                if seen[i] == key { break true }
+                continue(i + 1u64)
+            }
+            if dup {
+                return false
+            }
+            seen.push(key)
+            if !check_no_dup_keys(f.value, depth + 1u64) {
+                return false
+            }
+        }
+        return true
+    }
+    if kind == .Array {
+        let iter = c
+        loop {
+            let elem_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+                .Ok(iter.next_elem()?)
+            } catch {
+                e => .Err(e),
+            }
+            let .Ok(elem_opt) = elem_res else { return false }
+            let .Some(elem) = elem_opt else { break }
+            if !check_no_dup_keys(elem, depth + 1u64) {
+                return false
+            }
+        }
+        return true
+    }
+    true
+}
+
+priv fn cursor_strict_i64(c: std.json.Cursor) -> Option<i64> {
+    let k_opt: Option<std.json.Kind> = try { c.kind()? }
+    let .Some(.Number) = k_opt else { return .None }
+    let raw_opt: Option<[u8]> = try { c.raw()? }
+    let .Some(raw) = raw_opt else { return .None }
+    if raw.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '.' || b == 'e' || b == 'E' {
+            return .None
+        }
+        i += 1
+    }
+    try { c.as_i64()? }
+}
+
+priv fn cursor_strict_bool(c: std.json.Cursor) -> Option<bool> {
+    let k_opt: Option<std.json.Kind> = try { c.kind()? }
+    let .Some(.Bool) = k_opt else { return .None }
+    try { c.as_bool()? }
+}
+
+priv fn cursor_strict_str(c: std.json.Cursor) -> Option<str> {
+    let k_opt: Option<std.json.Kind> = try { c.kind()? }
+    let .Some(.Str) = k_opt else { return .None }
+    try { c.as_str()? }
+}
+
+priv fn parse_jsonrpc_id(c: std.json.Cursor) -> Result<JsonRpcId, str> {
+    let exact_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+        .Ok(c.get_field("id")?)
+    } catch {
+        _ => return .Err("invalid 'id' field"),
+    }
+    let .Ok(opt_id) = exact_res else { return .Err("invalid 'id' field") }
+    let .Some(id_c) = opt_id else { return .Ok(.Absent) }
+    let k_opt: Option<std.json.Kind> = try { id_c.kind()? }
+    let .Some(kind) = k_opt else { return .Err("invalid 'id' type") }
+    match kind {
+        .Null => .Ok(.Null)
+        .Str => match cursor_strict_str(id_c) {
+            .Some(s) => .Ok(.Str(s))
+            .None => .Err("invalid string 'id'")
+        }
+        .Number => match cursor_strict_i64(id_c) {
+            .Some(n) => .Ok(.Int(n))
+            .None => .Err("'id' number must be an integer")
+        }
+        _ => .Err("'id' must be string, integer, or null")
+    }
+}
+
+priv fn ensure_allowed_keys(obj: std.json.Cursor, allowed: [str]) -> Result<(), str> {
+    let iter = obj
+    loop {
+        let field_res: Result<Option<std.json.Field>, std.json.Bad> = try {
+            .Ok(iter.next_field()?)
+        } catch {
+            _ => return .Err("malformed arguments object"),
+        }
+        let .Ok(field_opt) = field_res else { return .Err("malformed arguments object") }
+        let .Some(f) = field_opt else { break }
+        let key_opt: Option<str> = try { f.key_str()? }
+        let .Some(key) = key_opt else { return .Err("invalid argument key") }
+        let ok = loop (i: u64 = 0) {
+            if i >= allowed.len() { break false }
+            if allowed[i] == key { break true }
+            continue(i + 1u64)
+        }
+        if !ok {
+            return .Err("unexpected argument '$key'")
+        }
+    }
+    .Ok(())
+}
+
+priv fn req_nonempty_target(args: std.json.Cursor) -> Result<str, str> {
+    let f_opt: Option<std.json.Cursor> = try { args.get_field("target")? } catch { _ => return .Err("invalid 'target' field") }
+    let .Some(fc) = f_opt else { return .Err("missing required argument 'target'") }
+    let .Some(s) = cursor_strict_str(fc) else { return .Err("argument 'target' must be a string") }
+    let trimmed = s.trim()
+    if trimmed.is_empty() || has_ascii_ctl_byte(trimmed) {
+        return .Err("argument 'target' must be a non-empty string without control characters")
+    }
+    .Ok(trimmed)
+}
+
+priv fn opt_route(args: std.json.Cursor) -> Result<str, str> {
+    let f_opt: Option<std.json.Cursor> = try { args.get_field("route")? } catch { _ => return .Err("invalid 'route' field") }
+    let .Some(fc) = f_opt else { return .Ok("") }
+    let .Some(s) = cursor_strict_str(fc) else { return .Err("argument 'route' must be a string") }
+    if has_ascii_ctl_byte(s) {
+        return .Err("argument 'route' must not contain control characters")
+    }
+    .Ok(s)
+}
+
+priv fn opt_bool_arg(args: std.json.Cursor, key: str, fallback: bool) -> Result<bool, str> {
+    let f_opt: Option<std.json.Cursor> = try { args.get_field(key)? } catch { _ => return .Err("invalid '$key' field") }
+    let .Some(fc) = f_opt else { return .Ok(fallback) }
+    let .Some(b) = cursor_strict_bool(fc) else { return .Err("argument '$key' must be a boolean") }
+    .Ok(b)
+}
+
+priv fn req_nonneg_i32(args: std.json.Cursor, key: str) -> Result<i32, str> {
+    let f_opt: Option<std.json.Cursor> = try { args.get_field(key)? } catch { _ => return .Err("invalid '$key' field") }
+    let .Some(fc) = f_opt else { return .Err("missing required argument '$key'") }
+    let .Some(v) = cursor_strict_i64(fc) else { return .Err("argument '$key' must be an integer") }
+    if v < 0i64 || v > std.i32.MAX.to_i64() {
+        return .Err("argument '$key' must be in 0..=${std.i32.MAX}")
+    }
+    .Ok(v.to_i32())
+}
+
+priv fn req_str_arg(args: std.json.Cursor, key: str) -> Result<str, str> {
+    let f_opt: Option<std.json.Cursor> = try { args.get_field(key)? } catch { _ => return .Err("invalid '$key' field") }
+    let .Some(fc) = f_opt else { return .Err("missing required argument '$key'") }
+    let .Some(s) = cursor_strict_str(fc) else { return .Err("argument '$key' must be a string") }
+    .Ok(s)
+}
+
+priv fn opt_str_arg(args: std.json.Cursor, key: str, fallback: str) -> Result<str, str> {
+    let f_opt: Option<std.json.Cursor> = try { args.get_field(key)? } catch { _ => return .Err("invalid '$key' field") }
+    let .Some(fc) = f_opt else { return .Ok(fallback.clone()) }
+    let .Some(s) = cursor_strict_str(fc) else { return .Err("argument '$key' must be a string") }
+    .Ok(s)
+}
+
+priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall, str> {
+    if name == "list_devices" {
+        let allowed: Vec<str> = ["raw"]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let raw = opt_bool_arg(args, "raw", false)?
+        return .Ok(.ListDevices { raw })
+    }
+    if name == "device_info" {
+        let allowed: Vec<str> = ["target", "route"]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        return .Ok(.DeviceInfo { target, route })
+    }
+    if name == "ui_tree" {
+        let allowed: Vec<str> = ["target", "route"]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        return .Ok(.UiTree { target, route })
+    }
+    if name == "screenshot" {
+        let allowed: Vec<str> = ["target", "route", "out_path", "format", "max_size", "crop"]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let out_path = opt_str_arg(args, "out_path", "")?
+        if !is_safe_mcp_out_path(out_path) {
+            return .Err("argument 'out_path' must be an absolute file path without '.', '..', or control characters")
+        }
+        let fmt_raw = opt_str_arg(args, "format", "png")?
+        let .Some(format) = parse_shot_format(fmt_raw) else {
+            return .Err("argument 'format' must be 'png', 'jpeg', or 'webp'")
+        }
+        let max_size: u16 = match try { args.get_field("max_size")? } catch { _ => return .Err("invalid 'max_size' field") } {
+            .None => 0u16
+            .Some(fc) => {
+                let .Some(v) = cursor_strict_i64(fc) else {
+                    return .Err("argument 'max_size' must be an integer in 0..=65535")
+                }
+                if v < 0i64 || v > 65535i64 {
+                    return .Err("argument 'max_size' must be in 0..=65535")
+                }
+                v.to_u16()
+            }
+        }
+        let crop_raw = opt_str_arg(args, "crop", "")?
+        let crop = if crop_raw.is_empty() {
+            ""
+        } else {
+            let .Some(parsed_crop) = parse_shot_crop(crop_raw) else {
+                return .Err("argument 'crop' must be 'X,Y,W,H' with x>=0, y>=0, w>0, h>0, no i32 overflow")
+            }
+            format_shot_crop(parsed_crop)
+        }
+        return .Ok(.Screenshot {
+            target,
+            route,
+            out_path,
+            options: ShotOptions { format, max_size, crop, to_shelf: false, dry_run: false },
+        })
+    }
+    if name == "tap" {
+        let allowed: Vec<str> = ["target", "route", "x", "y", "force", "dry_run"]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let x = req_nonneg_i32(args, "x")?
+        let y = req_nonneg_i32(args, "y")?
+        let force = opt_bool_arg(args, "force", false)?
+        let dry_run = opt_bool_arg(args, "dry_run", false)?
+        return .Ok(.Tap { target, route, x, y, force, dry_run })
+    }
+    if name == "swipe" {
+        let allowed: Vec<str> = ["target", "route", "x1", "y1", "x2", "y2", "duration_ms", "force", "dry_run"]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let x1 = req_nonneg_i32(args, "x1")?
+        let y1 = req_nonneg_i32(args, "y1")?
+        let x2 = req_nonneg_i32(args, "x2")?
+        let y2 = req_nonneg_i32(args, "y2")?
+        let duration_ms: u32 = match try { args.get_field("duration_ms")? } catch { _ => return .Err("invalid 'duration_ms' field") } {
+            .None => 300u32
+            .Some(fc) => {
+                let .Some(v) = cursor_strict_i64(fc) else {
+                    return .Err("argument 'duration_ms' must be an integer in 1..=5000")
+                }
+                if v < 1i64 || v > 5000i64 {
+                    return .Err("argument 'duration_ms' must be in 1..=5000")
+                }
+                v.to_u32()
+            }
+        }
+        let force = opt_bool_arg(args, "force", false)?
+        let dry_run = opt_bool_arg(args, "dry_run", false)?
+        return .Ok(.Swipe { target, route, x1, y1, x2, y2, duration_ms, force, dry_run })
+    }
+    if name == "type_text" {
+        let allowed: Vec<str> = ["target", "route", "text", "force", "dry_run"]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let text = req_str_arg(args, "text")?
+        if text.is_empty() || has_nul_byte(text) {
+            return .Err("argument 'text' must be non-empty and contain no NUL bytes")
+        }
+        let force = opt_bool_arg(args, "force", false)?
+        let dry_run = opt_bool_arg(args, "dry_run", false)?
+        return .Ok(.TypeText { target, route, text, force, dry_run })
+    }
+    if name == "press_key" {
+        let allowed: Vec<str> = ["target", "route", "key", "force", "dry_run"]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let key = req_str_arg(args, "key")?
+        if !is_valid_key_spec(key) {
+            return .Err("argument 'key' must be a numeric keycode or [A-Za-z0-9_]+ name (len 1..=64)")
+        }
+        let force = opt_bool_arg(args, "force", false)?
+        let dry_run = opt_bool_arg(args, "dry_run", false)?
+        return .Ok(.PressKey { target, route, key, force, dry_run })
+    }
+    if name == "open_url" {
+        let allowed: Vec<str> = ["target", "route", "url", "force", "dry_run"]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let url = req_str_arg(args, "url")?
+        if url.is_empty() || has_ascii_ctl_byte(url) {
+            return .Err("argument 'url' must be non-empty and contain no control characters")
+        }
+        let force = opt_bool_arg(args, "force", false)?
+        let dry_run = opt_bool_arg(args, "dry_run", false)?
+        return .Ok(.OpenUrl { target, route, url, force, dry_run })
+    }
+    if name == "launch_app" {
+        let allowed: Vec<str> = ["target", "route", "package", "force_stop", "force", "dry_run"]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let package_name = req_str_arg(args, "package")?
+        if !is_valid_android_package(package_name) {
+            return .Err("argument 'package' must be a valid Android package name")
+        }
+        let force_stop = opt_bool_arg(args, "force_stop", false)?
+        let force = opt_bool_arg(args, "force", false)?
+        let dry_run = opt_bool_arg(args, "dry_run", false)?
+        return .Ok(.LaunchApp { target, route, package_name, force_stop, force, dry_run })
+    }
+    .Err("unknown tool '$name'")
+}
+
+pub fn parse_mcp_request(raw: str) -> McpRequest {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Error { id: .Null, code: JSONRPC_PARSE_ERROR, message: "empty JSON-RPC payload" }
+    }
+    let check_c = std.json.Cursor.new(trimmed)
+    let syntax_ok: Option<bool> = try {
+        let k = check_c.kind()?
+        check_c.skip_value()?
+        if !check_c.at_end() {
+            return .Error { id: .Null, code: JSONRPC_PARSE_ERROR, message: "trailing data after JSON value" }
+        }
+        if k != .Object {
+            return .Error { id: .Null, code: JSONRPC_INVALID_REQUEST, message: "JSON-RPC request must be an object" }
+        }
+        true
+    }
+    if syntax_ok.is_none() {
+        return .Error { id: .Null, code: JSONRPC_PARSE_ERROR, message: "invalid JSON syntax" }
+    }
+
+    let root = std.json.Cursor.new(trimmed)
+    if !check_no_dup_keys(root, 0u64) {
+        return .Error { id: .Null, code: JSONRPC_INVALID_REQUEST, message: "duplicate JSON object key or excessive nesting" }
+    }
+
+    let id = match parse_jsonrpc_id(root) {
+        .Ok(parsed_id) => parsed_id
+        .Err(msg) => return .Error { id: .Null, code: JSONRPC_INVALID_REQUEST, message: msg }
+    }
+
+    let ver_opt: Option<std.json.Cursor> = match try root.get_field("jsonrpc") {
+        .Ok(v) => v
+        .Err(_) => return .Error { id, code: JSONRPC_INVALID_REQUEST, message: "invalid 'jsonrpc' field" }
+    }
+    let .Some(ver_c) = ver_opt else {
+        return .Error { id, code: JSONRPC_INVALID_REQUEST, message: "missing 'jsonrpc' field" }
+    }
+    if cursor_strict_str(ver_c) != .Some("2.0") {
+        return .Error { id, code: JSONRPC_INVALID_REQUEST, message: "'jsonrpc' must be '2.0'" }
+    }
+
+    let method_opt: Option<std.json.Cursor> = match try root.get_field("method") {
+        .Ok(v) => v
+        .Err(_) => return .Error { id, code: JSONRPC_INVALID_REQUEST, message: "invalid 'method' field" }
+    }
+    let .Some(method_c) = method_opt else {
+        return .Error { id, code: JSONRPC_INVALID_REQUEST, message: "missing 'method' field" }
+    }
+    let .Some(method) = cursor_strict_str(method_c) else {
+        return .Error { id, code: JSONRPC_INVALID_REQUEST, message: "'method' must be a string" }
+    }
+
+    // JSON-RPC 2.0 Section 4.1: any valid request object omitting "id" is a notification
+    // and MUST NOT receive a reply or trigger tool execution.
+    if id == .Absent {
+        return .NoReply
+    }
+
+    if method == "notifications/initialized" {
+        return .Error { id, code: JSONRPC_INVALID_REQUEST, message: "notification 'notifications/initialized' must not include 'id'" }
+    }
+
+    if method == "initialize" {
+        let negotiated = MCP_PROTOCOL_VERSION_2025
+        let params_opt: Option<std.json.Cursor> = match try root.get_field("params") {
+            .Ok(v) => v
+            .Err(_) => return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "invalid 'params' field" }
+        }
+        if params_opt is .Some(pc) {
+            let pk_opt: Option<std.json.Kind> = try { pc.kind()? }
+            let .Some(.Object) = pk_opt else {
+                return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "'params' must be an object" }
+            }
+            let pv_opt: Option<std.json.Cursor> = match try pc.get_field("protocolVersion") {
+                .Ok(v) => v
+                .Err(_) => return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "invalid 'protocolVersion' field" }
+            }
+            if pv_opt is .Some(pvc) {
+                let .Some(client_ver) = cursor_strict_str(pvc) else {
+                    return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "'protocolVersion' must be a string" }
+                }
+                if client_ver == MCP_PROTOCOL_VERSION_2024 {
+                    negotiated = MCP_PROTOCOL_VERSION_2024
+                }
+            }
+        }
+        return .Initialize { id, protocol_version: negotiated }
+    }
+
+    if method == "ping" {
+        return .Ping { id }
+    }
+
+    if method == "tools/list" {
+        let params_opt: Option<std.json.Cursor> = match try root.get_field("params") {
+            .Ok(v) => v
+            .Err(_) => return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "invalid 'params' field" }
+        }
+        if params_opt is .Some(pc) {
+            let pk_opt: Option<std.json.Kind> = try { pc.kind()? }
+            if pk_opt != .Some(.Object) {
+                return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "'params' must be an object" }
+            }
+        }
+        return .ToolsList { id }
+    }
+
+    if method == "tools/call" {
+        let params_opt: Option<std.json.Cursor> = match try root.get_field("params") {
+            .Ok(v) => v
+            .Err(_) => return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "invalid 'params' field" }
+        }
+        let .Some(pc) = params_opt else {
+            return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "missing 'params' object for tools/call" }
+        }
+        let pk_opt: Option<std.json.Kind> = try { pc.kind()? }
+        let .Some(.Object) = pk_opt else {
+            return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "'params' must be an object" }
+        }
+        let allowed_call_params: Vec<str> = ["name", "arguments", "_meta"]
+        if ensure_allowed_keys(pc, allowed_call_params.view_of()) is .Err(msg) {
+            return .Error { id, code: JSONRPC_INVALID_PARAMS, message: msg }
+        }
+        let name_opt: Option<std.json.Cursor> = match try pc.get_field("name") {
+            .Ok(v) => v
+            .Err(_) => return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "invalid 'name' field" }
+        }
+        let .Some(nc) = name_opt else {
+            return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "missing required param 'name'" }
+        }
+        let .Some(tool_name) = cursor_strict_str(nc) else {
+            return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "param 'name' must be a string" }
+        }
+        let args_opt: Option<std.json.Cursor> = match try pc.get_field("arguments") {
+            .Ok(v) => v
+            .Err(_) => return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "invalid 'arguments' field" }
+        }
+        let args_c = match args_opt {
+            .None => std.json.Cursor.new("{}")
+            .Some(ac) => {
+                let ak_opt: Option<std.json.Kind> = try { ac.kind()? }
+                match ak_opt {
+                    .Some(.Null) => std.json.Cursor.new("{}")
+                    .Some(.Object) => ac
+                    _ => return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "param 'arguments' must be an object" }
+                }
+            }
+        }
+        return match parse_tool_call(tool_name, args_c) {
+            .Ok(call) => .ToolsCall { id, call }
+            .Err(msg) => .Error { id, code: JSONRPC_INVALID_PARAMS, message: msg }
+        }
+    }
+
+    .Error { id, code: JSONRPC_METHOD_NOT_FOUND, message: "method not found: '$method'" }
+}
+
+priv fn write_jsonrpc_id(mut w: std.json.Writer, id: JsonRpcId) {
+    match id {
+        .Absent => w.field_null("id")
+        .Null => w.field_null("id")
+        .Int(n) => w.field_i64("id", n)
+        .Str(s) => w.field_str("id", s)
+    }
+}
+
+pub fn format_jsonrpc_error(id: JsonRpcId, code: i64, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        write_jsonrpc_id(mut w, id)
+        w.field_object("error") { mut w =>
+            w.field_i64("code", code)
+            w.field_str("message", message)
+        }
+    }
+    w.finish()
+}
+
+pub fn format_mcp_initialize_result(id: JsonRpcId, protocol_version: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        write_jsonrpc_id(mut w, id)
+        w.field_object("result") { mut w =>
+            w.field_str("protocolVersion", protocol_version)
+            w.field_object("capabilities") { mut w =>
+                w.field_object("tools") { _ => () }
+            }
+            w.field_object("serverInfo") { mut w =>
+                w.field_str("name", "cradle")
+                w.field_str("version", version())
+            }
+        }
+    }
+    w.finish()
+}
+
+pub fn format_mcp_empty_result(id: JsonRpcId) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        write_jsonrpc_id(mut w, id)
+        w.field_object("result") { _ => () }
+    }
+    w.finish()
+}
+
+priv fn write_prop_str(mut w: std.json.Writer, name: str, desc: str) {
+    w.field_object(name) { mut w =>
+        w.field_str("type", "string")
+        w.field_str("description", desc)
+    }
+}
+
+priv fn write_prop_bool(mut w: std.json.Writer, name: str, desc: str) {
+    w.field_object(name) { mut w =>
+        w.field_str("type", "boolean")
+        w.field_str("description", desc)
+    }
+}
+
+priv fn write_prop_int_range(mut w: std.json.Writer, name: str, desc: str, min_v: i64, max_v: i64) {
+    w.field_object(name) { mut w =>
+        w.field_str("type", "integer")
+        w.field_str("description", desc)
+        w.field_i64("minimum", min_v)
+        w.field_i64("maximum", max_v)
+    }
+}
+
+priv fn write_required_array(mut w: std.json.Writer, keys: [str]) {
+    if keys.is_empty() {
+        return ()
+    }
+    w.field_array("required") { mut w =>
+        let i: u64 = 0
+        while i < keys.len() {
+            w.str(keys[i])
+            i += 1
+        }
+    }
+}
+
+priv fn write_tool_common_mut_props(mut w: std.json.Writer) {
+    write_prop_str(mut w, "route", "Optional transport route filter (usb, wifi, local, or SSH peer)")
+    write_prop_bool(mut w, "force", "Override owner guard on agent-owned targets (default false)")
+    write_prop_bool(mut w, "dry_run", "Preview the command without executing on device (default false)")
+}
+
+pub fn format_mcp_tools_list_result(id: JsonRpcId) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        write_jsonrpc_id(mut w, id)
+        w.field_object("result") { mut w =>
+            w.field_array("tools") { mut w =>
+                // 1. list_devices
+                w.object { mut w =>
+                    w.field_str("name", "list_devices")
+                    w.field_str("description", "Discover deduplicated local, wireless, sw, and peer mobile devices")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_bool(mut w, "raw", "Include raw ungrouped target entries alongside devices")
+                        }
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 2. device_info
+                w.object { mut w =>
+                    w.field_str("name", "device_info")
+                    w.field_str("description", "Read detailed device metadata via hydraulics daemon or cradle describe")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_str(mut w, "route", "Optional transport route filter")
+                        }
+                        let req: Vec<str> = ["target"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 3. ui_tree
+                w.object { mut w =>
+                    w.field_str("name", "ui_tree")
+                    w.field_str("description", "Dump the visible UI accessibility hierarchy")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_str(mut w, "route", "Optional transport route filter")
+                        }
+                        let req: Vec<str> = ["target"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 4. screenshot
+                w.object { mut w =>
+                    w.field_str("name", "screenshot")
+                    w.field_str("description", "Capture a screenshot with optional format, max_size, and crop")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_str(mut w, "route", "Optional transport route filter")
+                            write_prop_str(mut w, "out_path", "Optional destination path")
+                            w.field_object("format") { mut w =>
+                                w.field_str("type", "string")
+                                w.field_str("description", "Image encoding format")
+                                w.field_array("enum") { mut w =>
+                                    w.str("png")
+                                    w.str("jpeg")
+                                    w.str("webp")
+                                }
+                            }
+                            write_prop_int_range(mut w, "max_size", "Optional maximum dimension in pixels (0 disables scaling)", 0i64, 65535i64)
+                            write_prop_str(mut w, "crop", "Optional crop rectangle formatted as X,Y,W,H")
+                        }
+                        let req: Vec<str> = ["target"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 5. tap
+                w.object { mut w =>
+                    w.field_str("name", "tap")
+                    w.field_str("description", "Tap screen coordinates (requires --allow-control or dry_run)")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_int_range(mut w, "x", "Non-negative X coordinate", 0i64, std.i32.MAX.to_i64())
+                            write_prop_int_range(mut w, "y", "Non-negative Y coordinate", 0i64, std.i32.MAX.to_i64())
+                            write_tool_common_mut_props(mut w)
+                        }
+                        let req: Vec<str> = ["target", "x", "y"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 6. swipe
+                w.object { mut w =>
+                    w.field_str("name", "swipe")
+                    w.field_str("description", "Swipe between coordinates (requires --allow-control or dry_run)")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_int_range(mut w, "x1", "Start X coordinate", 0i64, std.i32.MAX.to_i64())
+                            write_prop_int_range(mut w, "y1", "Start Y coordinate", 0i64, std.i32.MAX.to_i64())
+                            write_prop_int_range(mut w, "x2", "End X coordinate", 0i64, std.i32.MAX.to_i64())
+                            write_prop_int_range(mut w, "y2", "End Y coordinate", 0i64, std.i32.MAX.to_i64())
+                            write_prop_int_range(mut w, "duration_ms", "Swipe duration in milliseconds (default 300)", 1i64, 5000i64)
+                            write_tool_common_mut_props(mut w)
+                        }
+                        let req: Vec<str> = ["target", "x1", "y1", "x2", "y2"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 7. type_text
+                w.object { mut w =>
+                    w.field_str("name", "type_text")
+                    w.field_str("description", "Type text on target (requires --allow-control or dry_run)")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_str(mut w, "text", "Non-empty text without NUL bytes")
+                            write_tool_common_mut_props(mut w)
+                        }
+                        let req: Vec<str> = ["target", "text"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 8. press_key
+                w.object { mut w =>
+                    w.field_str("name", "press_key")
+                    w.field_str("description", "Send a key name or numeric keycode (requires --allow-control or dry_run)")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_str(mut w, "key", "Android key name or numeric keycode")
+                            write_tool_common_mut_props(mut w)
+                        }
+                        let req: Vec<str> = ["target", "key"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 9. open_url
+                w.object { mut w =>
+                    w.field_str("name", "open_url")
+                    w.field_str("description", "Open a URL or deep link on target (requires --allow-control or dry_run)")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_str(mut w, "url", "Non-empty URL without control characters")
+                            write_tool_common_mut_props(mut w)
+                        }
+                        let req: Vec<str> = ["target", "url"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 10. launch_app
+                w.object { mut w =>
+                    w.field_str("name", "launch_app")
+                    w.field_str("description", "Launch an Android app package (requires --allow-control or dry_run)")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_str(mut w, "package", "Valid Android package name")
+                            write_prop_bool(mut w, "force_stop", "Force-stop package before launching")
+                            write_tool_common_mut_props(mut w)
+                        }
+                        let req: Vec<str> = ["target", "package"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+pub fn format_mcp_tool_ok(id: JsonRpcId, text_content: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        write_jsonrpc_id(mut w, id)
+        w.field_object("result") { mut w =>
+            w.field_array("content") { mut w =>
+                w.object { mut w =>
+                    w.field_str("type", "text")
+                    w.field_str("text", text_content)
+                }
+            }
+            w.field_bool("isError", false)
+        }
+    }
+    w.finish()
+}
+
+pub fn format_mcp_tool_error(id: JsonRpcId, error_kind: str, message: str) -> str {
+    let err_json = std.json.encode(ErrorOutput { ok: false, error_kind: error_kind.clone(), message: message.clone() })
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        write_jsonrpc_id(mut w, id)
+        w.field_object("result") { mut w =>
+            w.field_array("content") { mut w =>
+                w.object { mut w =>
+                    w.field_str("type", "text")
+                    w.field_str("text", err_json)
+                }
+            }
+            w.field_bool("isError", true)
+        }
+    }
+    w.finish()
+}

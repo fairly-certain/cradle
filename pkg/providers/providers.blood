@@ -411,9 +411,10 @@ priv fn probe_tool(spec: ToolSpec) -> cradle_core.ToolCheck needs { Runner } {
     cradle_core.ToolCheck { name: spec.label.clone(), available: true, role: spec.role.clone(), detail }
 }
 
-priv fn check_hydraulics_doctor(adb_ok: bool, hydraulics_ok: bool) -> (cradle_core.ToolCheck, Option<cradle_core.ToolCheck>) needs { Runner } {
+priv fn check_hydraulics_doctor(adb_ok: bool, hydraulics_ok: bool) -> (cradle_core.ToolCheck, Option<cradle_core.ToolCheck>, Option<cradle_core.ToolCheck>) needs { Runner } {
     let usb_role = "optional exclusive USB ADB library support (--direct-usb, non-destructive probe)"
     let jar_role = "Android server jar for hydraulics mirroring and daemon RPCs"
+    let mux_role = "persistent host HYD1 multiplexer"
     if !hydraulics_ok {
         return (
             cradle_core.ToolCheck {
@@ -422,6 +423,7 @@ priv fn check_hydraulics_doctor(adb_ok: bool, hydraulics_ok: bool) -> (cradle_co
                 role: usb_role,
                 detail: "hydraulics not found on PATH; --direct-usb unavailable",
             },
+            .None,
             .None,
         )
     }
@@ -436,6 +438,7 @@ priv fn check_hydraulics_doctor(adb_ok: bool, hydraulics_ok: bool) -> (cradle_co
                 detail: "hydraulics not found on PATH; --direct-usb unavailable",
             },
             .None,
+            .None,
         )
     }
     if res.timed_out {
@@ -446,6 +449,7 @@ priv fn check_hydraulics_doctor(adb_ok: bool, hydraulics_ok: bool) -> (cradle_co
                 role: usb_role,
                 detail: "hydraulics doctor --json timed out",
             },
+            .None,
             .None,
         )
     }
@@ -502,7 +506,22 @@ priv fn check_hydraulics_doctor(adb_ok: bool, hydraulics_ok: bool) -> (cradle_co
                 detail,
             }
         }
-        return (usb_check, .Some(server_check))
+        let mux_check = if doc.mux.running {
+            cradle_core.ToolCheck {
+                name: "hydraulics-mux",
+                available: true,
+                role: mux_role,
+                detail: "pid=${doc.mux.pid} (${doc.mux.connections} conn, ${doc.mux.peer_tunnels} peer)",
+            }
+        } else {
+            cradle_core.ToolCheck {
+                name: "hydraulics-mux",
+                available: false,
+                role: mux_role,
+                detail: "stopped (run 'hydraulics mux start')",
+            }
+        }
+        return (usb_check, .Some(server_check), .Some(mux_check))
     }
     if res.exit_code == 0 {
         return (
@@ -512,6 +531,7 @@ priv fn check_hydraulics_doctor(adb_ok: bool, hydraulics_ok: bool) -> (cradle_co
                 role: usb_role,
                 detail: "libusb unavailable (unreadable hydraulics doctor --json output)",
             },
+            .None,
             .None,
         )
     }
@@ -531,6 +551,7 @@ priv fn check_hydraulics_doctor(adb_ok: bool, hydraulics_ok: bool) -> (cradle_co
             detail,
         },
         .None,
+        .None,
     )
 }
 
@@ -548,10 +569,13 @@ pub fn run_doctor(config: cradle_core.CradleConfig) -> cradle_core.DoctorOutput 
     let adb_ok = tools[0].available
     let hyd_ok = tools[1].available
     let xc_ok = tools[3].available
-    let (usb_check, server_check) = check_hydraulics_doctor(adb_ok, hyd_ok)
+    let (usb_check, server_check, mux_check) = check_hydraulics_doctor(adb_ok, hyd_ok)
     tools.push(usb_check)
     if server_check is .Some(sc) {
         tools.push(sc)
+    }
+    if mux_check is .Some(mc) {
+        tools.push(mc)
     }
 
     let peers = Vec.new<cradle_core.PeerCheck>()
@@ -652,14 +676,15 @@ const HYDRAULICS_DAEMON_RPC_TIMEOUT_MS: u64 = 5000u64
 const HYDRAULICS_SWIPE_BASE_TIMEOUT_MS: u64 = 15000u64
 const HYDRAULICS_LAUNCH_TIMEOUT_MS: u64 = 8000u64
 
-priv fn build_hydraulics_rpc_args(t: cradle_core.Target, prefix_args: [str]) -> Vec<str> {
-    build_hydraulics_rpc_args_with_trailing(t, prefix_args, [])
+priv fn build_hydraulics_rpc_args(t: cradle_core.Target, prefix_args: [str], no_mux: bool) -> Vec<str> {
+    build_hydraulics_rpc_args_with_trailing(t, prefix_args, [], no_mux)
 }
 
 priv fn build_hydraulics_rpc_args_with_trailing(
     t: cradle_core.Target,
     prefix_args: [str],
     trailing_args: [str],
+    no_mux: bool,
 ) -> Vec<str> {
     let args = Vec.new<str>()
     let i: u64 = 0
@@ -673,6 +698,9 @@ priv fn build_hydraulics_rpc_args_with_trailing(
         args.push("--peer")
         args.push(t.peer.clone())
     }
+    if no_mux {
+        args.push("--no-mux")
+    }
     args.push("--json")
     if !trailing_args.is_empty() {
         args.push("--")
@@ -685,8 +713,8 @@ priv fn build_hydraulics_rpc_args_with_trailing(
     args
 }
 
-priv fn run_hydraulics_rpc(t: cradle_core.Target, move prefix_args: Vec<str>, timeout_ms: u64) -> CmdResult needs { Runner } {
-    let args = build_hydraulics_rpc_args(t, prefix_args.view_of())
+priv fn run_hydraulics_rpc(t: cradle_core.Target, move prefix_args: Vec<str>, timeout_ms: u64, no_mux: bool) -> CmdResult needs { Runner } {
+    let args = build_hydraulics_rpc_args(t, prefix_args.view_of(), no_mux)
     Runner.run("hydraulics", move args, timeout_ms)
 }
 
@@ -695,8 +723,9 @@ priv fn run_hydraulics_rpc_with_trailing(
     move prefix_args: Vec<str>,
     move trailing_args: Vec<str>,
     timeout_ms: u64,
+    no_mux: bool,
 ) -> CmdResult needs { Runner } {
-    let args = build_hydraulics_rpc_args_with_trailing(t, prefix_args.view_of(), trailing_args.view_of())
+    let args = build_hydraulics_rpc_args_with_trailing(t, prefix_args.view_of(), trailing_args.view_of(), no_mux)
     Runner.run("hydraulics", move args, timeout_ms)
 }
 
@@ -779,68 +808,19 @@ priv fn require_mutating_rpc_ok(hres: CmdResult) fails { ProviderError } {
 }
 
 priv fn has_nul_byte(s: str) -> bool {
-    let i: u64 = 0
-    while i < s.len() {
-        if s.byte(i) == 0u8 {
-            return true
-        }
-        i += 1
-    }
-    false
+    cradle_core.has_nul_byte(s)
 }
 
 priv fn has_ascii_ctl_byte(s: str) -> bool {
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if b < 0x20u8 || b == 0x7fu8 {
-            return true
-        }
-        i += 1
-    }
-    false
+    cradle_core.has_ascii_ctl_byte(s)
 }
 
 priv fn is_valid_key_spec(s: str) -> bool {
-    if s.is_empty() || s.len() > 64 {
-        return false
-    }
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        let ok = (b >= 'a' && b <= 'z')
-            || (b >= 'A' && b <= 'Z')
-            || (b >= '0' && b <= '9')
-            || b == '_'
-        if !ok {
-            return false
-        }
-        i += 1
-    }
-    true
+    cradle_core.is_valid_key_spec(s)
 }
 
 priv fn is_valid_android_package(pkg: str) -> bool {
-    if pkg.is_empty() || pkg.len() > 256 {
-        return false
-    }
-    if pkg.starts_with(".") || pkg.ends_with(".") || pkg.contains("..") {
-        return false
-    }
-    let i: u64 = 0
-    while i < pkg.len() {
-        let b = pkg.byte(i)
-        let ok = (b >= 'a' && b <= 'z')
-            || (b >= 'A' && b <= 'Z')
-            || (b >= '0' && b <= '9')
-            || b == '.'
-            || b == '_'
-        if !ok {
-            return false
-        }
-        i += 1
-    }
-    true
+    cradle_core.is_valid_android_package(pkg)
 }
 
 priv fn clean_uiautomator_xml(raw: str) -> Option<str> {
@@ -1770,7 +1750,7 @@ pub fn open_deeplink(t: cradle_core.Target, url: str, options: cradle_core.Actio
         let ipc_cmd: Vec<str> = ["hydraulics-ipc", "open_url", url.clone()]
         let prefix: Vec<str> = ["open"]
         let trailing: Vec<str> = [url.clone()]
-        let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args_with_trailing(t, prefix.view_of(), trailing.view_of()).view_of())
+        let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args_with_trailing(t, prefix.view_of(), trailing.view_of(), options.no_mux).view_of())
         if options.dry_run {
             let planned_cmd = if live_sock.is_some() { ipc_cmd } else { daemon_preview }
             return cradle_core.ActionOutput {
@@ -1806,7 +1786,7 @@ pub fn open_deeplink(t: cradle_core.Target, url: str, options: cradle_core.Actio
                 fail err_timed_out("hydraulics-ipc")
             }
         }
-        let hres = run_hydraulics_rpc_with_trailing(t, move prefix, move trailing, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS)
+        let hres = run_hydraulics_rpc_with_trailing(t, move prefix, move trailing, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS, options.no_mux)
         if !hydraulics_rpc_should_fallback(hres, true)? {
             require_mutating_rpc_ok(hres)?
             return cradle_core.ActionOutput {
@@ -2043,37 +2023,105 @@ priv fn finish_screenshot(t: cradle_core.Target, out_path: str, to_shelf: bool, 
     }
 }
 
-pub fn capture_screenshot(t: cradle_core.Target, out_path: str, to_shelf: bool) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+priv fn build_shot_daemon_prefix(out_path: str, format: str, max_size: u16, crop: str) -> Vec<str> {
+    let prefix: Vec<str> = ["shot", "--out", out_path.clone(), "--format", format.clone()]
+    if max_size > 0u16 {
+        prefix.push("--max-size")
+        prefix.push("$max_size")
+    }
+    if !crop.is_empty() {
+        prefix.push("--crop")
+        prefix.push(crop.clone())
+    }
+    prefix
+}
+
+pub fn capture_screenshot_with(
+    t: cradle_core.Target,
+    out_path: str,
+    options: cradle_core.ShotOptions,
+) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {
     cradle_core.check_capability(t, "shot")?
+    let .Some(fmt) = cradle_core.parse_shot_format(options.format) else {
+        fail err_exec_failed("shot", "invalid format '${options.format}' (expected png, jpeg, or webp)")
+    }
+    let crop_norm = if options.crop.is_empty() {
+        ""
+    } else {
+        let .Some(parsed_crop) = cradle_core.parse_shot_crop(options.crop) else {
+            fail err_exec_failed("shot", "invalid crop '${options.crop}' (expected X,Y,W,H with x>=0, y>=0, w>0, h>0)")
+        }
+        cradle_core.format_shot_crop(parsed_crop)
+    }
+    let norm_opts = cradle_core.ShotOptions {
+        format: fmt.clone(),
+        max_size: options.max_size,
+        crop: crop_norm.clone(),
+        to_shelf: options.to_shelf,
+        dry_run: options.dry_run,
+        no_mux: options.no_mux,
+    }
+    let custom = cradle_core.shot_uses_custom_options(norm_opts)
+
     if is_android_target(t) && out_path.starts_with("/") {
-        if find_live_hydraulics_socket(t.serial, t.peer) is .Some((_sess, sock_path)) {
-            let req = cradle_core.format_hydraulics_snapshot_request(out_path, "png")
-            if Runner.unix_roundtrip(sock_path, req, HYDRAULICS_SNAPSHOT_TIMEOUT_MS) is .Some(raw) {
-                if cradle_core.parse_hydraulics_snapshot_reply(raw) is .Some(reply) {
-                    if reply.ok && reply.bytes > 0 && Runner.file_exists(out_path) {
-                        let ipc_cmd: Vec<str> = ["hydraulics-ipc", "snapshot", out_path.clone(), "png"]
-                        let msg = "saved screenshot of ${t.name} to $out_path (via hydraulics IPC in ${reply.elapsed_ms}ms)"
-                        return finish_screenshot(t, out_path, to_shelf, move ipc_cmd, msg)?
+        let prefix = build_shot_daemon_prefix(out_path, fmt, options.max_size, crop_norm)
+        let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of(), options.no_mux).view_of())
+        if options.dry_run {
+            let planned: Vec<str> = if !custom && find_live_hydraulics_socket(t.serial, t.peer).is_some() {
+                ["hydraulics-ipc", "snapshot", out_path.clone(), "png"]
+            } else {
+                daemon_preview
+            }
+            return cradle_core.ActionOutput {
+                ok: true,
+                action: "shot",
+                target: t.name.clone(),
+                command: planned,
+                message: "dry-run: would save screenshot of ${t.name} to $out_path",
+            }
+        }
+        if !custom {
+            if find_live_hydraulics_socket(t.serial, t.peer) is .Some((_sess, sock_path)) {
+                let req = cradle_core.format_hydraulics_snapshot_request(out_path, "png")
+                if Runner.unix_roundtrip(sock_path, req, HYDRAULICS_SNAPSHOT_TIMEOUT_MS) is .Some(raw) {
+                    if cradle_core.parse_hydraulics_snapshot_reply(raw) is .Some(reply) {
+                        if reply.ok && reply.bytes > 0 && Runner.file_exists(out_path) {
+                            let ipc_cmd: Vec<str> = ["hydraulics-ipc", "snapshot", out_path.clone(), "png"]
+                            let msg = "saved screenshot of ${t.name} to $out_path (via hydraulics IPC in ${reply.elapsed_ms}ms)"
+                            return finish_screenshot(t, out_path, options.to_shelf, move ipc_cmd, msg)?
+                        }
                     }
                 }
             }
         }
-        let prefix: Vec<str> = ["shot", "--out", out_path.clone(), "--format", "png"]
-        let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of()).view_of())
-        let hres = run_hydraulics_rpc(t, move prefix, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS)
+        let hres = run_hydraulics_rpc(t, move prefix, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS, options.no_mux)
         if !hydraulics_rpc_should_fallback(hres, false)? {
             if cradle_core.parse_hydraulics_daemon_shot_reply(hres.stdout) is .Some(reply) {
                 if reply.ok && reply.bytes > 0 && Runner.file_exists(out_path) {
                     let msg = "saved screenshot of ${t.name} to $out_path (via hydraulics daemon in ${reply.elapsed_ms}ms)"
-                    return finish_screenshot(t, out_path, to_shelf, move daemon_preview, msg)?
+                    return finish_screenshot(t, out_path, options.to_shelf, move daemon_preview, msg)?
                 }
+                if custom {
+                    let reason = if !reply.error.is_empty() { reply.error } else { "hydraulics shot did not produce output file" }
+                    fail err_command_failed("hydraulics", 1, reason)
+                }
+            } else if custom {
+                fail err_command_failed("hydraulics", 1, "unreadable hydraulics shot reply")
             }
+        } else if custom {
+            fail err_command_failed("hydraulics", 1, "hydraulics daemon is required for --format/--max-size/--crop screenshots")
         }
+    } else if custom {
+        fail err_exec_failed("shot", "custom format/max-size/crop is only supported on Android absolute paths via hydraulics")
     }
+
     let cmd_preview = Vec.new<str>()
     if t.transport == "ios-usb" {
         let args: Vec<str> = ["shot", out_path.clone()]
         cmd_preview = format_cmd("ios-pilot", args.view_of())
+        if options.dry_run {
+            return cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+        }
         let res = Runner.run("ios-pilot", move args, 8000)
         if res.missing && t.peer.is_empty() {
             let pmd_args: Vec<str> = ["developer", "dvt", "screenshot", out_path.clone(), "--udid", t.serial.clone()]
@@ -2104,6 +2152,9 @@ pub fn capture_screenshot(t: cradle_core.Target, out_path: str, to_shelf: bool) 
             args.push(join_ssh_argv(remote_argv.view_of()))
         }
         cmd_preview = format_cmd(prog, args.view_of())
+        if options.dry_run {
+            return cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+        }
         let res = Runner.run_to_file(prog, move args, out_path, 8000)
         if res.missing { fail err_not_installed(prog) }
         if res.timed_out { fail err_timed_out(prog) }
@@ -2111,6 +2162,9 @@ pub fn capture_screenshot(t: cradle_core.Target, out_path: str, to_shelf: bool) 
     } else if t.peer.is_empty() {
         let args: Vec<str> = ["-s", t.serial.clone(), "exec-out", "screencap", "-p"]
         cmd_preview = format_cmd("adb", args.view_of())
+        if options.dry_run {
+            return cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+        }
         let res = Runner.run_to_file(resolve_adb_bin(), move args, out_path, 8000)
         if res.missing { fail err_not_installed("adb") }
         if res.timed_out { fail err_timed_out("adb") }
@@ -2123,6 +2177,9 @@ pub fn capture_screenshot(t: cradle_core.Target, out_path: str, to_shelf: bool) 
         args.push(t.peer.clone())
         args.push(join_ssh_argv(remote_argv.view_of()))
         cmd_preview = format_cmd("ssh", args.view_of())
+        if options.dry_run {
+            return cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+        }
         let res = Runner.run_to_file("ssh", move args, out_path, 8000)
         if res.missing { fail err_not_installed("ssh") }
         if res.timed_out { fail err_timed_out("ssh") }
@@ -2130,16 +2187,41 @@ pub fn capture_screenshot(t: cradle_core.Target, out_path: str, to_shelf: bool) 
     }
 
     let msg = "saved screenshot of ${t.name} to $out_path"
-    finish_screenshot(t, out_path, to_shelf, move cmd_preview, msg)?
+    finish_screenshot(t, out_path, options.to_shelf, move cmd_preview, msg)?
+}
+
+pub fn capture_screenshot(t: cradle_core.Target, out_path: str, to_shelf: bool) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    capture_screenshot_with(t, out_path, cradle_core.ShotOptions { to_shelf })?
+}
+
+/// Returns `(json_payload, source_label)` where `source_label` is `"hydraulics-daemon"`
+/// or `"cradle-describe"`.
+pub fn get_device_info_with(t: cradle_core.Target, no_mux: bool) -> (str, str) needs { Runner } fails { ProviderError } {
+    if is_android_target(t) {
+        let prefix: Vec<str> = ["device-info"]
+        let hres = run_hydraulics_rpc(t, move prefix, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS, no_mux)
+        if !hydraulics_rpc_should_fallback(hres, false)? {
+            let trimmed = hres.stdout.trim()
+            if !trimmed.is_empty() {
+                return (trimmed, "hydraulics-daemon")
+            }
+        }
+    }
+    let desc = describe_target(t)
+    (std.json.encode(desc), "cradle-describe")
+}
+
+pub fn get_device_info(t: cradle_core.Target) -> (str, str) needs { Runner } fails { ProviderError } {
+    get_device_info_with(t, false)?
 }
 
 /// Dumps the visible UI hierarchy (read-only; no owner guard required).
 /// Returns `(payload, source_label)` where `source_label` is `"hydraulics-daemon"` or `"adb-uiautomator"`.
-pub fn dump_ui_tree(t: cradle_core.Target) -> (str, str) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+pub fn dump_ui_tree_with(t: cradle_core.Target, no_mux: bool) -> (str, str) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
     cradle_core.check_capability(t, "ui")?
     if is_android_target(t) {
         let prefix: Vec<str> = ["ui"]
-        let hres = run_hydraulics_rpc(t, move prefix, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS)
+        let hres = run_hydraulics_rpc(t, move prefix, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS, no_mux)
         if !hydraulics_rpc_should_fallback(hres, false)? {
             let trimmed = hres.stdout.trim()
             if !trimmed.is_empty() {
@@ -2167,6 +2249,10 @@ pub fn dump_ui_tree(t: cradle_core.Target) -> (str, str) needs { Runner } fails 
     (cleaned, "adb-uiautomator")
 }
 
+pub fn dump_ui_tree(t: cradle_core.Target) -> (str, str) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    dump_ui_tree_with(t, false)?
+}
+
 pub fn input_tap(t: cradle_core.Target, x: i32, y: i32, options: cradle_core.ActionOptions) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {
     cradle_core.check_owner_guard(t, options.force)?
     cradle_core.check_capability(t, "tap")?
@@ -2174,7 +2260,7 @@ pub fn input_tap(t: cradle_core.Target, x: i32, y: i32, options: cradle_core.Act
         fail err_exec_failed("tap", "coordinates must be >= 0 (got $x, $y)")
     }
     let prefix: Vec<str> = ["input", "tap", "$x", "$y"]
-    let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of()).view_of())
+    let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of(), options.no_mux).view_of())
     if options.dry_run {
         return cradle_core.ActionOutput {
             ok: true,
@@ -2185,7 +2271,7 @@ pub fn input_tap(t: cradle_core.Target, x: i32, y: i32, options: cradle_core.Act
         }
     }
     if is_android_target(t) {
-        let hres = run_hydraulics_rpc(t, move prefix, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS)
+        let hres = run_hydraulics_rpc(t, move prefix, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS, options.no_mux)
         if !hydraulics_rpc_should_fallback(hres, true)? {
             require_mutating_rpc_ok(hres)?
             return cradle_core.ActionOutput {
@@ -2224,7 +2310,7 @@ pub fn input_swipe(t: cradle_core.Target, x1: i32, y1: i32, x2: i32, y2: i32, du
         fail err_exec_failed("swipe", "duration_ms must be in 1..=5000 (got $duration_ms)")
     }
     let prefix: Vec<str> = ["input", "swipe", "$x1", "$y1", "$x2", "$y2", "$duration_ms"]
-    let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of()).view_of())
+    let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of(), options.no_mux).view_of())
     if options.dry_run {
         return cradle_core.ActionOutput {
             ok: true,
@@ -2236,7 +2322,7 @@ pub fn input_swipe(t: cradle_core.Target, x1: i32, y1: i32, x2: i32, y2: i32, du
     }
     let timeout_ms = HYDRAULICS_SWIPE_BASE_TIMEOUT_MS + duration_ms.to_u64()
     if is_android_target(t) {
-        let hres = run_hydraulics_rpc(t, move prefix, timeout_ms)
+        let hres = run_hydraulics_rpc(t, move prefix, timeout_ms, options.no_mux)
         if !hydraulics_rpc_should_fallback(hres, true)? {
             require_mutating_rpc_ok(hres)?
             return cradle_core.ActionOutput {
@@ -2276,7 +2362,7 @@ pub fn input_text(t: cradle_core.Target, text: str, options: cradle_core.ActionO
     }
     let prefix: Vec<str> = ["input", "text"]
     let trailing: Vec<str> = [text.clone()]
-    let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args_with_trailing(t, prefix.view_of(), trailing.view_of()).view_of())
+    let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args_with_trailing(t, prefix.view_of(), trailing.view_of(), options.no_mux).view_of())
     if options.dry_run {
         return cradle_core.ActionOutput {
             ok: true,
@@ -2287,7 +2373,7 @@ pub fn input_text(t: cradle_core.Target, text: str, options: cradle_core.ActionO
         }
     }
     if is_android_target(t) {
-        let hres = run_hydraulics_rpc_with_trailing(t, move prefix, move trailing, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS)
+        let hres = run_hydraulics_rpc_with_trailing(t, move prefix, move trailing, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS, options.no_mux)
         if !hydraulics_rpc_should_fallback(hres, true)? {
             require_mutating_rpc_ok(hres)?
             return cradle_core.ActionOutput {
@@ -2328,7 +2414,7 @@ pub fn input_key(t: cradle_core.Target, key_spec: str, options: cradle_core.Acti
         fail err_exec_failed("key", "invalid key spec '$k' (expected numeric keycode or [A-Za-z0-9_]+ name)")
     }
     let prefix: Vec<str> = ["input", "key", k.clone()]
-    let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of()).view_of())
+    let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of(), options.no_mux).view_of())
     if options.dry_run {
         return cradle_core.ActionOutput {
             ok: true,
@@ -2340,7 +2426,7 @@ pub fn input_key(t: cradle_core.Target, key_spec: str, options: cradle_core.Acti
     }
     let resolved_kc = cradle_core.resolve_android_keycode_for_ipc(k)
     if is_android_target(t) {
-        let hres = run_hydraulics_rpc(t, move prefix, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS)
+        let hres = run_hydraulics_rpc(t, move prefix, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS, options.no_mux)
         if !hydraulics_rpc_should_fallback(hres, true)? {
             require_mutating_rpc_ok(hres)?
             return cradle_core.ActionOutput {
@@ -2384,7 +2470,7 @@ pub fn launch_app(t: cradle_core.Target, package_name: str, force_stop: bool, op
     if force_stop {
         prefix.push("--force-stop")
     }
-    let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of()).view_of())
+    let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of(), options.no_mux).view_of())
     if options.dry_run {
         return cradle_core.ActionOutput {
             ok: true,
@@ -2395,7 +2481,7 @@ pub fn launch_app(t: cradle_core.Target, package_name: str, force_stop: bool, op
         }
     }
     if is_android_target(t) {
-        let hres = run_hydraulics_rpc(t, move prefix, HYDRAULICS_LAUNCH_TIMEOUT_MS)
+        let hres = run_hydraulics_rpc(t, move prefix, HYDRAULICS_LAUNCH_TIMEOUT_MS, options.no_mux)
         if !hydraulics_rpc_should_fallback(hres, true)? {
             require_mutating_rpc_ok(hres)?
             return cradle_core.ActionOutput {

@@ -145,6 +145,11 @@ layer FakeRunner: Runner {
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -341,6 +346,11 @@ layer FakeStaleFocusRunner(move focus_calls: std.sync.Atomic<u64>): Runner {
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -364,6 +374,11 @@ layer FakeMissingHydraulicsRunner: Runner {
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -421,7 +436,7 @@ test "run_doctor reports installed host tools and peer reachability" {
         cfg.peers.push("mac")
         let doc = run_doctor(cfg)
         assert doc.ok
-        assert doc.tools.len() == 9
+        assert doc.tools.len() == 10
         assert doc.tools[0].name == "adb"
         assert doc.tools[1].name == "hydraulics"
         assert doc.tools[1].available
@@ -435,6 +450,9 @@ test "run_doctor reports installed host tools and peer reachability" {
         assert doc.tools[8].name == "hydraulics-server"
         assert doc.tools[8].available
         assert doc.tools[8].detail == "/usr/local/share/hydraulics/hydraulics-server.jar"
+        assert doc.tools[9].name == "hydraulics-mux"
+        assert !doc.tools[9].available
+        assert doc.tools[9].detail == "stopped (run 'hydraulics mux start')"
         assert doc.peers.len() == 1
         assert doc.peers[0].peer == "mac"
     }
@@ -465,6 +483,11 @@ layer FakeAdbNoHydraulicsRunner: Runner {
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -529,6 +552,11 @@ layer FakeNoLibusbRunner: Runner {
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -568,6 +596,11 @@ layer FakeLibusbNoAdbRunner: Runner {
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -616,6 +649,11 @@ layer FakeMissingServerJarRunner: Runner {
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -626,7 +664,7 @@ test "run_doctor reports direct-usb unavailable when doctor --json reports libus
         let cfg = cradle_core.default_config()
         let doc = run_doctor(cfg)
         assert doc.ok
-        assert doc.tools.len() == 9
+        assert doc.tools.len() == 10
         assert doc.tools[1].name == "hydraulics"
         assert doc.tools[1].available
         assert doc.tools[7].name == "direct-usb"
@@ -634,6 +672,8 @@ test "run_doctor reports direct-usb unavailable when doctor --json reports libus
         assert doc.tools[7].detail == "libusb-1.0.so unavailable"
         assert doc.tools[8].name == "hydraulics-server"
         assert doc.tools[8].available
+        assert doc.tools[9].name == "hydraulics-mux"
+        assert !doc.tools[9].available
     }
 }
 
@@ -680,6 +720,11 @@ layer FakeIncompatibleServerJarRunner: Runner {
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -690,13 +735,15 @@ test "run_doctor reports hydraulics-server missing while preserving honest direc
         let cfg = cradle_core.default_config()
         let doc = run_doctor(cfg)
         assert doc.ok
-        assert doc.tools.len() == 9
+        assert doc.tools.len() == 10
         assert doc.tools[7].name == "direct-usb"
         assert doc.tools[7].available
         assert doc.tools[7].detail.contains("libusb installed (1 USB ADB device(s) enumerated; interface ownership not probed")
         assert doc.tools[8].name == "hydraulics-server"
         assert !doc.tools[8].available
         assert doc.tools[8].detail.contains("hydraulics-server.jar not found")
+        assert doc.tools[9].name == "hydraulics-mux"
+        assert !doc.tools[9].available
     }
 }
 
@@ -705,12 +752,14 @@ test "run_doctor surfaces server_jar.error for incompatible or unreadable hydrau
         let cfg = cradle_core.default_config()
         let doc = run_doctor(cfg)
         assert doc.ok
-        assert doc.tools.len() == 9
+        assert doc.tools.len() == 10
         assert doc.tools[7].name == "direct-usb"
         assert doc.tools[7].available
         assert doc.tools[8].name == "hydraulics-server"
         assert !doc.tools[8].available
         assert doc.tools[8].detail == "incompatible legacy hydraulics-server.jar (missing v2 marker)"
+        assert doc.tools[9].name == "hydraulics-mux"
+        assert !doc.tools[9].available
     }
 }
 
@@ -781,6 +830,11 @@ layer FakeLinuxProcRunner(move hyd_calls: std.sync.Shared<std.sync.Atomic<u64>>)
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -841,6 +895,11 @@ layer FakeFastPathRunner(move ssh_calls: std.sync.Shared<std.sync.Atomic<u64>>, 
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -941,6 +1000,11 @@ layer FakeMuxRunner(move saw_mux_probe: std.sync.Shared<std.sync.Atomic<u64>>, m
     }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -1017,6 +1081,11 @@ layer FakeRouteFallbackRunner(move adb_devices_calls: std.sync.Shared<std.sync.A
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -1072,6 +1141,11 @@ layer FakeXdgDirRunner(xdg_dir: str): Runner {
     fn ensure_private_dir(_path: str) -> bool { true }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -1203,6 +1277,11 @@ layer FakeMacSessionsRunner(
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(pid: u32) -> bool { pid == 101u32 || pid == 404u32 }
     fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str> {
@@ -1273,6 +1352,11 @@ layer FakeMacRetryPingRunner(move ping_calls: std.sync.Shared<std.sync.Atomic<u6
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(pid: u32) -> bool { pid == 505u32 }
     fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str> {
@@ -1375,6 +1459,11 @@ layer FakePeerRouteRunner(
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -1537,6 +1626,11 @@ layer FakeDirectFocusRunner(
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(socket_path: str, payload: str, _timeout_ms: u64) -> Option<str> {
@@ -1790,6 +1884,11 @@ layer FakeZeroAdbMirrorRunner(
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(socket_path: str, payload: str, _timeout_ms: u64) -> Option<str> {
@@ -2020,6 +2119,11 @@ layer FakeSingleAdbFallbackRunner(
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -2191,6 +2295,11 @@ layer FakeThreeIdenticalPhonesRunner(
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -2245,6 +2354,11 @@ layer FakePeerCollisionTwoOnMacRunner(
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -2336,6 +2450,11 @@ layer FakeLocalPeerEmulatorRunner(
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> {
@@ -2443,6 +2562,11 @@ layer FakePeerOnlySessionRunner(move ipc_calls: std.sync.Shared<std.sync.Atomic<
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> {
@@ -2502,6 +2626,11 @@ layer FakeAliasSlugCollisionRunner(
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -2570,6 +2699,11 @@ layer FakePeerDirectUnavailableRunner(
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> {
@@ -2693,6 +2827,11 @@ layer FakeCliFocusExitRunner(
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -2788,6 +2927,11 @@ layer FakeHomeTrailingSlashRunner: Runner {
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -2869,6 +3013,11 @@ layer FakeIpcV2Runner(
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(socket_path: str, payload: str, _timeout_ms: u64) -> Option<str> {
@@ -3088,6 +3237,11 @@ priv layer FakeIpcMutationPolicyRunner(
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> {
@@ -3237,6 +3391,11 @@ priv layer FakeAdbAmStartRunner(
     fn ensure_private_dir(_path: str) -> bool { true }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(pid: u32) -> bool { has_session && pid == 555u32 }
     fn unix_roundtrip(socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> {
@@ -3561,6 +3720,11 @@ priv layer FakeAgentRpcRunner(
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(socket_path: str, payload: str, _timeout_ms: u64) -> Option<str> {
@@ -4155,6 +4319,11 @@ priv layer FakeBadUiDumpRunner(dump_stdout: str): Runner {
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -4224,6 +4393,11 @@ priv layer FakeDupRpcErrorRunner(
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
@@ -4271,4 +4445,651 @@ test "daemon RPC mutations fail closed with zero ADB fallback on duplicate dispa
         t,
         "{\"ok\":false,\"ok\":true,\"code\":\"daemon_unavailable\",\"dispatched\":false,\"error\":\"ambiguous\"}\n",
     )
+}
+
+priv layer FakeMuxDoctorRunner(mux_json: str): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 1 && args[0] == "version" {
+            return CmdResult { exit_code: 0, stdout: "Android Debug Bridge 1.0.41\n", stderr: "", timed_out: false, missing: false }
+        }
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "--version" {
+            return CmdResult { exit_code: 0, stdout: "hydraulics 0.3.0\n", stderr: "", timed_out: false, missing: false }
+        }
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "doctor" && args[1] == "--json" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: mux_json.clone(),
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 127 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+}
+
+test "run_doctor reports hydraulics-mux running and stopped cleanly without failing doc.ok" {
+    let running_doc = "{\"ok\":true,\"server_jar\":{\"found\":true,\"path\":\"/opt/h.jar\"},\"direct_usb\":{\"ok\":true,\"libusb\":true,\"adb_devices\":1,\"error\":\"\"},\"mux\":{\"running\":true,\"pid\":4321,\"socket\":\"/run/user/1000/hydraulics/sessions/mux.sock\",\"connections\":2,\"peer_tunnels\":1}}\n"
+    provide { FakeMuxDoctorRunner(running_doc) } {
+        let doc = run_doctor(cradle_core.default_config())
+        assert doc.ok
+        assert doc.tools.len() == 10
+        assert doc.tools[9].name == "hydraulics-mux"
+        assert doc.tools[9].available
+        assert doc.tools[9].detail == "pid=4321 (2 conn, 1 peer)"
+    }
+    let stopped_doc = "{\"ok\":true,\"server_jar\":{\"found\":true,\"path\":\"/opt/h.jar\"},\"direct_usb\":{\"ok\":true,\"libusb\":true,\"adb_devices\":1,\"error\":\"\"},\"mux\":{\"running\":false}}\n"
+    provide { FakeMuxDoctorRunner(stopped_doc) } {
+        let doc = run_doctor(cradle_core.default_config())
+        assert doc.ok
+        assert doc.tools.len() == 10
+        assert doc.tools[9].name == "hydraulics-mux"
+        assert !doc.tools[9].available
+        assert doc.tools[9].detail == "stopped (run 'hydraulics mux start')"
+    }
+}
+
+priv layer FakeMcpRunner(
+    owner: str,
+    move calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move ipc_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move shot_args_seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    move tap_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        std.sync.Shared.with(calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        if program == "adb" && args.len() >= 2 && args[0] == "devices" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "List of devices attached\nSERMCP01 device usb:1-1 model:Pixel_9 device:tokay transport_id:1\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "sw" && args.len() >= 2 && args[0] == "mobile" && owner == "agent" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: r#"{"sessions":[{"platform":"android","target":"qa","provider":"boat-android-emu","emulators":[{"id":"emu-1","platform":"android","serial":"emulator-5554","state":"ready","controller":"agent"}]}]}"#,
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "mux" {
+            return CmdResult { exit_code: 0, stdout: "{\"ok\":true}\n", stderr: "", timed_out: false, missing: false }
+        }
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "device-info" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"model\":\"Pixel 9\",\"sdk\":35,\"width\":1080,\"height\":2424}\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "ui" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"nodes\":[{\"text\":\"Sign in\"}]}\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "shot" {
+            std.sync.Shared.with_mutex(shot_args_seen, |mut v| {
+                v.clear()
+                let i: u64 = 0
+                while i < args.len() {
+                    v.push(args[i].clone())
+                    i += 1
+                }
+            })
+            return CmdResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"path\":\"/tmp/crop.webp\",\"width\":300,\"height\":400,\"bytes\":1234,\"elapsed_ms\":12}\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "input" && args[1] == "tap" {
+            std.sync.Shared.with(tap_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 0, stdout: "{\"ok\":true,\"status\":\"ok\"}\n", stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 1, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/run/user/1000") }
+        .None
+    }
+    fn file_exists(path: str) -> bool {
+        path == "/proc/self/stat"
+            || path == "/tmp/crop.webp"
+            || path.starts_with("/run/user/1000/cradle/shots/.cradle-tmp-")
+    }
+    fn read_file(path: str) -> Option<str> {
+        if path == "/proc/self/stat" { return .Some("1 (init) S 0 0 0 0 -1 0 0 0 0 0") }
+        if path == "/run/user/1000/hydraulics/sessions/session-SERMCP01-900.json" {
+            return .Some(r#"{"serial":"SERMCP01","pid":900,"window_title":"live","transport":"usb","started_at_ms":10,"backend":"vulkan"}"#)
+        }
+        if path == "/proc/900/stat" {
+            return .Some("900 (hydraulics) S 1 1 1 0 -1 0 0 0 0 0")
+        }
+        .None
+    }
+    fn list_dir(path: str) -> Vec<str> {
+        if path == "/run/user/1000/hydraulics/sessions" {
+            return ["session-SERMCP01-900.json"]
+        }
+        Vec.new<str>()
+    }
+    fn ensure_private_dir(path: str) -> bool {
+        path == "/run/user/1000/cradle/shots"
+    }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn canonicalize_dir(path: str) -> Option<str> {
+        if path == "/run/user/1000/cradle/shots" { return .Some("/run/user/1000/cradle/shots") }
+        if path == "/run/user/1000/cradle/shots/sub" { return .Some("/run/user/1000/cradle/shots/sub") }
+        if path == "/run/user/1000/cradle/shots/escape" { return .Some("/etc") }
+        if path == "/run/user/1000/cradle/shots2" { return .Some("/run/user/1000/cradle/shots2") }
+        if path == "/tmp" { return .Some("/tmp") }
+        .None
+    }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> {
+        std.sync.Shared.with(ipc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        .Some("{\"ok\":true,\"path\":\"/tmp/crop.webp\",\"width\":1080,\"height\":2424,\"bytes\":9999,\"elapsed_ms\":4}\n")
+    }
+}
+
+test "capture_screenshot_with bypasses mirror IPC for webp/max-size/crop and passes flags to hydraulics shot" {
+    let calls = std.sync.Shared.new_atomic(0u64)
+    let ipc = std.sync.Shared.new_atomic(0u64)
+    let seen = std.sync.Shared.new_mutex(Vec.new<str>())
+    let taps = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move calls)
+        std.sync.Shared.release_atomic(move ipc)
+        std.sync.Shared.release_mutex(move seen)
+        std.sync.Shared.release_atomic(move taps)
+    }
+    let t = cradle_core.Target {
+        name: "pixel-9",
+        serial: "SERMCP01",
+        platform: "android",
+        location: "local",
+        transport: "usb",
+        state: "ready",
+        owner: "idle",
+        model: "Pixel 9",
+        peer: "",
+        capabilities: ["shot", "ui", "tap", "swipe", "type", "key", "open", "launch"],
+        limitations: Vec.new<str>(),
+    }
+    provide { FakeMcpRunner("idle", std.sync.Shared.share(calls), std.sync.Shared.share(ipc), std.sync.Shared.share(seen), std.sync.Shared.share(taps)) } {
+        let shot_opts = cradle_core.ShotOptions {
+            format: "webp",
+            max_size: 1024u16,
+            crop: "10,20,300,400",
+        }
+        let out = capture_screenshot_with(t, "/tmp/crop.webp", shot_opts)?
+        assert out.ok
+        assert out.command[0] == "hydraulics"
+        assert out.message.contains("via hydraulics daemon")
+    }
+    assert std.sync.Shared.with(ipc, |a| a.load(.SeqCst)) == 0
+    std.sync.Shared.with_mutex(seen, |mut v| {
+        assert v.contains("--format")
+        assert v.contains("webp")
+        assert v.contains("--max-size")
+        assert v.contains("1024")
+        assert v.contains("--crop")
+        assert v.contains("10,20,300,400")
+    })
+}
+
+test "handle_mcp_message serves read-only tools, denies mutations by default, allows dry_run, and enforces BusyOwner" {
+    let calls = std.sync.Shared.new_atomic(0u64)
+    let ipc = std.sync.Shared.new_atomic(0u64)
+    let seen = std.sync.Shared.new_mutex(Vec.new<str>())
+    let taps = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move calls)
+        std.sync.Shared.release_atomic(move ipc)
+        std.sync.Shared.release_mutex(move seen)
+        std.sync.Shared.release_atomic(move taps)
+    }
+
+    // 1. Read-only tools and default-deny mutating tool (allow_control: false).
+    let srv_ro = McpServerConfig { config: cradle_core.default_config(), allow_control: false, auto_mux: false }
+    provide { FakeMcpRunner("agent", std.sync.Shared.share(calls), std.sync.Shared.share(ipc), std.sync.Shared.share(seen), std.sync.Shared.share(taps)) } {
+        assert handle_mcp_message("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", srv_ro).is_none()
+
+        // Mutating tool denied BEFORE any subprocess invocation!
+        let denied_opt = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"pixel-9\",\"x\":10,\"y\":20}}}", srv_ro)
+        let .Some(denied) = denied_opt else { assert false; return }
+        assert denied.contains("\"isError\":true")
+        assert denied.contains("ControlDisabled")
+        assert std.sync.Shared.with(calls, |a| a.load(.SeqCst)) == 0
+
+        // Read-only tools succeed.
+        let .Some(list_res) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\"}}", srv_ro) else { assert false; return }
+        assert list_res.contains("\"isError\":false")
+        assert list_res.contains("pixel-9")
+
+        let .Some(info_res) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"device_info\",\"arguments\":{\"target\":\"pixel-9\"}}}", srv_ro) else { assert false; return }
+        assert info_res.contains("\"isError\":false")
+        assert info_res.contains("Pixel 9")
+
+        let .Some(ui_res) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"pixel-9\"}}}", srv_ro) else { assert false; return }
+        assert ui_res.contains("\"isError\":false")
+        assert ui_res.contains("Sign in")
+
+        // Out-of-root /tmp/crop.webp rejected under B6 private screenshot root enforcement.
+        let .Some(bad_shot_res) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel-9\",\"out_path\":\"/tmp/crop.webp\",\"format\":\"webp\",\"max_size\":1024,\"crop\":\"10,20,300,400\"}}}", srv_ro) else { assert false; return }
+        assert bad_shot_res.contains("\"isError\":true")
+        assert bad_shot_res.contains("AccessDenied")
+
+        // Valid path inside the private shot root stages + publishes cleanly and propagates --no-mux.
+        let .Some(shot_res) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel-9\",\"out_path\":\"/run/user/1000/cradle/shots/crop.webp\",\"format\":\"webp\",\"max_size\":1024,\"crop\":\"10,20,300,400\"}}}", srv_ro) else { assert false; return }
+        assert shot_res.contains("\"isError\":false")
+        assert shot_res.contains("via hydraulics daemon")
+        assert shot_res.contains("/run/user/1000/cradle/shots/crop.webp")
+        assert !shot_res.contains(".cradle-tmp-")
+        assert std.sync.Shared.with(ipc, |a| a.load(.SeqCst)) == 0
+
+        // dry_run: true works without allow_control and without invoking input tap.
+        let .Some(dry_res) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"pixel-9\",\"x\":10,\"y\":20,\"dry_run\":true}}}", srv_ro) else { assert false; return }
+        assert dry_res.contains("\"isError\":false")
+        assert dry_res.contains("dry-run")
+        assert std.sync.Shared.with(taps, |a| a.load(.SeqCst)) == 0
+    }
+
+    // 2. allow_control: true still enforces BusyOwner on agent-owned target, preserves view-only fence on sw, and succeeds with force: true on Android.
+    let srv_rw = McpServerConfig { config: cradle_core.default_config(), allow_control: true, auto_mux: false }
+    provide { FakeMcpRunner("agent", std.sync.Shared.share(calls), std.sync.Shared.share(ipc), std.sync.Shared.share(seen), std.sync.Shared.share(taps)) } {
+        let .Some(busy_res) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"qa-emu-1\",\"x\":10,\"y\":20}}}", srv_rw) else { assert false; return }
+        assert busy_res.contains("\"isError\":true")
+        assert busy_res.contains("BusyOwner")
+        assert std.sync.Shared.with(taps, |a| a.load(.SeqCst)) == 0
+
+        let .Some(sw_forced_res) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"qa-emu-1\",\"x\":10,\"y\":20,\"force\":true}}}", srv_rw) else { assert false; return }
+        assert sw_forced_res.contains("\"isError\":true")
+        assert sw_forced_res.contains("Unsupported")
+        assert std.sync.Shared.with(taps, |a| a.load(.SeqCst)) == 0
+
+        let .Some(ok_res) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"pixel-9\",\"x\":10,\"y\":20}}}", srv_rw) else { assert false; return }
+        assert ok_res.contains("\"isError\":false")
+        assert std.sync.Shared.with(taps, |a| a.load(.SeqCst)) == 1
+
+        // Agent-owned local Android target: denied without force, succeeds with force: true.
+        let agent_android = cradle_core.Target {
+            name: "agent-phone",
+            serial: "SERMCP01",
+            platform: "android",
+            location: "local",
+            transport: "usb",
+            state: "ready",
+            owner: "agent",
+            model: "Pixel 9",
+            peer: "",
+            capabilities: ["tap"],
+            limitations: Vec.new<str>(),
+        }
+        let blocked: Result<cradle_core.ActionOutput, cradle_core.TargetError> = try {
+            .Ok(input_tap(agent_android, 10, 20, cradle_core.ActionOptions {})?)
+        } catch {
+            ProviderError { .. } => { assert false; return }
+            e => .Err(e)
+        }
+        assert blocked.is_err()
+        assert std.sync.Shared.with(taps, |a| a.load(.SeqCst)) == 1
+
+        let forced_ok = input_tap(agent_android, 10, 20, cradle_core.ActionOptions { force: true })?
+        assert forced_ok.ok
+        assert std.sync.Shared.with(taps, |a| a.load(.SeqCst)) == 2
+    }
+}
+
+test "B1 regression: mutating RPCs fail closed with zero adb fallback when dispatched field is absent" {
+    let t = make_agent_target("", "idle")
+    // Both minimal {"ok":false,"code":"daemon_unavailable"} and with error field must fail closed.
+    assert_dup_rpc_error_fails_closed(
+        t,
+        "{\"ok\":false,\"code\":\"daemon_unavailable\"}\n",
+    )
+    assert_dup_rpc_error_fails_closed(
+        t,
+        "{\"ok\":false,\"code\":\"daemon_unavailable\",\"error\":\"mux error\"}\n",
+    )
+}
+
+priv layer FakeNoMuxAndMuxWarnRunner(
+    mux_mode: str,
+    xdg_dir: str,
+    home_dir: str,
+    move recorded: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    move shot_moves: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    move shot_removes: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    existing_path: str,
+): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 2 && args[0] == "devices" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "List of devices attached\nSERM3001 device usb:1-1 model:Pixel_9 device:tokay transport_id:1\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "mux" {
+            if mux_mode == "missing" {
+                return CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+            }
+            if mux_mode == "timeout" {
+                return CmdResult { exit_code: 124, stdout: "", stderr: "", timed_out: true, missing: false }
+            }
+            if mux_mode == "fail" {
+                return CmdResult { exit_code: 2, stdout: "", stderr: "socket bind failed", timed_out: false, missing: false }
+            }
+            return CmdResult { exit_code: 0, stdout: "{\"ok\":true}\n", stderr: "", timed_out: false, missing: false }
+        }
+        if program == "hydraulics" {
+            let line = std.text.join(args, " ")
+            std.sync.Shared.with_mutex(recorded, |mut v| { v.push(line) })
+            if args.len() >= 1 && args[0] == "shot" {
+                if mux_mode == "shot_fail" {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "shot boom", timed_out: false, missing: false }
+                }
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "{\"ok\":true,\"path\":\"tmp\",\"width\":100,\"height\":200,\"bytes\":123,\"elapsed_ms\":3}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            return CmdResult { exit_code: 0, stdout: "{\"ok\":true,\"status\":\"ok\"}\n", stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 1, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" && !xdg_dir.is_empty() { return .Some(xdg_dir.clone()) }
+        if key == "HOME" && !home_dir.is_empty() { return .Some(home_dir.clone()) }
+        .None
+    }
+    fn file_exists(path: str) -> bool {
+        path.contains(".cradle-tmp-")
+    }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(path: str) -> bool {
+        path == "/priv/xdg/cradle/shots" || path == "/priv/home/.cache/cradle/shots"
+    }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0xabu8) }
+    fn now_ns() -> u64 { 4242u64 }
+    fn lstat_exists(path: str) -> bool { !existing_path.is_empty() && path == existing_path }
+    fn canonicalize_dir(path: str) -> Option<str> {
+        if path == "/priv/xdg/cradle/shots" { return .Some("/priv/xdg/cradle/shots") }
+        if path == "/priv/xdg/cradle/shots/link_etc" { return .Some("/etc") }
+        if path == "/priv/xdg/cradle/shots2" { return .Some("/priv/xdg/cradle/shots2") }
+        if path == "/priv/home/.cache/cradle/shots" { return .Some("/priv/home/.cache/cradle/shots") }
+        .None
+    }
+    fn move_file_no_clobber(src_path: str, dest_path: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(shot_moves, |mut v| { v.push("$src_path -> $dest_path") })
+    }
+    fn remove_file_quiet(path: str) {
+        std.sync.Shared.with_mutex(shot_removes, |mut v| { v.push(path.clone()) })
+    }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+}
+
+test "M3 & M4: --no-mux propagates to MCP hydraulics RPCs, mux start warnings surface, and id-less requests stay silent" {
+    let rec = std.sync.Shared.new_mutex(Vec.new<str>())
+    let moves = std.sync.Shared.new_mutex(Vec.new<str>())
+    let removes = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer {
+        std.sync.Shared.release_mutex(move rec)
+        std.sync.Shared.release_mutex(move moves)
+        std.sync.Shared.release_mutex(move removes)
+    }
+
+    // 1. ensure_hydraulics_mux_warm surfaces missing/timeout/non-zero errors and returns .None on ok.
+    provide { FakeNoMuxAndMuxWarnRunner("ok", "/priv/xdg", "", std.sync.Shared.share(rec), std.sync.Shared.share(moves), std.sync.Shared.share(removes), "") } {
+        assert ensure_hydraulics_mux_warm().is_none()
+    }
+    provide { FakeNoMuxAndMuxWarnRunner("missing", "/priv/xdg", "", std.sync.Shared.share(rec), std.sync.Shared.share(moves), std.sync.Shared.share(removes), "") } {
+        let .Some(w) = ensure_hydraulics_mux_warm() else { assert false; return }
+        assert w.contains("not found")
+    }
+    provide { FakeNoMuxAndMuxWarnRunner("timeout", "/priv/xdg", "", std.sync.Shared.share(rec), std.sync.Shared.share(moves), std.sync.Shared.share(removes), "") } {
+        let .Some(w) = ensure_hydraulics_mux_warm() else { assert false; return }
+        assert w.contains("timed out")
+    }
+    provide { FakeNoMuxAndMuxWarnRunner("fail", "/priv/xdg", "", std.sync.Shared.share(rec), std.sync.Shared.share(moves), std.sync.Shared.share(removes), "") } {
+        let .Some(w) = ensure_hydraulics_mux_warm() else { assert false; return }
+        assert w.contains("exit 2")
+        assert w.contains("socket bind failed")
+    }
+
+    // 2. M3: auto_mux=false appends --no-mux right before --json for device_info, ui_tree, screenshot, and tap.
+    //    M4: id-less ping, id-less mutating tools/call (even with allow_control=true), and unknown notification return .None with 0 RPCs.
+    let srv_nomux = McpServerConfig { config: cradle_core.default_config(), allow_control: true, auto_mux: false }
+    provide { FakeNoMuxAndMuxWarnRunner("ok", "/priv/xdg", "", std.sync.Shared.share(rec), std.sync.Shared.share(moves), std.sync.Shared.share(removes), "") } {
+        assert handle_mcp_message("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}", srv_nomux).is_none()
+        assert handle_mcp_message("{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"pixel-9\",\"x\":1,\"y\":2}}}", srv_nomux).is_none()
+        assert handle_mcp_message("{\"jsonrpc\":\"2.0\",\"method\":\"unknown/notification\"}", srv_nomux).is_none()
+        std.sync.Shared.with_mutex(rec, |v| { assert v.is_empty() })
+
+        let .Some(r1) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"device_info\",\"arguments\":{\"target\":\"pixel-9\"}}}", srv_nomux) else { assert false; return }
+        assert r1.contains("\"isError\":false")
+        let .Some(r2) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"pixel-9\"}}}", srv_nomux) else { assert false; return }
+        assert r2.contains("\"isError\":false")
+        let .Some(r3) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel-9\"}}}", srv_nomux) else { assert false; return }
+        assert r3.contains("\"isError\":false")
+        assert r3.contains("/priv/xdg/cradle/shots/shot-pixel-9-4242-abababababababab.png")
+        let .Some(r4) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"pixel-9\",\"x\":10,\"y\":20}}}", srv_nomux) else { assert false; return }
+        assert r4.contains("\"isError\":false")
+    }
+    std.sync.Shared.with_mutex(rec, |v| {
+        assert v.len() == 4
+        let i: u64 = 0
+        while i < v.len() {
+            assert v[i].contains("--no-mux --json")
+            i += 1
+        }
+        assert v[0].starts_with("device-info ")
+        assert v[1].starts_with("ui ")
+        assert v[2].starts_with("shot ")
+        assert v[3].starts_with("input tap ")
+    })
+    std.sync.Shared.with_mutex(moves, |v| {
+        assert v.len() == 1
+        assert v[0] == "/priv/xdg/cradle/shots/.cradle-tmp-4242-abababababababab.png -> /priv/xdg/cradle/shots/shot-pixel-9-4242-abababababababab.png"
+    })
+}
+
+test "B6: MCP screenshot enforces private root, rejects symlink/sibling/existing paths, and cleans staging file on error" {
+    let rec = std.sync.Shared.new_mutex(Vec.new<str>())
+    let moves = std.sync.Shared.new_mutex(Vec.new<str>())
+    let removes = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer {
+        std.sync.Shared.release_mutex(move rec)
+        std.sync.Shared.release_mutex(move moves)
+        std.sync.Shared.release_mutex(move removes)
+    }
+    let srv = McpServerConfig { config: cradle_core.default_config(), allow_control: false, auto_mux: false }
+
+    // 1. Neither XDG_RUNTIME_DIR nor HOME set -> fails closed (never /tmp!).
+    provide { FakeNoMuxAndMuxWarnRunner("ok", "", "", std.sync.Shared.share(rec), std.sync.Shared.share(moves), std.sync.Shared.share(removes), "") } {
+        let .Some(res) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel-9\"}}}", srv) else { assert false; return }
+        assert res.contains("\"isError\":true")
+        assert res.contains("XDG_RUNTIME_DIR")
+    }
+
+    // 2. XDG_RUNTIME_DIR unset, HOME set -> uses $HOME/.cache/cradle/shots.
+    provide { FakeNoMuxAndMuxWarnRunner("ok", "", "/priv/home", std.sync.Shared.share(rec), std.sync.Shared.share(moves), std.sync.Shared.share(removes), "") } {
+        let .Some(res) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel-9\"}}}", srv) else { assert false; return }
+        assert res.contains("\"isError\":false")
+        assert res.contains("/priv/home/.cache/cradle/shots/shot-pixel-9-4242-abababababababab.png")
+    }
+
+    // 3. Symlink escape, sibling prefix, and existing path/dangling symlink all rejected before invoking hydraulics shot.
+    std.sync.Shared.with_mutex(rec, |mut v| { v.clear() })
+    std.sync.Shared.with_mutex(moves, |mut v| { v.clear() })
+    provide { FakeNoMuxAndMuxWarnRunner("ok", "/priv/xdg", "", std.sync.Shared.share(rec), std.sync.Shared.share(moves), std.sync.Shared.share(removes), "/priv/xdg/cradle/shots/taken.png") } {
+        let .Some(r_esc) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel-9\",\"out_path\":\"/priv/xdg/cradle/shots/link_etc/pwn.png\"}}}", srv) else { assert false; return }
+        assert r_esc.contains("\"isError\":true")
+        assert r_esc.contains("AccessDenied")
+
+        let .Some(r_sib) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel-9\",\"out_path\":\"/priv/xdg/cradle/shots2/pwn.png\"}}}", srv) else { assert false; return }
+        assert r_sib.contains("\"isError\":true")
+        assert r_sib.contains("AccessDenied")
+
+        let .Some(r_ex) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel-9\",\"out_path\":\"/priv/xdg/cradle/shots/taken.png\"}}}", srv) else { assert false; return }
+        assert r_ex.contains("\"isError\":true")
+        assert r_ex.contains("AlreadyExists")
+    }
+    std.sync.Shared.with_mutex(rec, |v| { assert v.is_empty() })
+    std.sync.Shared.with_mutex(moves, |v| { assert v.is_empty() })
+
+    // 4. Capture failure cleans up staging temp file.
+    std.sync.Shared.with_mutex(removes, |mut v| { v.clear() })
+    provide { FakeNoMuxAndMuxWarnRunner("shot_fail", "/priv/xdg", "", std.sync.Shared.share(rec), std.sync.Shared.share(moves), std.sync.Shared.share(removes), "") } {
+        let .Some(r_fail) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel-9\",\"format\":\"webp\"}}}", srv) else { assert false; return }
+        assert r_fail.contains("\"isError\":true")
+    }
+    std.sync.Shared.with_mutex(removes, |v| {
+        assert v.len() == 1
+        assert v[0] == "/priv/xdg/cradle/shots/.cradle-tmp-4242-abababababababab.webp"
+    })
+}
+
+test "B6 Runner.Live: canonicalize_dir, lstat_exists, and move_file_no_clobber reject symlinks, loops, and overwrites" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot, Runner.Live } {
+        let ts = Runner.now_ns()
+        let base = "/tmp/cradle-b6-test-$ts"
+        let _ = try std.sys.Fs.remove_tree(base)
+        std.sys.Fs.create_dir_mode(base, 0o700u32)?
+        defer {
+            let _ = try std.sys.Fs.remove_tree(base)
+        }
+
+        let real_dir = "$base/real"
+        std.sys.Fs.create_dir_mode(real_dir, 0o700u32)?
+        let link_dir = "$base/link_dir"
+        let ln1: Vec<str> = ["-s", real_dir.clone(), link_dir.clone()]
+        assert Runner.run("ln", move ln1, 2000).exit_code == 0
+
+        let dangling = "$base/dangling"
+        let ln2: Vec<str> = ["-s", "$base/does-not-exist", dangling.clone()]
+        assert Runner.run("ln", move ln2, 2000).exit_code == 0
+
+        let loop_a = "$base/loop_a"
+        let loop_b = "$base/loop_b"
+        let ln3: Vec<str> = ["-s", loop_b.clone(), loop_a.clone()]
+        let ln4: Vec<str> = ["-s", loop_a.clone(), loop_b.clone()]
+        assert Runner.run("ln", move ln3, 2000).exit_code == 0
+        assert Runner.run("ln", move ln4, 2000).exit_code == 0
+
+        let reg_file = "$base/existing.png"
+        std.sys.write_text(reg_file, "KEEP")?
+        let link_file = "$base/link_file.png"
+        let ln5: Vec<str> = ["-s", reg_file.clone(), link_file.clone()]
+        assert Runner.run("ln", move ln5, 2000).exit_code == 0
+
+        // lstat_exists sees files, dirs, valid symlinks, AND dangling symlinks.
+        assert Runner.lstat_exists(real_dir)
+        assert Runner.lstat_exists(reg_file)
+        assert Runner.lstat_exists(link_dir)
+        assert Runner.lstat_exists(dangling)
+        assert !Runner.lstat_exists("$base/missing")
+
+        // canonicalize_dir resolves symlinks to real dir (including /tmp -> /private/tmp on macOS)
+        // and rejects files, missing, dangling, and loops.
+        let .Some(canon_real) = Runner.canonicalize_dir(real_dir) else { assert false; return }
+        assert canon_real.ends_with("/cradle-b6-test-$ts/real")
+        assert Runner.canonicalize_dir(link_dir) == .Some(canon_real.clone())
+        assert Runner.canonicalize_dir(reg_file).is_none()
+        assert Runner.canonicalize_dir("$base/missing").is_none()
+        assert Runner.canonicalize_dir(dangling).is_none()
+        assert Runner.canonicalize_dir(loop_a).is_none()
+
+        // 1. Fresh move_file_no_clobber creates 0600 file and removes src_path.
+        let src1 = "$base/src1.tmp"
+        let dst1 = "$real_dir/shot.png"
+        std.sys.write_text(src1, "PNGDATA")?
+        Runner.move_file_no_clobber(src1, dst1)?
+        assert !Runner.lstat_exists(src1)
+        assert Runner.read_file(dst1) == .Some("PNGDATA")
+        let st = std.sys.Fs.lstat(dst1)?
+        assert (st.mode & 0o777u16) == 0o600u16
+
+        // 2. Existing regular file is refused, original bytes untouched, src removed.
+        let src2 = "$base/src2.tmp"
+        std.sys.write_text(src2, "NEW")?
+        let r_reg: Result<(), ProviderError> = try { Runner.move_file_no_clobber(src2, reg_file)?; .Ok(()) } catch { e => .Err(e) }
+        assert r_reg.is_err()
+        assert !Runner.lstat_exists(src2)
+        assert Runner.read_file(reg_file) == .Some("KEEP")
+
+        // 3. Existing symlink to file is refused, target untouched, src removed.
+        let src3 = "$base/src3.tmp"
+        std.sys.write_text(src3, "NEW")?
+        let r_lf: Result<(), ProviderError> = try { Runner.move_file_no_clobber(src3, link_file)?; .Ok(()) } catch { e => .Err(e) }
+        assert r_lf.is_err()
+        assert !Runner.lstat_exists(src3)
+        assert Runner.read_file(reg_file) == .Some("KEEP")
+
+        // 4. Dangling symlink is refused, target NOT created, src removed.
+        let src4 = "$base/src4.tmp"
+        std.sys.write_text(src4, "PWN")?
+        let r_dang: Result<(), ProviderError> = try { Runner.move_file_no_clobber(src4, dangling)?; .Ok(()) } catch { e => .Err(e) }
+        assert r_dang.is_err()
+        assert !Runner.lstat_exists(src4)
+        assert !Runner.lstat_exists("$base/does-not-exist")
+    } }
 }

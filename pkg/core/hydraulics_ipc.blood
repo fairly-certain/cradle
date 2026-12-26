@@ -201,10 +201,20 @@ pub struct HydraulicsDoctorDirectUsb {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct HydraulicsDoctorMux {
+    pub running: bool = false
+    pub pid: u32 = 0
+    pub socket: str = ""
+    pub connections: u64 = 0
+    pub peer_tunnels: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
 pub struct HydraulicsDoctor {
     pub ok: bool = false
     pub server_jar: HydraulicsDoctorServerJar = HydraulicsDoctorServerJar {}
     pub direct_usb: HydraulicsDoctorDirectUsb = HydraulicsDoctorDirectUsb {}
+    pub mux: HydraulicsDoctorMux = HydraulicsDoctorMux {}
 }
 
 @derive(Eq, Show)
@@ -591,7 +601,37 @@ pub fn parse_hydraulics_doctor(raw: str) -> Option<HydraulicsDoctor> {
             }
             .None => HydraulicsDoctorDirectUsb {}
         }
-        .Some(HydraulicsDoctor { ok, server_jar, direct_usb })
+        let mux = match c.opt_field("mux")? {
+            .Some(mx) => {
+                if mx.kind()? == .Null {
+                    HydraulicsDoctorMux {}
+                } else if mx.kind()? == .Object {
+                    let running = mx.opt_bool("running")? ?? false
+                    let pid = match mx.opt_field("pid")? {
+                        .Some(pv) => {
+                            if pv.kind()? == .Null {
+                                0u32
+                            } else {
+                                let raw_pid = pv.as_u64()?
+                                if raw_pid > std.u32.MAX.to_u64() {
+                                    return .None
+                                }
+                                raw_pid.to_u32()
+                            }
+                        }
+                        .None => 0u32
+                    }
+                    let socket = mx.opt_str("socket")? ?? ""
+                    let connections = mx.opt_u64("connections")? ?? 0u64
+                    let peer_tunnels = mx.opt_u64("peer_tunnels")? ?? 0u64
+                    HydraulicsDoctorMux { running, pid, socket, connections, peer_tunnels }
+                } else {
+                    return .None
+                }
+            }
+            .None => HydraulicsDoctorMux {}
+        }
+        .Some(HydraulicsDoctor { ok, server_jar, direct_usb, mux })
     }
     match parsed {
         .Some(inner) => inner

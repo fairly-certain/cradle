@@ -66,6 +66,11 @@ pub service Runner {
     fn ensure_private_dir(path: str) -> bool
     fn write_file(path: str, content: str) fails { ProviderError }
     fn random_bytes(count: u64) -> Vec<u8>
+    fn now_ns() -> u64
+    fn lstat_exists(path: str) -> bool
+    fn canonicalize_dir(path: str) -> Option<str>
+    fn move_file_no_clobber(src_path: str, dest_path: str) fails { ProviderError }
+    fn remove_file_quiet(path: str)
     fn sleep_ms(ms: u64)
     fn pid_alive(pid: u32) -> bool
     fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str>
@@ -73,6 +78,9 @@ pub service Runner {
 
 const UNIX_IPC_POLL_TOKEN: u64 = 1
 const UNIX_IPC_MAX_REPLY_BYTES: u64 = 4096
+const MAX_SYMLINK_HOPS: u32 = 32u32
+const MAX_CANON_STEPS: u32 = 1024u32
+const MCP_MAX_SCREENSHOT_BYTES: u64 = 134_217_728u64
 
 priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
     if deadline_ns > now_ns { deadline_ns - now_ns } else { 0 }
@@ -306,6 +314,265 @@ priv fn fs_ensure_private_dir(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn fs_remove_file_quiet(path: str) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return ()
+    }
+    let _removed: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn fs_lstat_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    match try std.sys.Fs.lstat(path) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn join_canon_parts(parts: [str]) -> str {
+    if parts.is_empty() {
+        return "/"
+    }
+    let out = Vec.with_capacity<str>(parts.len())
+    let i: u64 = 0
+    while i < parts.len() {
+        out.push(parts[i].clone())
+        i += 1u64
+    }
+    "/${std.text.join(out, "/")}"
+}
+
+priv fn push_path_segments_rev(mut pending: Vec<str>, raw_path: str) {
+    let parts = raw_path.split("/")
+    let i = parts.len()
+    while i > 0u64 {
+        i -= 1u64
+        let seg = parts[i]
+        if !seg.is_empty() {
+            pending.push(seg.clone())
+        }
+    }
+}
+
+priv fn fs_canonicalize_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() || !path.starts_with("/") || cradle_core.has_ascii_ctl_byte(path) {
+        return .None
+    }
+    let resolved: Vec<str> = Vec.new<str>()
+    let pending: Vec<str> = Vec.new<str>()
+    push_path_segments_rev(mut pending, path)
+    let hops: u32 = 0u32
+    let steps: u32 = 0u32
+    while !pending.is_empty() {
+        steps += 1u32
+        if steps > MAX_CANON_STEPS {
+            return .None
+        }
+        let .Some(seg) = pending.try_pop() else { break }
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !resolved.is_empty() {
+                resolved.truncate(resolved.len() - 1u64)
+            }
+            continue
+        }
+        let cand = if resolved.is_empty() {
+            "/$seg"
+        } else {
+            "${join_canon_parts(resolved.view_of())}/$seg"
+        }
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.lstat(cand)?)
+        } catch {
+            e => .Err(e)
+        }
+        let .Ok(st) = st_res else {
+            return .None
+        }
+        if st.kind == .Symlink {
+            hops += 1u32
+            if hops > MAX_SYMLINK_HOPS {
+                return .None
+            }
+            let link_res: Result<str, std.sys.IoError> = try {
+                .Ok(std.sys.Fs.read_link(cand)?)
+            } catch {
+                e => .Err(e)
+            }
+            let .Ok(link_target) = link_res else {
+                return .None
+            }
+            if link_target.is_empty() || cradle_core.has_ascii_ctl_byte(link_target) {
+                return .None
+            }
+            if link_target.starts_with("/") {
+                resolved.clear()
+            }
+            push_path_segments_rev(mut pending, link_target)
+        } else if st.kind == .Dir {
+            resolved.push(seg)
+        } else {
+            return .None
+        }
+    }
+    let final_path = join_canon_parts(resolved.view_of())
+    let final_st: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(final_path)?)
+    } catch {
+        e => .Err(e)
+    }
+    match final_st {
+        .Ok(st) => {
+            if st.kind == .Dir {
+                .Some(final_path)
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn parent_dir_of_abs(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+        i += 1u64
+    }
+    match last_slash {
+        .Some(0u64) => "/"
+        .Some(pos) => path[0..pos]
+        .None => ""
+    }
+}
+
+priv fn random_hex_suffix() -> str needs { std.sys.Random, std.sys.Clock } {
+    let opt: Option<Vec<u8>> = try { std.sys.Random.bytes(8u64)? }
+    match opt {
+        .Some(bytes) => cradle_core.bytes_to_hex_lower(bytes.view_of())
+        .None => "${std.sys.Clock.now()}"
+    }
+}
+
+priv fn create_sibling_pub_tmp(
+    dest_dir: str,
+    size: u64,
+) -> Option<(str, std.os.Fd)> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let prefix = if dest_dir == "/" { "/" } else { "${dest_dir}/" }
+    let attempt: u32 = 0u32
+    while attempt < 8u32 {
+        let nonce = random_hex_suffix()
+        let cand = "${prefix}.cradle-pub-${nonce}-${attempt}-${size}.tmp"
+        let open_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open(cand, .CreateNew)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move open_res {
+            .Ok(opened) => return .Some((cand, move opened))
+            .Err(_) => ()
+        }
+        attempt += 1u32
+    }
+    .None
+}
+
+priv fn fs_move_file_no_clobber(
+    src_path: str,
+    dest_path: str,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { ProviderError } {
+    if src_path.is_empty() || dest_path.is_empty() {
+        if !src_path.is_empty() && src_path != dest_path {
+            fs_remove_file_quiet(src_path)
+        }
+        fail err_exec_failed("shot", "empty source or destination path")
+    }
+    if src_path == dest_path {
+        fail err_exec_failed("shot", "source and destination paths must differ")
+    }
+    let data_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_regular_bounded_nofollow(src_path, MCP_MAX_SCREENSHOT_BYTES)?)
+    } catch {
+        e => .Err(e)
+    }
+    let .Ok(data) = data_res else {
+        fs_remove_file_quiet(src_path)
+        fail err_exec_failed("shot", "could not read staged screenshot '$src_path'")
+    }
+    let dest_dir = parent_dir_of_abs(dest_path)
+    if dest_dir.is_empty() {
+        fs_remove_file_quiet(src_path)
+        fail err_exec_failed("shot", "destination path '$dest_path' must be absolute")
+    }
+    // Write the completed, 0600-mode screenshot to a private sibling file inside dest_dir first,
+    // then publish atomically with link(2) so readers never see an incomplete file and existing
+    // paths or symlinks at dest_path are never overwritten.
+    let .Some((pub_tmp, fd)) = create_sibling_pub_tmp(dest_dir, data.len()) else {
+        fs_remove_file_quiet(src_path)
+        fail err_exec_failed("shot", "could not create atomic staging file in '$dest_dir'")
+    }
+    let stage_err: Option<str> = .None
+    let chmod_res: Result<(), std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, 0o600u32)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let is_posix = std.os.target() is .Linux || std.os.target() is .MacOs
+    if chmod_res is .Err(_) && is_posix {
+        stage_err = .Some("could not set 0600 permissions on staging file")
+    } else {
+        let wres: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write_all(fd, data.view_of())?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if wres is .Err(_) {
+            stage_err = .Some("could not write screenshot bytes to staging file")
+        }
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if stage_err.is_none() && close_res is .Err(_) {
+        stage_err = .Some("could not close staging file before publication")
+    }
+    fs_remove_file_quiet(src_path)
+    if stage_err is .Some(msg) {
+        fs_remove_file_quiet(pub_tmp)
+        fail err_exec_failed("shot", msg)
+    }
+    let link_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.link_os(
+            std.path.OsPath.from_str(pub_tmp),
+            std.path.OsPath.from_str(dest_path),
+        )?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    fs_remove_file_quiet(pub_tmp)
+    if link_res is .Err(_) {
+        fail err_exec_failed("shot", "refusing to overwrite existing path or symlink '$dest_path'")
+    }
+}
+
 priv fn exit_to_i32(status: std.sys.Exit) -> i32 {
     match status {
         .Code { code } => code.to_i32()
@@ -477,6 +744,26 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
             .Some(v) => v
             .None => Vec.filled(count, 0u8)
         }
+    }
+
+    fn now_ns() -> u64 {
+        std.sys.Clock.now()
+    }
+
+    fn lstat_exists(path: str) -> bool {
+        fs_lstat_exists(path)
+    }
+
+    fn canonicalize_dir(path: str) -> Option<str> {
+        fs_canonicalize_dir(path)
+    }
+
+    fn move_file_no_clobber(src_path: str, dest_path: str) fails { ProviderError } {
+        fs_move_file_no_clobber(src_path, dest_path)?
+    }
+
+    fn remove_file_quiet(path: str) {
+        fs_remove_file_quiet(path)
     }
 
     fn sleep_ms(ms: u64) {
@@ -658,6 +945,26 @@ pub layer Runner.Worker(android_home: str, home_dir: str, xdg_runtime_dir: str):
             .Some(v) => v
             .None => Vec.filled(count, 0u8)
         }
+    }
+
+    fn now_ns() -> u64 {
+        std.sys.Clock.now()
+    }
+
+    fn lstat_exists(path: str) -> bool {
+        fs_lstat_exists(path)
+    }
+
+    fn canonicalize_dir(path: str) -> Option<str> {
+        fs_canonicalize_dir(path)
+    }
+
+    fn move_file_no_clobber(src_path: str, dest_path: str) fails { ProviderError } {
+        fs_move_file_no_clobber(src_path, dest_path)?
+    }
+
+    fn remove_file_quiet(path: str) {
+        fs_remove_file_quiet(path)
     }
 
     fn sleep_ms(ms: u64) {

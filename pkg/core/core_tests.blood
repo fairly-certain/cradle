@@ -844,3 +844,387 @@ test "parse_hydraulics_doctor parses pretty-printed and single-line v2 doctor JS
     assert parse_hydraulics_doctor("{\"ok\":true,\"direct_usb\":[]}").is_none()
     assert parse_hydraulics_doctor("{\"ok\":true} trailing").is_none()
 }
+
+test "parse_hydraulics_doctor parses optional mux object and stays backward compatible" {
+    let with_mux = "{\"ok\":true,\"server_jar\":{\"found\":true,\"path\":\"/opt/hydraulics-server.jar\"},\"direct_usb\":{\"ok\":true,\"libusb\":true,\"adb_devices\":1,\"error\":\"\"},\"mux\":{\"running\":true,\"pid\":12345,\"socket\":\"/run/user/1000/hydraulics/sessions/mux.sock\",\"connections\":3,\"peer_tunnels\":2}}"
+    let parsed_mux = parse_hydraulics_doctor(with_mux)
+    assert parsed_mux.is_some()
+    if parsed_mux is .Some(doc) {
+        assert doc.mux.running
+        assert doc.mux.pid == 12345u32
+        assert doc.mux.socket == "/run/user/1000/hydraulics/sessions/mux.sock"
+        assert doc.mux.connections == 3u64
+        assert doc.mux.peer_tunnels == 2u64
+    }
+
+    let without_mux = "{\"ok\":true,\"server_jar\":{\"found\":true,\"path\":\"/opt/hydraulics-server.jar\"},\"direct_usb\":{\"ok\":true,\"libusb\":true,\"adb_devices\":1,\"error\":\"\"}}"
+    let parsed_old = parse_hydraulics_doctor(without_mux)
+    assert parsed_old.is_some()
+    if parsed_old is .Some(doc) {
+        assert !doc.mux.running
+        assert doc.mux.pid == 0u32
+        assert doc.mux.socket == ""
+        assert doc.mux.connections == 0u64
+        assert doc.mux.peer_tunnels == 0u64
+    }
+
+    assert parse_hydraulics_doctor("{\"ok\":true,\"mux\":\"bad\"}").is_none()
+    assert parse_hydraulics_doctor("{\"ok\":true,\"mux\":{\"running\":true,\"pid\":4294967296}}").is_none()
+}
+
+test "parse_shot_format and parse_shot_crop validate formats, bounds, and overflow" {
+    assert parse_shot_format("png") == .Some("png")
+    assert parse_shot_format("JPEG") == .Some("jpeg")
+    assert parse_shot_format(" webp ") == .Some("webp")
+    assert parse_shot_format("jpg").is_none()
+    assert parse_shot_format("gif").is_none()
+    assert parse_shot_format("").is_none()
+    assert shot_extension("png") == "png"
+    assert shot_extension("jpeg") == "jpg"
+    assert shot_extension("webp") == "webp"
+
+    assert parse_shot_crop("0,0,1080,2400") == .Some(ShotCrop { x: 0, y: 0, w: 1080, h: 2400 })
+    assert parse_shot_crop("10,20,300,400") == .Some(ShotCrop { x: 10, y: 20, w: 300, h: 400 })
+    assert parse_shot_crop("0,0,0,100").is_none()
+    assert parse_shot_crop("0,0,100,0").is_none()
+    assert parse_shot_crop("-1,0,100,100").is_none()
+    assert parse_shot_crop("10,20,300").is_none()
+    assert parse_shot_crop("10,20,300,400,500").is_none()
+    assert parse_shot_crop(" 10,20,300,400").is_none()
+    assert parse_shot_crop("2147483640,0,10,10").is_none()
+    assert parse_shot_crop("0,2147483647,10,1").is_none()
+    assert parse_shot_crop("2147483647,0,0,1").is_none()
+    assert parse_shot_crop("2147483648,0,1,1").is_none()
+    assert parse_shot_crop("").is_none()
+}
+
+test "try_extract_mcp_frame handles Content-Length fragmentation, extra headers, back-to-back, and errors" {
+    let body1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    let body2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
+    let frame1 = "content-length: ${body1.len()}\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n$body1"
+    let frame2 = format_mcp_frame(.ContentLength, body2)
+
+    // Fragmented read: header partial, then header done + partial body, then complete + second frame.
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("content-length: ")
+    assert try_extract_mcp_frame(mut buf) == .Incomplete
+    buf.push_str("${body1.len()}\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n")
+    buf.push_str(body1[0..10])
+    assert try_extract_mcp_frame(mut buf) == .Incomplete
+    buf.push_str(body1[10..body1.len()])
+    buf.push_str(frame2)
+
+    assert try_extract_mcp_frame(mut buf) == .Frame { mode: .ContentLength, body: body1.clone() }
+    assert try_extract_mcp_frame(mut buf) == .Frame { mode: .ContentLength, body: body2 }
+    assert try_extract_mcp_frame(mut buf) == .Incomplete
+
+    // Keep full frame1 check clean too.
+    let exact_buf = std.bytes.Bytes.new()
+    exact_buf.push_str(frame1)
+    assert try_extract_mcp_frame(mut exact_buf) == .Frame { mode: .ContentLength, body: body1.clone() }
+
+    // Oversized, negative, non-numeric, zero, and duplicate conflicting Content-Length rejected.
+    let bad_big = std.bytes.Bytes.new()
+    bad_big.push_str("Content-Length: 262145\r\n\r\n")
+    match try_extract_mcp_frame(mut bad_big) {
+        .ProtocolError { fatal, .. } => assert fatal
+        _ => assert false
+    }
+
+    let bad_neg = std.bytes.Bytes.new()
+    bad_neg.push_str("Content-Length: -5\r\n\r\n")
+    match try_extract_mcp_frame(mut bad_neg) {
+        .ProtocolError { fatal, .. } => assert fatal
+        _ => assert false
+    }
+
+    let bad_nan = std.bytes.Bytes.new()
+    bad_nan.push_str("Content-Length: abc\r\n\r\n")
+    match try_extract_mcp_frame(mut bad_nan) {
+        .ProtocolError { fatal, .. } => assert fatal
+        _ => assert false
+    }
+
+    let bad_zero = std.bytes.Bytes.new()
+    bad_zero.push_str("Content-Length: 0\r\n\r\n")
+    match try_extract_mcp_frame(mut bad_zero) {
+        .ProtocolError { fatal, .. } => assert fatal
+        _ => assert false
+    }
+
+    let bad_dup = std.bytes.Bytes.new()
+    bad_dup.push_str("Content-Length: 5\r\nContent-Length: 6\r\n\r\nhello")
+    match try_extract_mcp_frame(mut bad_dup) {
+        .ProtocolError { fatal, .. } => assert fatal
+        _ => assert false
+    }
+
+    // Same duplicate Content-Length value accepted.
+    let ok_dup = std.bytes.Bytes.new()
+    ok_dup.push_str("Content-Length: ${body1.len()}\r\ncontent-length: ${body1.len()}\r\n\r\n$body1")
+    assert try_extract_mcp_frame(mut ok_dup) == .Frame { mode: .ContentLength, body: body1 }
+
+    // Invalid UTF-8 in Content-Length payload rejected.
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_str("Content-Length: 2\r\n\r\n")
+    bad_utf8.push_byte(0xffu8)
+    bad_utf8.push_byte(0xfeu8)
+    match try_extract_mcp_frame(mut bad_utf8) {
+        .ProtocolError { mode, fatal, .. } => {
+            assert mode == .ContentLength
+            assert !fatal
+        }
+        _ => assert false
+    }
+}
+
+test "try_extract_mcp_frame handles newline-delimited JSON and oversized line rejection" {
+    let line1 = "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"ping\"}"
+    let line2 = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("\n$line1\r\n$line2\n")
+    assert try_extract_mcp_frame(mut buf) == .Frame { mode: .NewlineDelimited, body: line1.clone() }
+    assert try_extract_mcp_frame(mut buf) == .Frame { mode: .NewlineDelimited, body: line2 }
+    assert try_extract_mcp_frame(mut buf) == .Incomplete
+
+    let partial = std.bytes.Bytes.new()
+    partial.push_str("{\"jsonrpc\":\"2.0\"")
+    assert try_extract_mcp_frame(mut partial) == .Incomplete
+
+    let huge = std.bytes.Bytes.with_capacity(MCP_MAX_MESSAGE_BYTES + 16u64)
+    huge.resize(MCP_MAX_MESSAGE_BYTES + 2u64, 'a')
+    huge.push_byte('\n')
+    match try_extract_mcp_frame(mut huge) {
+        .ProtocolError { mode, fatal, .. } => {
+            assert mode == .NewlineDelimited
+            assert !fatal
+        }
+        _ => assert false
+    }
+    assert huge.is_empty()
+
+    assert format_mcp_frame(.NewlineDelimited, line1) == "$line1\n"
+    assert format_mcp_frame(.ContentLength, line1) == "Content-Length: ${line1.len()}\r\n\r\n$line1"
+}
+
+test "parse_mcp_request enforces strict JSON-RPC 2.0, duplicate keys, and method routing" {
+    // Initialize (negotiates 2024-11-05 and defaults to 2025-03-26).
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}") {
+        .Initialize { id, protocol_version } => {
+            assert id == .Int(1)
+            assert protocol_version == "2024-11-05"
+        }
+        _ => assert false
+    }
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":\"init-1\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}") {
+        .Initialize { id, protocol_version } => {
+            assert id == .Str("init-1")
+            assert protocol_version == "2025-03-26"
+        }
+        _ => assert false
+    }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == .NoReply
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}") == .Ping { id: .Null }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}") == .ToolsList { id: .Int(7) }
+
+    // Format tools/list includes all 10 tools with valid JSON Schema.
+    let list_json = format_mcp_tools_list_result(.Int(7))
+    let lc = std.json.Cursor.new(list_json)
+    let tools_c = lc.field("result")?.field("tools")?
+    let names: Vec<str> = []
+    loop {
+        let .Some(item) = tools_c.next_elem()? else { break }
+        names.push(item.field("name")?.as_str()?)
+        assert item.field("inputSchema")?.field("type")?.as_str()? == "object"
+    }
+    assert names.len() == 10
+    assert names.contains("list_devices")
+    assert names.contains("device_info")
+    assert names.contains("ui_tree")
+    assert names.contains("screenshot")
+    assert names.contains("tap")
+    assert names.contains("swipe")
+    assert names.contains("type_text")
+    assert names.contains("press_key")
+    assert names.contains("open_url")
+    assert names.contains("launch_app")
+
+    // Parse error, trailing data, non-object, missing jsonrpc, unknown method.
+    match parse_mcp_request("{bad") {
+        .Error { code, .. } => assert code == JSONRPC_PARSE_ERROR
+        _ => assert false
+    }
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"} trailing") {
+        .Error { code, .. } => assert code == JSONRPC_PARSE_ERROR
+        _ => assert false
+    }
+    match parse_mcp_request("[]") {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_REQUEST
+        _ => assert false
+    }
+    match parse_mcp_request("{\"id\":1,\"method\":\"ping\"}") {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_REQUEST
+        _ => assert false
+    }
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"does/not/exist\"}") {
+        .Error { code, .. } => assert code == JSONRPC_METHOD_NOT_FOUND
+        _ => assert false
+    }
+
+    // Duplicate keys (top-level AND nested arguments AND Unicode-escaped).
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"method\":\"ping\"}") {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_REQUEST
+        _ => assert false
+    }
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"meth\\u006fd\":\"ping\",\"method\":\"ping\"}") {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_REQUEST
+        _ => assert false
+    }
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"p\",\"x\":1,\"y\":2,\"\\u0078\":3}}}") {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_REQUEST
+        _ => assert false
+    }
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"name\":\"ping\",\"arguments\":{}}}") {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_REQUEST
+        _ => assert false
+    }
+}
+
+test "parse_mcp_request validates all 10 tool calls and rejects invalid params with -32602" {
+    // Valid calls across all 10 tools.
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\"}}") == .ToolsCall { id: .Int(1), call: .ListDevices { raw: false } }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\",\"arguments\":{\"raw\":true}}}") == .ToolsCall { id: .Int(2), call: .ListDevices { raw: true } }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"device_info\",\"arguments\":{\"target\":\"pixel\",\"route\":\"usb\"}}}") == .ToolsCall { id: .Int(3), call: .DeviceInfo { target: "pixel", route: "usb" } }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"pixel\"}}}") == .ToolsCall { id: .Int(4), call: .UiTree { target: "pixel", route: "" } }
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel\",\"out_path\":\"/tmp/a.webp\",\"format\":\"webp\",\"max_size\":1024,\"crop\":\"10,20,300,400\"}}}") {
+        .ToolsCall { call: .Screenshot { target, out_path, options, .. }, .. } => {
+            assert target == "pixel"
+            assert out_path == "/tmp/a.webp"
+            assert options.format == "webp"
+            assert options.max_size == 1024u16
+            assert options.crop == "10,20,300,400"
+        }
+        _ => assert false
+    }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"p\",\"x\":10,\"y\":20,\"force\":true,\"dry_run\":true}}}") == .ToolsCall { id: .Int(6), call: .Tap { target: "p", route: "", x: 10, y: 20, force: true, dry_run: true } }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"swipe\",\"arguments\":{\"target\":\"p\",\"x1\":1,\"y1\":2,\"x2\":3,\"y2\":4}}}") == .ToolsCall { id: .Int(7), call: .Swipe { target: "p", route: "", x1: 1, y1: 2, x2: 3, y2: 4, duration_ms: 300u32, force: false, dry_run: false } }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"type_text\",\"arguments\":{\"target\":\"p\",\"text\":\"hello\"}}}") == .ToolsCall { id: .Int(8), call: .TypeText { target: "p", route: "", text: "hello", force: false, dry_run: false } }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"press_key\",\"arguments\":{\"target\":\"p\",\"key\":\"home\"}}}") == .ToolsCall { id: .Int(9), call: .PressKey { target: "p", route: "", key: "home", force: false, dry_run: false } }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"open_url\",\"arguments\":{\"target\":\"p\",\"url\":\"https://example.com\"}}}") == .ToolsCall { id: .Int(10), call: .OpenUrl { target: "p", route: "", url: "https://example.com", force: false, dry_run: false } }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"launch_app\",\"arguments\":{\"target\":\"p\",\"package\":\"com.example.app\",\"force_stop\":true}}}") == .ToolsCall { id: .Int(11), call: .LaunchApp { target: "p", route: "", package_name: "com.example.app", force_stop: true, force: false, dry_run: false } }
+
+    // Invalid params -> -32602 across every tool.
+    let bad_cases: Vec<str> = [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown\",\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\",\"arguments\":{\"raw\":\"yes\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"device_info\",\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"format\":\"gif\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"max_size\":70000}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"crop\":\"0,0,0,10\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"out_path\":\"relative.png\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"out_path\":\"/tmp/dir/\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\",\"extra_param\":1}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"p\",\"x\":-1,\"y\":2}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"p\",\"x\":1.5,\"y\":2}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"swipe\",\"arguments\":{\"target\":\"p\",\"x1\":0,\"y1\":0,\"x2\":1,\"y2\":1,\"duration_ms\":5001}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"type_text\",\"arguments\":{\"target\":\"p\",\"text\":\"\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"type_text\",\"arguments\":{\"target\":\"p\",\"text\":\"a\\u0000b\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"press_key\",\"arguments\":{\"target\":\"p\",\"key\":\"bad-key!\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"open_url\",\"arguments\":{\"target\":\"p\",\"url\":\"https://x\\ny\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"launch_app\",\"arguments\":{\"target\":\"p\",\"package\":\"com..bad\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"p\",\"x\":1,\"y\":2,\"extra\":true}}}",
+    ]
+    let i: u64 = 0
+    while i < bad_cases.len() {
+        match parse_mcp_request(bad_cases[i]) {
+            .Error { code, .. } => assert code == JSONRPC_INVALID_PARAMS
+            _ => assert false
+        }
+        i += 1
+    }
+}
+
+test "parse_mcp_request enforces strict JSON-RPC 2.0 notification silence (M4)" {
+    let idless_cases: Vec<str> = [
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"emu\",\"x\":1,\"y\":2}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"unknown/notification\"}",
+    ]
+    let i: u64 = 0
+    while i < idless_cases.len() {
+        assert parse_mcp_request(idless_cases[i]) == .NoReply
+        i += 1
+    }
+
+    // notifications/initialized WITH an id (including null) is NOT a valid notification.
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"notifications/initialized\"}") {
+        .Error { id, code, .. } => {
+            assert id == .Null
+            assert code == JSONRPC_INVALID_REQUEST
+        }
+        _ => assert false
+    }
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"notifications/initialized\"}") {
+        .Error { id, code, .. } => {
+            assert id == .Int(1)
+            assert code == JSONRPC_INVALID_REQUEST
+        }
+        _ => assert false
+    }
+}
+
+test "MCP screenshot path helpers reject traversal, sibling prefixes, and sanitise default filenames (B6)" {
+    // parse_mcp_request rejects traversal, dot segments, trailing slash, relative, and control chars.
+    let bad_paths: Vec<str> = [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"out_path\":\"/tmp/shots/../evil.png\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"out_path\":\"/tmp/shots/./a.png\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"out_path\":\"/..\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"out_path\":\"/tmp/shots/\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"out_path\":\"rel/a.png\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"out_path\":\"/tmp/a\\u0000.png\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"out_path\":\"/tmp/a\\nb.png\"}}}",
+    ]
+    let i: u64 = 0
+    while i < bad_paths.len() {
+        match parse_mcp_request(bad_paths[i]) {
+            .Error { code, .. } => assert code == JSONRPC_INVALID_PARAMS
+            _ => assert false
+        }
+        i += 1
+    }
+
+    assert is_safe_mcp_out_path("")
+    assert is_safe_mcp_out_path("/tmp/shots/ok.png")
+    assert !is_safe_mcp_out_path("/tmp/shots/../evil.png")
+    assert !is_safe_mcp_out_path("/tmp/shots/./a.png")
+    assert !is_safe_mcp_out_path("relative.png")
+    assert !is_safe_mcp_out_path("/tmp/shots/")
+
+    assert split_abs_path("/foo.png") == .Some(("/", "foo.png"))
+    assert split_abs_path("/a/b/foo.png") == .Some(("/a/b", "foo.png"))
+    assert split_abs_path("/a//b/foo.png") == .Some(("/a/b", "foo.png"))
+    assert split_abs_path("a/b.png").is_none()
+    assert split_abs_path("/a/b/").is_none()
+    assert split_abs_path("/a/../b.png").is_none()
+    assert split_abs_path("/a/./b.png").is_none()
+
+    assert is_path_strictly_within_dir("/tmp/shots", "/tmp/shots")
+    assert is_path_strictly_within_dir("/tmp/shots/", "/tmp/shots")
+    assert is_path_strictly_within_dir("/tmp/shots/sub", "/tmp/shots/")
+    assert !is_path_strictly_within_dir("/tmp/shots2", "/tmp/shots")
+    assert !is_path_strictly_within_dir("/tmp/shots2/sub", "/tmp/shots")
+    assert !is_path_strictly_within_dir("/tmp", "/tmp/shots")
+    assert !is_path_strictly_within_dir("/tmp/shots/../other", "/tmp/shots")
+    assert !is_path_strictly_within_dir("tmp/shots", "/tmp/shots")
+    assert is_path_strictly_within_dir("/var/tmp", "/")
+
+    let hex_sample: Vec<u8> = [0x0au8, 0xffu8, 0x00u8, 0x42u8]
+    assert bytes_to_hex_lower(hex_sample.view_of()) == "0aff0042"
+    assert format_mcp_default_shot_filename("pixel-9", 12345u64, "0aff0042", "png") == "shot-pixel-9-12345-0aff0042.png"
+    assert format_mcp_default_shot_filename("../bad name", 99u64, "deadbeef", "webp") == "shot-___bad_name-99-deadbeef.webp"
+    assert format_mcp_default_shot_filename("", 7u64, "abcd", "jpg") == "shot-device-7-abcd.jpg"
+}
