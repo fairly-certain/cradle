@@ -136,6 +136,7 @@ pub fn main() -> u8 {
         let android_home = cradle_providers.Runner.env_var("ANDROID_HOME")
             ?? (cradle_providers.Runner.env_var("ANDROID_SDK_ROOT") ?? "")
         let home_dir = cradle_providers.Runner.env_var("HOME") ?? ""
+        let xdg_runtime_dir = cradle_providers.Runner.env_var("XDG_RUNTIME_DIR") ?? ""
         let worker_cfg = cfg.clone()
 
         let results = std.sync.Channel.new<DiscoveryBatch>(1)
@@ -143,7 +144,7 @@ pub fn main() -> u8 {
 
         scope {
             let initial_job = fork {
-                provide { cradle_providers.Runner.Worker(android_home, home_dir) } {
+                provide { cradle_providers.Runner.Worker(android_home, home_dir, xdg_runtime_dir) } {
                     let found = cradle_providers.discover_all_with(worker_cfg)
                     let live = cradle_providers.active_mirror_serials()
                     let _ = results.try_send(DiscoveryBatch { list: move found, live_serials: move live })

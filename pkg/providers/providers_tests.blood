@@ -32,7 +32,7 @@ layer FakeRunner: Runner {
                 missing: false,
             }
         }
-        if program == "ssh" && args.len() >= 5 && args[4] == "mac" {
+        if program == "ssh" && args.len() >= 7 && args[4] == "--" && args[5] == "mac" {
             return CmdResult {
                 exit_code: 0,
                 stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n__CRADLE_MDNS__\nList of discovered mdns services\n__CRADLE_DEVICECTL__\nName                  Hostname   Identifier                                    State                Model                              Reality  \n-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------\nSim iPhone 17                    00000000-1111-2222-3333-444444444444 (UDID)   shutdown             iPhone 17 (iPhone18,3)             simulated\nDesk's iPad                      00008030-0000000000000001 (UDID)              available (paired)   iPad (9th generation) (iPad12,1)   physical \n",
@@ -132,6 +132,8 @@ layer FakeRunner: Runner {
     fn env_var(_key: str) -> Option<str> { .None }
     fn file_exists(_path: str) -> bool { false }
     fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn sleep_ms(_ms: u64) { () }
@@ -202,11 +204,12 @@ test "mirror_target builds safe ssh tunnelled hydraulics for peer android and io
         assert m.command[3] == "_"
         assert m.command[4] == "mac"
         assert m.command[5] == "30794"
-        assert m.command[6] == "-s"
-        assert m.command[7] == "SERUSB02"
-        assert m.command[8] == "--window-title"
-        assert m.command[9] == "cradle: moto (mac)"
-        assert m.command[10] == "--stay-awake"
+        assert m.command[6] == ""
+        assert m.command[7] == "-s"
+        assert m.command[8] == "SERUSB02"
+        assert m.command[9] == "--window-title"
+        assert m.command[10] == "cradle: moto (mac)"
+        assert m.command[11] == "--stay-awake"
         assert m.message.contains("tunnel ADB from mac (127.0.0.1:30794)")
         assert m.message.contains("hydraulics")
 
@@ -331,6 +334,8 @@ layer FakeStaleFocusRunner(move focus_calls: std.sync.Atomic<u64>): Runner {
     fn env_var(_key: str) -> Option<str> { .None }
     fn file_exists(_path: str) -> bool { false }
     fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn sleep_ms(_ms: u64) { () }
@@ -350,6 +355,8 @@ layer FakeMissingHydraulicsRunner: Runner {
     fn env_var(_key: str) -> Option<str> { .None }
     fn file_exists(_path: str) -> bool { false }
     fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn sleep_ms(_ms: u64) { () }
@@ -414,5 +421,428 @@ test "run_doctor reports installed host tools and peer reachability" {
         assert doc.tools[3].name == "xcrun"
         assert doc.peers.len() == 1
         assert doc.peers[0].peer == "mac"
+    }
+}
+
+layer FakeLinuxProcRunner(move hyd_calls: std.sync.Shared<std.sync.Atomic<u64>>): Runner {
+    fn run(program: str, move _args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "hydraulics" {
+            std.sync.Shared.with(hyd_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 1, stdout: "", stderr: "must not spawn hydraulics", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/run/user/1000") }
+        .None
+    }
+    fn file_exists(path: str) -> bool {
+        path == "/proc/self/stat"
+    }
+    fn list_dir(path: str) -> Vec<str> {
+        if path == "/run/user/1000/hydraulics/sessions" {
+            return ["session-SERA-100.json", "session-SERZ-200.json", "session-DEAD-300.json", "session-REUSE-400.json", "ignore.txt"]
+        }
+        Vec.new<str>()
+    }
+    fn read_file(path: str) -> Option<str> {
+        if path == "/run/user/1000/hydraulics/sessions/session-SERA-100.json" {
+            return .Some(r#"{"serial":"SERA","pid":100,"window_title":"live","transport":"usb","started_at_ms":10,"backend":"vulkan"}"#)
+        }
+        if path == "/run/user/1000/hydraulics/sessions/session-SERZ-200.json" {
+            return .Some(r#"{"serial":"SERZ","pid":200,"window_title":"zombie","transport":"usb","started_at_ms":20,"backend":"vulkan"}"#)
+        }
+        if path == "/run/user/1000/hydraulics/sessions/session-DEAD-300.json" {
+            return .Some(r#"{"serial":"DEAD","pid":300,"window_title":"dead","transport":"usb","started_at_ms":30,"backend":"vulkan"}"#)
+        }
+        if path == "/run/user/1000/hydraulics/sessions/session-REUSE-400.json" {
+            return .Some(r#"{"serial":"REUSE","pid":400,"window_title":"reused","transport":"usb","started_at_ms":40,"backend":"vulkan"}"#)
+        }
+        if path == "/proc/100/stat" {
+            return .Some("100 (hydraulics) S 1 1 1 0 -1 0 0 0 0 0")
+        }
+        if path == "/proc/200/stat" {
+            return .Some("200 (hydraulics (v2)) Z 1 1 1 0 -1 0 0 0 0 0")
+        }
+        if path == "/proc/400/stat" {
+            return .Some("400 (python3) S 1 1 1 0 -1 0 0 0 0 0")
+        }
+        .None
+    }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn sleep_ms(_ms: u64) { () }
+}
+
+test "list_hydraulics_sessions reads session files in-process on Linux /proc without spawning hydraulics" {
+    let calls = std.sync.Shared.new_atomic(0u64)
+    let calls_layer = std.sync.Shared.share(calls)
+    provide { FakeLinuxProcRunner(calls_layer) } {
+        let sessions = list_hydraulics_sessions()
+        assert sessions.len() == 1
+        assert sessions[0].serial == "SERA"
+        assert sessions[0].pid == 100
+        let live = active_mirror_serials()
+        assert live.len() == 1
+        assert live[0] == "SERA"
+    }
+    assert std.sync.Shared.with(calls, |a| a.load(.SeqCst)) == 0
+    std.sync.Shared.release_atomic(move calls)
+}
+
+layer FakeFastPathRunner(move ssh_calls: std.sync.Shared<std.sync.Atomic<u64>>, move sw_calls: std.sync.Shared<std.sync.Atomic<u64>>): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 2 && args[0] == "devices" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "List of devices attached\nSERUSB01 device usb:1-2 model:OnePlus_12 device:OP12 transport_id:1\nemulator-5554 device product:sdk_gphone64 model:Pixel_8a device:emu64a transport_id:2\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "sw" {
+            std.sync.Shared.with(sw_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 0, stdout: r#"{"sessions":[]}"#, stderr: "", timed_out: false, missing: false }
+        }
+        if program == "ssh" {
+            std.sync.Shared.with(ssh_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult {
+                exit_code: 0,
+                stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n__CRADLE_MDNS__\nList of discovered mdns services\n__CRADLE_DEVICECTL__\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn sleep_ms(_ms: u64) { () }
+}
+
+test "resolve_target_local_first skips slow peer and sw discovery for exact local ready usb/emulator targets" {
+    let ssh_calls = std.sync.Shared.new_atomic(0u64)
+    let sw_calls = std.sync.Shared.new_atomic(0u64)
+    let ssh_layer = std.sync.Shared.share(ssh_calls)
+    let sw_layer = std.sync.Shared.share(sw_calls)
+    provide { FakeFastPathRunner(ssh_layer, sw_layer) } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        cfg.aliases.insert("SERUSB02", "moto")
+
+        let usb_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "SERUSB01", "")? }
+        assert usb_opt.is_some()
+        if usb_opt is .Some(usb) {
+            assert usb.serial == "SERUSB01"
+        }
+        assert std.sync.Shared.with(ssh_calls, |a| a.load(.SeqCst)) == 0
+        assert std.sync.Shared.with(sw_calls, |a| a.load(.SeqCst)) == 0
+
+        let emu_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "emulator-5554", "")? }
+        assert emu_opt.is_some()
+        if emu_opt is .Some(emu) {
+            assert emu.serial == "emulator-5554"
+        }
+        assert std.sync.Shared.with(ssh_calls, |a| a.load(.SeqCst)) == 0
+        assert std.sync.Shared.with(sw_calls, |a| a.load(.SeqCst)) == 0
+
+        // Non-exact prefix must fall back to full discovery to preserve ambiguity checks.
+        let pref: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "SERUSB", "")? }
+        assert pref.is_none()
+        assert std.sync.Shared.with(ssh_calls, |a| a.load(.SeqCst)) == 1
+        assert std.sync.Shared.with(sw_calls, |a| a.load(.SeqCst)) == 1
+
+        // Peer target must fall back to full discovery.
+        let moto_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "moto", "")? }
+        assert moto_opt.is_some()
+        if moto_opt is .Some(moto) {
+            assert moto.serial == "SERUSB02"
+        }
+        assert std.sync.Shared.with(ssh_calls, |a| a.load(.SeqCst)) == 2
+        assert std.sync.Shared.with(sw_calls, |a| a.load(.SeqCst)) == 2
+    }
+    std.sync.Shared.release_atomic(move ssh_calls)
+    std.sync.Shared.release_atomic(move sw_calls)
+}
+
+layer FakeMuxRunner(move saw_mux_probe: std.sync.Shared<std.sync.Atomic<u64>>, move saw_parallel_probe: std.sync.Shared<std.sync.Atomic<u64>>): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "ssh" {
+            let has_master = args.contains("ControlMaster=auto")
+            let has_path = args.contains("ControlPath=/run/user/1000/cradle-ssh/%C")
+            let has_persist = args.contains("ControlPersist=60")
+            let has_sep = false
+            let i: u64 = 0
+            while i + 1 < args.len() {
+                if args[i] == "--" && args[i + 1] == "mac" {
+                    has_sep = true
+                }
+                i += 1
+            }
+            if has_master && has_path && has_persist && has_sep {
+                std.sync.Shared.with(saw_mux_probe, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            }
+            if args.len() > 0 {
+                let script = args[args.len() - 1]
+                if script.contains("wait \"$$p1\" \"$$p2\" \"$$p3\"") {
+                    std.sync.Shared.with(saw_parallel_probe, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+                }
+            }
+            return CmdResult {
+                exit_code: 0,
+                stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n__CRADLE_MDNS__\nList of discovered mdns services\n__CRADLE_DEVICECTL__\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/run/user/1000") }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(path: str) -> bool {
+        path == "/run/user/1000/cradle-ssh"
+    }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn sleep_ms(_ms: u64) { () }
+}
+
+test "ssh_control_dir enables ControlMaster multiplexing and -O forward/-O cancel in peer tunnel" {
+    let saw_mux = std.sync.Shared.new_atomic(0u64)
+    let saw_par = std.sync.Shared.new_atomic(0u64)
+    let mux_layer = std.sync.Shared.share(saw_mux)
+    let par_layer = std.sync.Shared.share(saw_par)
+    provide { FakeMuxRunner(mux_layer, par_layer) } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        cfg.aliases.insert("SERUSB02", "moto")
+        let out = discover_all_with(cfg)
+        assert std.sync.Shared.with(saw_mux, |a| a.load(.SeqCst)) == 1
+        assert std.sync.Shared.with(saw_par, |a| a.load(.SeqCst)) == 1
+
+        let moto_opt: Option<cradle_core.Target> = try { cradle_core.resolve_target(out.targets.view_of(), "moto")? }
+        assert moto_opt.is_some()
+        if moto_opt is .Some(moto) {
+            let m_opt: Option<cradle_core.ActionOutput> = try { mirror_target(moto, cradle_core.ActionOptions { dry_run: true })? }
+            assert m_opt.is_some()
+            if m_opt is .Some(m) {
+                assert m.ok
+                assert m.command[0] == "sh"
+                assert m.command[1] == "-c"
+                let script = m.command[2]
+                assert script.starts_with("set -e\n")
+                let forward_idx: Option<u64> = try { script.find("-O forward -L")? }
+                assert forward_idx.is_some()
+                assert script.contains("if ! ssh -o \"ControlPath=$$ctldir/%C\" -O forward -L")
+                assert script.contains("-- \"$$peer\" true")
+                assert !script.contains("-f -N -o BatchMode=yes -o ConnectTimeout=3 -o ControlMaster=auto")
+                assert script.contains("-O cancel -L")
+                assert script.contains("ControlMaster=auto")
+                assert script.contains("ControlPersist=60")
+                assert m.command[3] == "_"
+                assert m.command[4] == "mac"
+                assert m.command[5] == "30794"
+                assert m.command[6] == "/run/user/1000/cradle-ssh"
+            }
+        }
+    }
+    std.sync.Shared.release_atomic(move saw_mux)
+    std.sync.Shared.release_atomic(move saw_par)
+}
+
+layer FakeRouteFallbackRunner(move adb_devices_calls: std.sync.Shared<std.sync.Atomic<u64>>): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 2 && args[0] == "devices" {
+            std.sync.Shared.with(adb_devices_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult {
+                exit_code: 0,
+                stdout: "List of devices attached\nSEROFF01 offline usb:1-2 model:OnePlus_12 device:OP12 transport_id:1\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" && args.len() >= 2 && args[0] == "mdns" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "List of discovered mdns services\nadb-SEROFF01-00S9VW\t_adb-tls-connect._tcp\t192.168.1.42:37777\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn sleep_ms(_ms: u64) { () }
+}
+
+test "resolve_target_local_first falls back on --route local offline usb and does not double-run adb on --route wifi" {
+    let calls = std.sync.Shared.new_atomic(0u64)
+    let calls_layer = std.sync.Shared.share(calls)
+    provide { FakeRouteFallbackRunner(calls_layer) } {
+        let cfg = cradle_core.default_config()
+        cfg.aliases.insert("SEROFF01", "oneplus-12")
+        cfg.aliases.insert("192.168.1.42:37777", "oneplus-12")
+
+        // --route local with offline USB + reachable local mDNS must fall back to discover_all_with
+        // and return the reachable mDNS target, not the offline USB target.
+        let local_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "oneplus-12", "local")? }
+        assert local_opt.is_some()
+        if local_opt is .Some(t) {
+            assert t.transport == "wifi-mdns"
+            assert t.serial == "192.168.1.42:37777"
+            assert t.state == "available"
+        }
+        assert std.sync.Shared.with(calls, |a| a.load(.SeqCst)) == 2
+
+        // --route wifi must skip discover_local_android and run `adb devices -l` exactly once.
+        let wifi_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "oneplus-12", "wifi")? }
+        assert wifi_opt.is_some()
+        if wifi_opt is .Some(t) {
+            assert t.transport == "wifi-mdns"
+            assert t.serial == "192.168.1.42:37777"
+        }
+        assert std.sync.Shared.with(calls, |a| a.load(.SeqCst)) == 3
+    }
+    std.sync.Shared.release_atomic(move calls)
+}
+
+layer FakeXdgDirRunner(xdg_dir: str): Runner {
+    fn run(_program: str, move _args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some(xdg_dir.clone()) }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { true }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn sleep_ms(_ms: u64) { () }
+}
+
+test "ssh_control_dir rejects paths of length 46..=55, whitespace, and percent" {
+    // base = "$xdg/cradle-ssh" ("/cradle-ssh" is 11 bytes).
+    // xdg len 34 => base len 45 (accepted).
+    let ok_45 = "/run/user/123456789012345678901234"
+    assert ok_45.len() + 11 == 45
+    provide { FakeXdgDirRunner(ok_45) } {
+        assert ssh_control_dir() == .Some("$ok_45/cradle-ssh")
+    }
+
+    // xdg len 35 => base len 46 (rejected).
+    let bad_46 = "/run/user/1234567890123456789012345"
+    assert bad_46.len() + 11 == 46
+    provide { FakeXdgDirRunner(bad_46) } {
+        assert ssh_control_dir().is_none()
+    }
+
+    // xdg len 44 => base len 55 (rejected).
+    let bad_55 = "/run/user/1234567890123456789012345678901234"
+    assert bad_55.len() + 11 == 55
+    provide { FakeXdgDirRunner(bad_55) } {
+        assert ssh_control_dir().is_none()
+    }
+
+    let bad_dirs: Vec<str> = [
+        "/tmp/my run",
+        "/tmp/tab\tdir",
+        "/tmp/nl\ndir",
+        "/tmp/cr\rdir",
+        "/tmp/100%dir",
+    ]
+    let i: u64 = 0
+    while i < bad_dirs.len() {
+        provide { FakeXdgDirRunner(bad_dirs[i]) } {
+            assert ssh_control_dir().is_none()
+        }
+        i += 1
+    }
+}
+
+test "fs_ensure_private_dir validates mode, type, and symlink refusal on live filesystem" {
+    provide { std.sys.Host, Runner.Live } {
+        let pid = std.os.current_pid()
+        let root = "/tmp/cradle-priv-dir-test-$pid"
+        let _ = try { std.sys.Fs.remove_tree(root)? }
+        std.sys.Fs.make_dir_all(root)?
+
+        let good_dir = "$root/good"
+        let reg_file = "$root/file"
+        let link_path = "$root/link"
+        let wide_dir = "$root/wide"
+
+        let created_ok = Runner.ensure_private_dir(good_dir)
+        let recheck_ok = Runner.ensure_private_dir(good_dir)
+
+        std.sys.write_text(reg_file, "x")?
+        let file_ok = Runner.ensure_private_dir(reg_file)
+
+        std.sys.Fs.symlink(good_dir, link_path)?
+        let symlink_ok = Runner.ensure_private_dir(link_path)
+
+        std.sys.Fs.create_dir_mode(wide_dir, 0o755u32)?
+        let wfd = std.sys.Fs.open(wide_dir, .ReadNonBlockNoFollow)?
+        let wide_chmod_opt: Option<()> = try { std.sys.set_file_mode(wfd, 0o755u32)? }
+        std.sys.Fs.close_quiet(move wfd)
+        let wide_ok = Runner.ensure_private_dir(wide_dir)
+
+        let _ = try { std.sys.Fs.remove_tree(root)? }
+
+        assert wide_chmod_opt.is_some()
+        assert created_ok
+        assert recheck_ok
+        assert !file_ok
+        assert !symlink_ok
+        assert !wide_ok
     }
 }

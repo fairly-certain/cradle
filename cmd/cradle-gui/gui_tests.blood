@@ -41,7 +41,7 @@ layer FakeGuiRunner: cradle_providers.Runner {
                 missing: false,
             }
         }
-        if program == "ssh" && args.len() >= 5 && args[4] == "mac" {
+        if program == "ssh" && args.len() >= 7 && args[4] == "--" && args[5] == "mac" {
             return cradle_providers.CmdResult {
                 exit_code: 0,
                 stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n__CRADLE_MDNS__\nList of discovered mdns services\n__CRADLE_DEVICECTL__\nName                  Hostname   Identifier                                    State                Model                              Reality  \n-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------\nDesk’s iPad                      00008030-0000000000000001 (UDID)              available (paired)   iPad (9th generation) (iPad12,1)   physical \n",
@@ -83,6 +83,8 @@ layer FakeGuiRunner: cradle_providers.Runner {
     fn env_var(_key: str) -> Option<str> { .None }
     fn file_exists(_path: str) -> bool { false }
     fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn sleep_ms(_ms: u64) { () }

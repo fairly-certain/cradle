@@ -117,13 +117,73 @@ priv fn join_ssh_argv(argv: [str]) -> str {
     std.text.join(quoted, " ")
 }
 
-priv fn probe_ssh_peer(peer: str, timeout_ms: u64, mut targets: Vec<cradle_core.Target>, mut warnings: Vec<str>) needs { Runner } {
-    let script = "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; printf '__CRADLE_ADB__\\n'; adb devices -l 2>/dev/null || true; printf '__CRADLE_MDNS__\\n'; adb mdns services 2>/dev/null || true; printf '__CRADLE_DEVICECTL__\\n'; xcrun devicectl list devices 2>/dev/null || true"
-    let args = Vec.new<str>()
+priv fn lower_ascii(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+        i += 1
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn ssh_control_dir() -> Option<str> needs { Runner } {
+    let base = ""
+    if Runner.env_var("XDG_RUNTIME_DIR") is .Some(xdg) {
+        let trimmed = xdg.trim()
+        if !trimmed.is_empty() {
+            base = "$trimmed/cradle-ssh"
+        }
+    }
+    if base.is_empty() {
+        if Runner.env_var("HOME") is .Some(home) {
+            let trimmed = home.trim()
+            if !trimmed.is_empty() {
+                base = "$trimmed/.cache/cradle-ssh"
+            }
+        }
+    }
+    // Guarantee base + "/" + 40-byte %C hash + 17-byte OpenSSH muxserver_listen()
+    // .rbuf[16] temp bind path (45 + 1 + 40 + 1 + 16 = 103 < 104) fits macOS sun_path.
+    if base.is_empty()
+        || base.len() > 45
+        || base.contains(" ")
+        || base.contains("\t")
+        || base.contains("\n")
+        || base.contains("\r")
+        || base.contains("%")
+    {
+        return .None
+    }
+    if Runner.ensure_private_dir(base) {
+        .Some(base)
+    } else {
+        .None
+    }
+}
+
+priv fn push_ssh_base_args(mut args: Vec<str>, connect_timeout_s: str, ctl_dir: Option<str>) {
     args.push("-o")
     args.push("BatchMode=yes")
     args.push("-o")
-    args.push("ConnectTimeout=2")
+    args.push("ConnectTimeout=$connect_timeout_s")
+    if ctl_dir is .Some(dir) {
+        args.push("-o")
+        args.push("ControlMaster=auto")
+        args.push("-o")
+        args.push("ControlPath=$dir/%C")
+        args.push("-o")
+        args.push("ControlPersist=60")
+    }
+}
+
+priv fn probe_ssh_peer(peer: str, timeout_ms: u64, mut targets: Vec<cradle_core.Target>, mut warnings: Vec<str>) needs { Runner } {
+    let script = "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; tmp=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/cradle-probe.XXXXXX\")\" || exit 1; trap 'rm -rf \"$$tmp\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; adb devices -l >\"$$tmp/adb\" 2>/dev/null || true & p1=$$!; adb mdns services >\"$$tmp/mdns\" 2>/dev/null || true & p2=$$!; xcrun devicectl list devices >\"$$tmp/dev\" 2>/dev/null || true & p3=$$!; wait \"$$p1\" \"$$p2\" \"$$p3\" 2>/dev/null || true; printf '__CRADLE_ADB__\\n'; cat \"$$tmp/adb\" 2>/dev/null || true; printf '__CRADLE_MDNS__\\n'; cat \"$$tmp/mdns\" 2>/dev/null || true; printf '__CRADLE_DEVICECTL__\\n'; cat \"$$tmp/dev\" 2>/dev/null || true"
+    let ctl_dir = ssh_control_dir()
+    let args = Vec.new<str>()
+    push_ssh_base_args(mut args, "2", ctl_dir)
+    args.push("--")
     args.push(peer.clone())
     args.push(script)
     let res = Runner.run("ssh", move args, timeout_ms)
@@ -308,10 +368,15 @@ pub fn run_doctor(config: cradle_core.CradleConfig) -> cradle_core.DoctorOutput 
     tools.push(probe_tool(ToolSpec { label: "shelf", bin: "shelf", check_arg: "--version", role: "optional Fairly Certain artefact ledger" }))
 
     let peers = Vec.new<cradle_core.PeerCheck>()
+    let ctl_dir = ssh_control_dir()
     let i: u64 = 0
     while i < config.peers.len() {
         let p = config.peers[i]
-        let args: Vec<str> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=2", p.clone(), "printf ok"]
+        let args = Vec.new<str>()
+        push_ssh_base_args(mut args, "2", ctl_dir)
+        args.push("--")
+        args.push(p.clone())
+        args.push("printf ok")
         let res = Runner.run("ssh", move args, config.peer_timeout_ms)
         if res.missing {
             peers.push(cradle_core.PeerCheck { peer: p.clone(), reachable: false, detail: "ssh not found on PATH" })
@@ -367,7 +432,85 @@ priv fn enrich_hardware_ids(mut targets: Vec<cradle_core.Target>) needs { Runner
     }
 }
 
+priv fn resolve_hydraulics_sessions_dir() -> Option<str> needs { Runner } {
+    if Runner.env_var("XDG_RUNTIME_DIR") is .Some(dir) {
+        let trimmed = dir.trim()
+        if !trimmed.is_empty() {
+            return .Some("$trimmed/hydraulics/sessions")
+        }
+    }
+    if Runner.env_var("HOME") is .Some(home) {
+        let trimmed = home.trim()
+        if !trimmed.is_empty() {
+            return .Some("$trimmed/.cache/hydraulics/sessions")
+        }
+    }
+    .None
+}
+
+priv fn is_linux_pid_alive(pid: u32) -> bool needs { Runner } {
+    if pid == 0 {
+        return false
+    }
+    let .Some(stat) = Runner.read_file("/proc/$pid/stat") else {
+        return false
+    }
+    let lparen: Option<u64> = .None
+    let rparen: Option<u64> = .None
+    let i: u64 = 0
+    while i < stat.len() {
+        let b = stat.byte(i)
+        if b == 40u8 && lparen.is_none() { // '('
+            lparen = .Some(i)
+        }
+        if b == 41u8 { // ')'
+            rparen = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(lpos) = lparen else {
+        return false
+    }
+    let .Some(pos) = rparen else {
+        return false
+    }
+    if pos <= lpos || pos + 2 >= stat.len() {
+        return false
+    }
+    let comm = stat[lpos + 1..pos].clone()
+    if !comm.starts_with("hydraulics") {
+        return false
+    }
+    let state = stat.byte(pos + 2)
+    state != 90u8 && state != 88u8 // 'Z' (zombie) and 'X' (dead)
+}
+
 pub fn list_hydraulics_sessions() -> Vec<cradle_core.HydraulicsSession> needs { Runner } {
+    if Runner.file_exists("/proc/self/stat") {
+        if resolve_hydraulics_sessions_dir() is .Some(dir) {
+            let out = Vec.new<cradle_core.HydraulicsSession>()
+            let names = Runner.list_dir(dir)
+            let i: u64 = 0
+            while i < names.len() {
+                let name = names[i]
+                if name.starts_with("session-")
+                    && name.ends_with(".json")
+                    && !name.contains("/")
+                    && !name.contains("\\")
+                {
+                    if Runner.read_file("$dir/$name") is .Some(raw) {
+                        if cradle_core.parse_hydraulics_session_json(raw) is .Some(sess) {
+                            if is_linux_pid_alive(sess.pid) {
+                                out.push(sess)
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+            return out
+        }
+    }
     let args: Vec<str> = ["--list-sessions", "--json"]
     let res = Runner.run("hydraulics", move args, 1500)
     if res.missing || res.timed_out || res.exit_code != 0 {
@@ -379,6 +522,75 @@ pub fn list_hydraulics_sessions() -> Vec<cradle_core.HydraulicsSession> needs { 
 pub fn active_mirror_serials() -> Vec<str> needs { Runner } {
     let sessions = list_hydraulics_sessions()
     cradle_core.hydraulics_session_serials(sessions.view_of())
+}
+
+pub fn discover_local_android(config: cradle_core.CradleConfig) -> cradle_core.ListOutput needs { Runner } {
+    let targets = Vec.new<cradle_core.Target>()
+    let warnings = Vec.new<str>()
+    let adb_args: Vec<str> = ["devices", "-l"]
+    let adb_res = Runner.run(resolve_adb_bin(), move adb_args, 2500)
+    if adb_res.missing {
+        warnings.push("adb not found on PATH; skipped local Android discovery")
+    } else if adb_res.timed_out {
+        warnings.push("adb devices timed out after 2.5s")
+    } else if adb_res.exit_code != 0 {
+        let msg = adb_res.stderr.trim()
+        warnings.push("adb devices failed (exit ${adb_res.exit_code}): $msg")
+    } else {
+        let parsed = cradle_core.parse_adb_devices(adb_res.stdout, "", "")
+        let i: u64 = 0
+        while i < parsed.len() {
+            targets.push(parsed[i].clone())
+            i += 1
+        }
+    }
+    cradle_core.apply_aliases(mut targets, config.aliases)
+    cradle_core.assign_unique_slugs(mut targets)
+    let devices = cradle_core.group_devices(targets.view_of(), config.aliases)
+    cradle_core.ListOutput { devices, targets, warnings }
+}
+
+priv fn is_exact_local_match(list: cradle_core.ListOutput, query: str, target: cradle_core.Target) -> bool {
+    let q = query.trim()
+    if target.serial == q || target.name == q {
+        return true
+    }
+    let q_slug = cradle_core.slugify(q)
+    let i: u64 = 0
+    while i < list.devices.len() {
+        let d = list.devices[i]
+        if d.id == q || (!q_slug.is_empty() && cradle_core.slugify(d.title) == q_slug) {
+            let r: u64 = 0
+            while r < d.routes.len() {
+                let rt = list.targets[d.routes[r].target]
+                if rt.serial == target.serial && rt.peer == target.peer {
+                    return true
+                }
+                r += 1
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn resolve_target_local_first(config: cradle_core.CradleConfig, query: str, route_filter: str) -> cradle_core.Target needs { Runner } fails { cradle_core.TargetError } {
+    let rf = lower_ascii(route_filter.trim())
+    if rf.is_empty() || rf == "local" || rf == "usb" {
+        let local_list = discover_local_android(config)
+        let local_hit: Option<cradle_core.Target> = try {
+            cradle_core.resolve_target_with_route(local_list, query, route_filter)?
+        }
+        if local_hit is .Some(t) {
+            let is_exact = is_exact_local_match(local_list, query, t)
+            let wins_route = t.state == "ready" && (t.transport == "usb" || t.transport == "emulator")
+            if is_exact && wins_route {
+                return t
+            }
+        }
+    }
+    let full = discover_all_with(config)
+    cradle_core.resolve_target_with_route(full, query, route_filter)?
 }
 
 pub fn discover_all() -> cradle_core.ListOutput needs { Runner } {
@@ -409,10 +621,8 @@ priv fn run_adb_for(t: cradle_core.Target, adb_subargs: [str], timeout_ms: u64) 
         i += 1
     }
     let args = Vec.new<str>()
-    args.push("-o")
-    args.push("BatchMode=yes")
-    args.push("-o")
-    args.push("ConnectTimeout=3")
+    push_ssh_base_args(mut args, "3", ssh_control_dir())
+    args.push("--")
     args.push(t.peer.clone())
     args.push(join_ssh_argv(remote_argv.view_of()))
     Runner.run("ssh", move args, timeout_ms)
@@ -491,7 +701,11 @@ pub fn connect_wireless(endpoint: str, peer: str, dry_run: bool) -> cradle_core.
         "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; exec adb connect \"$$0\"",
         ep.clone(),
     ]
-    let args: Vec<str> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", peer.clone(), join_ssh_argv(remote_argv.view_of())]
+    let args = Vec.new<str>()
+    push_ssh_base_args(mut args, "3", ssh_control_dir())
+    args.push("--")
+    args.push(peer.clone())
+    args.push(join_ssh_argv(remote_argv.view_of()))
     let preview = format_cmd("ssh", args.view_of())
     if dry_run {
         return cradle_core.ActionOutput { ok: true, action: "connect", target: ep.clone(), command: preview, message: "dry-run: would connect wireless ADB $ep on $peer" }
@@ -646,8 +860,8 @@ pub fn boot_target(t: cradle_core.Target, dry_run: bool) -> cradle_core.ActionOu
             args.push(t.serial.clone())
         } else {
             let remote_argv: Vec<str> = ["sh", "-c", "xcrun simctl boot \"$$1\" 2>/dev/null || true; open -a Simulator", "_", t.serial.clone()]
-            args.push("-o")
-            args.push("BatchMode=yes")
+            push_ssh_base_args(mut args, "3", ssh_control_dir())
+            args.push("--")
             args.push(t.peer.clone())
             args.push(join_ssh_argv(remote_argv.view_of()))
         }
@@ -770,13 +984,15 @@ pub fn mirror_target_with(t: cradle_core.Target, config: cradle_core.CradleConfi
     // Peer-hosted Android device -> auto-tunnel ADB over SSH and run local hydraulics
     if !t.peer.is_empty() {
         let port = pick_ephemeral_tunnel_port()
-        let tunnel_script = "set -e\npeer=\"$$1\"\nport=\"$$2\"\nshift 2\nctldir=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/cradle-adb.XXXXXX\")\"\nctl=\"$$ctldir/ctl\"\nhpid=\"\"\ncleanup() {\n  trap - EXIT INT TERM\n  if [ -n \"$$hpid\" ]; then\n    kill \"$$hpid\" 2>/dev/null || true\n    wait \"$$hpid\" 2>/dev/null || true\n  fi\n  ssh -S \"$$ctl\" -O exit -- \"$$peer\" >/dev/null 2>&1 || true\n  rm -rf \"$$ctldir\"\n}\ntrap cleanup EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\nssh -f -N -M -S \"$$ctl\" -o BatchMode=yes -o ConnectTimeout=3 -o ExitOnForwardFailure=yes -o ControlPersist=no -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" </dev/null >/dev/null\nADB_SERVER_SOCKET=\"tcp:127.0.0.1:$$port\" hydraulics \"$$@\" &\nhpid=\"$$!\"\nrc=0\nwait \"$$hpid\" || rc=$$?\nhpid=\"\"\nexit \"$$rc\""
+        let ctl_dir = ssh_control_dir().unwrap_or("")
+        let tunnel_script = "set -e\npeer=\"$$1\"\nport=\"$$2\"\nctldir=\"$$3\"\nshift 3\niso_dir=\"\"\nctl=\"\"\nused_mux=0\nhpid=\"\"\ncleanup() {\n  trap - EXIT INT TERM\n  if [ -n \"$$hpid\" ]; then\n    kill \"$$hpid\" 2>/dev/null || true\n    wait \"$$hpid\" 2>/dev/null || true\n  fi\n  if [ \"$$used_mux\" -eq 1 ]; then\n    ssh -o \"ControlPath=$$ctldir/%C\" -O cancel -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" >/dev/null 2>&1 || true\n  elif [ -n \"$$ctl\" ]; then\n    ssh -S \"$$ctl\" -O exit -- \"$$peer\" >/dev/null 2>&1 || true\n  fi\n  if [ -n \"$$iso_dir\" ]; then\n    rm -rf \"$$iso_dir\"\n  fi\n}\ntrap cleanup EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\nif [ -n \"$$ctldir\" ]; then\n  if ! ssh -o \"ControlPath=$$ctldir/%C\" -O forward -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" </dev/null >/dev/null 2>&1; then\n    ssh -o BatchMode=yes -o ConnectTimeout=3 -o ControlMaster=auto -o \"ControlPath=$$ctldir/%C\" -o ControlPersist=60 -- \"$$peer\" true </dev/null >/dev/null\n    ssh -o \"ControlPath=$$ctldir/%C\" -O forward -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" </dev/null >/dev/null\n  fi\n  used_mux=1\nelse\n  iso_dir=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/cradle-adb.XXXXXX\")\"\n  ctl=\"$$iso_dir/ctl\"\n  ssh -f -N -M -S \"$$ctl\" -o BatchMode=yes -o ConnectTimeout=3 -o ExitOnForwardFailure=yes -o ControlPersist=no -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" </dev/null >/dev/null\nfi\nADB_SERVER_SOCKET=\"tcp:127.0.0.1:$$port\" hydraulics \"$$@\" &\nhpid=\"$$!\"\nrc=0\nwait \"$$hpid\" || rc=$$?\nhpid=\"\"\nexit \"$$rc\""
         let args = Vec.new<str>()
         args.push("-c")
         args.push(tunnel_script)
         args.push("_")
         args.push(t.peer.clone())
         args.push("$port")
+        args.push(ctl_dir)
         let hi: u64 = 0
         while hi < hyd_args.len() {
             args.push(hyd_args[hi].clone())
@@ -840,8 +1056,8 @@ pub fn open_deeplink(t: cradle_core.Target, url: str, options: cradle_core.Actio
             args.push(url.clone())
         } else {
             let remote_argv: Vec<str> = ["xcrun", "simctl", "openurl", t.serial.clone(), url.clone()]
-            args.push("-o")
-            args.push("BatchMode=yes")
+            push_ssh_base_args(mut args, "3", ssh_control_dir())
+            args.push("--")
             args.push(t.peer.clone())
             args.push(join_ssh_argv(remote_argv.view_of()))
         }
@@ -990,8 +1206,8 @@ pub fn read_logs(t: cradle_core.Target, lines: u64, app_filter: str) -> str need
             args.push("compact")
         } else {
             let remote_argv: Vec<str> = ["xcrun", "simctl", "spawn", t.serial.clone(), "log", "show", "--last", "30s", "--style", "compact"]
-            args.push("-o")
-            args.push("BatchMode=yes")
+            push_ssh_base_args(mut args, "3", ssh_control_dir())
+            args.push("--")
             args.push(t.peer.clone())
             args.push(join_ssh_argv(remote_argv.view_of()))
         }
@@ -1029,7 +1245,7 @@ pub fn follow_logs(t: cradle_core.Target) -> i32 needs { Runner } fails { Provid
         return Runner.run_inherit(resolve_adb_bin(), move args)?
     }
     let remote_argv: Vec<str> = ["sh", "-c", "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; exec adb -s \"$$0\" logcat", t.serial.clone()]
-    let args: Vec<str> = ["-o", "BatchMode=yes", t.peer.clone(), join_ssh_argv(remote_argv.view_of())]
+    let args: Vec<str> = ["-o", "BatchMode=yes", "--", t.peer.clone(), join_ssh_argv(remote_argv.view_of())]
     Runner.run_inherit("ssh", move args)?
 }
 
@@ -1063,8 +1279,8 @@ pub fn capture_screenshot(t: cradle_core.Target, out_path: str, to_shelf: bool) 
             args.push("-")
         } else {
             let remote_argv: Vec<str> = ["xcrun", "simctl", "io", t.serial.clone(), "screenshot", "-"]
-            args.push("-o")
-            args.push("BatchMode=yes")
+            push_ssh_base_args(mut args, "3", ssh_control_dir())
+            args.push("--")
             args.push(t.peer.clone())
             args.push(join_ssh_argv(remote_argv.view_of()))
         }
@@ -1082,7 +1298,11 @@ pub fn capture_screenshot(t: cradle_core.Target, out_path: str, to_shelf: bool) 
         if res.exit_code != 0 { fail err_command_failed("adb", res.exit_code, res.stderr) }
     } else {
         let remote_argv: Vec<str> = ["sh", "-c", "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; exec adb -s \"$$0\" exec-out screencap -p", t.serial.clone()]
-        let args: Vec<str> = ["-o", "BatchMode=yes", t.peer.clone(), join_ssh_argv(remote_argv.view_of())]
+        let args = Vec.new<str>()
+        push_ssh_base_args(mut args, "3", ssh_control_dir())
+        args.push("--")
+        args.push(t.peer.clone())
+        args.push(join_ssh_argv(remote_argv.view_of()))
         cmd_preview = format_cmd("ssh", args.view_of())
         let res = Runner.run_to_file("ssh", move args, out_path, 8000)
         if res.missing { fail err_not_installed("ssh") }

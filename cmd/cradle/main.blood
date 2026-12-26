@@ -349,8 +349,7 @@ priv fn cmd_list(cfg: cradle_core.CradleConfig, raw_mode: bool, as_json: bool) -
 }
 
 priv fn cmd_describe(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let list = cradle_providers.discover_all_with(cfg)
-    let t = match try { cradle_core.resolve_target_with_route(list, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -383,8 +382,7 @@ priv fn cmd_describe(cfg: cradle_core.CradleConfig, target_q: str, route_filter:
 }
 
 priv fn cmd_mirror(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let list = cradle_providers.discover_all_with(cfg)
-    let t = match try { cradle_core.resolve_target_with_route(list, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -415,8 +413,8 @@ priv fn cmd_boot(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str
 }
 
 priv fn cmd_open(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, all_android: bool, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let list = cradle_providers.discover_all_with(cfg)
     if all_android {
+        let list = cradle_providers.discover_all_with(cfg)
         if pos.len() < 1 {
             emit_error("InvalidArgs", "usage: cradle open --all-android <url>", as_json)
             return 2
@@ -451,7 +449,7 @@ priv fn cmd_open(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, a
         emit_error("InvalidArgs", "usage: cradle open <target> <url>", as_json)
         return 2
     }
-    let t = match try { cradle_core.resolve_target_with_route(list, pos[0], route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -466,8 +464,7 @@ priv fn cmd_open(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, a
 }
 
 priv fn cmd_routes(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let list = cradle_providers.discover_all_with(cfg)
-    let t = match try { cradle_core.resolve_target_with_route(list, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -497,8 +494,7 @@ priv fn cmd_forward(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str
         emit_error("InvalidArgs", "usage: cradle forward <target> [port ...]", as_json)
         return 2
     }
-    let list = cradle_providers.discover_all_with(cfg)
-    let t = match try { cradle_core.resolve_target_with_route(list, pos[0], route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -540,8 +536,7 @@ priv fn cmd_forward(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str
 }
 
 priv fn cmd_debug(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let list = cradle_providers.discover_all_with(cfg)
-    let t = match try { cradle_core.resolve_target_with_route(list, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -556,8 +551,7 @@ priv fn cmd_debug(cfg: cradle_core.CradleConfig, target_q: str, route_filter: st
 }
 
 priv fn cmd_logs(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, lines: u64, app_filter: str, follow: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let list = cradle_providers.discover_all_with(cfg)
-    let t = match try { cradle_core.resolve_target_with_route(list, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -577,8 +571,7 @@ priv fn cmd_logs(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str
 }
 
 priv fn cmd_shot(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, out_path: str, to_shelf: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let list = cradle_providers.discover_all_with(cfg)
-    let t = match try { cradle_core.resolve_target_with_route(list, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
