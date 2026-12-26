@@ -77,6 +77,15 @@ layer FakeRunner: Runner {
                 missing: false,
             }
         }
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "--probe-usb" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"libusb\":true,\"adb_usb_devices\":1,\"detail\":\"libusb ready (1 USB ADB device(s) detected)\"}\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
         if program == "hydraulics" && args.len() >= 2 && args[0] == "--list-sessions" && args[1] == "--json" {
             return CmdResult {
                 exit_code: 0,
@@ -420,14 +429,177 @@ test "run_doctor reports installed host tools and peer reachability" {
         cfg.peers.push("mac")
         let doc = run_doctor(cfg)
         assert doc.ok
-        assert doc.tools.len() == 7
+        assert doc.tools.len() == 8
         assert doc.tools[0].name == "adb"
         assert doc.tools[1].name == "hydraulics"
         assert doc.tools[1].available
         assert doc.tools[1].detail == "hydraulics 0.1.0"
         assert doc.tools[3].name == "xcrun"
+        assert doc.tools[7].name == "direct-usb"
+        assert doc.tools[7].available
+        assert doc.tools[7].detail.contains("libusb installed (1 USB ADB device(s) enumerated; interface ownership not probed")
+        assert doc.tools[7].detail.contains("host ADB server")
+        assert doc.tools[7].detail.contains("adb kill-server")
         assert doc.peers.len() == 1
         assert doc.peers[0].peer == "mac"
+    }
+}
+
+layer FakeAdbNoHydraulicsRunner: Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 1 && args[0] == "version" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "Android Debug Bridge version 1.0.41\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 127 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+}
+
+test "run_doctor reports direct-usb unavailable when hydraulics is missing without failing doctor" {
+    provide { FakeAdbNoHydraulicsRunner } {
+        let cfg = cradle_core.default_config()
+        let doc = run_doctor(cfg)
+        assert doc.ok
+        assert doc.tools.len() == 8
+        assert doc.tools[0].name == "adb"
+        assert doc.tools[0].available
+        assert doc.tools[1].name == "hydraulics"
+        assert !doc.tools[1].available
+        assert doc.tools[7].name == "direct-usb"
+        assert !doc.tools[7].available
+        assert doc.tools[7].detail.contains("hydraulics not found")
+    }
+}
+
+layer FakeNoLibusbRunner: Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 1 && args[0] == "version" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "Android Debug Bridge version 1.0.41\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "--version" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "hydraulics 0.1.0\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "--probe-usb" {
+            return CmdResult {
+                exit_code: 1,
+                stdout: "{\"ok\":false,\"libusb\":false,\"adb_usb_devices\":0,\"detail\":\"libusb-1.0.so unavailable\"}\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 127 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+}
+
+layer FakeLibusbNoAdbRunner: Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "--version" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "hydraulics 0.1.0\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "--probe-usb" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"libusb\":true,\"adb_usb_devices\":0,\"detail\":\"libusb ready (0 USB ADB device(s) detected)\"}\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 127 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+}
+
+test "run_doctor reports direct-usb unavailable when --probe-usb reports libusb false" {
+    provide { FakeNoLibusbRunner } {
+        let cfg = cradle_core.default_config()
+        let doc = run_doctor(cfg)
+        assert doc.ok
+        assert doc.tools[1].name == "hydraulics"
+        assert doc.tools[1].available
+        assert doc.tools[7].name == "direct-usb"
+        assert !doc.tools[7].available
+        assert doc.tools[7].detail == "libusb-1.0.so unavailable"
+    }
+}
+
+test "run_doctor reports direct-usb ready without host ADB warning when adb is absent and libusb is ready" {
+    provide { FakeLibusbNoAdbRunner } {
+        let cfg = cradle_core.default_config()
+        let doc = run_doctor(cfg)
+        assert doc.tools[0].name == "adb"
+        assert !doc.tools[0].available
+        assert doc.tools[7].name == "direct-usb"
+        assert doc.tools[7].available
+        assert doc.tools[7].detail == "libusb installed (0 USB ADB device(s) enumerated; interface ownership not probed)"
     }
 }
 

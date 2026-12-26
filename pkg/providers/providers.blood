@@ -411,6 +411,105 @@ priv fn probe_tool(spec: ToolSpec) -> cradle_core.ToolCheck needs { Runner } {
     cradle_core.ToolCheck { name: spec.label.clone(), available: true, role: spec.role.clone(), detail }
 }
 
+@derive(std.Json)
+priv struct UsbProbeDoc {
+    ok: bool = false
+    libusb: bool = false
+    adb_usb_devices: i64 = 0
+    detail: str = ""
+}
+
+priv fn check_direct_usb_readiness(adb_ok: bool, hydraulics_ok: bool) -> cradle_core.ToolCheck needs { Runner } {
+    let role = "optional exclusive USB ADB library support (--direct-usb, non-destructive probe)"
+    if !hydraulics_ok {
+        return cradle_core.ToolCheck {
+            name: "direct-usb",
+            available: false,
+            role,
+            detail: "hydraulics not found on PATH; --direct-usb unavailable",
+        }
+    }
+    let args: Vec<str> = ["--probe-usb"]
+    let res = Runner.run("hydraulics", move args, 1500)
+    if res.missing {
+        return cradle_core.ToolCheck {
+            name: "direct-usb",
+            available: false,
+            role,
+            detail: "hydraulics not found on PATH; --direct-usb unavailable",
+        }
+    }
+    if res.timed_out {
+        return cradle_core.ToolCheck {
+            name: "direct-usb",
+            available: false,
+            role,
+            detail: "hydraulics --probe-usb timed out",
+        }
+    }
+    let trimmed = res.stdout.trim()
+    let parsed: Option<UsbProbeDoc> = if !trimmed.is_empty() {
+        try { std.json.decode<UsbProbeDoc>(trimmed)? }
+    } else {
+        .None
+    }
+    if res.exit_code == 0 {
+        if parsed is .Some(doc) {
+            if doc.ok && doc.libusb {
+                let detail = if adb_ok {
+                    "libusb installed (${doc.adb_usb_devices} USB ADB device(s) enumerated; interface ownership not probed, stop host ADB server with 'adb kill-server' if busy)"
+                } else {
+                    "libusb installed (${doc.adb_usb_devices} USB ADB device(s) enumerated; interface ownership not probed)"
+                }
+                return cradle_core.ToolCheck {
+                    name: "direct-usb",
+                    available: true,
+                    role,
+                    detail,
+                }
+            }
+            if !doc.detail.is_empty() {
+                return cradle_core.ToolCheck {
+                    name: "direct-usb",
+                    available: false,
+                    role,
+                    detail: doc.detail.clone(),
+                }
+            }
+        }
+        return cradle_core.ToolCheck {
+            name: "direct-usb",
+            available: false,
+            role,
+            detail: "libusb unavailable",
+        }
+    }
+    if parsed is .Some(doc) {
+        if !doc.detail.is_empty() {
+            return cradle_core.ToolCheck {
+                name: "direct-usb",
+                available: false,
+                role,
+                detail: doc.detail.clone(),
+            }
+        }
+    }
+    let err_detail = res.stderr.trim()
+    let detail = if !err_detail.is_empty() {
+        err_detail
+    } else if !trimmed.is_empty() {
+        trimmed
+    } else {
+        "libusb unavailable (hydraulics --probe-usb exited ${res.exit_code})"
+    }
+    cradle_core.ToolCheck {
+        name: "direct-usb",
+        available: false,
+        role,
+        detail,
+    }
+}
+
 pub fn run_doctor(config: cradle_core.CradleConfig) -> cradle_core.DoctorOutput needs { Runner } {
     let cfg_path = config_path()
     let cfg_exists = Runner.file_exists(cfg_path)
@@ -422,6 +521,10 @@ pub fn run_doctor(config: cradle_core.CradleConfig) -> cradle_core.DoctorOutput 
     tools.push(probe_tool(ToolSpec { label: "sw", bin: "sw", check_arg: "--version", role: "Somewhere remote sandboxes" }))
     tools.push(probe_tool(ToolSpec { label: "ios-pilot", bin: "ios-pilot", check_arg: "--help", role: "optional cross-machine physical iOS CLI" }))
     tools.push(probe_tool(ToolSpec { label: "shelf", bin: "shelf", check_arg: "--version", role: "optional Fairly Certain artefact ledger" }))
+    let adb_ok = tools[0].available
+    let hyd_ok = tools[1].available
+    let xc_ok = tools[3].available
+    tools.push(check_direct_usb_readiness(adb_ok, hyd_ok))
 
     let peers = Vec.new<cradle_core.PeerCheck>()
     let ctl_dir = ssh_control_dir()
@@ -446,8 +549,6 @@ pub fn run_doctor(config: cradle_core.CradleConfig) -> cradle_core.DoctorOutput 
         i += 1
     }
 
-    let adb_ok = tools[0].available
-    let xc_ok = tools[3].available
     cradle_core.DoctorOutput {
         ok: adb_ok || xc_ok,
         config_path: cfg_path,
