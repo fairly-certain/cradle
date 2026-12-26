@@ -137,17 +137,43 @@ pub fn main() -> u8 {
             ?? (cradle_providers.Runner.env_var("ANDROID_SDK_ROOT") ?? "")
         let home_dir = cradle_providers.Runner.env_var("HOME") ?? ""
         let xdg_runtime_dir = cradle_providers.Runner.env_var("XDG_RUNTIME_DIR") ?? ""
+        let live_android_home = android_home.clone()
+        let live_home_dir = home_dir.clone()
+        let live_xdg_runtime_dir = xdg_runtime_dir.clone()
         let worker_cfg = cfg.clone()
 
-        let results = std.sync.Channel.new<DiscoveryBatch>(1)
+        let results = std.sync.Channel.new<DiscoveryBatch>(4)
+        let live_req = std.sync.Channel.new<bool>(1)
+        let live_res = std.sync.Channel.new<Vec<str>>(1)
         let state = new_loading_state(move cfg, dry_run)
 
         scope {
             let initial_job = fork {
                 provide { cradle_providers.Runner.Worker(android_home, home_dir, xdg_runtime_dir) } {
+                    let local = cradle_providers.discover_local_android(worker_cfg)
+                    let live_local = if std.os.target() is .Linux {
+                        cradle_providers.active_mirror_serials()
+                    } else {
+                        Vec.new<str>()
+                    }
+                    let _ = results.try_send(DiscoveryBatch { list: move local, live_serials: move live_local, is_final: false, gen: 0 })
                     let found = cradle_providers.discover_all_with(worker_cfg)
                     let live = cradle_providers.active_mirror_serials()
-                    let _ = results.try_send(DiscoveryBatch { list: move found, live_serials: move live })
+                    let _ = results.try_send(DiscoveryBatch { list: move found, live_serials: move live, is_final: true, gen: 0 })
+                }
+            }
+
+            let live_job = fork {
+                provide { cradle_providers.Runner.Worker(live_android_home, live_home_dir, live_xdg_runtime_dir) } {
+                    while true {
+                        let req: Option<bool> = try { live_req.recv()? }
+                        let .Some(should_scan) = req else { break }
+                        if !should_scan {
+                            break
+                        }
+                        let polled = cradle_providers.active_mirror_serials()
+                        let _ = live_res.try_send(move polled)
+                    }
                 }
             }
 
@@ -157,8 +183,14 @@ pub fn main() -> u8 {
             }
             let sh = ui.Window.open(960.0, 640.0, "Cradle", ui.tokens.Theme.Dark, mode)
             if !sh.is_open() {
+                let _ = live_req.try_recv()
+                let _ = live_req.try_send(false)
+                std.sync.Channel.close(live_req)
                 std.tasks.Task.join_ok(move initial_job)
+                std.tasks.Task.join_ok(move live_job)
                 std.sync.Channel.release(move results)
+                std.sync.Channel.release(move live_req)
+                std.sync.Channel.release(move live_res)
                 return 2
             }
             let _ = sh.set_min_size(760.0, 480.0)
@@ -183,16 +215,39 @@ pub fn main() -> u8 {
                 |s, mut v| draw_gui(s, mut v),
                 |mut s, move msg, move cmds| {
                     on_gui_msg(mut s, move msg, mut cmds)
-                    match results.try_recv() {
-                        .Ok { value } => {
-                            let DiscoveryBatch { list, live_serials } = move value
-                            apply_discovery(mut s, move list, move live_serials)
+                    if s.pending_op == .RefreshLiveSessions {
+                        s.pending_op = .None
+                        if !s.loading && !s.live_poll_inflight {
+                            match live_req.try_send(true) {
+                                .Ok { .. } => {
+                                    s.live_poll_inflight = true
+                                    if !s.refreshing_remotes {
+                                        cmds.after(std.time.millis(33), .PollWorker)
+                                    }
+                                }
+                                .Err { .. } => ()
+                            }
                         }
-                        .Err { .. } => ()
-                    }
-                    if s.pending_op != .None {
+                    } else if s.pending_op != .None {
                         provide { std.sys.Host, cradle_providers.Runner.Live } {
                             execute_pending(mut s)
+                        }
+                    }
+                    while true {
+                        match results.try_recv() {
+                            .Ok { value } => apply_discovery_batch(mut s, move value)
+                            .Err { .. } => break
+                        }
+                    }
+                    while true {
+                        match live_res.try_recv() {
+                            .Ok { value } => {
+                                s.live_poll_inflight = false
+                                if !s.loading {
+                                    s.live_serials = move value
+                                }
+                            }
+                            .Err { .. } => break
                         }
                     }
                     cmds
@@ -200,9 +255,15 @@ pub fn main() -> u8 {
             )
 
             sh.close()
+            let _ = live_req.try_recv()
+            let _ = live_req.try_send(false)
+            std.sync.Channel.close(live_req)
             std.tasks.Task.join_ok(move initial_job)
+            std.tasks.Task.join_ok(move live_job)
         }
         std.sync.Channel.release(move results)
+        std.sync.Channel.release(move live_req)
+        std.sync.Channel.release(move live_res)
         0
     }
 }

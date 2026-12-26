@@ -4,6 +4,7 @@ namespace cradle_gui
 pub enum PendingOp {
     None
     Refresh
+    RefreshLiveSessions
     Mirror
     Boot
     Forward
@@ -19,6 +20,7 @@ pub enum PendingOp {
 pub enum GuiMsg {
     BeginPoll
     PollWorker
+    PollLiveSessions
     QueryChanged { text: str }
     FocusSearch
     SelectDevice { id: str }
@@ -77,6 +79,8 @@ pub fn inks() -> Ink {
 pub struct DiscoveryBatch {
     pub list: cradle_core.ListOutput
     pub live_serials: Vec<str>
+    pub is_final: bool = true
+    pub gen: u64 = 0
 }
 
 pub struct GuiState {
@@ -91,9 +95,15 @@ pub struct GuiState {
     pub query: str = ""
     pub dry_run: bool = false
     pub loading: bool = false
+    pub refreshing_remotes: bool = false
+    pub discovery_gen: u64 = 0
+    pub live_poll_active: bool = false
+    pub live_poll_inflight: bool = false
     pub action_note: str = ""
     pub action_error: str = ""
     pub pending_op: PendingOp = .None
+    pub pending_target: Option<cradle_core.Target> = .None
+    pub pending_link_url: str = ""
     pub link_open: bool = false
     pub link_url: str = ""
     pub logs_open: bool = false
@@ -115,6 +125,7 @@ pub fn new_loading_state(move config: cradle_core.CradleConfig, dry_run: bool) -
         preferred_routes: Map.new<str, str>(),
         dry_run,
         loading: true,
+        refreshing_remotes: true,
     }
 }
 
@@ -124,13 +135,38 @@ pub fn new_gui_state(move config: cradle_core.CradleConfig, move discovered: cra
     state
 }
 
+pub fn apply_discovery_batch(mut state: GuiState, move batch: DiscoveryBatch) {
+    let DiscoveryBatch { list, live_serials, is_final, gen } = move batch
+    if gen < state.discovery_gen {
+        return ()
+    }
+    if is_final {
+        state.loading = false
+        state.refreshing_remotes = false
+        state.all_targets = list.targets
+        state.warnings = list.warnings
+        state.live_serials = live_serials
+        state.devices = list.devices
+        recompute_visible(mut state)
+        return ()
+    }
+    state.refreshing_remotes = true
+    if list.devices.len() > 0 {
+        state.loading = false
+        state.all_targets = list.targets
+        state.warnings = list.warnings
+        state.live_serials = live_serials
+        state.devices = list.devices
+        recompute_visible(mut state)
+    } else {
+        state.loading = true
+        state.live_serials = live_serials
+    }
+}
+
 pub fn apply_discovery(mut state: GuiState, move discovered: cradle_core.ListOutput, move live_serials: Vec<str>) {
-    state.loading = false
-    state.all_targets = discovered.targets
-    state.warnings = discovered.warnings
-    state.live_serials = live_serials
-    state.devices = discovered.devices
-    recompute_visible(mut state)
+    let gen = state.discovery_gen
+    apply_discovery_batch(mut state, DiscoveryBatch { list: move discovered, live_serials: move live_serials, is_final: true, gen })
 }
 
 pub fn recompute_visible(mut state: GuiState) {
@@ -178,6 +214,10 @@ pub fn recompute_visible(mut state: GuiState) {
 
     // Preserve selection by device id across refreshes.
     if state.visible_devices.len() == 0 {
+        if !state.selected_id.is_empty() {
+            state.link_open = false
+            state.link_url = ""
+        }
         state.selected_id = ""
         return ()
     }
@@ -191,6 +231,10 @@ pub fn recompute_visible(mut state: GuiState) {
         k += 1
     }
     if !found {
+        if !state.selected_id.is_empty() {
+            state.link_open = false
+            state.link_url = ""
+        }
         state.selected_id = state.devices[state.visible_devices[0]].id.clone()
     }
 }
@@ -297,17 +341,40 @@ priv fn selected_geometry(state: GuiState) -> (f32, f32, bool) {
     (0.0, 0.0, false)
 }
 
+priv fn schedule_device_op(mut state: GuiState, op: PendingOp) {
+    if selected_active_target(state) is .Some(t) {
+        state.action_error = ""
+        state.pending_op = op
+        state.pending_target = .Some(t)
+    } else {
+        state.action_error = "No device selected"
+        state.pending_op = .None
+        state.pending_target = .None
+    }
+}
+
 pub fn on_gui_msg(mut state: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) {
     match msg {
         .BeginPoll => {
-            if state.loading {
+            if state.loading || state.refreshing_remotes {
                 cmds.after(std.time.millis(33), .PollWorker)
+            }
+            if !state.live_poll_active {
+                state.live_poll_active = true
+                cmds.after(std.time.millis(1000), .PollLiveSessions)
             }
         }
         .PollWorker => {
-            if state.loading {
+            if state.loading || state.refreshing_remotes || state.live_poll_inflight {
                 cmds.after(std.time.millis(33), .PollWorker)
             }
+        }
+        .PollLiveSessions => {
+            state.live_poll_active = true
+            if !state.loading && state.pending_op == .None && !state.live_poll_inflight {
+                state.pending_op = .RefreshLiveSessions
+            }
+            cmds.after(std.time.millis(1000), .PollLiveSessions)
         }
         .QueryChanged { text } => {
             state.query = text
@@ -357,43 +424,60 @@ pub fn on_gui_msg(mut state: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMs
                 if selected_active_target(state) is .Some(t) {
                     if t.state == "stopped" && has_cap(t, "boot") {
                         state.pending_op = .Boot
+                        state.pending_target = .Some(t)
                     } else if has_cap(t, "mirror") {
                         state.pending_op = .Mirror
+                        state.pending_target = .Some(t)
                     } else if has_cap(t, "boot") {
                         state.pending_op = .Boot
+                        state.pending_target = .Some(t)
                     }
+                } else {
+                    state.action_error = "No device selected"
+                    state.pending_op = .None
+                    state.pending_target = .None
                 }
             }
         }
         .TriggerPrimary => {
             if state.link_open {
-                state.pending_op = .OpenLink
+                let url = state.link_url.trim()
+                if url.is_empty() {
+                    state.action_error = "Enter a URL to open"
+                    return ()
+                }
+                state.pending_link_url = url
+                schedule_device_op(mut state, .OpenLink)
                 return ()
             }
             if selected_active_target(state) is .Some(t) {
                 state.action_error = ""
                 if t.state == "stopped" && has_cap(t, "boot") {
                     state.pending_op = .Boot
+                    state.pending_target = .Some(t)
                 } else if has_cap(t, "mirror") {
                     state.pending_op = .Mirror
+                    state.pending_target = .Some(t)
                 } else if has_cap(t, "boot") {
                     state.pending_op = .Boot
+                    state.pending_target = .Some(t)
                 } else {
                     state.action_error = "${t.name} is not ready (${t.state})"
                 }
+            } else {
+                state.action_error = "No device selected"
+                state.pending_op = .None
+                state.pending_target = .None
             }
         }
         .TriggerForward => {
-            state.action_error = ""
-            state.pending_op = .Forward
+            schedule_device_op(mut state, .Forward)
         }
         .TriggerDebug => {
-            state.action_error = ""
-            state.pending_op = .Debug
+            schedule_device_op(mut state, .Debug)
         }
         .TriggerShot => {
-            state.action_error = ""
-            state.pending_op = .Shot
+            schedule_device_op(mut state, .Shot)
         }
         .ToggleLinkInput => {
             state.link_open = !state.link_open
@@ -406,9 +490,10 @@ pub fn on_gui_msg(mut state: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMs
             state.link_url = text
         }
         .SubmitLink => {
-            if !state.link_url.trim().is_empty() {
-                state.action_error = ""
-                state.pending_op = .OpenLink
+            let url = state.link_url.trim()
+            if !url.is_empty() {
+                state.pending_link_url = url
+                schedule_device_op(mut state, .OpenLink)
             } else {
                 state.action_error = "Enter a URL (e.g. https://example.com or myapp://...)"
             }
@@ -416,10 +501,16 @@ pub fn on_gui_msg(mut state: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMs
         .ToggleLogs => {
             if state.logs_open {
                 state.logs_open = false
-            } else {
+            } else if selected_active_target(state) is .Some(t) {
                 state.logs_open = true
                 state.logs_text = "Loading logs..."
+                state.action_error = ""
                 state.pending_op = .LoadLogs
+                state.pending_target = .Some(t)
+            } else {
+                state.action_error = "No device selected"
+                state.pending_op = .None
+                state.pending_target = .None
             }
         }
         .CloseLogs => {
@@ -429,12 +520,14 @@ pub fn on_gui_msg(mut state: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMs
             state.loading = true
             state.action_error = ""
             state.pending_op = .Refresh
+            state.pending_target = .None
         }
         .OpenPairQr => {
             state.pair_gen += 1
             state.action_error = ""
             state.action_note = ""
             state.pending_op = .StartPairQr
+            state.pending_target = .None
             cmds.after(std.time.millis(1200), .PollPairQr { gen: state.pair_gen })
         }
         .ClosePairQr => {
@@ -445,6 +538,7 @@ pub fn on_gui_msg(mut state: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMs
         .PollPairQr { gen } => {
             if state.pair_session.is_some() && gen == state.pair_gen {
                 state.pending_op = .PollPairQr
+                state.pending_target = .None
                 cmds.after(std.time.millis(1200), .PollPairQr { gen })
             }
         }
@@ -471,14 +565,22 @@ pub fn on_gui_msg(mut state: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMs
 pub fn execute_pending(mut state: GuiState) needs { cradle_providers.Runner } {
     let op = state.pending_op
     state.pending_op = .None
+    let target_opt = std.mem.replace(mut state.pending_target, .None)
     if op == .None {
         return ()
     }
     if op == .Refresh {
         let discovered = cradle_providers.discover_all_with(state.config)
         let live = cradle_providers.active_mirror_serials()
+        state.discovery_gen += 1
         apply_discovery(mut state, move discovered, move live)
         state.action_note = "Refreshed"
+        return ()
+    }
+    if op == .RefreshLiveSessions {
+        if !state.loading {
+            state.live_serials = cradle_providers.active_mirror_serials()
+        }
         return ()
     }
     if op == .StartPairQr {
@@ -507,6 +609,7 @@ pub fn execute_pending(mut state: GuiState) needs { cradle_providers.Runner } {
                     state.pair_qr = .None
                     let discovered = cradle_providers.discover_all_with(state.config)
                     let live = cradle_providers.active_mirror_serials()
+                    state.discovery_gen += 1
                     apply_discovery(mut state, move discovered, move live)
                     state.action_note = message
                     state.action_error = ""
@@ -520,7 +623,7 @@ pub fn execute_pending(mut state: GuiState) needs { cradle_providers.Runner } {
         return ()
     }
 
-    let .Some(t) = selected_active_target(state) else {
+    let .Some(t) = target_opt else {
         state.action_error = "No device selected"
         return ()
     }
@@ -582,7 +685,8 @@ pub fn execute_pending(mut state: GuiState) needs { cradle_providers.Runner } {
             }
         }
         .OpenLink => {
-            let url = state.link_url.trim()
+            let captured_url = std.mem.replace(mut state.pending_link_url, "")
+            let url = if captured_url.is_empty() { state.link_url.trim() } else { captured_url }
             if url.is_empty() {
                 state.action_error = "Enter a URL to open"
                 return ()
@@ -610,6 +714,7 @@ pub fn execute_pending(mut state: GuiState) needs { cradle_providers.Runner } {
         }
         .None => ()
         .Refresh => ()
+        .RefreshLiveSessions => ()
         .StartPairQr => ()
         .PollPairQr => ()
     }
@@ -1245,6 +1350,20 @@ pub fn draw_gui(state: GuiState, mut v: ui.View<GuiMsg>) {
                     })
                 }
             })
+
+            // Quiet status line while secondary discovery continues after local devices appeared
+            if state.refreshing_remotes && !state.loading {
+                v.row(
+                    "bg-status",
+                    ui.Box {
+                        w: .Fill,
+                        h: .Fixed { pt: 28.0 },
+                        align: .Center,
+                        pad: ui.Insets.xy(20.0, 0.0),
+                    },
+                    |mut v| say(mut v, "t", "Checking peers & emulators...", 12.0, ui.FACE_REGULAR, c.muted),
+                )
+            }
 
             // Optional 200 pt bottom logs drawer
             if state.logs_open {

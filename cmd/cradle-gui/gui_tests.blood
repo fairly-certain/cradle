@@ -224,3 +224,529 @@ test "cradle-gui refresh populates live hydraulics sessions and mirror focuses r
         assert state.action_note.contains("7777")
     }
 }
+
+priv fn has_after(move cmds: ui.Cmds<GuiMsg>, want_delay_ns: u64, want_msg: GuiMsg) -> bool {
+    let seen = false
+    cmds.drain { move eff =>
+        match eff {
+            .After { delay_ns, msg } => {
+                if delay_ns == want_delay_ns && msg == want_msg {
+                    seen = true
+                }
+            }
+            _ => ()
+        }
+    }
+    seen
+}
+
+test "cradle-gui BeginPoll guards duplicate 1s timers and PollLiveSessions refreshes without clobbering status" {
+    provide { FakeGuiRunner } {
+        let cfg = cradle_core.default_config()
+        let load_state = new_loading_state(move cfg, false)
+        let cmds = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut load_state, .BeginPoll, mut cmds)
+        assert load_state.live_poll_active
+        assert cmds.len() == 2
+        let saw_worker = false
+        let saw_live = false
+        cmds.drain { move eff =>
+            match eff {
+                .After { delay_ns, msg } => {
+                    if delay_ns == 33_000_000 && msg == .PollWorker {
+                        saw_worker = true
+                    } else if delay_ns == 1_000_000_000 && msg == .PollLiveSessions {
+                        saw_live = true
+                    }
+                }
+                _ => ()
+            }
+        }
+        assert saw_worker
+        assert saw_live
+
+        // Calling BeginPoll again must not start a duplicate 1s PollLiveSessions chain
+        let cmds2 = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut load_state, .BeginPoll, mut cmds2)
+        assert cmds2.len() == 1
+        assert has_after(move cmds2, 33_000_000, .PollWorker)
+
+        // While loading, PollLiveSessions keeps ticking but skips RefreshLiveSessions
+        let cmds_wait = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut load_state, .PollLiveSessions, mut cmds_wait)
+        assert load_state.pending_op == .None
+        assert cmds_wait.len() == 1
+        assert has_after(move cmds_wait, 1_000_000_000, .PollLiveSessions)
+
+        // Even if RefreshLiveSessions is executed manually while loading, live_serials is untouched
+        load_state.pending_op = .RefreshLiveSessions
+        execute_pending(mut load_state)
+        assert load_state.live_serials.len() == 0
+
+        // Once loaded, PollLiveSessions schedules next 1s tick and refreshes live_serials without clobbering note/error
+        let cfg2 = cradle_core.default_config()
+        let discovered = cradle_providers.discover_all_with(cfg2)
+        let state = new_gui_state(move cfg2, move discovered, Vec.new<str>(), false)
+        state.action_note = "Previous note"
+        state.action_error = "Previous error"
+
+        let cmds_tick = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut state, .PollLiveSessions, mut cmds_tick)
+        assert state.pending_op == .RefreshLiveSessions
+        assert cmds_tick.len() == 1
+        assert has_after(move cmds_tick, 1_000_000_000, .PollLiveSessions)
+
+        execute_pending(mut state)
+        assert state.pending_op == .None
+        assert state.live_serials.len() == 1
+        assert state.live_serials[0] == "SERUSB01"
+        assert state.action_note == "Previous note"
+        assert state.action_error == "Previous error"
+
+        // Do not overwrite an already-queued user operation
+        state.pending_op = .Mirror
+        let cmds_busy = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut state, .PollLiveSessions, mut cmds_busy)
+        assert state.pending_op == .Mirror
+        assert cmds_busy.len() == 1
+        assert has_after(move cmds_busy, 1_000_000_000, .PollLiveSessions)
+    }
+}
+
+test "cradle-gui progressive discovery shows local devices early, preserves selection and route, and stops fast poll on final batch" {
+    provide { FakeGuiRunner } {
+        // Case 1: Empty partial batch keeps loading=true and fast poll running until final batch
+        let cfg_empty = cradle_core.default_config()
+        cfg_empty.peers.push("mac")
+        let s_empty = new_loading_state(move cfg_empty, true)
+        assert s_empty.loading
+        assert s_empty.refreshing_remotes
+
+        let empty_list = cradle_core.ListOutput {
+            devices: Vec.new<cradle_core.Device>(),
+            targets: Vec.new<cradle_core.Target>(),
+            warnings: Vec.new<str>(),
+        }
+        apply_discovery_batch(mut s_empty, DiscoveryBatch { list: move empty_list, live_serials: Vec.new<str>(), is_final: false })
+        assert s_empty.loading
+        assert s_empty.refreshing_remotes
+        let p_empty = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut s_empty, .PollWorker, mut p_empty)
+        assert p_empty.len() == 1
+        assert has_after(move p_empty, 33_000_000, .PollWorker)
+
+        let full_for_empty = cradle_providers.discover_all_with(s_empty.config)
+        apply_discovery_batch(mut s_empty, DiscoveryBatch { list: move full_for_empty, live_serials: Vec.new<str>(), is_final: true })
+        assert !s_empty.loading
+        assert !s_empty.refreshing_remotes
+        assert s_empty.devices.len() == 5
+        let p_empty_done = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut s_empty, .PollWorker, mut p_empty_done)
+        assert p_empty_done.len() == 0
+
+        // Case 2: Local Android batch clears loading immediately, keeps refreshing_remotes=true, renders status line
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        let state = new_loading_state(move cfg, true)
+        let local = cradle_providers.discover_local_android(state.config)
+        let local_live: Vec<str> = ["SERUSB01"]
+        apply_discovery_batch(mut state, DiscoveryBatch { list: move local, live_serials: move local_live, is_final: false })
+        assert !state.loading
+        assert state.refreshing_remotes
+        // discover_local_android skips ro.serialno shell probes for <10ms startup, so raw IP:port stays separate until final batch merges it
+        assert state.devices.len() == 2
+        assert state.selected_id == "SERUSB01"
+        assert state.live_serials.len() == 1
+
+        // Fast 33 ms PollWorker stays active while refreshing_remotes is true
+        let p_mid = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut state, .PollWorker, mut p_mid)
+        assert p_mid.len() == 1
+        assert has_after(move p_mid, 33_000_000, .PollWorker)
+
+        // User switches preferred route on local phone before final batch arrives
+        let .Some(local_dev) = selected_device(state) else { assert false; return () }
+        assert local_dev.routes.len() == 2
+        let route_cmds = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut state, .SelectRoute { device_id: "SERUSB01", route_key: cradle_core.route_pref_key(local_dev.routes[1]) }, mut route_cmds)
+        let .Some(before_t) = selected_active_target(state) else { assert false; return () }
+        assert before_t.transport == "wifi"
+
+        // Render partial state with unobtrusive "Checking peers & emulators..." footer
+        let scene = ui.Scene.open<GuiMsg>(1024, 960.0, 640.0)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+        assert shell.presented >= 1
+        assert shell.quads > 0
+        assert shell.runs > 0
+
+        // Final batch arrives: full list merged, preferred route preserved, fast poll stops
+        let full = cradle_providers.discover_all_with(state.config)
+        let full_live: Vec<str> = ["SERUSB01"]
+        apply_discovery_batch(mut state, DiscoveryBatch { list: move full, live_serials: move full_live, is_final: true })
+        assert !state.loading
+        assert !state.refreshing_remotes
+        assert state.devices.len() == 5
+        assert state.selected_id == "SERUSB01"
+        let .Some(after_t) = selected_active_target(state) else { assert false; return () }
+        assert after_t.transport == "wifi"
+
+        let p_done = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut state, .PollWorker, mut p_done)
+        assert p_done.len() == 0
+
+        // Case 3: Non-first device selection preserved when final batch prepends earlier devices
+        let cfg3 = cradle_core.default_config()
+        cfg3.peers.push("mac")
+        let s3 = new_loading_state(move cfg3, true)
+        let full3_early = cradle_providers.discover_all_with(s3.config)
+        let full3_final = cradle_providers.discover_all_with(s3.config)
+        let only_moto_devs = Vec.new<cradle_core.Device>()
+        let di: u64 = 0
+        while di < full3_early.devices.len() {
+            if full3_early.devices[di].id == "SERUSB02" {
+                only_moto_devs.push(full3_early.devices[di].clone())
+            }
+            di += 1
+        }
+        assert only_moto_devs.len() == 1
+        let partial_moto = cradle_core.ListOutput {
+            devices: only_moto_devs,
+            targets: full3_early.targets,
+            warnings: Vec.new<str>(),
+        }
+        apply_discovery_batch(mut s3, DiscoveryBatch { list: move partial_moto, live_serials: Vec.new<str>(), is_final: false })
+        assert s3.selected_id == "SERUSB02"
+        apply_discovery_batch(mut s3, DiscoveryBatch { list: move full3_final, live_serials: Vec.new<str>(), is_final: true })
+        assert s3.devices.len() == 5
+        assert s3.selected_id == "SERUSB02"
+    }
+}
+
+layer TargetCheckRunner: cradle_providers.Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        let joined = std.text.join(args, " ")
+        if program == "ssh" || program == "adb" {
+            return cradle_providers.CmdResult { exit_code: 1, stdout: "", stderr: "CMD:$program:$joined", timed_out: false, missing: false }
+        }
+        cradle_providers.CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 9002 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(program: str, move args: Vec<str>, _out_path: str, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        let joined = std.text.join(args, " ")
+        cradle_providers.CmdResult { exit_code: 1, stdout: "", stderr: "SHOT:$program:$joined", timed_out: false, missing: false }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn sleep_ms(_ms: u64) { () }
+}
+
+layer PairedQrRunner: cradle_providers.Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        if program == "adb" && args.len() >= 2 && args[0] == "mdns" && args[1] == "services" {
+            let svc = cradle_core.new_pairing_session_from_bytes(Vec.filled(20u64, 42u8).view_of()).service_name
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: "List of discovered mdns services\n$svc\t_adb-tls-pairing._tcp\t198.51.100.77:37000\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" && args.len() >= 1 && args[0] == "pair" {
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: "Successfully paired to 198.51.100.77:37000\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" && args.len() >= 2 && args[0] == "devices" {
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: "List of devices attached\nadb-SERPAIRED01-00A1._adb-tls-connect._tcp device model:Pixel_9 device:P9 transport_id:9\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "--list-sessions" {
+            return cradle_providers.CmdResult { exit_code: 0, stdout: "[]", stderr: "", timed_out: false, missing: false }
+        }
+        cradle_providers.CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 9003 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn sleep_ms(_ms: u64) { () }
+}
+
+priv fn only_device_batch(list: cradle_core.ListOutput, keep_id: str, live_serials: Vec<str>, is_final: bool, gen: u64) -> DiscoveryBatch {
+    let devs = Vec.new<cradle_core.Device>()
+    let i: u64 = 0
+    while i < list.devices.len() {
+        if list.devices[i].id == keep_id {
+            devs.push(list.devices[i].clone())
+        }
+        i += 1
+    }
+    DiscoveryBatch {
+        list: cradle_core.ListOutput {
+            devices: devs,
+            targets: list.targets.clone(),
+            warnings: list.warnings.clone(),
+        },
+        live_serials: live_serials.clone(),
+        is_final,
+        gen,
+    }
+}
+
+test "cradle-gui captures pending_target at click time so background removal never retargets another phone" {
+    let full_for_shot = provide { FakeGuiRunner } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        cradle_providers.discover_all_with(cfg)
+    }
+    let full_for_link = provide { FakeGuiRunner } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        cradle_providers.discover_all_with(cfg)
+    }
+    let full_for_fwd = provide { FakeGuiRunner } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        cradle_providers.discover_all_with(cfg)
+    }
+    let only_one_shot = only_device_batch(full_for_shot, "SERUSB01", Vec.new<str>(), true, 0)
+    let only_one_link = only_device_batch(full_for_link, "SERUSB01", Vec.new<str>(), true, 0)
+    let only_one_fwd = only_device_batch(full_for_fwd, "SERUSB01", Vec.new<str>(), true, 0)
+
+    // 1. Screenshot scheduled on SERUSB02 still targets SERUSB02 after batch leaves only SERUSB01
+    let cfg1 = cradle_core.default_config()
+    cfg1.peers.push("mac")
+    let s1 = new_gui_state(move cfg1, move full_for_shot, Vec.new<str>(), false)
+    let cmds = ui.Cmds.new<GuiMsg>()
+    on_gui_msg(mut s1, .SelectDevice { id: "SERUSB02" }, mut cmds)
+    on_gui_msg(mut s1, .TriggerShot, mut cmds)
+    assert s1.pending_op == .Shot
+    assert s1.pending_target.is_some()
+    apply_discovery_batch(mut s1, move only_one_shot)
+    assert s1.selected_id == "SERUSB01"
+    provide { TargetCheckRunner } {
+        execute_pending(mut s1)
+    }
+    assert s1.pending_target.is_none()
+    assert s1.action_error.contains("SHOT:ssh:")
+    assert s1.action_error.contains("SERUSB02")
+    assert !s1.action_error.contains("SERUSB01")
+
+    // 2. OpenLink scheduled on SERUSB02 still targets SERUSB02 after batch leaves only SERUSB01
+    let cfg2 = cradle_core.default_config()
+    cfg2.peers.push("mac")
+    let s2 = new_gui_state(move cfg2, move full_for_link, Vec.new<str>(), false)
+    on_gui_msg(mut s2, .SelectDevice { id: "SERUSB02" }, mut cmds)
+    on_gui_msg(mut s2, .LinkChanged { text: "https://example.com" }, mut cmds)
+    on_gui_msg(mut s2, .SubmitLink, mut cmds)
+    assert s2.pending_op == .OpenLink
+    apply_discovery_batch(mut s2, move only_one_link)
+    assert s2.selected_id == "SERUSB01"
+    provide { TargetCheckRunner } {
+        execute_pending(mut s2)
+    }
+    assert s2.pending_target.is_none()
+    assert s2.action_error.contains("CMD:ssh:")
+    assert s2.action_error.contains("SERUSB02")
+    assert !s2.action_error.contains("SERUSB01")
+
+    // 3. Forward scheduled on SERUSB02 still targets SERUSB02 after batch leaves only SERUSB01
+    let cfg3 = cradle_core.default_config()
+    cfg3.peers.push("mac")
+    let s3 = new_gui_state(move cfg3, move full_for_fwd, Vec.new<str>(), false)
+    on_gui_msg(mut s3, .SelectDevice { id: "SERUSB02" }, mut cmds)
+    on_gui_msg(mut s3, .TriggerForward, mut cmds)
+    assert s3.pending_op == .Forward
+    apply_discovery_batch(mut s3, move only_one_fwd)
+    assert s3.selected_id == "SERUSB01"
+    provide { TargetCheckRunner } {
+        execute_pending(mut s3)
+    }
+    assert s3.pending_target.is_none()
+    assert s3.action_error.contains("CMD:ssh:")
+    assert s3.action_error.contains("SERUSB02")
+    assert !s3.action_error.contains("SERUSB01")
+
+    // 4. OpenLink form open on SERUSB02 closes and clears URL when SERUSB02 disappears before submit
+    let cfg_pre = cradle_core.default_config()
+    cfg_pre.peers.push("mac")
+    let full_pre = provide { FakeGuiRunner } { cradle_providers.discover_all_with(cfg_pre) }
+    let only_one_pre = only_device_batch(full_pre, "SERUSB01", Vec.new<str>(), true, 0)
+    let s_pre = new_gui_state(move cfg_pre, move full_pre, Vec.new<str>(), false)
+    on_gui_msg(mut s_pre, .SelectDevice { id: "SERUSB02" }, mut cmds)
+    on_gui_msg(mut s_pre, .ToggleLinkInput, mut cmds)
+    on_gui_msg(mut s_pre, .LinkChanged { text: "https://example.com/secret" }, mut cmds)
+    assert s_pre.link_open
+    apply_discovery_batch(mut s_pre, move only_one_pre)
+    assert s_pre.selected_id == "SERUSB01"
+    assert !s_pre.link_open
+    assert s_pre.link_url.is_empty()
+    on_gui_msg(mut s_pre, .SubmitLink, mut cmds)
+    assert s_pre.pending_op == .None
+    assert s_pre.pending_target.is_none()
+
+    // 5. Device-targeted ops with no device selected fail cleanly with no pending_op
+    let s_empty = new_loading_state(cradle_core.default_config(), false)
+    on_gui_msg(mut s_empty, .TriggerShot, mut cmds)
+    assert s_empty.pending_op == .None
+    assert s_empty.pending_target.is_none()
+    assert s_empty.action_error == "No device selected"
+    s_empty.action_error = ""
+    on_gui_msg(mut s_empty, .TriggerForward, mut cmds)
+    assert s_empty.pending_op == .None
+    assert s_empty.action_error == "No device selected"
+    s_empty.action_error = ""
+    on_gui_msg(mut s_empty, .TriggerDebug, mut cmds)
+    assert s_empty.pending_op == .None
+    assert s_empty.action_error == "No device selected"
+    s_empty.action_error = ""
+    on_gui_msg(mut s_empty, .TriggerPrimary, mut cmds)
+    assert s_empty.pending_op == .None
+    assert s_empty.action_error == "No device selected"
+    s_empty.action_error = ""
+    on_gui_msg(mut s_empty, .ToggleLogs, mut cmds)
+    assert !s_empty.logs_open
+    assert s_empty.pending_op == .None
+    assert s_empty.action_error == "No device selected"
+
+    // 5. execute_pending never falls back to selected_id when pending_target is None
+    s3.pending_op = .Shot
+    s3.pending_target = .None
+    s3.action_error = ""
+    provide { TargetCheckRunner } {
+        execute_pending(mut s3)
+    }
+    assert s3.action_error == "No device selected"
+}
+
+test "cradle-gui discovery_gen ignores stale startup batches after manual refresh or QR pairing" {
+    provide { FakeGuiRunner } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        let state = new_loading_state(move cfg, true)
+        assert state.discovery_gen == 0
+        assert state.refreshing_remotes
+
+        let cmds = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut state, .TriggerRefresh, mut cmds)
+        execute_pending(mut state)
+        assert state.discovery_gen == 1
+        assert !state.loading
+        assert !state.refreshing_remotes
+        assert state.devices.len() == 5
+        assert state.live_serials.len() == 1
+
+        // Late gen:0 partial and final batches must be discarded completely
+        let stale_full = cradle_providers.discover_all_with(state.config)
+        let stale_partial = only_device_batch(stale_full, "SERUSB02", Vec.new<str>(), false, 0)
+        apply_discovery_batch(mut state, move stale_partial)
+        assert state.devices.len() == 5
+        assert state.selected_id == "SERUSB01"
+        assert !state.refreshing_remotes
+        assert state.live_serials.len() == 1
+
+        let stale_warn: Vec<str> = ["stale warning"]
+        let stale_final = DiscoveryBatch {
+            list: cradle_core.ListOutput {
+                devices: Vec.new<cradle_core.Device>(),
+                targets: Vec.new<cradle_core.Target>(),
+                warnings: stale_warn,
+            },
+            live_serials: Vec.new<str>(),
+            is_final: true,
+            gen: 0,
+        }
+        apply_discovery_batch(mut state, move stale_final)
+        assert state.devices.len() == 5
+        assert state.all_targets.len() == 7
+        assert state.warnings.len() == 0
+        assert state.live_serials.len() == 1
+        assert !state.loading
+        assert !state.refreshing_remotes
+    }
+
+    // Pairing completion also bumps discovery_gen so gen:0 batches cannot overwrite paired device
+    provide { PairedQrRunner } {
+        let state = new_loading_state(cradle_core.default_config(), false)
+        let cmds = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut state, .OpenPairQr, mut cmds)
+        execute_pending(mut state)
+        assert state.pair_session.is_some()
+        on_gui_msg(mut state, .PollPairQr { gen: state.pair_gen }, mut cmds)
+        execute_pending(mut state)
+        assert state.discovery_gen == 1
+        assert !state.loading
+        assert !state.refreshing_remotes
+        assert state.devices.len() == 1
+        assert state.action_note.contains("paired")
+
+        let stale_batch = DiscoveryBatch {
+            list: cradle_core.ListOutput {
+                devices: Vec.new<cradle_core.Device>(),
+                targets: Vec.new<cradle_core.Target>(),
+                warnings: Vec.new<str>(),
+            },
+            live_serials: Vec.new<str>(),
+            is_final: true,
+            gen: 0,
+        }
+        apply_discovery_batch(mut state, move stale_batch)
+        assert state.devices.len() == 1
+        assert state.action_note.contains("paired")
+    }
+}
+
+test "cradle-gui live_poll_inflight guards duplicate badge polls and keeps PollWorker active until drained" {
+    provide { FakeGuiRunner } {
+        let cfg = cradle_core.default_config()
+        let discovered = cradle_providers.discover_all_with(cfg)
+        let state = new_gui_state(move cfg, move discovered, Vec.new<str>(), false)
+        state.live_poll_inflight = true
+
+        // While a background live-session poll is in flight, PollLiveSessions skips queuing another
+        let cmds_tick = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut state, .PollLiveSessions, mut cmds_tick)
+        assert state.pending_op == .None
+        assert cmds_tick.len() == 1
+        assert has_after(move cmds_tick, 1_000_000_000, .PollLiveSessions)
+
+        // PollWorker keeps running while live_poll_inflight is true and stops once cleared
+        let cmds_poll = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut state, .PollWorker, mut cmds_poll)
+        assert cmds_poll.len() == 1
+        assert has_after(move cmds_poll, 33_000_000, .PollWorker)
+
+        state.live_poll_inflight = false
+        let cmds_stop = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut state, .PollWorker, mut cmds_stop)
+        assert cmds_stop.len() == 0
+    }
+}
