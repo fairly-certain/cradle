@@ -147,6 +147,7 @@ layer FakeRunner: Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -348,6 +349,7 @@ layer FakeStaleFocusRunner(move focus_calls: std.sync.Atomic<u64>): Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -376,6 +378,7 @@ layer FakeMissingHydraulicsRunner: Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -485,6 +488,7 @@ layer FakeAdbNoHydraulicsRunner: Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -554,6 +558,7 @@ layer FakeNoLibusbRunner: Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -598,6 +603,7 @@ layer FakeLibusbNoAdbRunner: Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -651,6 +657,7 @@ layer FakeMissingServerJarRunner: Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -722,6 +729,7 @@ layer FakeIncompatibleServerJarRunner: Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -832,6 +840,7 @@ layer FakeLinuxProcRunner(move hyd_calls: std.sync.Shared<std.sync.Atomic<u64>>)
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -897,6 +906,7 @@ layer FakeFastPathRunner(move ssh_calls: std.sync.Shared<std.sync.Atomic<u64>>, 
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -1002,6 +1012,7 @@ layer FakeMuxRunner(move saw_mux_probe: std.sync.Shared<std.sync.Atomic<u64>>, m
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -1083,6 +1094,7 @@ layer FakeRouteFallbackRunner(move adb_devices_calls: std.sync.Shared<std.sync.A
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -1143,6 +1155,7 @@ layer FakeXdgDirRunner(xdg_dir: str): Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -1279,6 +1292,7 @@ layer FakeMacSessionsRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -1354,6 +1368,7 @@ layer FakeMacRetryPingRunner(move ping_calls: std.sync.Shared<std.sync.Atomic<u6
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -1461,6 +1476,7 @@ layer FakePeerRouteRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -1628,6 +1644,7 @@ layer FakeDirectFocusRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -1886,6 +1903,7 @@ layer FakeZeroAdbMirrorRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -2121,6 +2139,7 @@ layer FakeSingleAdbFallbackRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -2297,6 +2316,7 @@ layer FakeThreeIdenticalPhonesRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -2356,6 +2376,7 @@ layer FakePeerCollisionTwoOnMacRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -2452,6 +2473,7 @@ layer FakeLocalPeerEmulatorRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -2564,6 +2586,7 @@ layer FakePeerOnlySessionRunner(move ipc_calls: std.sync.Shared<std.sync.Atomic<
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -2628,6 +2651,7 @@ layer FakeAliasSlugCollisionRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -2701,6 +2725,7 @@ layer FakePeerDirectUnavailableRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -2829,6 +2854,7 @@ layer FakeCliFocusExitRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -2929,6 +2955,7 @@ layer FakeHomeTrailingSlashRunner: Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -3015,6 +3042,7 @@ layer FakeIpcV2Runner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -3239,6 +3267,7 @@ priv layer FakeIpcMutationPolicyRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -3393,6 +3422,7 @@ priv layer FakeAdbAmStartRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -3722,6 +3752,7 @@ priv layer FakeAgentRpcRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -4321,6 +4352,7 @@ priv layer FakeBadUiDumpRunner(dump_stdout: str): Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -4395,6 +4427,7 @@ priv layer FakeDupRpcErrorRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -4480,6 +4513,7 @@ priv layer FakeMuxDoctorRunner(mux_json: str): Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -4617,6 +4651,7 @@ priv layer FakeMcpRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(path: str) -> Option<str> {
         if path == "/run/user/1000/cradle/shots" { return .Some("/run/user/1000/cradle/shots") }
         if path == "/run/user/1000/cradle/shots/sub" { return .Some("/run/user/1000/cradle/shots/sub") }
@@ -4869,6 +4904,7 @@ priv layer FakeNoMuxAndMuxWarnRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0xabu8) }
     fn now_ns() -> u64 { 4242u64 }
     fn lstat_exists(path: str) -> bool { !existing_path.is_empty() && path == existing_path }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(path: str) -> Option<str> {
         if path == "/priv/xdg/cradle/shots" { return .Some("/priv/xdg/cradle/shots") }
         if path == "/priv/xdg/cradle/shots/link_etc" { return .Some("/etc") }
@@ -5045,8 +5081,17 @@ test "B6 Runner.Live: canonicalize_dir, lstat_exists, and move_file_no_clobber r
         assert Runner.lstat_exists(real_dir)
         assert Runner.lstat_exists(reg_file)
         assert Runner.lstat_exists(link_dir)
+        assert Runner.lstat_exists(link_file)
         assert Runner.lstat_exists(dangling)
         assert !Runner.lstat_exists("$base/missing")
+
+        // lstat_is_regular accepts ONLY real regular files (rejecting dirs, file symlinks, dir symlinks, dangling, missing).
+        assert Runner.lstat_is_regular(reg_file)
+        assert !Runner.lstat_is_regular(real_dir)
+        assert !Runner.lstat_is_regular(link_dir)
+        assert !Runner.lstat_is_regular(link_file)
+        assert !Runner.lstat_is_regular(dangling)
+        assert !Runner.lstat_is_regular("$base/missing")
 
         // canonicalize_dir resolves symlinks to real dir (including /tmp -> /private/tmp on macOS)
         // and rejects files, missing, dangling, and loops.
@@ -5092,4 +5137,669 @@ test "B6 Runner.Live: canonicalize_dir, lstat_exists, and move_file_no_clobber r
         assert !Runner.lstat_exists(src4)
         assert !Runner.lstat_exists("$base/does-not-exist")
     } }
+}
+
+priv layer FakeWave2Runner(
+    reply_mode: str,
+    owner: str,
+    move recorded_cmds: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    move recorded_timeouts: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    move adb_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move written_files: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    move removed_files: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): Runner {
+    fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 2 && args[0] == "devices" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "List of devices attached\nSERW2001 device usb:1-1 model:Pixel_9 device:tokay transport_id:1\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" {
+            std.sync.Shared.with(adb_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 0, stdout: "<hierarchy></hierarchy>", stderr: "", timed_out: false, missing: false }
+        }
+        if program == "hydraulics" {
+            let line = std.text.join(args, " ")
+            std.sync.Shared.with_mutex(recorded_cmds, |mut v| { v.push(line) })
+            std.sync.Shared.with_mutex(recorded_timeouts, |mut v| { v.push(timeout_ms) })
+            if reply_mode == "missing" {
+                return CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+            }
+            if reply_mode == "timeout" {
+                return CmdResult { exit_code: 124, stdout: "", stderr: "", timed_out: true, missing: false }
+            }
+            if reply_mode == "dispatched_true" {
+                return CmdResult {
+                    exit_code: 1,
+                    stdout: "{\"ok\":false,\"code\":\"rpc_failed\",\"dispatched\":true,\"error\":\"injection failed\"}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if reply_mode == "missing_dispatched" {
+                return CmdResult {
+                    exit_code: 1,
+                    stdout: "{\"ok\":false,\"code\":\"daemon_unavailable\",\"error\":\"legacy no flag\"}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if reply_mode == "dup_keys" {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "{\"ok\":true,\"ok\":false,\"dispatched\":true}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if reply_mode == "batch_step_fail" {
+                return CmdResult {
+                    exit_code: 1,
+                    stdout: "{\"ok\":false,\"code\":\"step_failed\",\"dispatched\":true,\"error\":\"step 1 failed\",\"steps\":[{\"index\":0,\"ok\":true},{\"index\":1,\"ok\":false}],\"error_ui\":{\"nodes\":[]},\"error_shot_b64\":\"AAAA\"}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if args.len() >= 1 && args[0] == "shot" {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "{\"ok\":true,\"path\":\"tmp\",\"width\":1080,\"height\":2400,\"bytes\":512,\"elapsed_ms\":7,\"visual_diff\":{\"changed_ratio\":0.02}}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if args.len() >= 1 && args[0] == "act" {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "{\"ok\":true,\"target\":\"@e2\",\"bounds\":[10,20,100,200],\"dispatched\":true,\"elapsed_ms\":14}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if args.len() >= 1 && args[0] == "batch" {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "{\"ok\":true,\"steps\":[{\"index\":0,\"ok\":true}],\"dispatched\":true}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if args.len() >= 1 && args[0] == "wait" {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "{\"ok\":true,\"matched\":true,\"elapsed_ms\":22}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if args.len() >= 1 && args[0] == "ui" {
+                let has_diff = false
+                let di: u64 = 0
+                while di < args.len() {
+                    if args[di] == "--diff" { has_diff = true }
+                    di += 1
+                }
+                if has_diff {
+                    return CmdResult {
+                        exit_code: 0,
+                        stdout: "{\"changed\":true,\"snapshot_id\":\"s1\",\"prev_snapshot_id\":\"s0\",\"added\":[],\"removed\":[],\"modified\":[]}\n",
+                        stderr: "",
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "{\"display_id\":0,\"width\":1080,\"height\":2400,\"snapshot_id\":\"s1\",\"compact\":true,\"node_count\":0,\"truncated\":false,\"elements\":[]}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            return CmdResult { exit_code: 0, stdout: "{\"ok\":true}\n", stderr: "", timed_out: false, missing: false }
+        }
+        if program == "sw" && args.len() >= 2 && args[0] == "mobile" {
+            return CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+        }
+        if owner == "agent_skip_unused" {
+            return CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        std.sync.Shared.with(adb_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/w2/xdg") }
+        .None
+    }
+    fn file_exists(path: str) -> bool {
+        path.contains(".cradle-tmp-") || path == "/w2/xdg/cradle/shots/out.png"
+    }
+    fn read_file(path: str) -> Option<str> {
+        if path == "/tmp/bad_batch.json" {
+            return .Some("[{\"op\":\"invalid_op\"}]")
+        }
+        if path == "/tmp/good_batch.json" {
+            return .Some("[{\"op\":\"ui\"}]")
+        }
+        if path == "/tmp/wrap_batch.json" {
+            return .Some("{\"steps\":[{\"op\":\"ui\"}]}")
+        }
+        .None
+    }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(path: str) -> bool { path == "/w2/xdg/cradle/shots" }
+    fn write_file(path: str, _content: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(written_files, |mut v| { v.push(path.clone()) })
+    }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0xcdu8) }
+    fn now_ns() -> u64 { 9999u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(path: str) -> bool {
+        path == "/w2/xdg/cradle/shots/prev.png" || path == "/w2/xdg/cradle/shots/prev.json"
+    }
+    fn canonicalize_dir(path: str) -> Option<str> {
+        if path == "/w2/xdg/cradle/shots" { return .Some("/w2/xdg/cradle/shots") }
+        if path == "/w2/xdg/cradle/shots/escape" { return .Some("/etc") }
+        if path == "/w2/xdg/cradle/shots2" { return .Some("/w2/xdg/cradle/shots2") }
+        .None
+    }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(path: str) {
+        std.sync.Shared.with_mutex(removed_files, |mut v| { v.push(path.clone()) })
+    }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+}
+
+priv fn make_wave2_target(owner: str) -> cradle_core.Target {
+    cradle_core.Target {
+        name: "pixel-9",
+        serial: "SERW2001",
+        platform: "android",
+        location: "local",
+        transport: "usb",
+        state: "ready",
+        owner: owner.clone(),
+        model: "Pixel 9",
+        peer: "",
+        capabilities: ["ui", "shot", "tap", "swipe", "type", "key", "launch", "act", "wait", "batch"],
+        limitations: Vec.new<str>(),
+    }
+}
+
+test "Wave 2 providers: argv construction, timeouts, and batch failure JSON preservation" {
+    let cmds = std.sync.Shared.new_mutex(Vec.new<str>())
+    let timeouts = std.sync.Shared.new_mutex(Vec.new<u64>())
+    let adb_calls = std.sync.Shared.new_atomic(0u64)
+    let written = std.sync.Shared.new_mutex(Vec.new<str>())
+    let removed = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer {
+        std.sync.Shared.release_mutex(move cmds)
+        std.sync.Shared.release_mutex(move timeouts)
+        std.sync.Shared.release_atomic(move adb_calls)
+        std.sync.Shared.release_mutex(move written)
+        std.sync.Shared.release_mutex(move removed)
+    }
+    let t = make_wave2_target("idle")
+
+    provide { FakeWave2Runner("ok", "idle", std.sync.Shared.share(cmds), std.sync.Shared.share(timeouts), std.sync.Shared.share(adb_calls), std.sync.Shared.share(written), std.sync.Shared.share(removed)) } {
+        let (ui_raw, ui_src) = dump_ui_tree_options(t, cradle_core.UiOptions { compact: true, diff_path: "/w2/xdg/cradle/shots/prev.json", no_mux: true })?
+        assert ui_src == "hydraulics-daemon"
+        assert ui_raw.contains("\"changed\":true")
+
+        let (ui_compact_raw, ui_compact_src) = dump_ui_tree_options(t, cradle_core.UiOptions { compact: true, no_mux: true })?
+        assert ui_compact_src == "hydraulics-daemon"
+        assert ui_compact_raw.contains("\"compact\":true")
+        assert !ui_compact_raw.contains("\"ok\":")
+
+        let (act_raw, act_out) = semantic_act(t, cradle_core.ActOptions {
+            action: "scroll_to",
+            selector: cradle_core.SemanticSelector { text_contains: "Billing", clickable: true, enabled: true, index: 1, has_index: true },
+            max_scrolls: 6u32,
+            has_max_scrolls: true,
+            direction: "up",
+            has_direction: true,
+            no_mux: true,
+        })?
+        assert act_out.ok
+        assert act_raw.contains("\"bounds\":[10,20,100,200]")
+
+        let w_for = wait_target(t, cradle_core.WaitOptions {
+            mode: "for",
+            timeout_ms: 4000u32,
+            condition: "enabled",
+            activity: ".CheckoutActivity",
+            selector: cradle_core.SemanticSelector { ref_id: "@e2", snapshot_id: "s1" },
+            no_mux: true,
+        })?
+        assert w_for.contains("\"matched\":true")
+
+        let _ = wait_target(t, cradle_core.WaitOptions { mode: "idle", timeout_ms: 3000u32, quiet_ms: 250u32 })?
+        let _ = wait_target(t, cradle_core.WaitOptions { mode: "change", timeout_ms: 2000u32 })?
+
+        let (batch_raw, batch_out) = run_batch(t, cradle_core.BatchOptions {
+            steps_json: "[{\"op\":\"tap\",\"x\":1,\"y\":2}]",
+            capture_on_error: true,
+            timeout_ms: 10000u32,
+            no_mux: true,
+        })?
+        assert batch_out.ok
+        assert batch_raw.contains("\"steps\"")
+
+        let (_, _) = run_batch(t, cradle_core.BatchOptions {
+            file_path: "/tmp/good_batch.json",
+            timeout_ms: 5000u32,
+        })?
+
+        let (_, _) = run_batch(t, cradle_core.BatchOptions {
+            file_path: "/tmp/wrap_batch.json",
+            timeout_ms: 5000u32,
+        })?
+
+        let (shot_raw, shot_out) = capture_screenshot_detailed(t, "/w2/xdg/cradle/shots/out.png", cradle_core.ShotOptions {
+            format: "png",
+            annotate: true,
+            diff_against: "/w2/xdg/cradle/shots/prev.png",
+            diff_threshold: 0.05,
+            has_diff_threshold: true,
+            no_mux: true,
+        })?
+        assert shot_out.ok
+        assert shot_raw.contains("\"visual_diff\"")
+    }
+
+    assert std.sync.Shared.with(adb_calls, |a| a.load(.SeqCst)) == 0
+    std.sync.Shared.with_mutex(cmds, |v| {
+        assert v.len() == 10
+        assert v[0] == "ui --compact --diff /w2/xdg/cradle/shots/prev.json -s SERW2001 --no-mux --json"
+        assert v[1] == "ui --compact -s SERW2001 --no-mux --json"
+        assert v[2] == "act scroll-to --text-contains Billing --index 1 --clickable --enabled --max-scrolls 6 --direction up -s SERW2001 --no-mux --json"
+        assert v[3] == "wait for --timeout-ms 4000 --enabled --activity .CheckoutActivity --ref @e2 --snapshot-id s1 -s SERW2001 --no-mux --json"
+        assert v[4] == "wait idle --timeout-ms 3000 --quiet-ms 250 -s SERW2001 --json"
+        assert v[5] == "wait change --timeout-ms 2000 -s SERW2001 --json"
+        assert v[6] == "batch --steps [{\"op\":\"tap\",\"x\":1,\"y\":2}] --capture-on-error --timeout-ms 10000 -s SERW2001 --no-mux --json"
+        assert v[7] == "batch --file /tmp/good_batch.json --timeout-ms 5000 -s SERW2001 --json"
+        assert v[8] == "batch --file /tmp/wrap_batch.json --timeout-ms 5000 -s SERW2001 --json"
+        assert v[9] == "shot --out /w2/xdg/cradle/shots/out.png --format png --annotate --diff-against /w2/xdg/cradle/shots/prev.png --diff-threshold 0.05 -s SERW2001 --no-mux --json"
+    })
+    std.sync.Shared.with_mutex(timeouts, |v| {
+        assert v[0] == 20_000u64
+        assert v[2] == 32_000u64
+        assert v[3] == 24_000u64
+        assert v[6] == 30_000u64
+        assert v[9] == 35_000u64
+    })
+
+    // Valid structured batch failure preserves steps, dispatched, error_ui, error_shot_b64.
+    provide { FakeWave2Runner("batch_step_fail", "idle", std.sync.Shared.share(cmds), std.sync.Shared.share(timeouts), std.sync.Shared.share(adb_calls), std.sync.Shared.share(written), std.sync.Shared.share(removed)) } {
+        let (fail_raw, fail_out) = run_batch(t, cradle_core.BatchOptions {
+            steps_json: "[{\"op\":\"ui\"},{\"op\":\"tap\",\"x\":1,\"y\":2}]",
+            capture_on_error: true,
+        })?
+        assert !fail_out.ok
+        assert fail_raw.contains("\"dispatched\":true")
+        assert fail_raw.contains("\"error_ui\":{\"nodes\":[]}")
+        assert fail_raw.contains("\"error_shot_b64\":\"AAAA\"")
+        assert fail_raw.contains("\"steps\":[{\"index\":0,\"ok\":true},{\"index\":1,\"ok\":false}]")
+    }
+    assert std.sync.Shared.with(adb_calls, |a| a.load(.SeqCst)) == 0
+}
+
+test "Wave 2 providers: owner guard before step 0, fail-closed errors, and zero ADB fallback" {
+    let cmds = std.sync.Shared.new_mutex(Vec.new<str>())
+    let timeouts = std.sync.Shared.new_mutex(Vec.new<u64>())
+    let adb_calls = std.sync.Shared.new_atomic(0u64)
+    let written = std.sync.Shared.new_mutex(Vec.new<str>())
+    let removed = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer {
+        std.sync.Shared.release_mutex(move cmds)
+        std.sync.Shared.release_mutex(move timeouts)
+        std.sync.Shared.release_atomic(move adb_calls)
+        std.sync.Shared.release_mutex(move written)
+        std.sync.Shared.release_mutex(move removed)
+    }
+    let busy = make_wave2_target("agent")
+    let idle = make_wave2_target("idle")
+
+    // Owner guard blocks semantic_act and run_batch (even dry_run) with ZERO hydraulics calls.
+    provide { FakeWave2Runner("ok", "agent", std.sync.Shared.share(cmds), std.sync.Shared.share(timeouts), std.sync.Shared.share(adb_calls), std.sync.Shared.share(written), std.sync.Shared.share(removed)) } {
+        let r_act: Result<(), cradle_core.TargetError> = try {
+            let _ = semantic_act(busy, cradle_core.ActOptions { action: "tap", selector: cradle_core.SemanticSelector { ref_id: "@e1" }, dry_run: true })?
+            .Ok(())
+        } catch {
+            ProviderError { .. } => { assert false; return }
+            e => .Err(e)
+        }
+        assert r_act.is_err()
+
+        let r_batch: Result<(), cradle_core.TargetError> = try {
+            let _ = run_batch(busy, cradle_core.BatchOptions { steps_json: "[{\"op\":\"ui\"}]", dry_run: true })?
+            .Ok(())
+        } catch {
+            ProviderError { .. } => { assert false; return }
+            e => .Err(e)
+        }
+        assert r_batch.is_err()
+    }
+    std.sync.Shared.with_mutex(cmds, |v| { assert v.is_empty() })
+
+    // Invalid batch file JSON rejected before calling hydraulics.
+    provide { FakeWave2Runner("ok", "idle", std.sync.Shared.share(cmds), std.sync.Shared.share(timeouts), std.sync.Shared.share(adb_calls), std.sync.Shared.share(written), std.sync.Shared.share(removed)) } {
+        let r_bad_file: Result<(), ProviderError> = try {
+            let _ = run_batch(idle, cradle_core.BatchOptions { file_path: "/tmp/bad_batch.json" })?
+            .Ok(())
+        } catch {
+            cradle_core.TargetError { .. } => { assert false; return }
+            e => .Err(e)
+        }
+        assert r_bad_file.is_err()
+
+        let r_bad_to: Result<(), ProviderError> = try {
+            let _ = run_batch(idle, cradle_core.BatchOptions { steps_json: "[{\"op\":\"ui\"}]", timeout_ms: 60_001u32 })?
+            .Ok(())
+        } catch {
+            cradle_core.TargetError { .. } => { assert false; return }
+            e => .Err(e)
+        }
+        assert r_bad_to.is_err()
+    }
+    std.sync.Shared.with_mutex(cmds, |v| { assert v.is_empty() })
+
+    // Fail-closed across missing, timeout, dispatched_true, missing_dispatched, dup_keys (zero ADB fallback!).
+    let modes: Vec<str> = ["missing", "timeout", "dispatched_true", "missing_dispatched", "dup_keys"]
+    let mi: u64 = 0
+    while mi < modes.len() {
+        let mode = modes[mi]
+        provide { FakeWave2Runner(mode, "idle", std.sync.Shared.share(cmds), std.sync.Shared.share(timeouts), std.sync.Shared.share(adb_calls), std.sync.Shared.share(written), std.sync.Shared.share(removed)) } {
+            let r_ui: Result<(), ProviderError> = try {
+                let _ = dump_ui_tree_options(idle, cradle_core.UiOptions { compact: true })?
+                .Ok(())
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e)
+            }
+            assert r_ui.is_err()
+
+            if mode == "dispatched_true" {
+                let (a_raw, a_out) = semantic_act(idle, cradle_core.ActOptions { action: "tap", selector: cradle_core.SemanticSelector { ref_id: "@e1" } })?
+                assert !a_out.ok
+                assert a_raw.contains("\"dispatched\":true")
+                assert a_raw.contains("\"code\":\"rpc_failed\"")
+                assert a_raw.contains("\"error\":\"injection failed\"")
+            } else {
+                let r_act: Result<(), ProviderError> = try {
+                    let _ = semantic_act(idle, cradle_core.ActOptions { action: "tap", selector: cradle_core.SemanticSelector { ref_id: "@e1" } })?
+                    .Ok(())
+                } catch {
+                    cradle_core.TargetError { .. } => { assert false; return }
+                    e => .Err(e)
+                }
+                assert r_act.is_err()
+            }
+
+            let r_wait: Result<(), ProviderError> = try {
+                let _ = wait_target(idle, cradle_core.WaitOptions { mode: "idle" })?
+                .Ok(())
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e)
+            }
+            assert r_wait.is_err()
+
+            if mode == "dispatched_true" {
+                let (b_raw, b_out) = run_batch(idle, cradle_core.BatchOptions { steps_json: "[{\"op\":\"ui\"}]" })?
+                assert !b_out.ok
+                assert b_raw.contains("\"dispatched\":true")
+            } else {
+                let r_batch: Result<(), ProviderError> = try {
+                    let _ = run_batch(idle, cradle_core.BatchOptions { steps_json: "[{\"op\":\"ui\"}]" })?
+                    .Ok(())
+                } catch {
+                    cradle_core.TargetError { .. } => { assert false; return }
+                    e => .Err(e)
+                }
+                assert r_batch.is_err()
+            }
+
+            let r_shot: Result<(), ProviderError> = try {
+                let _ = capture_screenshot_detailed(idle, "/w2/xdg/cradle/shots/out.png", cradle_core.ShotOptions { annotate: true })?
+                .Ok(())
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e)
+            }
+            assert r_shot.is_err()
+        }
+        mi += 1
+    }
+    assert std.sync.Shared.with(adb_calls, |a| a.load(.SeqCst)) == 0
+}
+
+test "Wave 2 MCP server: control gate, path confinement, inline ui diff cleanup, and batch error passthrough" {
+    let cmds = std.sync.Shared.new_mutex(Vec.new<str>())
+    let timeouts = std.sync.Shared.new_mutex(Vec.new<u64>())
+    let adb_calls = std.sync.Shared.new_atomic(0u64)
+    let written = std.sync.Shared.new_mutex(Vec.new<str>())
+    let removed = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer {
+        std.sync.Shared.release_mutex(move cmds)
+        std.sync.Shared.release_mutex(move timeouts)
+        std.sync.Shared.release_atomic(move adb_calls)
+        std.sync.Shared.release_mutex(move written)
+        std.sync.Shared.release_mutex(move removed)
+    }
+
+    let srv_ro = McpServerConfig { config: cradle_core.default_config(), allow_control: false, auto_mux: false }
+    provide { FakeWave2Runner("ok", "idle", std.sync.Shared.share(cmds), std.sync.Shared.share(timeouts), std.sync.Shared.share(adb_calls), std.sync.Shared.share(written), std.sync.Shared.share(removed)) } {
+        // Mutating act & run_batch denied without allow_control (0 hydraulics calls!).
+        let .Some(d_act) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"pixel-9\",\"action\":\"tap\",\"ref\":\"@e1\"}}}", srv_ro) else { assert false; return }
+        assert d_act.contains("\"isError\":true")
+        assert d_act.contains("ControlDisabled")
+        let .Some(d_batch) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"run_batch\",\"arguments\":{\"target\":\"pixel-9\",\"steps\":[{\"op\":\"ui\"}]}}}", srv_ro) else { assert false; return }
+        assert d_batch.contains("\"isError\":true")
+        assert d_batch.contains("ControlDisabled")
+        std.sync.Shared.with_mutex(cmds, |v| { assert v.is_empty() })
+
+        // dry_run: true allowed without allow_control and invokes 0 hydraulics calls.
+        let .Some(dry_act) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"pixel-9\",\"action\":\"tap\",\"ref\":\"@e1\",\"dry_run\":true}}}", srv_ro) else { assert false; return }
+        assert dry_act.contains("\"isError\":false")
+        assert dry_act.contains("dry-run")
+        let .Some(dry_batch) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"run_batch\",\"arguments\":{\"target\":\"pixel-9\",\"steps\":[{\"op\":\"ui\"}],\"dry_run\":true}}}", srv_ro) else { assert false; return }
+        assert dry_batch.contains("\"isError\":false")
+        assert dry_batch.contains("dry-run")
+        std.sync.Shared.with_mutex(cmds, |v| { assert v.is_empty() })
+
+        // screenshot.diff_against and ui_tree.diff_against reject sibling, parent symlink, AND final-segment symlink escapes before hydraulics.
+        let .Some(bad_s1) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel-9\",\"diff_against\":\"/w2/xdg/cradle/shots2/prev.png\"}}}", srv_ro) else { assert false; return }
+        assert bad_s1.contains("AccessDenied")
+        let .Some(bad_s2) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel-9\",\"diff_against\":\"/w2/xdg/cradle/shots/escape/prev.png\"}}}", srv_ro) else { assert false; return }
+        assert bad_s2.contains("AccessDenied")
+        let .Some(bad_s3) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel-9\",\"diff_against\":\"/w2/xdg/cradle/shots/symlink.png\"}}}", srv_ro) else { assert false; return }
+        assert bad_s3.contains("AccessDenied")
+        let .Some(bad_u1) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"pixel-9\",\"diff_against\":\"/w2/xdg/cradle/shots/escape/prev.json\"}}}", srv_ro) else { assert false; return }
+        assert bad_u1.contains("AccessDenied")
+        let .Some(bad_u2) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"pixel-9\",\"diff_against\":\"/w2/xdg/cradle/shots/symlink.json\"}}}", srv_ro) else { assert false; return }
+        assert bad_u2.contains("AccessDenied")
+        std.sync.Shared.with_mutex(cmds, |v| { assert v.is_empty() })
+
+        // Regular confined files inside shot root succeed for diff_against.
+        let .Some(ok_s_diff) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":72,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel-9\",\"diff_against\":\"/w2/xdg/cradle/shots/prev.png\"}}}", srv_ro) else { assert false; return }
+        assert ok_s_diff.contains("\"isError\":false")
+        let .Some(ok_u_diff) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":73,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"pixel-9\",\"diff_against\":\"/w2/xdg/cradle/shots/prev.json\"}}}", srv_ro) else { assert false; return }
+        assert ok_u_diff.contains("\"isError\":false")
+        assert ok_u_diff.contains("changed")
+
+        // Inline JSON ui_tree.diff_against writes private temp file, calls hydraulics ui --diff <tmp>, and cleans up.
+        let .Some(ok_ui) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"pixel-9\",\"compact\":true,\"diff_against\":\"{\\\"nodes\\\":[]}\"}}}", srv_ro) else { assert false; return }
+        assert ok_ui.contains("\"isError\":false")
+        assert ok_ui.contains("snapshot_id")
+
+        // Read-only wait_for / wait_idle / wait_change succeed without allow_control.
+        let .Some(w1) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_for\",\"arguments\":{\"target\":\"pixel-9\",\"text\":\"Save\"}}}", srv_ro) else { assert false; return }
+        assert w1.contains("\"isError\":false")
+        let .Some(w2) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_idle\",\"arguments\":{\"target\":\"pixel-9\"}}}", srv_ro) else { assert false; return }
+        assert w2.contains("\"isError\":false")
+        let .Some(w3) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_change\",\"arguments\":{\"target\":\"pixel-9\"}}}", srv_ro) else { assert false; return }
+        assert w3.contains("\"isError\":false")
+    }
+    std.sync.Shared.with_mutex(written, |w| {
+        assert w.len() == 1
+        assert w[0] == "/w2/xdg/cradle/shots/.cradle-ui-diff-9999-cdcdcdcdcdcdcdcd.json"
+    })
+    std.sync.Shared.with_mutex(removed, |r| {
+        assert r.len() == 1
+        assert r[0] == "/w2/xdg/cradle/shots/.cradle-ui-diff-9999-cdcdcdcdcdcdcdcd.json"
+    })
+
+    // Inline JSON temp file is ALSO cleaned up when hydraulics fails!
+    std.sync.Shared.with_mutex(removed, |mut r| { r.clear() })
+    provide { FakeWave2Runner("dispatched_true", "idle", std.sync.Shared.share(cmds), std.sync.Shared.share(timeouts), std.sync.Shared.share(adb_calls), std.sync.Shared.share(written), std.sync.Shared.share(removed)) } {
+        let .Some(fail_ui) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"pixel-9\",\"diff_against\":\"{\\\"nodes\\\":[]}\"}}}", srv_ro) else { assert false; return }
+        assert fail_ui.contains("\"isError\":true")
+    }
+    std.sync.Shared.with_mutex(removed, |r| {
+        assert r.len() == 1
+        assert r[0] == "/w2/xdg/cradle/shots/.cradle-ui-diff-9999-cdcdcdcdcdcdcdcd.json"
+    })
+
+    // Batch failure via MCP returns isError: true preserving full error_ui / error_shot_b64 / steps JSON.
+    let srv_rw = McpServerConfig { config: cradle_core.default_config(), allow_control: true, auto_mux: false }
+    provide { FakeWave2Runner("batch_step_fail", "idle", std.sync.Shared.share(cmds), std.sync.Shared.share(timeouts), std.sync.Shared.share(adb_calls), std.sync.Shared.share(written), std.sync.Shared.share(removed)) } {
+        let .Some(bf) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"run_batch\",\"arguments\":{\"target\":\"pixel-9\",\"steps\":[{\"op\":\"ui\"}],\"capture_on_error\":true}}}", srv_rw) else { assert false; return }
+        assert bf.contains("\"isError\":true")
+        assert bf.contains("error_shot_b64")
+        assert bf.contains("error_ui")
+        assert bf.contains("step_failed")
+    }
+}
+
+test "Wave 2 review fixes: B2 act error preservation, B7 fill value required, M3 outer timeouts, N2 batch missing file" {
+    let cmds = std.sync.Shared.new_mutex(Vec.new<str>())
+    let timeouts = std.sync.Shared.new_mutex(Vec.new<u64>())
+    let adb_calls = std.sync.Shared.new_atomic(0u64)
+    let written = std.sync.Shared.new_mutex(Vec.new<str>())
+    let removed = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer {
+        std.sync.Shared.release_mutex(move cmds)
+        std.sync.Shared.release_mutex(move timeouts)
+        std.sync.Shared.release_atomic(move adb_calls)
+        std.sync.Shared.release_mutex(move written)
+        std.sync.Shared.release_mutex(move removed)
+    }
+    let t = make_wave2_target("idle")
+    let srv_rw = McpServerConfig { config: cradle_core.default_config(), allow_control: true, auto_mux: false }
+
+    // B2: semantic_act and MCP act tool preserve ok:false, code, dispatched:true, error (zero ADB fallback).
+    provide { FakeWave2Runner("dispatched_true", "idle", std.sync.Shared.share(cmds), std.sync.Shared.share(timeouts), std.sync.Shared.share(adb_calls), std.sync.Shared.share(written), std.sync.Shared.share(removed)) } {
+        let (a_raw, a_out) = semantic_act(t, cradle_core.ActOptions { action: "tap", selector: cradle_core.SemanticSelector { ref_id: "@e1" } })?
+        assert !a_out.ok
+        assert a_raw == "{\"ok\":false,\"code\":\"rpc_failed\",\"dispatched\":true,\"error\":\"injection failed\"}"
+
+        let .Some(m_act) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"pixel-9\",\"action\":\"tap\",\"ref\":\"@e1\"}}}", srv_rw) else { assert false; return }
+        assert m_act.contains("\"isError\":true")
+        assert m_act.contains("\\\"dispatched\\\":true")
+        assert m_act.contains("\\\"code\\\":\\\"rpc_failed\\\"")
+        assert m_act.contains("\\\"error\\\":\\\"injection failed\\\"")
+    }
+    assert std.sync.Shared.with(adb_calls, |a| a.load(.SeqCst)) == 0
+
+    // B7: fill with omitted value (.None) fails BEFORE invoking hydraulics; explicit value "" passes --value "".
+    std.sync.Shared.with_mutex(cmds, |mut v| { v.clear() })
+    provide { FakeWave2Runner("ok", "idle", std.sync.Shared.share(cmds), std.sync.Shared.share(timeouts), std.sync.Shared.share(adb_calls), std.sync.Shared.share(written), std.sync.Shared.share(removed)) } {
+        let r_omit: Result<(), ProviderError> = try {
+            let _ = semantic_act(t, cradle_core.ActOptions { action: "fill", selector: cradle_core.SemanticSelector { resource_id: "field" } })?
+            .Ok(())
+        } catch {
+            cradle_core.TargetError { .. } => { assert false; return }
+            e => .Err(e)
+        }
+        assert r_omit.is_err()
+
+        let .Some(m_omit) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"pixel-9\",\"action\":\"fill\",\"id\":\"field\"}}}", srv_rw) else { assert false; return }
+        assert m_omit.contains("-32602")
+
+        std.sync.Shared.with_mutex(cmds, |v| { assert v.is_empty() })
+
+        let (_clear_raw, clear_out) = semantic_act(t, cradle_core.ActOptions {
+            action: "fill",
+            selector: cradle_core.SemanticSelector { resource_id: "field" },
+            value: .Some(""),
+        })?
+        assert clear_out.ok
+    }
+    std.sync.Shared.with_mutex(cmds, |v| {
+        assert v.len() == 1
+        assert v[0] == "act fill --id field --value  -s SERW2001 --json"
+    })
+
+    // M3: outer timeouts stay above Hydraulics cold daemon + mux budgets for act, ui, shot, wait, batch.
+    std.sync.Shared.with_mutex(timeouts, |mut v| { v.clear() })
+    provide { FakeWave2Runner("ok", "idle", std.sync.Shared.share(cmds), std.sync.Shared.share(timeouts), std.sync.Shared.share(adb_calls), std.sync.Shared.share(written), std.sync.Shared.share(removed)) } {
+        let _ = semantic_act(t, cradle_core.ActOptions { action: "tap", selector: cradle_core.SemanticSelector { ref_id: "@e1" } })?
+        let _ = semantic_act(t, cradle_core.ActOptions { action: "scroll-to", selector: cradle_core.SemanticSelector { ref_id: "@e1" }, max_scrolls: 1u32, has_max_scrolls: true })?
+        let _ = semantic_act(t, cradle_core.ActOptions { action: "scroll-to", selector: cradle_core.SemanticSelector { ref_id: "@e1" }, max_scrolls: 20u32, has_max_scrolls: true })?
+        let _ = dump_ui_tree_options(t, cradle_core.UiOptions { compact: true })?
+        let _ = capture_screenshot_detailed(t, "/w2/xdg/cradle/shots/out.png", cradle_core.ShotOptions { format: "png" })?
+        let _ = capture_screenshot_detailed(t, "/w2/xdg/cradle/shots/out.png", cradle_core.ShotOptions { format: "png", annotate: true })?
+        let _ = capture_screenshot_detailed(t, "/w2/xdg/cradle/shots/out.png", cradle_core.ShotOptions { format: "png", node: "@e1" })?
+        let _ = wait_target(t, cradle_core.WaitOptions { mode: "idle", timeout_ms: 30_000u32 })?
+        let _ = run_batch(t, cradle_core.BatchOptions { steps_json: "[{\"op\":\"ui\"}]", timeout_ms: 60_000u32 })?
+    }
+    std.sync.Shared.with_mutex(timeouts, |v| {
+        assert v.len() == 9
+        assert v[0] == 25_000u64
+        assert v[1] == 25_000u64
+        assert v[2] == 60_000u64
+        assert v[3] == 20_000u64
+        assert v[4] == 20_000u64
+        assert v[5] == 35_000u64
+        assert v[6] == 35_000u64
+        assert v[7] == 50_000u64
+        assert v[8] == 80_000u64
+    })
+
+    // N2: batch --file <missing> fails with a clear file-read error in both dry-run and normal execution.
+    std.sync.Shared.with_mutex(cmds, |mut v| { v.clear() })
+    provide { FakeWave2Runner("ok", "idle", std.sync.Shared.share(cmds), std.sync.Shared.share(timeouts), std.sync.Shared.share(adb_calls), std.sync.Shared.share(written), std.sync.Shared.share(removed)) } {
+        let r_dry: Result<(), ProviderError> = try {
+            let _ = run_batch(t, cradle_core.BatchOptions { file_path: "/tmp/does_not_exist.json", dry_run: true })?
+            .Ok(())
+        } catch {
+            cradle_core.TargetError { .. } => { assert false; return }
+            e => .Err(e)
+        }
+        assert r_dry.is_err()
+        if r_dry is .Err(e) {
+            assert e.message.contains("cannot read batch file")
+            assert e.message.contains("/tmp/does_not_exist.json")
+        }
+
+        let r_live: Result<(), ProviderError> = try {
+            let _ = run_batch(t, cradle_core.BatchOptions { file_path: "/tmp/does_not_exist.json", dry_run: false })?
+            .Ok(())
+        } catch {
+            cradle_core.TargetError { .. } => { assert false; return }
+            e => .Err(e)
+        }
+        assert r_live.is_err()
+    }
+    std.sync.Shared.with_mutex(cmds, |v| { assert v.is_empty() })
 }

@@ -185,6 +185,15 @@ pub struct HydraulicsRpcError {
     pub error: str = ""
 }
 
+@derive(Eq, Show)
+pub struct HydraulicsStructuredRpcReply {
+    pub ok: bool
+    pub code: str = ""
+    pub error: str = ""
+    pub dispatched: Option<bool> = .None
+    pub raw_json: str = ""
+}
+
 @derive(Eq, Show, std.Json)
 pub struct HydraulicsDoctorServerJar {
     pub found: bool = false
@@ -557,6 +566,51 @@ pub fn parse_hydraulics_rpc_error(raw: str) -> Option<HydraulicsRpcError> {
 /// never dispatched because the daemon was unavailable. Every other case must fail closed.
 pub fn should_fallback_to_adb_on_rpc_error(err: HydraulicsRpcError) -> bool {
     !err.dispatched && err.code == "daemon_unavailable"
+}
+
+/// Strictly parses a structured JSON object reply from Hydraulics Wave 2 CLI RPCs
+/// (`ui --compact|--diff`, `act`, `wait`, `batch`, `shot --annotate|--node|--diff-against`).
+/// Rejects invalid JSON, trailing data, non-objects, duplicate top-level keys (including
+/// escaped duplicates), missing/non-bool `"ok"`, and any `"ok": false` reply lacking an
+/// explicit boolean `"dispatched"` field. Never defaults `"dispatched"` to `false`.
+pub fn parse_hydraulics_structured_rpc_reply(raw: str) -> Option<HydraulicsStructuredRpcReply> {
+    let trimmed = raw.trim()
+    if !valid_single_json_object(trimmed) {
+        return .None
+    }
+    let parsed: Option<Option<HydraulicsStructuredRpcReply>> = try {
+        let c = std.json.Cursor.new(trimmed)
+        let .Some(ok_c) = c.get_field("ok")? else { return .None }
+        if ok_c.kind()? != .Bool {
+            return .None
+        }
+        let ok = ok_c.as_bool()?
+        let dispatched: Option<bool> = match c.get_field("dispatched")? {
+            .None => .None
+            .Some(dc) => {
+                if dc.kind()? != .Bool {
+                    return .None
+                }
+                .Some(dc.as_bool()?)
+            }
+        }
+        if !ok && dispatched.is_none() {
+            return .None
+        }
+        let code = c.opt_str("code")? ?? ""
+        let error = c.opt_str("error")? ?? ""
+        .Some(HydraulicsStructuredRpcReply {
+            ok,
+            code,
+            error,
+            dispatched,
+            raw_json: trimmed.clone(),
+        })
+    }
+    match parsed {
+        .Some(inner) => inner
+        .None => .None
+    }
 }
 
 /// Parses JSON output from `hydraulics doctor --json` (single-line or pretty-printed).

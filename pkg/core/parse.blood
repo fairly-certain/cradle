@@ -155,6 +155,9 @@ pub fn parse_adb_devices(output: str, location: str, peer_host: str) -> Vec<Targ
                     caps.push("type")
                     caps.push("key")
                     caps.push("launch")
+                    caps.push("act")
+                    caps.push("wait")
+                    caps.push("batch")
                 } else if state == "unauthorized" {
                     limits.push("accept USB debugging prompt on device")
                 } else if state == "offline" {

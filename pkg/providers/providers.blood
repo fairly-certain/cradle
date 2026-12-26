@@ -672,9 +672,13 @@ const HYDRAULICS_STATS_TIMEOUT_MS: u64 = 150u64
 const HYDRAULICS_SNAPSHOT_TIMEOUT_MS: u64 = 2000u64
 const HYDRAULICS_INPUT_TIMEOUT_MS: u64 = 500u64
 const HYDRAULICS_OPEN_URL_TIMEOUT_MS: u64 = 3500u64
-const HYDRAULICS_DAEMON_RPC_TIMEOUT_MS: u64 = 5000u64
+const HYDRAULICS_DAEMON_RPC_TIMEOUT_MS: u64 = 20_000u64
+const HYDRAULICS_COMPOSITE_SHOT_TIMEOUT_MS: u64 = 35_000u64
+const HYDRAULICS_ACT_TIMEOUT_MS: u64 = 25_000u64
+const HYDRAULICS_ACT_SCROLL_PER_STEP_MS: u64 = 2_000u64
+const HYDRAULICS_COLD_OVERHEAD_MS: u64 = 20_000u64
 const HYDRAULICS_SWIPE_BASE_TIMEOUT_MS: u64 = 15000u64
-const HYDRAULICS_LAUNCH_TIMEOUT_MS: u64 = 8000u64
+const HYDRAULICS_LAUNCH_TIMEOUT_MS: u64 = 20_000u64
 
 priv fn build_hydraulics_rpc_args(t: cradle_core.Target, prefix_args: [str], no_mux: bool) -> Vec<str> {
     build_hydraulics_rpc_args_with_trailing(t, prefix_args, [], no_mux)
@@ -2023,25 +2027,123 @@ priv fn finish_screenshot(t: cradle_core.Target, out_path: str, to_shelf: bool, 
     }
 }
 
-priv fn build_shot_daemon_prefix(out_path: str, format: str, max_size: u16, crop: str) -> Vec<str> {
+priv fn build_shot_daemon_prefix(out_path: str, format: str, opts: cradle_core.ShotOptions) -> Vec<str> {
     let prefix: Vec<str> = ["shot", "--out", out_path.clone(), "--format", format.clone()]
-    if max_size > 0u16 {
+    if opts.max_size > 0u16 {
         prefix.push("--max-size")
-        prefix.push("$max_size")
+        prefix.push("${opts.max_size}")
     }
-    if !crop.is_empty() {
+    if !opts.crop.is_empty() {
         prefix.push("--crop")
-        prefix.push(crop.clone())
+        prefix.push(opts.crop.clone())
+    }
+    if opts.annotate {
+        prefix.push("--annotate")
+    }
+    if !opts.node.is_empty() {
+        prefix.push("--node")
+        prefix.push(opts.node.clone())
+    }
+    if !opts.diff_against.is_empty() {
+        prefix.push("--diff-against")
+        prefix.push(opts.diff_against.clone())
+        if opts.has_diff_threshold {
+            prefix.push("--diff-threshold")
+            prefix.push("${opts.diff_threshold}")
+        }
     }
     prefix
 }
 
-pub fn capture_screenshot_with(
+priv fn parse_hydraulics_wave2_reply(hres: CmdResult) -> cradle_core.HydraulicsStructuredRpcReply fails { ProviderError } {
+    if hres.missing {
+        fail err_not_installed("hydraulics")
+    }
+    if hres.timed_out {
+        fail err_timed_out("hydraulics")
+    }
+    let raw = if !hres.stdout.trim().is_empty() {
+        hres.stdout
+    } else {
+        hres.stderr
+    }
+    let .Some(reply) = cradle_core.parse_hydraulics_structured_rpc_reply(raw) else {
+        let code = if hres.exit_code != 0 { hres.exit_code } else { 1 }
+        let detail = if !hres.stderr.trim().is_empty() {
+            hres.stderr.trim()
+        } else if !hres.stdout.trim().is_empty() {
+            "unreadable or ambiguous hydraulics RPC reply: ${hres.stdout.trim()}"
+        } else {
+            "empty hydraulics RPC reply (dispatch status uncertain)"
+        }
+        fail err_command_failed("hydraulics", code, detail)
+    }
+    if hres.exit_code != 0 && reply.ok {
+        fail err_command_failed("hydraulics", hres.exit_code, "hydraulics exited ${hres.exit_code} despite ok=true reply")
+    }
+    reply
+}
+
+priv fn push_selector_args(mut prefix: Vec<str>, sel: cradle_core.SemanticSelector, include_enabled: bool) {
+    if !sel.ref_id.is_empty() {
+        prefix.push("--ref")
+        prefix.push(sel.ref_id.clone())
+    }
+    if !sel.snapshot_id.is_empty() {
+        prefix.push("--snapshot-id")
+        prefix.push(sel.snapshot_id.clone())
+    }
+    if !sel.text.is_empty() {
+        prefix.push("--text")
+        prefix.push(sel.text.clone())
+    }
+    if !sel.text_contains.is_empty() {
+        prefix.push("--text-contains")
+        prefix.push(sel.text_contains.clone())
+    }
+    if !sel.resource_id.is_empty() {
+        prefix.push("--id")
+        prefix.push(sel.resource_id.clone())
+    }
+    if !sel.content_desc.is_empty() {
+        prefix.push("--desc")
+        prefix.push(sel.content_desc.clone())
+    }
+    if !sel.class_name.is_empty() {
+        prefix.push("--class")
+        prefix.push(sel.class_name.clone())
+    }
+    if sel.has_index {
+        prefix.push("--index")
+        prefix.push("${sel.index}")
+    }
+    if sel.clickable {
+        prefix.push("--clickable")
+    }
+    if include_enabled && sel.enabled {
+        prefix.push("--enabled")
+    }
+}
+
+priv fn read_shot_meta_bytes_elapsed(raw_json: str) -> (u64, u64) {
+    let parsed: Option<(u64, u64)> = try {
+        let c = std.json.Cursor.new(raw_json)
+        let bytes = c.opt_u64("bytes")? ?? 0u64
+        let elapsed_ms = c.opt_u64("elapsed_ms")? ?? 0u64
+        (bytes, elapsed_ms)
+    }
+    parsed ?? (0u64, 0u64)
+}
+
+pub fn capture_screenshot_detailed(
     t: cradle_core.Target,
     out_path: str,
     options: cradle_core.ShotOptions,
-) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+) -> (str, cradle_core.ActionOutput) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
     cradle_core.check_capability(t, "shot")?
+    if cradle_core.validate_shot_options(options) is .Err(msg) {
+        fail err_exec_failed("shot", msg)
+    }
     let .Some(fmt) = cradle_core.parse_shot_format(options.format) else {
         fail err_exec_failed("shot", "invalid format '${options.format}' (expected png, jpeg, or webp)")
     }
@@ -2057,14 +2159,20 @@ pub fn capture_screenshot_with(
         format: fmt.clone(),
         max_size: options.max_size,
         crop: crop_norm.clone(),
+        annotate: options.annotate,
+        node: options.node.clone(),
+        diff_against: options.diff_against.clone(),
+        diff_threshold: options.diff_threshold,
+        has_diff_threshold: options.has_diff_threshold,
         to_shelf: options.to_shelf,
         dry_run: options.dry_run,
         no_mux: options.no_mux,
     }
     let custom = cradle_core.shot_uses_custom_options(norm_opts)
+    let wave2_meta = norm_opts.annotate || !norm_opts.node.is_empty() || !norm_opts.diff_against.is_empty()
 
     if is_android_target(t) && out_path.starts_with("/") {
-        let prefix = build_shot_daemon_prefix(out_path, fmt, options.max_size, crop_norm)
+        let prefix = build_shot_daemon_prefix(out_path, fmt, norm_opts)
         let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of(), options.no_mux).view_of())
         if options.dry_run {
             let planned: Vec<str> = if !custom && find_live_hydraulics_socket(t.serial, t.peer).is_some() {
@@ -2072,13 +2180,14 @@ pub fn capture_screenshot_with(
             } else {
                 daemon_preview
             }
-            return cradle_core.ActionOutput {
+            let act_out = cradle_core.ActionOutput {
                 ok: true,
                 action: "shot",
                 target: t.name.clone(),
                 command: planned,
                 message: "dry-run: would save screenshot of ${t.name} to $out_path",
             }
+            return (std.json.encode(act_out), act_out)
         }
         if !custom {
             if find_live_hydraulics_socket(t.serial, t.peer) is .Some((_sess, sock_path)) {
@@ -2088,18 +2197,46 @@ pub fn capture_screenshot_with(
                         if reply.ok && reply.bytes > 0 && Runner.file_exists(out_path) {
                             let ipc_cmd: Vec<str> = ["hydraulics-ipc", "snapshot", out_path.clone(), "png"]
                             let msg = "saved screenshot of ${t.name} to $out_path (via hydraulics IPC in ${reply.elapsed_ms}ms)"
-                            return finish_screenshot(t, out_path, options.to_shelf, move ipc_cmd, msg)?
+                            let out = finish_screenshot(t, out_path, options.to_shelf, move ipc_cmd, msg)?
+                            return (raw.trim(), out)
                         }
                     }
                 }
             }
         }
-        let hres = run_hydraulics_rpc(t, move prefix, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS, options.no_mux)
+        let shot_timeout_ms = if norm_opts.annotate || !norm_opts.node.is_empty() {
+            HYDRAULICS_COMPOSITE_SHOT_TIMEOUT_MS
+        } else {
+            HYDRAULICS_DAEMON_RPC_TIMEOUT_MS
+        }
+        let hres = run_hydraulics_rpc(t, move prefix, shot_timeout_ms, options.no_mux)
+        if wave2_meta {
+            let reply = parse_hydraulics_wave2_reply(hres)?
+            if !reply.ok {
+                let code = if hres.exit_code != 0 { hres.exit_code } else { 1 }
+                let msg = if !reply.error.is_empty() {
+                    reply.error
+                } else if !reply.code.is_empty() {
+                    reply.code
+                } else {
+                    "hydraulics shot returned ok=false"
+                }
+                fail err_command_failed("hydraulics", code, msg)
+            }
+            let (bytes, elapsed_ms) = read_shot_meta_bytes_elapsed(reply.raw_json)
+            if bytes > 0 && Runner.file_exists(out_path) {
+                let msg = "saved screenshot of ${t.name} to $out_path (via hydraulics daemon in ${elapsed_ms}ms)"
+                let out = finish_screenshot(t, out_path, options.to_shelf, move daemon_preview, msg)?
+                return (reply.raw_json, out)
+            }
+            fail err_command_failed("hydraulics", 1, "hydraulics shot did not produce output file")
+        }
         if !hydraulics_rpc_should_fallback(hres, false)? {
             if cradle_core.parse_hydraulics_daemon_shot_reply(hres.stdout) is .Some(reply) {
                 if reply.ok && reply.bytes > 0 && Runner.file_exists(out_path) {
                     let msg = "saved screenshot of ${t.name} to $out_path (via hydraulics daemon in ${reply.elapsed_ms}ms)"
-                    return finish_screenshot(t, out_path, options.to_shelf, move daemon_preview, msg)?
+                    let out = finish_screenshot(t, out_path, options.to_shelf, move daemon_preview, msg)?
+                    return (hres.stdout.trim(), out)
                 }
                 if custom {
                     let reason = if !reply.error.is_empty() { reply.error } else { "hydraulics shot did not produce output file" }
@@ -2109,10 +2246,10 @@ pub fn capture_screenshot_with(
                 fail err_command_failed("hydraulics", 1, "unreadable hydraulics shot reply")
             }
         } else if custom {
-            fail err_command_failed("hydraulics", 1, "hydraulics daemon is required for --format/--max-size/--crop screenshots")
+            fail err_command_failed("hydraulics", 1, "hydraulics daemon is required for --format/--max-size/--crop/--annotate/--node/--diff-against screenshots")
         }
     } else if custom {
-        fail err_exec_failed("shot", "custom format/max-size/crop is only supported on Android absolute paths via hydraulics")
+        fail err_exec_failed("shot", "custom format/max-size/crop/annotate/node/diff-against is only supported on Android absolute paths via hydraulics")
     }
 
     let cmd_preview = Vec.new<str>()
@@ -2120,7 +2257,8 @@ pub fn capture_screenshot_with(
         let args: Vec<str> = ["shot", out_path.clone()]
         cmd_preview = format_cmd("ios-pilot", args.view_of())
         if options.dry_run {
-            return cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+            let out = cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+            return (std.json.encode(out), out)
         }
         let res = Runner.run("ios-pilot", move args, 8000)
         if res.missing && t.peer.is_empty() {
@@ -2153,7 +2291,8 @@ pub fn capture_screenshot_with(
         }
         cmd_preview = format_cmd(prog, args.view_of())
         if options.dry_run {
-            return cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+            let out = cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+            return (std.json.encode(out), out)
         }
         let res = Runner.run_to_file(prog, move args, out_path, 8000)
         if res.missing { fail err_not_installed(prog) }
@@ -2163,7 +2302,8 @@ pub fn capture_screenshot_with(
         let args: Vec<str> = ["-s", t.serial.clone(), "exec-out", "screencap", "-p"]
         cmd_preview = format_cmd("adb", args.view_of())
         if options.dry_run {
-            return cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+            let out = cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+            return (std.json.encode(out), out)
         }
         let res = Runner.run_to_file(resolve_adb_bin(), move args, out_path, 8000)
         if res.missing { fail err_not_installed("adb") }
@@ -2178,7 +2318,8 @@ pub fn capture_screenshot_with(
         args.push(join_ssh_argv(remote_argv.view_of()))
         cmd_preview = format_cmd("ssh", args.view_of())
         if options.dry_run {
-            return cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+            let out = cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+            return (std.json.encode(out), out)
         }
         let res = Runner.run_to_file("ssh", move args, out_path, 8000)
         if res.missing { fail err_not_installed("ssh") }
@@ -2187,7 +2328,17 @@ pub fn capture_screenshot_with(
     }
 
     let msg = "saved screenshot of ${t.name} to $out_path"
-    finish_screenshot(t, out_path, options.to_shelf, move cmd_preview, msg)?
+    let out = finish_screenshot(t, out_path, options.to_shelf, move cmd_preview, msg)?
+    (std.json.encode(out), out)
+}
+
+pub fn capture_screenshot_with(
+    t: cradle_core.Target,
+    out_path: str,
+    options: cradle_core.ShotOptions,
+) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    let (_raw, out) = capture_screenshot_detailed(t, out_path, options)?
+    out
 }
 
 pub fn capture_screenshot(t: cradle_core.Target, out_path: str, to_shelf: bool) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {
@@ -2216,12 +2367,74 @@ pub fn get_device_info(t: cradle_core.Target) -> (str, str) needs { Runner } fai
 }
 
 /// Dumps the visible UI hierarchy (read-only; no owner guard required).
+/// When `options.compact || !options.diff_path.is_empty()`, requires the Hydraulics daemon
+/// and never falls back to `adb uiautomator`.
 /// Returns `(payload, source_label)` where `source_label` is `"hydraulics-daemon"` or `"adb-uiautomator"`.
-pub fn dump_ui_tree_with(t: cradle_core.Target, no_mux: bool) -> (str, str) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+pub fn dump_ui_tree_options(t: cradle_core.Target, options: cradle_core.UiOptions) -> (str, str) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
     cradle_core.check_capability(t, "ui")?
+    if !options.diff_path.is_empty() && cradle_core.has_ascii_ctl_byte(options.diff_path) {
+        fail err_exec_failed("ui", "diff path must not contain control characters")
+    }
+    let requires_daemon = options.compact || !options.diff_path.is_empty()
+    if requires_daemon && !is_android_target(t) {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "ui --compact/--diff is only supported on Android targets via hydraulics",
+        }
+    }
     if is_android_target(t) {
         let prefix: Vec<str> = ["ui"]
-        let hres = run_hydraulics_rpc(t, move prefix, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS, no_mux)
+        if options.compact {
+            prefix.push("--compact")
+        }
+        if !options.diff_path.is_empty() {
+            prefix.push("--diff")
+            prefix.push(options.diff_path.clone())
+        }
+        let hres = run_hydraulics_rpc(t, move prefix, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS, options.no_mux)
+        if requires_daemon {
+            if hres.missing {
+                fail err_not_installed("hydraulics")
+            }
+            if hres.timed_out {
+                fail err_timed_out("hydraulics")
+            }
+            if hres.exit_code == 0 {
+                let trimmed = hres.stdout.trim()
+                if !cradle_core.is_valid_json_object(trimmed) {
+                    fail err_command_failed("hydraulics", 1, "unreadable or ambiguous hydraulics ui JSON reply")
+                }
+                let ok_check: Option<bool> = try {
+                    let c = std.json.Cursor.new(trimmed)
+                    match c.get_field("ok")? {
+                        .Some(fc) => fc.as_bool()?
+                        .None => true
+                    }
+                }
+                if ok_check != .Some(true) {
+                    let reply = parse_hydraulics_wave2_reply(hres)?
+                    let msg = if !reply.error.is_empty() {
+                        reply.error
+                    } else if !reply.code.is_empty() {
+                        reply.code
+                    } else {
+                        "hydraulics ui returned ok=false"
+                    }
+                    fail err_command_failed("hydraulics", 1, msg)
+                }
+                return (trimmed, "hydraulics-daemon")
+            }
+            let reply = parse_hydraulics_wave2_reply(hres)?
+            let code = if hres.exit_code != 0 { hres.exit_code } else { 1 }
+            let msg = if !reply.error.is_empty() {
+                reply.error
+            } else if !reply.code.is_empty() {
+                reply.code
+            } else {
+                "hydraulics ui returned ok=false"
+            }
+            fail err_command_failed("hydraulics", code, msg)
+        }
         if !hydraulics_rpc_should_fallback(hres, false)? {
             let trimmed = hres.stdout.trim()
             if !trimmed.is_empty() {
@@ -2249,8 +2462,245 @@ pub fn dump_ui_tree_with(t: cradle_core.Target, no_mux: bool) -> (str, str) need
     (cleaned, "adb-uiautomator")
 }
 
+pub fn dump_ui_tree_with(t: cradle_core.Target, no_mux: bool) -> (str, str) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    dump_ui_tree_options(t, cradle_core.UiOptions { no_mux })?
+}
+
 pub fn dump_ui_tree(t: cradle_core.Target) -> (str, str) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
     dump_ui_tree_with(t, false)?
+}
+
+/// Performs a semantic UI action (`tap`, `long-press`, `fill`, `scroll-to`) via the Hydraulics daemon.
+/// Checks owner guard and `"act"` capability BEFORE dry-run or execution, and NEVER falls back to ADB.
+pub fn semantic_act(
+    t: cradle_core.Target,
+    options: cradle_core.ActOptions,
+) -> (str, cradle_core.ActionOutput) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    cradle_core.check_owner_guard(t, options.force)?
+    cradle_core.check_capability(t, "act")?
+    if cradle_core.validate_act_options(options) is .Err(msg) {
+        fail err_exec_failed("act", msg)
+    }
+    if !is_android_target(t) {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "semantic act is only supported on Android targets via hydraulics",
+        }
+    }
+    let action = cradle_core.normalize_act_action(options.action)
+    let prefix: Vec<str> = ["act", action.clone()]
+    push_selector_args(mut prefix, options.selector, true)
+    if options.value is .Some(v) {
+        if action == "fill" || !v.is_empty() {
+            prefix.push("--value")
+            prefix.push(v.clone())
+        }
+    }
+    if options.no_clear {
+        prefix.push("--no-clear")
+    }
+    if options.has_max_scrolls || action == "scroll-to" {
+        prefix.push("--max-scrolls")
+        prefix.push("${options.max_scrolls}")
+    }
+    if options.has_direction || action == "scroll-to" {
+        prefix.push("--direction")
+        prefix.push(options.direction.clone())
+    }
+    if options.has_duration_ms || action == "long-press" {
+        prefix.push("--duration-ms")
+        prefix.push("${options.duration_ms}")
+    }
+    let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of(), options.no_mux).view_of())
+    if options.dry_run {
+        let act_out = cradle_core.ActionOutput {
+            ok: true,
+            action: "act",
+            target: t.name.clone(),
+            command: daemon_preview,
+            message: "dry-run: would run act $action on ${t.name}",
+        }
+        return (std.json.encode(act_out), act_out)
+    }
+    let timeout_ms = if action == "scroll-to" {
+        std.num.max(
+            HYDRAULICS_ACT_TIMEOUT_MS,
+            options.max_scrolls.to_u64() * HYDRAULICS_ACT_SCROLL_PER_STEP_MS + HYDRAULICS_COLD_OVERHEAD_MS,
+        )
+    } else {
+        HYDRAULICS_ACT_TIMEOUT_MS
+    }
+    let hres = run_hydraulics_rpc(t, move prefix, timeout_ms, options.no_mux)
+    let reply = parse_hydraulics_wave2_reply(hres)?
+    if !reply.ok {
+        let msg = if !reply.error.is_empty() {
+            reply.error
+        } else if !reply.code.is_empty() {
+            reply.code
+        } else {
+            "hydraulics act returned ok=false"
+        }
+        let out = cradle_core.ActionOutput {
+            ok: false,
+            action: "act",
+            target: t.name.clone(),
+            command: daemon_preview,
+            message: msg,
+        }
+        return (reply.raw_json, out)
+    }
+    let out = cradle_core.ActionOutput {
+        ok: true,
+        action: "act",
+        target: t.name.clone(),
+        command: daemon_preview,
+        message: "performed act $action on ${t.name} (via hydraulics daemon)",
+    }
+    (reply.raw_json, out)
+}
+
+/// Waits for a UI selector condition, foreground activity, idle settle, or hierarchy change
+/// via the Hydraulics daemon (read-only; no owner guard required).
+pub fn wait_target(
+    t: cradle_core.Target,
+    options: cradle_core.WaitOptions,
+) -> str needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    cradle_core.check_capability(t, "wait")?
+    if cradle_core.validate_wait_options(options) is .Err(msg) {
+        fail err_exec_failed("wait", msg)
+    }
+    if !is_android_target(t) {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "wait is only supported on Android targets via hydraulics",
+        }
+    }
+    let prefix: Vec<str> = ["wait", options.mode.clone(), "--timeout-ms", "${options.timeout_ms}"]
+    if options.mode == "idle" {
+        prefix.push("--quiet-ms")
+        prefix.push("${options.quiet_ms}")
+    } else if options.mode == "for" {
+        if options.condition == "gone" {
+            prefix.push("--gone")
+        } else if options.condition == "enabled" {
+            prefix.push("--enabled")
+        } else if options.condition == "focused" {
+            prefix.push("--focused")
+        } else {
+            prefix.push("--present")
+        }
+        if !options.activity.is_empty() {
+            prefix.push("--activity")
+            prefix.push(options.activity.clone())
+        }
+        push_selector_args(mut prefix, options.selector, false)
+    }
+    let timeout_ms = options.timeout_ms.to_u64() + HYDRAULICS_COLD_OVERHEAD_MS
+    let hres = run_hydraulics_rpc(t, move prefix, timeout_ms, options.no_mux)
+    let reply = parse_hydraulics_wave2_reply(hres)?
+    if !reply.ok {
+        let code = if hres.exit_code != 0 { hres.exit_code } else { 1 }
+        let msg = if !reply.error.is_empty() {
+            reply.error
+        } else if !reply.code.is_empty() {
+            reply.code
+        } else {
+            "hydraulics wait returned ok=false"
+        }
+        fail err_command_failed("hydraulics", code, msg)
+    }
+    reply.raw_json
+}
+
+/// Runs a 1..32 step batch via the Hydraulics daemon.
+/// Checks owner guard and `"batch"` capability BEFORE step 0 (and before dry-run),
+/// never falls back to ADB, and preserves structured `steps`, `dispatched`, `error_ui`,
+/// and `error_shot_b64` fields on valid structured `ok: false` batch replies.
+pub fn run_batch(
+    t: cradle_core.Target,
+    options: cradle_core.BatchOptions,
+) -> (str, cradle_core.ActionOutput) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    cradle_core.check_owner_guard(t, options.force)?
+    cradle_core.check_capability(t, "batch")?
+    let has_file = !options.file_path.is_empty()
+    let has_steps = !options.steps_json.is_empty()
+    if has_file == has_steps {
+        fail err_exec_failed("batch", "specify exactly one of file_path or steps_json")
+    }
+    if has_file {
+        if cradle_core.has_ascii_ctl_byte(options.file_path) {
+            fail err_exec_failed("batch", "batch file path must not contain control characters")
+        }
+        let .Some(raw_file) = Runner.read_file(options.file_path) else {
+            fail err_exec_failed("batch", "cannot read batch file '${options.file_path}'")
+        }
+        if cradle_core.validate_batch_file_json(raw_file) is .Err(msg) {
+            fail err_exec_failed("batch", msg)
+        }
+    } else if cradle_core.validate_batch_steps_json(options.steps_json) is .Err(msg) {
+        fail err_exec_failed("batch", msg)
+    }
+    if options.timeout_ms < 1u32 || options.timeout_ms > 60_000u32 {
+        fail err_exec_failed("batch", "argument 'timeout_ms' must be in 1..=60000 (got ${options.timeout_ms})")
+    }
+    if !is_android_target(t) {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "batch is only supported on Android targets via hydraulics",
+        }
+    }
+    let prefix: Vec<str> = ["batch"]
+    if has_file {
+        prefix.push("--file")
+        prefix.push(options.file_path.clone())
+    } else {
+        prefix.push("--steps")
+        prefix.push(options.steps_json.clone())
+    }
+    if options.capture_on_error {
+        prefix.push("--capture-on-error")
+    }
+    prefix.push("--timeout-ms")
+    prefix.push("${options.timeout_ms}")
+    let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of(), options.no_mux).view_of())
+    if options.dry_run {
+        let out = cradle_core.ActionOutput {
+            ok: true,
+            action: "batch",
+            target: t.name.clone(),
+            command: daemon_preview,
+            message: "dry-run: would run batch on ${t.name}",
+        }
+        return (std.json.encode(out), out)
+    }
+    let timeout_ms = options.timeout_ms.to_u64() + HYDRAULICS_COLD_OVERHEAD_MS
+    let hres = run_hydraulics_rpc(t, move prefix, timeout_ms, options.no_mux)
+    let reply = parse_hydraulics_wave2_reply(hres)?
+    if !reply.ok {
+        let msg = if !reply.error.is_empty() {
+            reply.error
+        } else if !reply.code.is_empty() {
+            reply.code
+        } else {
+            "hydraulics batch failed"
+        }
+        let out = cradle_core.ActionOutput {
+            ok: false,
+            action: "batch",
+            target: t.name.clone(),
+            command: daemon_preview,
+            message: msg,
+        }
+        return (reply.raw_json, out)
+    }
+    let out = cradle_core.ActionOutput {
+        ok: true,
+        action: "batch",
+        target: t.name.clone(),
+        command: daemon_preview,
+        message: "completed batch on ${t.name} (via hydraulics daemon)",
+    }
+    (reply.raw_json, out)
 }
 
 pub fn input_tap(t: cradle_core.Target, x: i32, y: i32, options: cradle_core.ActionOptions) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {

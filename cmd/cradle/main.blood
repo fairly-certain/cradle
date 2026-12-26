@@ -159,14 +159,21 @@ USAGE:
                                               Send Android debug menu keyevent (82)
   cradle logs <target> [--route R] [--peer HOST] [--lines N] [--app FILTER] [--follow]
                                               Read bounded log slice or follow live logcat
-  cradle shot <target> [--route R] [--peer HOST] [--out PATH] [--format png|jpeg|webp] [--max-size N] [--crop X,Y,W,H] [--to-shelf] [--dry-run] [--json]
-                                              Capture screenshot (and optionally resize/crop or push to shelf)
+  cradle shot <target> [--route R] [--peer HOST] [--out PATH] [--format png|jpeg|webp] [--max-size N] [--crop X,Y,W,H] [--annotate] [--node @eN] [--diff-against FILE] [--diff-threshold F] [--to-shelf] [--dry-run] [--json]
+                                              Capture screenshot (resize/crop/annotate/node/visual diff or push to shelf)
   cradle mcp [--peer HOST ...] [--allow-control] [--no-mux] [--shot-dir DIR]
                                               Run native MCP JSON-RPC 2.0 server over stdio
-  cradle ui <target> [--route R] [--peer HOST] [--json]
+  cradle ui <target> [--compact] [--diff FILE] [--route R] [--peer HOST] [--no-mux] [--json]
                                               Dump visible UI accessibility hierarchy (daemon JSON or uiautomator XML)
+  cradle act <target> <tap|long-press|fill|scroll-to> [--ref @eN] [--snapshot-id ID] [--text S] [--text-contains S] [--id S] [--desc S] [--class S] [--index N] [--clickable] [--enabled] [--value S] [--no-clear] [--max-scrolls N] [--direction down|up|left|right] [--duration-ms N] [--route R] [--peer HOST] [--no-mux] [--force] [--dry-run] [--json]
+                                              Perform semantic UI action via hydraulics daemon
+  cradle wait <target> <for|idle|change> [--timeout-ms N] [--quiet-ms N] [--activity S] [--present|--gone|--enabled|--focused] [selector flags...] [--route R] [--peer HOST] [--no-mux] [--json]
+                                              Wait for selector/activity, UI idle, or UI change via hydraulics daemon
+  cradle batch <target> (--file PATH | --steps JSON) [--capture-on-error] [--timeout-ms N] [--route R] [--peer HOST] [--no-mux] [--force] [--dry-run] [--json]
+                                              Execute a 1..32 step batch via hydraulics daemon
   cradle tap <target> <x> <y> [--route R] [--peer HOST] [--force] [--dry-run] [--json]
-                                              Tap screen coordinates (refuses agent-owned targets without --force)
+  cradle tap <target> [--ref @eN | --text S | --text-contains S | --id S | --desc S | --class S] [--route R] [--peer HOST] [--no-mux] [--force] [--dry-run] [--json]
+                                              Tap screen coordinates or semantic UI target (refuses agent-owned targets without --force)
   cradle swipe <target> <x1> <y1> <x2> <y2> [duration_ms] [--route R] [--peer HOST] [--force] [--dry-run] [--json]
                                               Swipe between coordinates (default 300ms)
   cradle type <target> <text> [--route R] [--peer HOST] [--force] [--dry-run] [--json]
@@ -664,9 +671,14 @@ priv fn cmd_shot(
             .Err(_) => out_path.clone()
         }
     }
+    let wave2_meta = shot_opts.annotate || !shot_opts.node.is_empty() || !shot_opts.diff_against.is_empty()
     try {
-        let out = cradle_providers.capture_screenshot_with(t, dest, shot_opts)?
-        emit_action(out, as_json)
+        let (raw_json, out) = cradle_providers.capture_screenshot_detailed(t, dest, shot_opts)?
+        if as_json && wave2_meta && !raw_json.is_empty() {
+            write_line(raw_json)
+        } else {
+            emit_action(out, as_json)
+        }
         0
     } catch {
         cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
@@ -760,13 +772,81 @@ priv fn parse_nonneg_i32_arg(raw: str) -> Option<i32> {
     .Some(v.to_i32())
 }
 
-priv fn cmd_ui(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+priv fn has_flag_or_eq(args: [str], flag: str) -> bool {
+    let prefix = "$flag="
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--" {
+            return false
+        }
+        if args[i] == flag || args[i].starts_with(prefix) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn selector_flag_present(args: [str]) -> bool {
+    has_flag_or_eq(args, "--ref")
+        || has_flag_or_eq(args, "--text")
+        || has_flag_or_eq(args, "--text-contains")
+        || has_flag_or_eq(args, "--id")
+        || has_flag_or_eq(args, "--desc")
+        || has_flag_or_eq(args, "--class")
+}
+
+priv fn parse_u32_flag(args: [str], flag: str, fallback: u32, min_v: u64, max_v: u64) -> Result<(u32, bool), str> {
+    match flag_value_strict(args, flag)? {
+        .None => .Ok((fallback, false))
+        .Some(raw) => {
+            let parsed: Option<u64> = try { std.num.parse_u64(raw)? }
+            let .Some(v) = parsed else {
+                return .Err("invalid $flag '$raw' (expected integer in $min_v..=$max_v)")
+            }
+            if v < min_v || v > max_v {
+                return .Err("$flag out of range: $v (expected $min_v..=$max_v)")
+            }
+            .Ok((v.to_u32(), true))
+        }
+    }
+}
+
+priv fn parse_selector_from_cli(args: [str], include_enabled: bool) -> Result<cradle_core.SemanticSelector, str> {
+    let ref_id = flag_value_strict(args, "--ref")?.unwrap_or("")
+    let snapshot_id = flag_value_strict(args, "--snapshot-id")?.unwrap_or("")
+    let text = flag_value_strict(args, "--text")?.unwrap_or("")
+    let text_contains = flag_value_strict(args, "--text-contains")?.unwrap_or("")
+    let resource_id = flag_value_strict(args, "--id")?.unwrap_or("")
+    let content_desc = flag_value_strict(args, "--desc")?.unwrap_or("")
+    let class_name = flag_value_strict(args, "--class")?.unwrap_or("")
+    let (index_u32, has_index) = parse_u32_flag(args, "--index", 0u32, 0u64, std.i32.MAX.to_u64())?
+    let clickable = has_flag(args, "--clickable")
+    let enabled = if include_enabled { has_flag(args, "--enabled") } else { false }
+    let sel = cradle_core.SemanticSelector {
+        ref_id,
+        snapshot_id,
+        text,
+        text_contains,
+        resource_id,
+        content_desc,
+        class_name,
+        index: index_u32.to_i32(),
+        has_index,
+        clickable,
+        enabled,
+    }
+    cradle_core.validate_semantic_selector(sel)?
+    .Ok(sel)
+}
+
+priv fn cmd_ui(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, ui_opts: cradle_core.UiOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
     let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
     try {
-        let (payload, source) = cradle_providers.dump_ui_tree(t)?
+        let (payload, source) = cradle_providers.dump_ui_tree_options(t, ui_opts)?
         if as_json {
             if source == "hydraulics-daemon" && payload.starts_with("{") {
                 write_line(payload)
@@ -777,6 +857,59 @@ priv fn cmd_ui(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, 
             write_line(payload)
         }
         0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_act(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, act_opts: cradle_core.ActOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let (raw_json, out) = cradle_providers.semantic_act(t, act_opts)?
+        if as_json {
+            write_line(raw_json)
+        } else {
+            write_line(out.message)
+        }
+        if out.ok { 0 } else { 1 }
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_wait(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, wait_opts: cradle_core.WaitOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let raw_json = cradle_providers.wait_target(t, wait_opts)?
+        write_line(raw_json)
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_batch(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, batch_opts: cradle_core.BatchOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let (raw_json, out) = cradle_providers.run_batch(t, batch_opts)?
+        if as_json {
+            write_line(raw_json)
+        } else {
+            write_line(out.message)
+        }
+        if out.ok { 0 } else { 1 }
     } catch {
         cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
         cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
@@ -959,10 +1092,12 @@ pub fn main() -> u8 {
         let force = has_flag(args.view_of(), "--force")
         let route_filter = flag_value(args.view_of(), "--route").unwrap_or("")
 
+        let no_mux = has_flag(args.view_of(), "--no-mux")
         let opts = cradle_core.ActionOptions {
             force,
             dry_run,
             new_display: has_flag(args.view_of(), "--new-display"),
+            no_mux,
         }
 
         let common_skip: Vec<str> = ["--peer", "--route"]
@@ -1057,9 +1192,9 @@ pub fn main() -> u8 {
             return cmd_logs(cfg, pos[0], route_filter, lines_val, app_filter, has_flag(args.view_of(), "--follow"), as_json)
         }
         if sub == "shot" {
-            let skip: Vec<str> = ["--peer", "--route", "--out", "--format", "--max-size", "--crop"]
+            let skip: Vec<str> = ["--peer", "--route", "--out", "--format", "--max-size", "--crop", "--node", "--diff-against", "--diff-threshold"]
             let pos = positional_args(args.view_of(), skip.view_of())
-            if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle shot <target> [--route R] [--peer HOST] [--out PATH] [--format png|jpeg|webp] [--max-size N] [--crop X,Y,W,H] [--to-shelf] [--dry-run]", as_json); return 2 }
+            if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle shot <target> [--route R] [--peer HOST] [--out PATH] [--format png|jpeg|webp] [--max-size N] [--crop X,Y,W,H] [--annotate] [--node @eN] [--diff-against FILE] [--diff-threshold F] [--to-shelf] [--dry-run]", as_json); return 2 }
             let out_path = match flag_value_strict(args.view_of(), "--out") {
                 .Ok(.Some(v)) => v
                 .Ok(.None) => ""
@@ -1101,12 +1236,48 @@ pub fn main() -> u8 {
                     cradle_core.format_shot_crop(parsed_crop)
                 }
             }
+            let node = match flag_value_strict(args.view_of(), "--node") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let diff_against = match flag_value_strict(args.view_of(), "--diff-against") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let (diff_threshold, has_diff_threshold): (f64, bool) = match flag_value_strict(args.view_of(), "--diff-threshold") {
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+                .Ok(.None) => (0.01, false)
+                .Ok(.Some(raw_thr)) => {
+                    let parsed: Option<f64> = try { std.num.parse_f64(raw_thr)? }
+                    let .Some(v) = parsed else {
+                        emit_error("InvalidArgs", "invalid --diff-threshold '$raw_thr' (expected finite float in 0.0..=1.0)", as_json)
+                        return 2
+                    }
+                    if !cradle_core.is_valid_diff_threshold(v) {
+                        emit_error("InvalidArgs", "--diff-threshold out of range: $raw_thr (expected finite float in 0.0..=1.0)", as_json)
+                        return 2
+                    }
+                    (v, true)
+                }
+            }
             let shot_opts = cradle_core.ShotOptions {
                 format: fmt,
                 max_size,
                 crop: crop_norm,
+                annotate: has_flag(args.view_of(), "--annotate"),
+                node,
+                diff_against,
+                diff_threshold,
+                has_diff_threshold,
                 to_shelf: has_flag(args.view_of(), "--to-shelf"),
                 dry_run,
+                no_mux,
+            }
+            if cradle_core.validate_shot_options(shot_opts) is .Err(msg) {
+                emit_error("InvalidArgs", msg, as_json)
+                return 2
             }
             return cmd_shot(cfg, pos[0], route_filter, out_path, shot_opts, as_json)
         }
@@ -1141,11 +1312,201 @@ pub fn main() -> u8 {
             return run_mcp_stdio_loop(srv)
         }
         if sub == "ui" {
-            let pos = positional_args(args.view_of(), common_skip.view_of())
-            if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle ui <target> [--route R] [--peer HOST] [--json]", as_json); return 2 }
-            return cmd_ui(cfg, pos[0], route_filter, as_json)
+            let ui_skip: Vec<str> = ["--peer", "--route", "--diff"]
+            let pos = positional_args(args.view_of(), ui_skip.view_of())
+            if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle ui <target> [--compact] [--diff FILE] [--route R] [--peer HOST] [--no-mux] [--json]", as_json); return 2 }
+            let diff_path = match flag_value_strict(args.view_of(), "--diff") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let ui_opts = cradle_core.UiOptions {
+                compact: has_flag(args.view_of(), "--compact"),
+                diff_path,
+                no_mux,
+            }
+            return cmd_ui(cfg, pos[0], route_filter, ui_opts, as_json)
+        }
+        if sub == "act" {
+            let act_skip: Vec<str> = [
+                "--peer", "--route", "--ref", "--snapshot-id", "--text", "--text-contains",
+                "--id", "--desc", "--class", "--index", "--value", "--max-scrolls",
+                "--direction", "--duration-ms",
+            ]
+            let pos = positional_args(args.view_of(), act_skip.view_of())
+            if pos.len() < 2 {
+                emit_error("InvalidArgs", "usage: cradle act <target> <tap|long-press|fill|scroll-to> [selector flags...] [--value S] [--no-clear] [--max-scrolls N] [--direction D] [--duration-ms N] [--route R] [--peer HOST] [--no-mux] [--force] [--dry-run] [--json]", as_json)
+                return 2
+            }
+            let selector = match parse_selector_from_cli(args.view_of(), true) {
+                .Ok(s) => s
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let value = match flag_value_strict(args.view_of(), "--value") {
+                .Ok(v) => v
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let (max_scrolls, has_max_scrolls) = match parse_u32_flag(args.view_of(), "--max-scrolls", 5u32, 1u64, 20u64) {
+                .Ok(p) => p
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let (direction, has_direction) = match flag_value_strict(args.view_of(), "--direction") {
+                .Ok(.Some(d)) => (d, true)
+                .Ok(.None) => ("down", false)
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let (duration_ms, has_duration_ms) = match parse_u32_flag(args.view_of(), "--duration-ms", 600u32, 100u64, 5000u64) {
+                .Ok(p) => p
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let act_opts = cradle_core.ActOptions {
+                action: cradle_core.normalize_act_action(pos[1]),
+                selector,
+                value,
+                no_clear: has_flag(args.view_of(), "--no-clear"),
+                max_scrolls,
+                has_max_scrolls,
+                direction,
+                has_direction,
+                duration_ms,
+                has_duration_ms,
+                force,
+                dry_run,
+                no_mux,
+            }
+            if cradle_core.validate_act_options(act_opts) is .Err(msg) {
+                emit_error("InvalidArgs", msg, as_json)
+                return 2
+            }
+            return cmd_act(cfg, pos[0], route_filter, act_opts, as_json)
+        }
+        if sub == "wait" {
+            let wait_skip: Vec<str> = [
+                "--peer", "--route", "--timeout-ms", "--quiet-ms", "--activity",
+                "--ref", "--snapshot-id", "--text", "--text-contains", "--id", "--desc", "--class", "--index",
+            ]
+            let pos = positional_args(args.view_of(), wait_skip.view_of())
+            if pos.len() < 2 {
+                emit_error("InvalidArgs", "usage: cradle wait <target> <for|idle|change> [--timeout-ms N] [--quiet-ms N] [--activity S] [--present|--gone|--enabled|--focused] [selector flags...] [--route R] [--peer HOST] [--no-mux] [--json]", as_json)
+                return 2
+            }
+            let (timeout_ms, _) = match parse_u32_flag(args.view_of(), "--timeout-ms", 5000u32, 1u64, 30000u64) {
+                .Ok(p) => p
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let (quiet_ms, _) = match parse_u32_flag(args.view_of(), "--quiet-ms", 150u32, 10u64, 10000u64) {
+                .Ok(p) => p
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let activity = match flag_value_strict(args.view_of(), "--activity") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let c_present = has_flag(args.view_of(), "--present")
+            let c_gone = has_flag(args.view_of(), "--gone")
+            let c_enabled = has_flag(args.view_of(), "--enabled")
+            let c_focused = has_flag(args.view_of(), "--focused")
+            let cond_count: u8 = (if c_present { 1u8 } else { 0u8 })
+                + (if c_gone { 1u8 } else { 0u8 })
+                + (if c_enabled { 1u8 } else { 0u8 })
+                + (if c_focused { 1u8 } else { 0u8 })
+            if cond_count > 1u8 {
+                emit_error("InvalidArgs", "specify at most one of --present, --gone, --enabled, or --focused", as_json)
+                return 2
+            }
+            let condition = if c_gone {
+                "gone"
+            } else if c_enabled {
+                "enabled"
+            } else if c_focused {
+                "focused"
+            } else {
+                "present"
+            }
+            let selector = match parse_selector_from_cli(args.view_of(), false) {
+                .Ok(s) => s
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let wait_opts = cradle_core.WaitOptions {
+                mode: pos[1].clone(),
+                timeout_ms,
+                quiet_ms,
+                condition,
+                activity,
+                selector,
+                no_mux,
+            }
+            if cradle_core.validate_wait_options(wait_opts) is .Err(msg) {
+                emit_error("InvalidArgs", msg, as_json)
+                return 2
+            }
+            return cmd_wait(cfg, pos[0], route_filter, wait_opts, as_json)
+        }
+        if sub == "batch" {
+            let batch_skip: Vec<str> = ["--peer", "--route", "--file", "--steps", "--timeout-ms"]
+            let pos = positional_args(args.view_of(), batch_skip.view_of())
+            if pos.len() < 1 {
+                emit_error("InvalidArgs", "usage: cradle batch <target> (--file PATH | --steps JSON) [--capture-on-error] [--timeout-ms N] [--route R] [--peer HOST] [--no-mux] [--force] [--dry-run] [--json]", as_json)
+                return 2
+            }
+            let file_path = match flag_value_strict(args.view_of(), "--file") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let steps_json = match flag_value_strict(args.view_of(), "--steps") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            if file_path.is_empty() == steps_json.is_empty() {
+                emit_error("InvalidArgs", "specify exactly one of --file or --steps", as_json)
+                return 2
+            }
+            let (timeout_ms, _) = match parse_u32_flag(args.view_of(), "--timeout-ms", 30000u32, 1u64, 60000u64) {
+                .Ok(p) => p
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let batch_opts = cradle_core.BatchOptions {
+                file_path,
+                steps_json,
+                capture_on_error: has_flag(args.view_of(), "--capture-on-error"),
+                timeout_ms,
+                force,
+                dry_run,
+                no_mux,
+            }
+            return cmd_batch(cfg, pos[0], route_filter, batch_opts, as_json)
         }
         if sub == "tap" {
+            if selector_flag_present(args.view_of()) {
+                let tap_skip: Vec<str> = [
+                    "--peer", "--route", "--ref", "--snapshot-id", "--text", "--text-contains",
+                    "--id", "--desc", "--class", "--index",
+                ]
+                let pos = positional_args(args.view_of(), tap_skip.view_of())
+                if pos.len() != 1 {
+                    emit_error("InvalidArgs", "cannot mix numeric coordinates with semantic selector flags in 'cradle tap'", as_json)
+                    return 2
+                }
+                let selector = match parse_selector_from_cli(args.view_of(), true) {
+                    .Ok(s) => s
+                    .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+                }
+                let act_opts = cradle_core.ActOptions {
+                    action: "tap",
+                    selector,
+                    force,
+                    dry_run,
+                    no_mux,
+                }
+                if cradle_core.validate_act_options(act_opts) is .Err(msg) {
+                    emit_error("InvalidArgs", msg, as_json)
+                    return 2
+                }
+                return cmd_act(cfg, pos[0], route_filter, act_opts, as_json)
+            }
             let pos = positional_args(args.view_of(), common_skip.view_of())
             if pos.len() < 3 { emit_error("InvalidArgs", "usage: cradle tap <target> <x> <y> [--route R] [--peer HOST] [--force] [--dry-run] [--json]", as_json); return 2 }
             return cmd_tap(cfg, pos.view_of(), route_filter, opts, as_json)
@@ -1230,6 +1591,7 @@ priv layer FakeCliMcpRunner(mux_exit: i32, move mux_calls: std.sync.Shared<std.s
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { cradle_providers.ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -1278,4 +1640,62 @@ test "run_mcp_stdio_loop handles Content-Length, newline-delimited, and clean EO
         assert err_txt.contains("mux boom")
     }
     assert std.sync.Shared.with(mux_calls, |a| a.load(.SeqCst)) == 2
+}
+
+priv layer FakeCliActFailRunner: cradle_providers.Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        if program == "adb" && args.len() >= 2 && args[0] == "devices" {
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: "List of devices attached\nSERACT01 device usb:1-1 model:Pixel_9 device:tokay transport_id:1\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "act" {
+            return cradle_providers.CmdResult {
+                exit_code: 1,
+                stdout: "{\"ok\":false,\"code\":\"rpc_failed\",\"dispatched\":true,\"error\":\"injection failed\"}\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { cradle_providers.ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+}
+
+test "cmd_act preserves structured failure JSON and exits non-zero (B2)" {
+    let act_opts = cradle_core.ActOptions {
+        action: "tap",
+        selector: cradle_core.SemanticSelector { ref_id: "@e1" },
+    }
+    provide { std.sys.Stdio.Capture, FakeCliActFailRunner } {
+        let rc = cmd_act(cradle_core.default_config(), "pixel-9", "", act_opts, true)
+        assert rc == 1u8
+        let out_txt = std.sys.Stdio.Capture.stdout_text()?
+        assert out_txt.trim() == "{\"ok\":false,\"code\":\"rpc_failed\",\"dispatched\":true,\"error\":\"injection failed\"}"
+    }
 }

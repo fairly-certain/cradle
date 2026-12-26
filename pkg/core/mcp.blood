@@ -26,7 +26,73 @@ pub struct ShotOptions {
     pub format: str = "png"
     pub max_size: u16 = 0
     pub crop: str = ""
+    pub annotate: bool = false
+    pub node: str = ""
+    pub diff_against: str = ""
+    pub diff_threshold: f64 = 0.01
+    pub has_diff_threshold: bool = false
     pub to_shelf: bool = false
+    pub dry_run: bool = false
+    pub no_mux: bool = false
+}
+
+@derive(Eq, Show)
+pub struct UiOptions {
+    pub compact: bool = false
+    pub diff_path: str = ""
+    pub no_mux: bool = false
+}
+
+@derive(Eq, Show)
+pub struct SemanticSelector {
+    pub ref_id: str = ""
+    pub snapshot_id: str = ""
+    pub text: str = ""
+    pub text_contains: str = ""
+    pub resource_id: str = ""
+    pub content_desc: str = ""
+    pub class_name: str = ""
+    pub index: i32 = 0
+    pub has_index: bool = false
+    pub clickable: bool = false
+    pub enabled: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ActOptions {
+    pub action: str
+    pub selector: SemanticSelector
+    pub value: Option<str> = .None
+    pub no_clear: bool = false
+    pub max_scrolls: u32 = 5u32
+    pub has_max_scrolls: bool = false
+    pub direction: str = "down"
+    pub has_direction: bool = false
+    pub duration_ms: u32 = 600u32
+    pub has_duration_ms: bool = false
+    pub force: bool = false
+    pub dry_run: bool = false
+    pub no_mux: bool = false
+}
+
+@derive(Eq, Show)
+pub struct WaitOptions {
+    pub mode: str
+    pub timeout_ms: u32 = 5000u32
+    pub quiet_ms: u32 = 150u32
+    pub condition: str = "present"
+    pub activity: str = ""
+    pub selector: SemanticSelector = SemanticSelector {}
+    pub no_mux: bool = false
+}
+
+@derive(Eq, Show)
+pub struct BatchOptions {
+    pub file_path: str = ""
+    pub steps_json: str = ""
+    pub capture_on_error: bool = false
+    pub timeout_ms: u32 = 30000u32
+    pub force: bool = false
     pub dry_run: bool = false
     pub no_mux: bool = false
 }
@@ -255,8 +321,305 @@ pub fn shot_extension(format: str) -> str {
     "png"
 }
 
+pub fn is_valid_ui_ref(s: str) -> bool {
+    let n = s.len()
+    if n < 3u64 || n > 12u64 {
+        return false
+    }
+    if s.byte(0) != '@' || s.byte(1) != 'e' {
+        return false
+    }
+    let d0 = s.byte(2)
+    if d0 < '1' || d0 > '9' {
+        return false
+    }
+    let i: u64 = 3u64
+    while i < n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn selector_has_predicate(sel: SemanticSelector) -> bool {
+    !sel.ref_id.is_empty()
+        || !sel.text.is_empty()
+        || !sel.text_contains.is_empty()
+        || !sel.resource_id.is_empty()
+        || !sel.content_desc.is_empty()
+        || !sel.class_name.is_empty()
+        || sel.clickable
+        || sel.enabled
+}
+
+pub fn validate_semantic_selector(sel: SemanticSelector) -> Result<(), str> {
+    if !sel.ref_id.is_empty() && !is_valid_ui_ref(sel.ref_id) {
+        return .Err("invalid ref '${sel.ref_id}' (expected @e<positive-int>, max length 12)")
+    }
+    if has_ascii_ctl_byte(sel.snapshot_id) {
+        return .Err("selector 'snapshot_id' must not contain control characters")
+    }
+    if !sel.snapshot_id.is_empty() && sel.ref_id.is_empty() {
+        return .Err("selector 'snapshot_id' requires 'ref'")
+    }
+    if has_ascii_ctl_byte(sel.text) {
+        return .Err("selector 'text' must not contain control characters")
+    }
+    if has_ascii_ctl_byte(sel.text_contains) {
+        return .Err("selector 'text_contains' must not contain control characters")
+    }
+    if has_ascii_ctl_byte(sel.resource_id) {
+        return .Err("selector 'id' must not contain control characters")
+    }
+    if has_ascii_ctl_byte(sel.content_desc) {
+        return .Err("selector 'desc' must not contain control characters")
+    }
+    if has_ascii_ctl_byte(sel.class_name) {
+        return .Err("selector 'class' must not contain control characters")
+    }
+    if sel.has_index && sel.index < 0 {
+        return .Err("selector 'index' must be >= 0 (got ${sel.index})")
+    }
+    if !sel.ref_id.is_empty() && sel.has_index && sel.index > 0 {
+        return .Err("selector 'ref' cannot be combined with 'index' > 0")
+    }
+    .Ok(())
+}
+
+pub fn normalize_act_action(raw: str) -> str {
+    if raw == "long_press" {
+        return "long-press"
+    }
+    if raw == "scroll_to" {
+        return "scroll-to"
+    }
+    raw.clone()
+}
+
+pub fn validate_act_options(options: ActOptions) -> Result<(), str> {
+    let action = normalize_act_action(options.action)
+    if action != "tap" && action != "long-press" && action != "fill" && action != "scroll-to" {
+        return .Err("invalid act action '${options.action}' (expected tap, long-press, fill, or scroll-to)")
+    }
+    validate_semantic_selector(options.selector)?
+    if !selector_has_predicate(options.selector) {
+        return .Err("act requires at least one semantic selector predicate")
+    }
+    if options.max_scrolls < 1u32 || options.max_scrolls > 20u32 {
+        return .Err("argument 'max_scrolls' must be in 1..=20 (got ${options.max_scrolls})")
+    }
+    if options.direction != "down" && options.direction != "up" && options.direction != "left" && options.direction != "right" {
+        return .Err("argument 'direction' must be down, up, left, or right (got '${options.direction}')")
+    }
+    if options.duration_ms < 100u32 || options.duration_ms > 5000u32 {
+        return .Err("argument 'duration_ms' must be in 100..=5000 (got ${options.duration_ms})")
+    }
+    match options.value {
+        .None => {
+            if action == "fill" {
+                return .Err("argument 'value' is required for fill action (pass \"\" explicitly to clear)")
+            }
+        }
+        .Some(v) => {
+            if has_nul_byte(v) {
+                return .Err("argument 'value' must not contain NUL bytes")
+            }
+            if v.len() > 4096u64 {
+                return .Err("argument 'value' exceeds 4096 bytes")
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn validate_wait_options(options: WaitOptions) -> Result<(), str> {
+    if options.mode != "for" && options.mode != "idle" && options.mode != "change" {
+        return .Err("invalid wait mode '${options.mode}' (expected for, idle, or change)")
+    }
+    if options.timeout_ms < 1u32 || options.timeout_ms > 30000u32 {
+        return .Err("argument 'timeout_ms' must be in 1..=30000 (got ${options.timeout_ms})")
+    }
+    if options.quiet_ms < 10u32 || options.quiet_ms > 10000u32 {
+        return .Err("argument 'quiet_ms' must be in 10..=10000 (got ${options.quiet_ms})")
+    }
+    if options.condition != "present"
+        && options.condition != "gone"
+        && options.condition != "enabled"
+        && options.condition != "focused"
+    {
+        return .Err("argument 'condition' must be present, gone, enabled, or focused (got '${options.condition}')")
+    }
+    if !options.activity.is_empty() && has_ascii_ctl_byte(options.activity) {
+        return .Err("argument 'activity' must not contain control characters")
+    }
+    validate_semantic_selector(options.selector)?
+    if options.mode == "for" && !selector_has_predicate(options.selector) && options.activity.is_empty() {
+        return .Err("wait for requires a semantic selector predicate or non-empty activity")
+    }
+    .Ok(())
+}
+
+pub fn is_valid_batch_op(op: str) -> bool {
+    op == "tap"
+        || op == "swipe"
+        || op == "key"
+        || op == "text"
+        || op == "semantic"
+        || op == "open"
+        || op == "launch"
+        || op == "wait"
+        || op == "ui"
+        || op == "shot"
+}
+
+pub fn is_valid_json_object(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let syntax_ok: Option<bool> = try {
+        let c = std.json.Cursor.new(trimmed)
+        if c.kind()? != .Object {
+            return false
+        }
+        c.skip_value()?
+        c.at_end()
+    }
+    if syntax_ok != .Some(true) {
+        return false
+    }
+    let root = std.json.Cursor.new(trimmed)
+    check_no_dup_keys(root, 0u64)
+}
+
+pub fn validate_batch_steps_json(raw: str) -> Result<u64, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("batch steps JSON must not be empty")
+    }
+    let syntax_res: Result<bool, std.json.Bad> = try {
+        let c = std.json.Cursor.new(trimmed)
+        let k = c.kind()?
+        if k != .Array {
+            return .Err("batch steps must be a JSON array")
+        }
+        c.skip_value()?
+        .Ok(c.at_end())
+    } catch {
+        _ => return .Err("batch steps contains invalid JSON"),
+    }
+    if syntax_res != .Ok(true) {
+        return .Err("batch steps contains trailing data after JSON array")
+    }
+    let root = std.json.Cursor.new(trimmed)
+    if !check_no_dup_keys(root, 0u64) {
+        return .Err("batch steps contains duplicate JSON keys or excessive nesting")
+    }
+    let iter = std.json.Cursor.new(trimmed)
+    let count: u64 = 0u64
+    loop {
+        let elem_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+            .Ok(iter.next_elem()?)
+        } catch {
+            _ => return .Err("malformed batch steps array"),
+        }
+        let .Ok(elem_opt) = elem_res else { return .Err("malformed batch steps array") }
+        let .Some(elem) = elem_opt else { break }
+        let ek_opt: Option<std.json.Kind> = try { elem.kind()? }
+        if ek_opt != .Some(.Object) {
+            return .Err("batch step $count must be a JSON object")
+        }
+        let op_opt: Option<std.json.Cursor> = try { elem.get_field("op")? } catch { _ => return .Err("invalid 'op' field in batch step $count") }
+        let .Some(op_c) = op_opt else {
+            return .Err("missing 'op' field in batch step $count")
+        }
+        let .Some(op) = cursor_strict_str(op_c) else {
+            return .Err("'op' in batch step $count must be a string")
+        }
+        if !is_valid_batch_op(op) {
+            return .Err("unknown batch op '$op' in step $count")
+        }
+        count += 1u64
+    }
+    if count < 1u64 || count > 32u64 {
+        return .Err("batch must contain between 1 and 32 steps (got $count)")
+    }
+    .Ok(count)
+}
+
+/// Validates a `cradle batch --file` JSON document accepting either a raw `[...]` array
+/// or a `{"steps":[...]}` wrapper object (no duplicate keys, 1..=32 steps).
+pub fn validate_batch_file_json(raw: str) -> Result<u64, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("batch file JSON must not be empty")
+    }
+    if trimmed.starts_with("[") {
+        return validate_batch_steps_json(trimmed)
+    }
+    if !is_valid_json_object(trimmed) {
+        return .Err("batch file must be a JSON array or a valid JSON object containing 'steps'")
+    }
+    let root = std.json.Cursor.new(trimmed)
+    let steps_opt: Option<std.json.Cursor> = try { root.get_field("steps")? } catch {
+        _ => return .Err("batch file contains invalid 'steps' field"),
+    }
+    let .Some(sc) = steps_opt else {
+        return .Err("batch file object missing required 'steps' array")
+    }
+    let raw_opt: Option<[u8]> = try { sc.raw()? }
+    let .Some(raw_bytes) = raw_opt else {
+        return .Err("could not read 'steps' array from batch file")
+    }
+    let steps_str_opt: Option<str> = try { std.text.from_utf8_slice(raw_bytes)? }
+    let .Some(steps_str) = steps_str_opt else {
+        return .Err("batch file 'steps' is not valid UTF-8")
+    }
+    validate_batch_steps_json(steps_str)
+}
+
 pub fn shot_uses_custom_options(options: ShotOptions) -> bool {
-    options.format != "png" || options.max_size > 0u16 || !options.crop.is_empty()
+    options.format != "png"
+        || options.max_size > 0u16
+        || !options.crop.is_empty()
+        || options.annotate
+        || !options.node.is_empty()
+        || !options.diff_against.is_empty()
+}
+
+pub fn is_valid_diff_threshold(v: f64) -> bool {
+    v == v && v >= 0.0 && v <= 1.0
+}
+
+pub fn validate_shot_options(options: ShotOptions) -> Result<(), str> {
+    let .Some(fmt) = parse_shot_format(options.format) else {
+        return .Err("invalid format '${options.format}' (expected png, jpeg, or webp)")
+    }
+    if !options.crop.is_empty() && parse_shot_crop(options.crop).is_none() {
+        return .Err("invalid crop '${options.crop}' (expected X,Y,W,H with x>=0, y>=0, w>0, h>0)")
+    }
+    if !options.node.is_empty() && !is_valid_ui_ref(options.node) {
+        return .Err("invalid node ref '${options.node}' (expected @e<positive-int>, max length 12)")
+    }
+    if !options.node.is_empty() && !options.crop.is_empty() {
+        return .Err("cannot combine 'node' and 'crop'")
+    }
+    if options.annotate && fmt == "webp" {
+        return .Err("cannot combine 'annotate' with format 'webp' (use png or jpeg)")
+    }
+    if !options.diff_against.is_empty() && fmt == "webp" {
+        return .Err("cannot combine 'diff_against' with format 'webp' (use png or jpeg)")
+    }
+    if !options.diff_against.is_empty() && has_ascii_ctl_byte(options.diff_against) {
+        return .Err("argument 'diff_against' must not contain control characters")
+    }
+    if !is_valid_diff_threshold(options.diff_threshold) {
+        return .Err("argument 'diff_threshold' must be a finite number in 0.0..=1.0")
+    }
+    .Ok(())
 }
 
 pub fn format_shot_crop(c: ShotCrop) -> str {
@@ -653,7 +1016,7 @@ pub enum JsonRpcId {
 pub enum McpToolCall {
     ListDevices { raw: bool }
     DeviceInfo { target: str, route: str }
-    UiTree { target: str, route: str }
+    UiTree { target: str, route: str, compact: bool, diff_against: str }
     Screenshot { target: str, route: str, out_path: str, options: ShotOptions }
     Tap { target: str, route: str, x: i32, y: i32, force: bool, dry_run: bool }
     Swipe { target: str, route: str, x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: u32, force: bool, dry_run: bool }
@@ -661,6 +1024,11 @@ pub enum McpToolCall {
     PressKey { target: str, route: str, key: str, force: bool, dry_run: bool }
     OpenUrl { target: str, route: str, url: str, force: bool, dry_run: bool }
     LaunchApp { target: str, route: str, package_name: str, force_stop: bool, force: bool, dry_run: bool }
+    Act { target: str, route: str, options: ActOptions }
+    WaitFor { target: str, route: str, options: WaitOptions }
+    WaitIdle { target: str, route: str, timeout_ms: u32, quiet_ms: u32 }
+    WaitChange { target: str, route: str, timeout_ms: u32 }
+    RunBatch { target: str, route: str, steps_json: str, capture_on_error: bool, timeout_ms: u32, force: bool, dry_run: bool }
 }
 
 pub fn is_mutating_mcp_tool(call: McpToolCall) -> bool {
@@ -669,12 +1037,17 @@ pub fn is_mutating_mcp_tool(call: McpToolCall) -> bool {
         .DeviceInfo { .. } => false
         .UiTree { .. } => false
         .Screenshot { .. } => false
+        .WaitFor { .. } => false
+        .WaitIdle { .. } => false
+        .WaitChange { .. } => false
         .Tap { .. } => true
         .Swipe { .. } => true
         .TypeText { .. } => true
         .PressKey { .. } => true
         .OpenUrl { .. } => true
         .LaunchApp { .. } => true
+        .Act { .. } => true
+        .RunBatch { .. } => true
     }
 }
 
@@ -690,6 +1063,11 @@ pub fn mcp_tool_name(call: McpToolCall) -> str {
         .PressKey { .. } => "press_key"
         .OpenUrl { .. } => "open_url"
         .LaunchApp { .. } => "launch_app"
+        .Act { .. } => "act"
+        .WaitFor { .. } => "wait_for"
+        .WaitIdle { .. } => "wait_idle"
+        .WaitChange { .. } => "wait_change"
+        .RunBatch { .. } => "run_batch"
     }
 }
 
@@ -702,6 +1080,8 @@ pub fn mcp_tool_dry_run(call: McpToolCall) -> bool {
         .OpenUrl { dry_run, .. } => dry_run
         .LaunchApp { dry_run, .. } => dry_run
         .Screenshot { options, .. } => options.dry_run
+        .Act { options, .. } => options.dry_run
+        .RunBatch { dry_run, .. } => dry_run
         _ => false
     }
 }
@@ -900,6 +1280,57 @@ priv fn opt_str_arg(args: std.json.Cursor, key: str, fallback: str) -> Result<st
     .Ok(s)
 }
 
+priv fn cursor_strict_f64(c: std.json.Cursor) -> Option<f64> {
+    let k_opt: Option<std.json.Kind> = try { c.kind()? }
+    let .Some(.Number) = k_opt else { return .None }
+    let v_opt: Option<f64> = try { c.as_f64()? }
+    let .Some(v) = v_opt else { return .None }
+    if v != v {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn opt_u32_range(args: std.json.Cursor, key: str, fallback: u32, min_v: i64, max_v: i64) -> Result<(u32, bool), str> {
+    let f_opt: Option<std.json.Cursor> = try { args.get_field(key)? } catch { _ => return .Err("invalid '$key' field") }
+    let .Some(fc) = f_opt else { return .Ok((fallback, false)) }
+    let .Some(v) = cursor_strict_i64(fc) else {
+        return .Err("argument '$key' must be an integer in $min_v..=$max_v")
+    }
+    if v < min_v || v > max_v {
+        return .Err("argument '$key' must be in $min_v..=$max_v")
+    }
+    .Ok((v.to_u32(), true))
+}
+
+priv fn parse_selector_args(args: std.json.Cursor, include_enabled: bool) -> Result<SemanticSelector, str> {
+    let ref_id = opt_str_arg(args, "ref", "")?
+    let snapshot_id = opt_str_arg(args, "snapshot_id", "")?
+    let text = opt_str_arg(args, "text", "")?
+    let text_contains = opt_str_arg(args, "text_contains", "")?
+    let resource_id = opt_str_arg(args, "id", "")?
+    let content_desc = opt_str_arg(args, "desc", "")?
+    let class_name = opt_str_arg(args, "class", "")?
+    let (index_u32, has_index) = opt_u32_range(args, "index", 0u32, 0i64, std.i32.MAX.to_i64())?
+    let clickable = opt_bool_arg(args, "clickable", false)?
+    let enabled = if include_enabled { opt_bool_arg(args, "enabled", false)? } else { false }
+    let sel = SemanticSelector {
+        ref_id,
+        snapshot_id,
+        text,
+        text_contains,
+        resource_id,
+        content_desc,
+        class_name,
+        index: index_u32.to_i32(),
+        has_index,
+        clickable,
+        enabled,
+    }
+    validate_semantic_selector(sel)?
+    .Ok(sel)
+}
+
 priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall, str> {
     if name == "list_devices" {
         let allowed: Vec<str> = ["raw"]
@@ -915,14 +1346,25 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         return .Ok(.DeviceInfo { target, route })
     }
     if name == "ui_tree" {
-        let allowed: Vec<str> = ["target", "route"]
+        let allowed: Vec<str> = ["target", "route", "compact", "diff_against"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
-        return .Ok(.UiTree { target, route })
+        let compact = opt_bool_arg(args, "compact", false)?
+        let diff_against = opt_str_arg(args, "diff_against", "")?
+        if !diff_against.is_empty() {
+            if diff_against.starts_with("{") {
+                if has_nul_byte(diff_against) || !is_valid_json_object(diff_against) {
+                    return .Err("argument 'diff_against' inline JSON must be a valid object without duplicate keys or NUL bytes")
+                }
+            } else if !is_safe_mcp_out_path(diff_against) {
+                return .Err("argument 'diff_against' must be an absolute file path without '.', '..', or control characters (or an inline JSON object)")
+            }
+        }
+        return .Ok(.UiTree { target, route, compact, diff_against })
     }
     if name == "screenshot" {
-        let allowed: Vec<str> = ["target", "route", "out_path", "format", "max_size", "crop"]
+        let allowed: Vec<str> = ["target", "route", "out_path", "format", "max_size", "crop", "annotate", "node", "diff_against", "diff_threshold"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
@@ -955,11 +1397,42 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
             }
             format_shot_crop(parsed_crop)
         }
+        let annotate = opt_bool_arg(args, "annotate", false)?
+        let node = opt_str_arg(args, "node", "")?
+        let diff_against = opt_str_arg(args, "diff_against", "")?
+        if !is_safe_mcp_out_path(diff_against) {
+            return .Err("argument 'diff_against' must be an absolute file path without '.', '..', or control characters")
+        }
+        let (diff_threshold, has_diff_threshold): (f64, bool) = match try { args.get_field("diff_threshold")? } catch { _ => return .Err("invalid 'diff_threshold' field") } {
+            .None => (0.01, false)
+            .Some(fc) => {
+                let .Some(v) = cursor_strict_f64(fc) else {
+                    return .Err("argument 'diff_threshold' must be a finite number in 0.0..=1.0")
+                }
+                if !is_valid_diff_threshold(v) {
+                    return .Err("argument 'diff_threshold' must be a finite number in 0.0..=1.0")
+                }
+                (v, true)
+            }
+        }
+        let options = ShotOptions {
+            format,
+            max_size,
+            crop,
+            annotate,
+            node,
+            diff_against,
+            diff_threshold,
+            has_diff_threshold,
+            to_shelf: false,
+            dry_run: false,
+        }
+        validate_shot_options(options)?
         return .Ok(.Screenshot {
             target,
             route,
             out_path,
-            options: ShotOptions { format, max_size, crop, to_shelf: false, dry_run: false },
+            options,
         })
     }
     if name == "tap" {
@@ -1050,6 +1523,126 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
         return .Ok(.LaunchApp { target, route, package_name, force_stop, force, dry_run })
+    }
+    if name == "act" {
+        let allowed: Vec<str> = [
+            "target", "route", "action", "ref", "snapshot_id", "text", "text_contains",
+            "id", "desc", "class", "index", "clickable", "enabled", "value", "no_clear",
+            "max_scrolls", "direction", "duration_ms", "force", "dry_run",
+        ]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let action_raw = req_str_arg(args, "action")?
+        let action = normalize_act_action(action_raw)
+        let selector = parse_selector_args(args, true)?
+        let val_opt: Option<std.json.Cursor> = try { args.get_field("value")? } catch { _ => return .Err("invalid 'value' field") }
+        let value: Option<str> = match val_opt {
+            .None => .None
+            .Some(vc) => {
+                let .Some(v) = cursor_strict_str(vc) else { return .Err("argument 'value' must be a string") }
+                .Some(v)
+            }
+        }
+        let no_clear = opt_bool_arg(args, "no_clear", false)?
+        let (max_scrolls, has_max_scrolls) = opt_u32_range(args, "max_scrolls", 5u32, 1i64, 20i64)?
+        let dir_opt: Option<std.json.Cursor> = try { args.get_field("direction")? } catch { _ => return .Err("invalid 'direction' field") }
+        let (direction, has_direction) = match dir_opt {
+            .None => ("down", false)
+            .Some(dc) => {
+                let .Some(d) = cursor_strict_str(dc) else { return .Err("argument 'direction' must be a string") }
+                (d, true)
+            }
+        }
+        let (duration_ms, has_duration_ms) = opt_u32_range(args, "duration_ms", 600u32, 100i64, 5000i64)?
+        let force = opt_bool_arg(args, "force", false)?
+        let dry_run = opt_bool_arg(args, "dry_run", false)?
+        let options = ActOptions {
+            action,
+            selector,
+            value,
+            no_clear,
+            max_scrolls,
+            has_max_scrolls,
+            direction,
+            has_direction,
+            duration_ms,
+            has_duration_ms,
+            force,
+            dry_run,
+            no_mux: false,
+        }
+        validate_act_options(options)?
+        return .Ok(.Act { target, route, options })
+    }
+    if name == "wait_for" {
+        let allowed: Vec<str> = [
+            "target", "route", "timeout_ms", "condition", "activity",
+            "ref", "snapshot_id", "text", "text_contains", "id", "desc", "class", "index", "clickable",
+        ]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let (timeout_ms, _) = opt_u32_range(args, "timeout_ms", 5000u32, 1i64, 30000i64)?
+        let condition = opt_str_arg(args, "condition", "present")?
+        let activity = opt_str_arg(args, "activity", "")?
+        let selector = parse_selector_args(args, false)?
+        let options = WaitOptions {
+            mode: "for",
+            timeout_ms,
+            quiet_ms: 150u32,
+            condition,
+            activity,
+            selector,
+            no_mux: false,
+        }
+        validate_wait_options(options)?
+        return .Ok(.WaitFor { target, route, options })
+    }
+    if name == "wait_idle" {
+        let allowed: Vec<str> = ["target", "route", "timeout_ms", "quiet_ms"]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let (timeout_ms, _) = opt_u32_range(args, "timeout_ms", 5000u32, 1i64, 30000i64)?
+        let (quiet_ms, _) = opt_u32_range(args, "quiet_ms", 150u32, 10i64, 10000i64)?
+        return .Ok(.WaitIdle { target, route, timeout_ms, quiet_ms })
+    }
+    if name == "wait_change" {
+        let allowed: Vec<str> = ["target", "route", "timeout_ms"]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let (timeout_ms, _) = opt_u32_range(args, "timeout_ms", 5000u32, 1i64, 30000i64)?
+        return .Ok(.WaitChange { target, route, timeout_ms })
+    }
+    if name == "run_batch" {
+        let allowed: Vec<str> = ["target", "route", "steps", "capture_on_error", "timeout_ms", "force", "dry_run"]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let steps_opt: Option<std.json.Cursor> = try { args.get_field("steps")? } catch { _ => return .Err("invalid 'steps' field") }
+        let .Some(sc) = steps_opt else {
+            return .Err("missing required argument 'steps'")
+        }
+        let sk_opt: Option<std.json.Kind> = try { sc.kind()? }
+        if sk_opt != .Some(.Array) {
+            return .Err("argument 'steps' must be a JSON array")
+        }
+        let raw_opt: Option<[u8]> = try { sc.raw()? }
+        let .Some(raw_bytes) = raw_opt else {
+            return .Err("could not read raw JSON for 'steps'")
+        }
+        let steps_opt_str: Option<str> = try { std.text.from_utf8_slice(raw_bytes)? }
+        let .Some(steps_json) = steps_opt_str else {
+            return .Err("argument 'steps' must be valid UTF-8")
+        }
+        let _ = validate_batch_steps_json(steps_json)?
+        let capture_on_error = opt_bool_arg(args, "capture_on_error", false)?
+        let (timeout_ms, _) = opt_u32_range(args, "timeout_ms", 30000u32, 1i64, 60000i64)?
+        let force = opt_bool_arg(args, "force", false)?
+        let dry_run = opt_bool_arg(args, "dry_run", false)?
+        return .Ok(.RunBatch { target, route, steps_json, capture_on_error, timeout_ms, force, dry_run })
     }
     .Err("unknown tool '$name'")
 }
@@ -1286,6 +1879,44 @@ priv fn write_prop_int_range(mut w: std.json.Writer, name: str, desc: str, min_v
     }
 }
 
+priv fn write_prop_num_range(mut w: std.json.Writer, name: str, desc: str, min_v: f64, max_v: f64) {
+    w.field_object(name) { mut w =>
+        w.field_str("type", "number")
+        w.field_str("description", desc)
+        w.field_f64("minimum", min_v)
+        w.field_f64("maximum", max_v)
+    }
+}
+
+priv fn write_prop_str_enum(mut w: std.json.Writer, name: str, desc: str, values: [str]) {
+    w.field_object(name) { mut w =>
+        w.field_str("type", "string")
+        w.field_str("description", desc)
+        w.field_array("enum") { mut w =>
+            let i: u64 = 0
+            while i < values.len() {
+                w.str(values[i])
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn write_selector_props(mut w: std.json.Writer, include_enabled: bool) {
+    write_prop_str(mut w, "ref", "Element reference from ui_tree (e.g. @e1)")
+    write_prop_str(mut w, "snapshot_id", "Optional UI snapshot ID qualifying 'ref'")
+    write_prop_str(mut w, "text", "Exact text match")
+    write_prop_str(mut w, "text_contains", "Substring text match")
+    write_prop_str(mut w, "id", "Android resource-id match")
+    write_prop_str(mut w, "desc", "Content description match")
+    write_prop_str(mut w, "class", "Android widget class name match")
+    write_prop_int_range(mut w, "index", "Zero-based match index when multiple nodes match", 0i64, std.i32.MAX.to_i64())
+    write_prop_bool(mut w, "clickable", "Require clickable node")
+    if include_enabled {
+        write_prop_bool(mut w, "enabled", "Require enabled node")
+    }
+}
+
 priv fn write_required_array(mut w: std.json.Writer, keys: [str]) {
     if keys.is_empty() {
         return ()
@@ -1342,12 +1973,14 @@ pub fn format_mcp_tools_list_result(id: JsonRpcId) -> str {
                 // 3. ui_tree
                 w.object { mut w =>
                     w.field_str("name", "ui_tree")
-                    w.field_str("description", "Dump the visible UI accessibility hierarchy")
+                    w.field_str("description", "Dump the visible UI accessibility hierarchy (optional compact refs or diff)")
                     w.field_object("inputSchema") { mut w =>
                         w.field_str("type", "object")
                         w.field_object("properties") { mut w =>
                             write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
                             write_prop_str(mut w, "route", "Optional transport route filter")
+                            write_prop_bool(mut w, "compact", "Emit compact UI tree with @eN element references (requires hydraulics)")
+                            write_prop_str(mut w, "diff_against", "Previous UI JSON object or absolute path within shot root (requires hydraulics)")
                         }
                         let req: Vec<str> = ["target"]
                         write_required_array(mut w, req.view_of())
@@ -1357,24 +1990,21 @@ pub fn format_mcp_tools_list_result(id: JsonRpcId) -> str {
                 // 4. screenshot
                 w.object { mut w =>
                     w.field_str("name", "screenshot")
-                    w.field_str("description", "Capture a screenshot with optional format, max_size, and crop")
+                    w.field_str("description", "Capture a screenshot with optional format, max_size, crop, annotation, node crop, or visual diff")
                     w.field_object("inputSchema") { mut w =>
                         w.field_str("type", "object")
                         w.field_object("properties") { mut w =>
                             write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
                             write_prop_str(mut w, "route", "Optional transport route filter")
                             write_prop_str(mut w, "out_path", "Optional destination path")
-                            w.field_object("format") { mut w =>
-                                w.field_str("type", "string")
-                                w.field_str("description", "Image encoding format")
-                                w.field_array("enum") { mut w =>
-                                    w.str("png")
-                                    w.str("jpeg")
-                                    w.str("webp")
-                                }
-                            }
+                            let fmts: Vec<str> = ["png", "jpeg", "webp"]
+                            write_prop_str_enum(mut w, "format", "Image encoding format", fmts.view_of())
                             write_prop_int_range(mut w, "max_size", "Optional maximum dimension in pixels (0 disables scaling)", 0i64, 65535i64)
                             write_prop_str(mut w, "crop", "Optional crop rectangle formatted as X,Y,W,H")
+                            write_prop_bool(mut w, "annotate", "Overlay @eN element boxes onto screenshot (png/jpeg only; requires hydraulics)")
+                            write_prop_str(mut w, "node", "Crop to @eN element reference (cannot combine with crop; requires hydraulics)")
+                            write_prop_str(mut w, "diff_against", "Absolute path within shot root to previous screenshot for visual diff (requires hydraulics)")
+                            write_prop_num_range(mut w, "diff_threshold", "Visual diff threshold in 0.0..=1.0 (default 0.01)", 0.0, 1.0)
                         }
                         let req: Vec<str> = ["target"]
                         write_required_array(mut w, req.view_of())
@@ -1483,6 +2113,109 @@ pub fn format_mcp_tools_list_result(id: JsonRpcId) -> str {
                         w.field_bool("additionalProperties", false)
                     }
                 }
+                // 11. act
+                w.object { mut w =>
+                    w.field_str("name", "act")
+                    w.field_str("description", "Perform a semantic UI action (tap, long-press, fill, scroll-to) via hydraulics daemon (requires --allow-control or dry_run)")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            let actions: Vec<str> = ["tap", "long-press", "long_press", "fill", "scroll-to", "scroll_to"]
+                            write_prop_str_enum(mut w, "action", "Semantic action to perform", actions.view_of())
+                            write_selector_props(mut w, true)
+                            write_prop_str(mut w, "value", "Text value for fill action (required for fill; pass \"\" to clear; max 4096 bytes)")
+                            write_prop_bool(mut w, "no_clear", "Do not clear existing field contents before fill")
+                            write_prop_int_range(mut w, "max_scrolls", "Maximum scroll attempts for scroll-to (default 5)", 1i64, 20i64)
+                            let dirs: Vec<str> = ["down", "up", "left", "right"]
+                            write_prop_str_enum(mut w, "direction", "Scroll direction for scroll-to (default down)", dirs.view_of())
+                            write_prop_int_range(mut w, "duration_ms", "Duration in ms for long-press (default 600)", 100i64, 5000i64)
+                            write_tool_common_mut_props(mut w)
+                        }
+                        let req: Vec<str> = ["target", "action"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 12. wait_for
+                w.object { mut w =>
+                    w.field_str("name", "wait_for")
+                    w.field_str("description", "Wait for a UI selector condition or foreground activity via hydraulics daemon")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_str(mut w, "route", "Optional transport route filter")
+                            write_prop_int_range(mut w, "timeout_ms", "Timeout in milliseconds (default 5000)", 1i64, 30000i64)
+                            let conds: Vec<str> = ["present", "gone", "enabled", "focused"]
+                            write_prop_str_enum(mut w, "condition", "Wait condition (default present)", conds.view_of())
+                            write_prop_str(mut w, "activity", "Optional foreground activity name to match")
+                            write_selector_props(mut w, false)
+                        }
+                        let req: Vec<str> = ["target"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 13. wait_idle
+                w.object { mut w =>
+                    w.field_str("name", "wait_idle")
+                    w.field_str("description", "Wait for UI hierarchy to settle (quiet period) via hydraulics daemon")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_str(mut w, "route", "Optional transport route filter")
+                            write_prop_int_range(mut w, "timeout_ms", "Timeout in milliseconds (default 5000)", 1i64, 30000i64)
+                            write_prop_int_range(mut w, "quiet_ms", "Quiet period in milliseconds (default 150)", 10i64, 10000i64)
+                        }
+                        let req: Vec<str> = ["target"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 14. wait_change
+                w.object { mut w =>
+                    w.field_str("name", "wait_change")
+                    w.field_str("description", "Wait for the UI hierarchy to change via hydraulics daemon")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_str(mut w, "route", "Optional transport route filter")
+                            write_prop_int_range(mut w, "timeout_ms", "Timeout in milliseconds (default 5000)", 1i64, 30000i64)
+                        }
+                        let req: Vec<str> = ["target"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 15. run_batch
+                w.object { mut w =>
+                    w.field_str("name", "run_batch")
+                    w.field_str("description", "Execute a 1..32 step batch via hydraulics daemon (requires --allow-control or dry_run)")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            w.field_object("steps") { mut w =>
+                                w.field_str("type", "array")
+                                w.field_str("description", "Array of 1..32 step objects with 'op' in tap, swipe, key, text, semantic, open, launch, wait, ui, shot")
+                                w.field_i64("minItems", 1i64)
+                                w.field_i64("maxItems", 32i64)
+                                w.field_object("items") { mut w =>
+                                    w.field_str("type", "object")
+                                }
+                            }
+                            write_prop_bool(mut w, "capture_on_error", "Capture UI tree and screenshot if a step fails")
+                            write_prop_int_range(mut w, "timeout_ms", "Overall batch timeout in milliseconds (default 30000)", 1i64, 60000i64)
+                            write_tool_common_mut_props(mut w)
+                        }
+                        let req: Vec<str> = ["target", "steps"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
             }
         }
     }
@@ -1507,8 +2240,7 @@ pub fn format_mcp_tool_ok(id: JsonRpcId, text_content: str) -> str {
     w.finish()
 }
 
-pub fn format_mcp_tool_error(id: JsonRpcId, error_kind: str, message: str) -> str {
-    let err_json = std.json.encode(ErrorOutput { ok: false, error_kind: error_kind.clone(), message: message.clone() })
+pub fn format_mcp_tool_error_raw(id: JsonRpcId, text_content: str) -> str {
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_str("jsonrpc", "2.0")
@@ -1517,11 +2249,16 @@ pub fn format_mcp_tool_error(id: JsonRpcId, error_kind: str, message: str) -> st
             w.field_array("content") { mut w =>
                 w.object { mut w =>
                     w.field_str("type", "text")
-                    w.field_str("text", err_json)
+                    w.field_str("text", text_content)
                 }
             }
             w.field_bool("isError", true)
         }
     }
     w.finish()
+}
+
+pub fn format_mcp_tool_error(id: JsonRpcId, error_kind: str, message: str) -> str {
+    let err_json = std.json.encode(ErrorOutput { ok: false, error_kind: error_kind.clone(), message: message.clone() })
+    format_mcp_tool_error_raw(id, err_json)
 }

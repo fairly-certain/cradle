@@ -89,6 +89,7 @@ layer FakeGuiRunner: cradle_providers.Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { cradle_providers.ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -458,6 +459,7 @@ layer TargetCheckRunner: cradle_providers.Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { cradle_providers.ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -516,6 +518,7 @@ layer PairedQrRunner: cradle_providers.Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { cradle_providers.ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -902,6 +905,7 @@ layer MockSubSessionRunner(xdg_dir: str, sessions_dir: str, serial: str, pid: u3
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { cradle_providers.ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }
@@ -1403,6 +1407,7 @@ priv layer MockTwoSubSessionRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
     fn canonicalize_dir(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { cradle_providers.ProviderError } { () }
     fn remove_file_quiet(_path: str) { () }

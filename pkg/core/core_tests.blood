@@ -33,6 +33,9 @@ SERUSB02               unauthorized usb:1-4 transport_id:4
     assert list[0].capabilities.contains("type")
     assert list[0].capabilities.contains("key")
     assert list[0].capabilities.contains("launch")
+    assert list[0].capabilities.contains("act")
+    assert list[0].capabilities.contains("wait")
+    assert list[0].capabilities.contains("batch")
 
     assign_unique_slugs(mut list)
     assert list[0].name == "oneplus-12"
@@ -1027,7 +1030,7 @@ test "parse_mcp_request enforces strict JSON-RPC 2.0, duplicate keys, and method
     assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}") == .Ping { id: .Null }
     assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}") == .ToolsList { id: .Int(7) }
 
-    // Format tools/list includes all 10 tools with valid JSON Schema.
+    // Format tools/list includes all 15 tools with valid JSON Schema.
     let list_json = format_mcp_tools_list_result(.Int(7))
     let lc = std.json.Cursor.new(list_json)
     let tools_c = lc.field("result")?.field("tools")?
@@ -1037,7 +1040,7 @@ test "parse_mcp_request enforces strict JSON-RPC 2.0, duplicate keys, and method
         names.push(item.field("name")?.as_str()?)
         assert item.field("inputSchema")?.field("type")?.as_str()? == "object"
     }
-    assert names.len() == 10
+    assert names.len() == 15
     assert names.contains("list_devices")
     assert names.contains("device_info")
     assert names.contains("ui_tree")
@@ -1048,6 +1051,11 @@ test "parse_mcp_request enforces strict JSON-RPC 2.0, duplicate keys, and method
     assert names.contains("press_key")
     assert names.contains("open_url")
     assert names.contains("launch_app")
+    assert names.contains("act")
+    assert names.contains("wait_for")
+    assert names.contains("wait_idle")
+    assert names.contains("wait_change")
+    assert names.contains("run_batch")
 
     // Parse error, trailing data, non-object, missing jsonrpc, unknown method.
     match parse_mcp_request("{bad") {
@@ -1095,7 +1103,7 @@ test "parse_mcp_request validates all 10 tool calls and rejects invalid params w
     assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\"}}") == .ToolsCall { id: .Int(1), call: .ListDevices { raw: false } }
     assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\",\"arguments\":{\"raw\":true}}}") == .ToolsCall { id: .Int(2), call: .ListDevices { raw: true } }
     assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"device_info\",\"arguments\":{\"target\":\"pixel\",\"route\":\"usb\"}}}") == .ToolsCall { id: .Int(3), call: .DeviceInfo { target: "pixel", route: "usb" } }
-    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"pixel\"}}}") == .ToolsCall { id: .Int(4), call: .UiTree { target: "pixel", route: "" } }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"pixel\"}}}") == .ToolsCall { id: .Int(4), call: .UiTree { target: "pixel", route: "", compact: false, diff_against: "" } }
     match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel\",\"out_path\":\"/tmp/a.webp\",\"format\":\"webp\",\"max_size\":1024,\"crop\":\"10,20,300,400\"}}}") {
         .ToolsCall { call: .Screenshot { target, out_path, options, .. }, .. } => {
             assert target == "pixel"
@@ -1227,4 +1235,314 @@ test "MCP screenshot path helpers reject traversal, sibling prefixes, and saniti
     assert format_mcp_default_shot_filename("pixel-9", 12345u64, "0aff0042", "png") == "shot-pixel-9-12345-0aff0042.png"
     assert format_mcp_default_shot_filename("../bad name", 99u64, "deadbeef", "webp") == "shot-___bad_name-99-deadbeef.webp"
     assert format_mcp_default_shot_filename("", 7u64, "abcd", "jpg") == "shot-device-7-abcd.jpg"
+}
+
+test "Wave 2 validators: ui refs, shot options, act, wait, and batch steps JSON" {
+    assert is_valid_ui_ref("@e1")
+    assert is_valid_ui_ref("@e42")
+    assert is_valid_ui_ref("@e1234567890")
+    assert !is_valid_ui_ref("")
+    assert !is_valid_ui_ref("e1")
+    assert !is_valid_ui_ref("@e0")
+    assert !is_valid_ui_ref("@e01")
+    assert !is_valid_ui_ref("@e-1")
+    assert !is_valid_ui_ref("@E1")
+    assert !is_valid_ui_ref("@e12345678901")
+
+    assert shot_uses_custom_options(ShotOptions { annotate: true })
+    assert shot_uses_custom_options(ShotOptions { node: "@e1" })
+    assert shot_uses_custom_options(ShotOptions { diff_against: "/tmp/prev.png" })
+    assert !shot_uses_custom_options(ShotOptions {})
+
+    assert validate_shot_options(ShotOptions { annotate: true, format: "png" }).is_ok()
+    assert validate_shot_options(ShotOptions { annotate: true, format: "jpeg" }).is_ok()
+    assert validate_shot_options(ShotOptions { annotate: true, format: "webp" }).is_err()
+    assert validate_shot_options(ShotOptions { node: "@e2", crop: "0,0,10,10" }).is_err()
+    assert validate_shot_options(ShotOptions { node: "@e0" }).is_err()
+    assert validate_shot_options(ShotOptions { diff_threshold: -0.1, has_diff_threshold: true }).is_err()
+    assert validate_shot_options(ShotOptions { diff_threshold: 1.5, has_diff_threshold: true }).is_err()
+    assert validate_shot_options(ShotOptions { diff_threshold: 0.0 / 0.0, has_diff_threshold: true }).is_err()
+    assert validate_shot_options(ShotOptions { diff_threshold: 1.0 / 0.0, has_diff_threshold: true }).is_err()
+    assert validate_shot_options(ShotOptions { diff_threshold: -1.0 / 0.0, has_diff_threshold: true }).is_err()
+    assert validate_shot_options(ShotOptions { diff_threshold: 0.0, has_diff_threshold: true }).is_ok()
+    assert validate_shot_options(ShotOptions { diff_threshold: 1.0, has_diff_threshold: true }).is_ok()
+
+    assert normalize_act_action("long_press") == "long-press"
+    assert normalize_act_action("scroll_to") == "scroll-to"
+    assert normalize_act_action("tap") == "tap"
+
+    let sel_ok = SemanticSelector { text: "Save" }
+    assert validate_act_options(ActOptions { action: "tap", selector: sel_ok.clone() }).is_ok()
+    assert validate_act_options(ActOptions { action: "long_press", selector: sel_ok.clone(), duration_ms: 800u32, has_duration_ms: true }).is_ok()
+    assert validate_act_options(ActOptions { action: "scroll_to", selector: sel_ok.clone(), max_scrolls: 20u32, has_max_scrolls: true, direction: "up", has_direction: true }).is_ok()
+    assert validate_act_options(ActOptions { action: "tap", selector: SemanticSelector {} }).is_err()
+    assert validate_act_options(ActOptions { action: "tap", selector: SemanticSelector { ref_id: "@e0" } }).is_err()
+    assert validate_act_options(ActOptions { action: "tap", selector: SemanticSelector { text: "a", index: -1, has_index: true } }).is_err()
+    assert validate_act_options(ActOptions { action: "scroll-to", selector: sel_ok.clone(), max_scrolls: 0u32, has_max_scrolls: true }).is_err()
+    assert validate_act_options(ActOptions { action: "scroll-to", selector: sel_ok.clone(), max_scrolls: 21u32, has_max_scrolls: true }).is_err()
+    assert validate_act_options(ActOptions { action: "scroll-to", selector: sel_ok.clone(), direction: "diag", has_direction: true }).is_err()
+    assert validate_act_options(ActOptions { action: "long-press", selector: sel_ok.clone(), duration_ms: 99u32, has_duration_ms: true }).is_err()
+    assert validate_act_options(ActOptions { action: "long-press", selector: sel_ok.clone(), duration_ms: 5001u32, has_duration_ms: true }).is_err()
+    assert validate_act_options(ActOptions { action: "fill", selector: sel_ok.clone(), value: .Some("a\0b") }).is_err()
+    assert validate_act_options(ActOptions { action: "fill", selector: sel_ok.clone(), value: .None }).is_err()
+    assert validate_act_options(ActOptions { action: "fill", selector: sel_ok.clone(), value: .Some("") }).is_ok()
+    assert validate_act_options(ActOptions { action: "fill", selector: sel_ok.clone(), value: .Some("hello") }).is_ok()
+    assert validate_act_options(ActOptions { action: "bogus", selector: sel_ok.clone() }).is_err()
+    let long_val = ""
+    for _ in 0..4097 {
+        long_val.push("x")
+    }
+    assert validate_act_options(ActOptions { action: "fill", selector: sel_ok.clone(), value: .Some(long_val) }).is_err()
+
+    assert validate_wait_options(WaitOptions { mode: "for", selector: sel_ok.clone() }).is_ok()
+    assert validate_wait_options(WaitOptions { mode: "for", activity: ".MainActivity" }).is_ok()
+    assert validate_wait_options(WaitOptions { mode: "for" }).is_err()
+    assert validate_wait_options(WaitOptions { mode: "idle", timeout_ms: 1000u32, quiet_ms: 200u32 }).is_ok()
+    assert validate_wait_options(WaitOptions { mode: "idle", quiet_ms: 9u32 }).is_err()
+    assert validate_wait_options(WaitOptions { mode: "idle", quiet_ms: 10001u32 }).is_err()
+    assert validate_wait_options(WaitOptions { mode: "change", timeout_ms: 0u32 }).is_err()
+    assert validate_wait_options(WaitOptions { mode: "change", timeout_ms: 30001u32 }).is_err()
+    assert validate_wait_options(WaitOptions { mode: "for", selector: sel_ok.clone(), condition: "bad" }).is_err()
+    assert validate_wait_options(WaitOptions { mode: "invalid" }).is_err()
+
+    assert validate_batch_steps_json("[{\"op\":\"tap\",\"x\":1,\"y\":2},{\"op\":\"ui\"}]") == .Ok(2u64)
+    assert validate_batch_steps_json("[]").is_err()
+    assert validate_batch_steps_json("{}").is_err()
+    assert validate_batch_steps_json("[{\"op\":\"unknown\"}]").is_err()
+    assert validate_batch_steps_json("[{\"x\":1}]").is_err()
+    assert validate_batch_steps_json("[{\"op\":\"tap\",\"x\":1,\"x\":2}]").is_err()
+    assert validate_batch_steps_json("[{\"op\":\"tap\",\"meta\":{\"a\":1,\"\\u0061\":2}}]").is_err()
+    assert validate_batch_steps_json("[123]").is_err()
+    let many_steps = "["
+    for i in 0..33 {
+        if i > 0 { many_steps.push(",") }
+        many_steps.push("{\"op\":\"ui\"}")
+    }
+    many_steps.push("]")
+    assert validate_batch_steps_json(many_steps).is_err()
+    let max_steps = "["
+    for i in 0..32 {
+        if i > 0 { max_steps.push(",") }
+        max_steps.push("{\"op\":\"ui\"}")
+    }
+    max_steps.push("]")
+    assert validate_batch_steps_json(max_steps) == .Ok(32u64)
+}
+
+test "Wave 2 MCP parsing, mutating/dry_run flags, and duplicate-key rejection" {
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"pixel\",\"compact\":true,\"diff_against\":\"{\\\"nodes\\\":[]}\"}}}") {
+        .ToolsCall { call: c, .. } => {
+            assert !is_mutating_mcp_tool(c)
+            assert mcp_tool_name(c) == "ui_tree"
+            match c {
+                .UiTree { target, compact, diff_against, .. } => {
+                    assert target == "pixel"
+                    assert compact
+                    assert diff_against == "{\"nodes\":[]}"
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel\",\"annotate\":true,\"node\":\"@e3\",\"diff_against\":\"/tmp/prev.png\",\"diff_threshold\":0.05}}}") {
+        .ToolsCall { call: c, .. } => {
+            assert !is_mutating_mcp_tool(c)
+            match c {
+                .Screenshot { options, .. } => {
+                    assert options.annotate
+                    assert options.node == "@e3"
+                    assert options.diff_against == "/tmp/prev.png"
+                    assert options.has_diff_threshold
+                    assert options.diff_threshold > 0.04 && options.diff_threshold < 0.06
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"pixel\",\"action\":\"long_press\",\"ref\":\"@e2\",\"snapshot_id\":\"s1\",\"duration_ms\":750,\"dry_run\":true}}}") {
+        .ToolsCall { call: c, .. } => {
+            assert is_mutating_mcp_tool(c)
+            assert mcp_tool_dry_run(c)
+            assert mcp_tool_name(c) == "act"
+            match c {
+                .Act { options, .. } => {
+                    assert options.action == "long-press"
+                    assert options.selector.ref_id == "@e2"
+                    assert options.selector.snapshot_id == "s1"
+                    assert options.duration_ms == 750u32
+                    assert options.has_duration_ms
+                    assert options.value.is_none()
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // Explicit empty string value for fill is accepted (intentional clear).
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"pixel\",\"action\":\"fill\",\"ref\":\"@e2\",\"value\":\"\"}}}") {
+        .ToolsCall { call: c, .. } => {
+            match c {
+                .Act { options, .. } => {
+                    assert options.action == "fill"
+                    assert options.value == .Some("")
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_for\",\"arguments\":{\"target\":\"pixel\",\"text\":\"Done\",\"condition\":\"enabled\",\"timeout_ms\":4000}}}") {
+        .ToolsCall { call: c, .. } => {
+            assert !is_mutating_mcp_tool(c)
+            assert mcp_tool_name(c) == "wait_for"
+            match c {
+                .WaitFor { options, .. } => {
+                    assert options.mode == "for"
+                    assert options.condition == "enabled"
+                    assert options.timeout_ms == 4000u32
+                    assert options.selector.text == "Done"
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_idle\",\"arguments\":{\"target\":\"pixel\",\"timeout_ms\":2000,\"quiet_ms\":300}}}") {
+        .ToolsCall { call: c, .. } => {
+            assert !is_mutating_mcp_tool(c)
+            assert mcp_tool_name(c) == "wait_idle"
+            assert c == .WaitIdle { target: "pixel", route: "", timeout_ms: 2000u32, quiet_ms: 300u32 }
+        }
+        _ => assert false
+    }
+
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_change\",\"arguments\":{\"target\":\"pixel\",\"timeout_ms\":1500}}}") {
+        .ToolsCall { call: c, .. } => {
+            assert !is_mutating_mcp_tool(c)
+            assert mcp_tool_name(c) == "wait_change"
+            assert c == .WaitChange { target: "pixel", route: "", timeout_ms: 1500u32 }
+        }
+        _ => assert false
+    }
+
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_batch\",\"arguments\":{\"target\":\"pixel\",\"steps\":[{\"op\":\"tap\",\"x\":1,\"y\":2},{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{\"ref\":\"@e1\"}}],\"capture_on_error\":true,\"timeout_ms\":12000,\"dry_run\":true}}}") {
+        .ToolsCall { call: c, .. } => {
+            assert is_mutating_mcp_tool(c)
+            assert mcp_tool_dry_run(c)
+            assert mcp_tool_name(c) == "run_batch"
+            match c {
+                .RunBatch { steps_json, capture_on_error, timeout_ms, dry_run, .. } => {
+                    assert steps_json == "[{\"op\":\"tap\",\"x\":1,\"y\":2},{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{\"ref\":\"@e1\"}}]"
+                    assert capture_on_error
+                    assert timeout_ms == 12000u32
+                    assert dry_run
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // Batch file wrapper validation accepts both [...] and {"steps":[...]} without duplicate keys.
+    assert validate_batch_file_json("[{\"op\":\"ui\"}]") == .Ok(1u64)
+    assert validate_batch_file_json("{\"steps\":[{\"op\":\"ui\"},{\"op\":\"wait\",\"mode\":\"idle\"}]}") == .Ok(2u64)
+    assert validate_batch_file_json("{\"steps\":[]}").is_err()
+    assert validate_batch_file_json("{\"steps\":[{\"op\":\"ui\"}],\"steps\":[{\"op\":\"ui\"}]}").is_err()
+    assert validate_batch_file_json("{}").is_err()
+
+    // Invalid params -> -32602
+    let bad_wave2: Vec<str> = [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"annotate\":true,\"format\":\"webp\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"node\":\"@e1\",\"crop\":\"0,0,10,10\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"node\":\"@e0\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"diff_threshold\":1.5}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"diff_threshold\":-0.1}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"diff_against\":\"../escape.png\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"p\",\"diff_against\":\"../escape.json\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"p\",\"diff_against\":\"{\\\"a\\\":1,\\\"a\\\":2}\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"p\",\"action\":\"tap\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"p\",\"action\":\"fill\",\"ref\":\"@e1\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"p\",\"action\":\"fill\",\"ref\":\"@e1\",\"value\":null}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"p\",\"action\":\"scroll-to\",\"text\":\"x\",\"max_scrolls\":0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"p\",\"action\":\"scroll-to\",\"text\":\"x\",\"max_scrolls\":21}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"p\",\"action\":\"tap\",\"ref\":\"e1\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"p\",\"action\":\"tap\",\"text\":\"OK\",\"snapshot_id\":\"s1\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"p\",\"action\":\"tap\",\"ref\":\"@e1\",\"index\":1}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_for\",\"arguments\":{\"target\":\"p\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_for\",\"arguments\":{\"target\":\"p\",\"enabled\":true}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"run_batch\",\"arguments\":{\"target\":\"p\",\"steps\":[]}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"run_batch\",\"arguments\":{\"target\":\"p\",\"steps\":[{\"op\":\"bogus\"}]}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"run_batch\",\"arguments\":{\"target\":\"p\",\"steps\":\"not-array\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"run_batch\",\"arguments\":{\"target\":\"p\",\"steps\":[{\"op\":\"ui\"}],\"timeout_ms\":60001}}}",
+    ]
+    let i: u64 = 0
+    while i < bad_wave2.len() {
+        match parse_mcp_request(bad_wave2[i]) {
+            .Error { code, .. } => assert code == JSONRPC_INVALID_PARAMS
+            _ => assert false
+        }
+        i += 1
+    }
+
+    // Duplicate keys in run_batch steps and act selectors rejected with -32600.
+    let dup_cases: Vec<str> = [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"run_batch\",\"arguments\":{\"target\":\"p\",\"steps\":[{\"op\":\"tap\",\"x\":1,\"x\":2}]}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"run_batch\",\"arguments\":{\"target\":\"p\",\"steps\":[{\"op\":\"tap\",\"x\":1,\"\\u0078\":2}]}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"p\",\"action\":\"tap\",\"text\":\"a\",\"\\u0074ext\":\"b\"}}}",
+    ]
+    let j: u64 = 0
+    while j < dup_cases.len() {
+        match parse_mcp_request(dup_cases[j]) {
+            .Error { code, .. } => assert code == JSONRPC_INVALID_REQUEST
+            _ => assert false
+        }
+        j += 1
+    }
+}
+
+test "parse_hydraulics_structured_rpc_reply rejects duplicates and missing dispatched on error" {
+    let ok_min = parse_hydraulics_structured_rpc_reply("{\"ok\":true,\"elapsed_ms\":12}\n")
+    assert ok_min.is_some()
+    if ok_min is .Some(r) {
+        assert r.ok
+        assert r.dispatched.is_none()
+        assert r.raw_json == "{\"ok\":true,\"elapsed_ms\":12}"
+    }
+
+    let ok_pretty = parse_hydraulics_structured_rpc_reply("{\n  \"ok\": true,\n  \"dispatched\": true,\n  \"bounds\": [1, 2, 3, 4]\n}\n")
+    assert ok_pretty.is_some()
+    if ok_pretty is .Some(r) {
+        assert r.ok
+        assert r.dispatched == .Some(true)
+    }
+
+    let err_ok = parse_hydraulics_structured_rpc_reply("{\"ok\":false,\"code\":\"step_failed\",\"dispatched\":true,\"error\":\"boom\",\"steps\":[]}\n")
+    assert err_ok.is_some()
+    if err_ok is .Some(r) {
+        assert !r.ok
+        assert r.code == "step_failed"
+        assert r.dispatched == .Some(true)
+        assert r.error == "boom"
+        assert r.raw_json.contains("\"steps\":[]")
+    }
+
+    // Missing or null dispatched on ok=false must fail closed.
+    assert parse_hydraulics_structured_rpc_reply("{\"ok\":false,\"code\":\"step_failed\",\"error\":\"no flag\"}\n").is_none()
+    assert parse_hydraulics_structured_rpc_reply("{\"ok\":false,\"code\":\"step_failed\",\"dispatched\":null,\"error\":\"null flag\"}\n").is_none()
+    assert parse_hydraulics_structured_rpc_reply("{\"ok\":false,\"code\":\"step_failed\",\"dispatched\":\"false\"}\n").is_none()
+    // Duplicate top-level keys (literal or escaped) must fail closed.
+    assert parse_hydraulics_structured_rpc_reply("{\"ok\":false,\"dispatched\":false,\"dispatched\":true,\"code\":\"x\"}\n").is_none()
+    assert parse_hydraulics_structured_rpc_reply("{\"ok\":false,\"dispatched\":false,\"dis\\u0070atched\":true,\"code\":\"x\"}\n").is_none()
+    assert parse_hydraulics_structured_rpc_reply("{\"ok\":true,\"ok\":false}\n").is_none()
+    // Trailing garbage, non-object, empty.
+    assert parse_hydraulics_structured_rpc_reply("{\"ok\":true} junk").is_none()
+    assert parse_hydraulics_structured_rpc_reply("[]").is_none()
+    assert parse_hydraulics_structured_rpc_reply("").is_none()
 }

@@ -68,6 +68,7 @@ pub service Runner {
     fn random_bytes(count: u64) -> Vec<u8>
     fn now_ns() -> u64
     fn lstat_exists(path: str) -> bool
+    fn lstat_is_regular(path: str) -> bool
     fn canonicalize_dir(path: str) -> Option<str>
     fn move_file_no_clobber(src_path: str, dest_path: str) fails { ProviderError }
     fn remove_file_quiet(path: str)
@@ -332,6 +333,16 @@ priv fn fs_lstat_exists(path: str) -> bool needs { std.sys.Fs } {
     }
     match try std.sys.Fs.lstat(path) {
         .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn fs_lstat_is_regular(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st.kind == .File
         .Err(_) => false
     }
 }
@@ -754,6 +765,10 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
         fs_lstat_exists(path)
     }
 
+    fn lstat_is_regular(path: str) -> bool {
+        fs_lstat_is_regular(path)
+    }
+
     fn canonicalize_dir(path: str) -> Option<str> {
         fs_canonicalize_dir(path)
     }
@@ -953,6 +968,10 @@ pub layer Runner.Worker(android_home: str, home_dir: str, xdg_runtime_dir: str):
 
     fn lstat_exists(path: str) -> bool {
         fs_lstat_exists(path)
+    }
+
+    fn lstat_is_regular(path: str) -> bool {
+        fs_lstat_is_regular(path)
     }
 
     fn canonicalize_dir(path: str) -> Option<str> {

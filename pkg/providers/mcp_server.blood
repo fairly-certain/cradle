@@ -96,6 +96,41 @@ priv fn resolve_mcp_shot_dir(srv: McpServerConfig) -> str needs { Runner } fails
     canon
 }
 
+priv fn resolve_confined_mcp_path(raw_path: str, field_name: str, canonical_root: str) -> Result<str, (str, str)> needs { Runner } {
+    if !cradle_core.is_safe_mcp_out_path(raw_path) {
+        return .Err(("InvalidPath", "$field_name must be an absolute file path without '.', '..', or control characters"))
+    }
+    let .Some((parent_dir, file_name)) = cradle_core.split_abs_path(raw_path) else {
+        return .Err(("InvalidPath", "$field_name must be an absolute file path"))
+    }
+    let .Some(canonical_parent) = Runner.canonicalize_dir(parent_dir) else {
+        return .Err(("AccessDenied", "$field_name parent directory is missing, not a directory, or contains an invalid symlink"))
+    }
+    if !cradle_core.is_path_strictly_within_dir(canonical_parent, canonical_root) {
+        return .Err(("AccessDenied", "$field_name '$raw_path' resolves outside allowed screenshot root '$canonical_root'"))
+    }
+    .Ok(join_canonical_child(canonical_parent, file_name))
+}
+
+/// Resolves an existing read-only input path strictly inside `canonical_root` and verifies via
+/// `lstat` that the final path component is a regular file (rejecting symlinks and directories).
+priv fn resolve_confined_existing_mcp_file(raw_path: str, field_name: str, canonical_root: str) -> Result<str, (str, str)> needs { Runner } {
+    let resolved = resolve_confined_mcp_path(raw_path, field_name, canonical_root)?
+    if !Runner.lstat_is_regular(resolved) {
+        return .Err(("AccessDenied", "$field_name '$raw_path' must be an existing regular file (not a symlink or directory) inside '$canonical_root'"))
+    }
+    .Ok(resolved)
+}
+
+priv fn json_escape_inner(s: str) -> str {
+    let enc = std.json.encode(s)
+    if enc.len() >= 2u64 && enc.starts_with("\"") && enc.ends_with("\"") {
+        enc[1..enc.len() - 1u64].clone()
+    } else {
+        s.clone()
+    }
+}
+
 priv fn rewrite_command_paths(items: [str], from_path: str, to_path: str) -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity(items.len())
     let i: u64 = 0
@@ -137,9 +172,42 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                 let (payload, _source) = get_device_info_with(t, no_mux)?
                 cradle_core.format_mcp_tool_ok(id, payload)
             }
-            .UiTree { target, route } => {
+            .UiTree { target, route, compact, diff_against } => {
                 let t = resolve_target_local_first(srv.config, target, route)?
-                let (payload, source) = dump_ui_tree_with(t, no_mux)?
+                let tmp_diff = ""
+                let safe_diff = ""
+                if !diff_against.is_empty() {
+                    let canonical_root = resolve_mcp_shot_dir(srv)?
+                    if diff_against.starts_with("{") {
+                        let ts = Runner.now_ns()
+                        let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
+                        tmp_diff = join_canonical_child(canonical_root, ".cradle-ui-diff-${ts}-${rand_hex}.json")
+                        Runner.write_file(tmp_diff, diff_against)?
+                        safe_diff = tmp_diff.clone()
+                    } else {
+                        match resolve_confined_existing_mcp_file(diff_against, "diff_against", canonical_root) {
+                            .Ok(p) => safe_diff = p
+                            .Err((kind, msg)) => return cradle_core.format_mcp_tool_error(id, kind, msg)
+                        }
+                    }
+                }
+                let ui_res: Result<(str, str), ProviderError> = try {
+                    .Ok(dump_ui_tree_options(t, cradle_core.UiOptions { compact, diff_path: safe_diff, no_mux })?)
+                } catch {
+                    cradle_core.TargetError { kind, message } => {
+                        if !tmp_diff.is_empty() {
+                            Runner.remove_file_quiet(tmp_diff)
+                        }
+                        return cradle_core.format_mcp_tool_error(id, kind.code(), message)
+                    }
+                    e => {
+                        .Err(e)
+                    }
+                }
+                if !tmp_diff.is_empty() {
+                    Runner.remove_file_quiet(tmp_diff)
+                }
+                let (payload, source) = ui_res?
                 let text = if source == "hydraulics-daemon" && payload.starts_with("{") {
                     payload
                 } else {
@@ -157,35 +225,18 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                     let file_name = cradle_core.format_mcp_default_shot_filename(t.name, ts, rand_hex, ext)
                     join_canonical_child(canonical_root, file_name)
                 } else {
-                    if !cradle_core.is_safe_mcp_out_path(out_path) {
-                        return cradle_core.format_mcp_tool_error(
-                            id,
-                            "InvalidPath",
-                            "out_path must be an absolute file path without '.', '..', or control characters",
-                        )
+                    match resolve_confined_mcp_path(out_path, "out_path", canonical_root) {
+                        .Ok(p) => p
+                        .Err((kind, msg)) => return cradle_core.format_mcp_tool_error(id, kind, msg)
                     }
-                    let .Some((parent_dir, file_name)) = cradle_core.split_abs_path(out_path) else {
-                        return cradle_core.format_mcp_tool_error(
-                            id,
-                            "InvalidPath",
-                            "out_path must be an absolute file path",
-                        )
+                }
+                let safe_diff_against = if options.diff_against.is_empty() {
+                    ""
+                } else {
+                    match resolve_confined_existing_mcp_file(options.diff_against, "diff_against", canonical_root) {
+                        .Ok(p) => p
+                        .Err((kind, msg)) => return cradle_core.format_mcp_tool_error(id, kind, msg)
                     }
-                    let .Some(canonical_parent) = Runner.canonicalize_dir(parent_dir) else {
-                        return cradle_core.format_mcp_tool_error(
-                            id,
-                            "AccessDenied",
-                            "out_path parent directory is missing, not a directory, or contains an invalid symlink",
-                        )
-                    }
-                    if !cradle_core.is_path_strictly_within_dir(canonical_parent, canonical_root) {
-                        return cradle_core.format_mcp_tool_error(
-                            id,
-                            "AccessDenied",
-                            "out_path '$out_path' resolves outside allowed screenshot root '$canonical_root'",
-                        )
-                    }
-                    join_canonical_child(canonical_parent, file_name)
                 }
                 if Runner.lstat_exists(safe_dest) {
                     return cradle_core.format_mcp_tool_error(
@@ -198,17 +249,24 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                     format: options.format,
                     max_size: options.max_size,
                     crop: options.crop,
+                    annotate: options.annotate,
+                    node: options.node,
+                    diff_against: safe_diff_against,
+                    diff_threshold: options.diff_threshold,
+                    has_diff_threshold: options.has_diff_threshold,
                     to_shelf: options.to_shelf,
                     dry_run: options.dry_run,
                     no_mux,
                 }
+                let wave2_meta = shot_opts.annotate || !shot_opts.node.is_empty() || !shot_opts.diff_against.is_empty()
                 if options.dry_run {
-                    let out = capture_screenshot_with(t, safe_dest, shot_opts)?
-                    return cradle_core.format_mcp_tool_ok(id, std.json.encode(out))
+                    let (raw_json, out) = capture_screenshot_detailed(t, safe_dest, shot_opts)?
+                    let text = if wave2_meta && !raw_json.is_empty() { raw_json } else { std.json.encode(out) }
+                    return cradle_core.format_mcp_tool_ok(id, text)
                 }
                 let tmp_path = join_canonical_child(canonical_root, ".cradle-tmp-${ts}-${rand_hex}.$ext")
-                let cap_res: Result<cradle_core.ActionOutput, ProviderError> = try {
-                    .Ok(capture_screenshot_with(t, tmp_path, shot_opts)?)
+                let cap_res: Result<(str, cradle_core.ActionOutput), ProviderError> = try {
+                    .Ok(capture_screenshot_detailed(t, tmp_path, shot_opts)?)
                 } catch {
                     cradle_core.TargetError { kind, message } => {
                         Runner.remove_file_quiet(tmp_path)
@@ -219,16 +277,21 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                         .Err(e)
                     }
                 }
-                let out = cap_res?
+                let (raw_json, out) = cap_res?
                 Runner.move_file_no_clobber(tmp_path, safe_dest)?
-                let final_out = cradle_core.ActionOutput {
-                    ok: out.ok,
-                    action: out.action,
-                    target: out.target,
-                    command: rewrite_command_paths(out.command.view_of(), tmp_path, safe_dest),
-                    message: out.message.replace(tmp_path, safe_dest),
+                let text = if wave2_meta && !raw_json.is_empty() {
+                    raw_json.replace(json_escape_inner(tmp_path), json_escape_inner(safe_dest))
+                } else {
+                    let final_out = cradle_core.ActionOutput {
+                        ok: out.ok,
+                        action: out.action,
+                        target: out.target,
+                        command: rewrite_command_paths(out.command.view_of(), tmp_path, safe_dest),
+                        message: out.message.replace(tmp_path, safe_dest),
+                    }
+                    std.json.encode(final_out)
                 }
-                cradle_core.format_mcp_tool_ok(id, std.json.encode(final_out))
+                cradle_core.format_mcp_tool_ok(id, text)
             }
             .Tap { target, route, x, y, force, dry_run } => {
                 let t = resolve_target_local_first(srv.config, target, route)?
@@ -259,6 +322,82 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                 let t = resolve_target_local_first(srv.config, target, route)?
                 let out = launch_app(t, package_name, force_stop, cradle_core.ActionOptions { force, dry_run, no_mux })?
                 cradle_core.format_mcp_tool_ok(id, std.json.encode(out))
+            }
+            .Act { target, route, options } => {
+                let t = resolve_target_local_first(srv.config, target, route)?
+                let act_opts = cradle_core.ActOptions {
+                    action: options.action,
+                    selector: options.selector,
+                    value: options.value,
+                    no_clear: options.no_clear,
+                    max_scrolls: options.max_scrolls,
+                    has_max_scrolls: options.has_max_scrolls,
+                    direction: options.direction,
+                    has_direction: options.has_direction,
+                    duration_ms: options.duration_ms,
+                    has_duration_ms: options.has_duration_ms,
+                    force: options.force,
+                    dry_run: options.dry_run,
+                    no_mux,
+                }
+                let (raw_json, out) = semantic_act(t, act_opts)?
+                if out.ok {
+                    cradle_core.format_mcp_tool_ok(id, raw_json)
+                } else {
+                    cradle_core.format_mcp_tool_error_raw(id, raw_json)
+                }
+            }
+            .WaitFor { target, route, options } => {
+                let t = resolve_target_local_first(srv.config, target, route)?
+                let wait_opts = cradle_core.WaitOptions {
+                    mode: "for",
+                    timeout_ms: options.timeout_ms,
+                    quiet_ms: options.quiet_ms,
+                    condition: options.condition,
+                    activity: options.activity,
+                    selector: options.selector,
+                    no_mux,
+                }
+                let raw_json = wait_target(t, wait_opts)?
+                cradle_core.format_mcp_tool_ok(id, raw_json)
+            }
+            .WaitIdle { target, route, timeout_ms, quiet_ms } => {
+                let t = resolve_target_local_first(srv.config, target, route)?
+                let wait_opts = cradle_core.WaitOptions {
+                    mode: "idle",
+                    timeout_ms,
+                    quiet_ms,
+                    no_mux,
+                }
+                let raw_json = wait_target(t, wait_opts)?
+                cradle_core.format_mcp_tool_ok(id, raw_json)
+            }
+            .WaitChange { target, route, timeout_ms } => {
+                let t = resolve_target_local_first(srv.config, target, route)?
+                let wait_opts = cradle_core.WaitOptions {
+                    mode: "change",
+                    timeout_ms,
+                    no_mux,
+                }
+                let raw_json = wait_target(t, wait_opts)?
+                cradle_core.format_mcp_tool_ok(id, raw_json)
+            }
+            .RunBatch { target, route, steps_json, capture_on_error, timeout_ms, force, dry_run } => {
+                let t = resolve_target_local_first(srv.config, target, route)?
+                let batch_opts = cradle_core.BatchOptions {
+                    steps_json: steps_json.clone(),
+                    capture_on_error,
+                    timeout_ms,
+                    force,
+                    dry_run,
+                    no_mux,
+                }
+                let (raw_json, out) = run_batch(t, batch_opts)?
+                if out.ok {
+                    cradle_core.format_mcp_tool_ok(id, raw_json)
+                } else {
+                    cradle_core.format_mcp_tool_error_raw(id, raw_json)
+                }
             }
         }
     } catch {
