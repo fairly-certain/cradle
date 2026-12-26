@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: v0.0.23
+
+jobs:
+  macos:
+    name: macOS (check, lint, test, build)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-macos-arm64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/${BLOOD_VERSION}"
+          ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check, lint, and test
+        run: make check
+
+      - name: Build CLI and GUI
+        run: |
+          make build
+          ./cradle --version
+          ./cradle-gui --help
+
+  linux:
+    name: Linux (check, lint, CLI build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/${BLOOD_VERSION}"
+          ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check and lint workspace
+        run: |
+          blood check --all-errors
+          blood lint
+
+      - name: Build CLI release binary
+        run: |
+          make build-cli
+          ./cradle --version
+          ./cradle doctor --json || true

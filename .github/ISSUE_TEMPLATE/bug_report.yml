@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a bug in Cradle CLI, TUI, or desktop app
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      options:
+        - Desktop GUI (cradle-gui / Cradle.app)
+        - CLI (cradle)
+        - Terminal UI (cradle TUI)
+        - Build / Packaging
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (Wayland)
+        - Linux (X11)
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe what went wrong and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `cradle doctor --json`
+      description: Remove any private peer hostnames if needed.
+      render: json

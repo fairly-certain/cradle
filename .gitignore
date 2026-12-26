@@ -2,4 +2,5 @@
 /cradle-gui
 /.blood/
 *.png
+!docs/assets/*.png
 .DS_Store
