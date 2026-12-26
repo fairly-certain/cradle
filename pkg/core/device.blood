@@ -342,5 +342,25 @@ pub fn resolve_target_with_route(list: ListOutput, query: str, route_filter: str
         }
     }
 
-    resolve_target(list.targets.view_of(), q)?
+    let rf = route_filter.trim()
+    if rf.is_empty() {
+        return resolve_target(list.targets.view_of(), q)?
+    }
+    let filtered = Vec.new<Target>()
+    let k: u64 = 0
+    while k < list.targets.len() {
+        let t = list.targets[k]
+        let r = Route { target: k, wire: wire_of(t), peer: t.peer.clone(), serial: t.serial.clone(), health: health_of(t) }
+        if route_matches_filter(r, rf) {
+            filtered.push(t.clone())
+        }
+        k += 1
+    }
+    if filtered.is_empty() {
+        fail TargetError {
+            kind: .NotFound,
+            message: "no target matching '$q' on route '$rf'",
+        }
+    }
+    resolve_target(filtered.view_of(), q)?
 }

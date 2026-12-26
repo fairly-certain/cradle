@@ -125,6 +125,7 @@ pub struct HydraulicsSession {
     pub transport: str = ""
     pub started_at_ms: u64 = 0
     pub backend: str = ""
+    pub peer: str = ""
 }
 
 pub struct CradleConfig {

@@ -623,3 +623,27 @@ pub fn find_hydraulics_session_for_serial(sessions: [HydraulicsSession], serial:
     }
     best
 }
+
+pub fn find_hydraulics_session_for_target(sessions: [HydraulicsSession], serial: str, peer: str) -> Option<HydraulicsSession> {
+    if serial.is_empty() {
+        return .None
+    }
+    let best: Option<HydraulicsSession> = .None
+    let i: u64 = 0
+    while i < sessions.len() {
+        let s = sessions[i]
+        if s.serial == serial && s.peer == peer && s.pid > 0 {
+            if best is .Some(cur) {
+                if s.started_at_ms > cur.started_at_ms
+                    || (s.started_at_ms == cur.started_at_ms && s.pid > cur.pid)
+                {
+                    best = .Some(s.clone())
+                }
+            } else {
+                best = .Some(s.clone())
+            }
+        }
+        i += 1
+    }
+    best
+}

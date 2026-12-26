@@ -626,7 +626,8 @@ priv fn run_interactive(cfg: cradle_core.CradleConfig) -> u8 needs { cradle_prov
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, cradle_providers.Runner.Live, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        provide { std.sys.Env.Snapshot, cradle_providers.Runner.Live } {
         let args = std.os.args()
         let extra_peers = flag_values(args.view_of(), "--peer")
         let cfg = cradle_providers.load_config(extra_peers.view_of())
@@ -759,5 +760,6 @@ pub fn main() -> u8 {
 
         emit_error("InvalidArgs", "unknown command '$sub' (run 'cradle --help')", as_json)
         2
+        }
     }
 }

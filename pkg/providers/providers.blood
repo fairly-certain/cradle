@@ -492,13 +492,13 @@ priv fn resolve_hydraulics_sessions_dir() -> Option<str> needs { Runner } {
     if Runner.env_var("XDG_RUNTIME_DIR") is .Some(dir) {
         let trimmed = dir.trim()
         if !trimmed.is_empty() {
-            return .Some("$trimmed/hydraulics/sessions")
+            return .Some(std.path.join(std.path.join(trimmed, "hydraulics"), "sessions"))
         }
     }
     if Runner.env_var("HOME") is .Some(home) {
         let trimmed = home.trim()
         if !trimmed.is_empty() {
-            return .Some("$trimmed/.cache/hydraulics/sessions")
+            return .Some(std.path.join(std.path.join(std.path.join(trimmed, ".cache"), "hydraulics"), "sessions"))
         }
     }
     .None
@@ -526,12 +526,20 @@ priv fn list_hydraulics_sessions_in_dir(dir: str) -> Vec<cradle_core.HydraulicsS
             && !name.contains("/")
             && !name.contains("\\")
         {
-            if Runner.read_file("$dir/$name") is .Some(raw) {
+            if Runner.read_file(std.path.join(dir, name)) is .Some(raw) {
                 if cradle_core.parse_hydraulics_session_json(raw) is .Some(sess) {
                     let alive = if use_proc {
                         is_linux_pid_alive(sess.pid)
+                    } else if !Runner.pid_alive(sess.pid) {
+                        false
+                    } else if cradle_core.hydraulics_session_socket_path(dir, sess.serial, sess.pid) is .Some(sock_path) {
+                        if Runner.unix_roundtrip(sock_path, "ping\n", 50u64) is .Some(reply) {
+                            cradle_core.parse_hydraulics_focus_reply(reply) == "ok"
+                        } else {
+                            false
+                        }
                     } else {
-                        Runner.pid_alive(sess.pid)
+                        false
                     }
                     if alive {
                         out.push(sess)
@@ -561,7 +569,7 @@ pub fn active_mirror_serials() -> Vec<str> needs { Runner } {
     cradle_core.hydraulics_session_serials(sessions.view_of())
 }
 
-pub fn try_focus_running_mirror(config: cradle_core.CradleConfig, query: str, route_filter: str, options: cradle_core.ActionOptions) -> Option<cradle_core.ActionOutput> needs { Runner } fails { ProviderError } {
+pub fn try_focus_running_mirror(_config: cradle_core.CradleConfig, query: str, route_filter: str, options: cradle_core.ActionOptions) -> Option<cradle_core.ActionOutput> needs { Runner } fails { ProviderError } {
     if options.dry_run || options.new_display || !route_filter.trim().is_empty() {
         return .None
     }
@@ -576,35 +584,12 @@ pub fn try_focus_running_mirror(config: cradle_core.CradleConfig, query: str, ro
     if sessions.is_empty() {
         return .None
     }
-    let matched: Option<cradle_core.HydraulicsSession> = .None
-    let label = ""
-    if cradle_core.find_hydraulics_session_for_serial(sessions.view_of(), q) is .Some(sess) {
-        matched = .Some(sess.clone())
-        label = sess.serial.clone()
-    } else {
-        let q_slug = cradle_core.slugify(q)
-        if !q_slug.is_empty() {
-            let alias_matches: u64 = 0
-            let matched_serial = ""
-            let matched_name = ""
-            config.aliases.for_each(|alias_serial, alias_name| {
-                if cradle_core.slugify(alias_name) == q_slug {
-                    alias_matches += 1
-                    matched_serial = alias_serial.clone()
-                    matched_name = alias_name.clone()
-                }
-            })
-            if alias_matches == 1 {
-                if cradle_core.find_hydraulics_session_for_serial(sessions.view_of(), matched_serial) is .Some(sess) {
-                    matched = .Some(sess.clone())
-                    label = matched_name
-                }
-            }
-        }
-    }
-    let .Some(sess) = matched else {
+    // Only match a live local session (peer == "") by exact serial so aliases never collide
+    // with model slugs and peer sessions never hijack an unrouted lookup.
+    let .Some(sess) = cradle_core.find_hydraulics_session_for_target(sessions.view_of(), q, "") else {
         return .None
     }
+    let label = sess.serial.clone()
     match focus_hydraulics_session_direct(dir, sess.serial, sess.pid) {
         .Focused => .Some(cradle_core.ActionOutput {
             ok: true,
@@ -715,6 +700,43 @@ priv fn is_exact_target_match(list: cradle_core.ListOutput, query: str, target: 
     false
 }
 
+priv fn alias_target_key_if_unique(aliases: Map<str, str>, query: str) -> Option<str> {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let q_slug = cradle_core.slugify(trimmed)
+    let count: u64 = 0
+    let matched_key = ""
+    aliases.for_each(|alias_key, alias_name| {
+        if cradle_core.slugify(alias_name) == q_slug {
+            count += 1
+            matched_key = alias_key.clone()
+        }
+    })
+    if count == 1 {
+        .Some(matched_key)
+    } else {
+        .None
+    }
+}
+
+priv fn is_subset_invariant_peer_match(config: cradle_core.CradleConfig, query: str, target: cradle_core.Target) -> bool {
+    let q = query.trim()
+    if q.is_empty() {
+        return false
+    }
+    if target.serial == q {
+        return true
+    }
+    if alias_target_key_if_unique(config.aliases, q) is .Some(alias_key) {
+        if alias_key == target.serial || (!target.hardware_id.is_empty() && alias_key == target.hardware_id) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn resolve_target_local_first(config: cradle_core.CradleConfig, query: str, route_filter: str) -> cradle_core.Target needs { Runner } fails { cradle_core.TargetError } {
     let rf = lower_ascii(route_filter.trim())
     let prefetched: Option<PrefetchedLocalAdb> = .None
@@ -738,9 +760,9 @@ pub fn resolve_target_local_first(config: cradle_core.CradleConfig, query: str, 
                 cradle_core.resolve_target_with_route(peer_list, query, route_filter)?
             }
             if peer_hit is .Some(t) {
-                let is_exact = is_exact_target_match(peer_list, query, t)
+                let is_invariant = is_subset_invariant_peer_match(config, query, t)
                 let wins_route = t.state == "ready" && lower_ascii(t.peer) == rf
-                if is_exact && wins_route {
+                if is_invariant && wins_route {
                     return t
                 }
             }
@@ -854,10 +876,22 @@ priv fn focus_hydraulics_session_direct(dir: str, serial: str, pid: u32) -> Dire
     .Unavailable
 }
 
-priv fn focus_hydraulics_session(serial: str) -> bool needs { Runner } {
+priv fn focus_hydraulics_session(serial: str) -> DirectFocusResult needs { Runner } {
     let args: Vec<str> = ["--focus-serial", serial.clone()]
     let res = Runner.run("hydraulics", move args, 2000)
-    !res.missing && !res.timed_out && res.exit_code == 0
+    if res.missing || res.timed_out {
+        return .Unavailable
+    }
+    if res.exit_code == 0 {
+        return .Focused
+    }
+    if res.exit_code == 3 {
+        return .Fallback
+    }
+    if res.exit_code == 4 {
+        return .Rejected
+    }
+    .Unavailable
 }
 
 priv fn pick_ephemeral_tunnel_port() -> u64 needs { Runner } {
@@ -1142,15 +1176,19 @@ pub fn mirror_target_with(t: cradle_core.Target, config: cradle_core.CradleConfi
 
     // Single-instance guard: focus an existing hydraulics session directly via its Unix IPC socket,
     // falling back to `hydraulics --focus-serial` if the socket path or connect fails.
-    if !options.dry_run {
+    if !options.dry_run && !options.new_display {
         let sessions = list_hydraulics_sessions()
-        if cradle_core.find_hydraulics_session_for_serial(sessions.view_of(), t.serial) is .Some(sess) {
+        if cradle_core.find_hydraulics_session_for_target(sessions.view_of(), t.serial, t.peer) is .Some(sess) {
             let direct = if resolve_hydraulics_sessions_dir() is .Some(dir) {
                 focus_hydraulics_session_direct(dir, sess.serial, sess.pid)
             } else {
                 DirectFocusResult.Unavailable
             }
-            match direct {
+            let outcome = match direct {
+                .Unavailable => focus_hydraulics_session(t.serial)
+                other => other
+            }
+            match outcome {
                 .Focused => {
                     return cradle_core.ActionOutput {
                         ok: true,
@@ -1172,17 +1210,7 @@ pub fn mirror_target_with(t: cradle_core.Target, config: cradle_core.CradleConfi
                 .Rejected => {
                     fail err_command_failed("hydraulics", 1, "session already running for ${t.name} (pid ${sess.pid}), focus request rejected")
                 }
-                .Unavailable => {
-                    if focus_hydraulics_session(t.serial) {
-                        return cradle_core.ActionOutput {
-                            ok: true,
-                            action: "mirror",
-                            target: t.name.clone(),
-                            command: Vec.new<str>(),
-                            message: "hydraulics already running for ${t.name} (pid ${sess.pid}), focused existing window",
-                        }
-                    }
-                }
+                .Unavailable => ()
             }
         }
     }
@@ -1209,7 +1237,7 @@ pub fn mirror_target_with(t: cradle_core.Target, config: cradle_core.CradleConfi
     if !t.peer.is_empty() {
         let port = pick_ephemeral_tunnel_port()
         let ctl_dir = ssh_control_dir().unwrap_or("")
-        let tunnel_script = "set -e\npeer=\"$$1\"\nport=\"$$2\"\nctldir=\"$$3\"\nshift 3\niso_dir=\"\"\nctl=\"\"\nused_mux=0\nhpid=\"\"\ncleanup() {\n  trap - EXIT INT TERM\n  if [ -n \"$$hpid\" ]; then\n    kill \"$$hpid\" 2>/dev/null || true\n    wait \"$$hpid\" 2>/dev/null || true\n  fi\n  if [ \"$$used_mux\" -eq 1 ]; then\n    ssh -o \"ControlPath=$$ctldir/%C\" -O cancel -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" >/dev/null 2>&1 || true\n  elif [ -n \"$$ctl\" ]; then\n    ssh -S \"$$ctl\" -O exit -- \"$$peer\" >/dev/null 2>&1 || true\n  fi\n  if [ -n \"$$iso_dir\" ]; then\n    rm -rf \"$$iso_dir\"\n  fi\n}\ntrap cleanup EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\nif [ -n \"$$ctldir\" ]; then\n  if ! ssh -o \"ControlPath=$$ctldir/%C\" -O forward -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" </dev/null >/dev/null 2>&1; then\n    ssh -o BatchMode=yes -o ConnectTimeout=3 -o ControlMaster=auto -o \"ControlPath=$$ctldir/%C\" -o ControlPersist=60 -- \"$$peer\" true </dev/null >/dev/null\n    ssh -o \"ControlPath=$$ctldir/%C\" -O forward -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" </dev/null >/dev/null\n  fi\n  used_mux=1\nelse\n  iso_dir=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/cradle-adb.XXXXXX\")\"\n  ctl=\"$$iso_dir/ctl\"\n  ssh -f -N -M -S \"$$ctl\" -o BatchMode=yes -o ConnectTimeout=3 -o ExitOnForwardFailure=yes -o ControlPersist=no -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" </dev/null >/dev/null\nfi\nADB_SERVER_SOCKET=\"tcp:127.0.0.1:$$port\" hydraulics \"$$@\" &\nhpid=\"$$!\"\nrc=0\nwait \"$$hpid\" || rc=$$?\nhpid=\"\"\nexit \"$$rc\""
+        let tunnel_script = "set -e\npeer=\"$$1\"\nport=\"$$2\"\nctldir=\"$$3\"\nshift 3\niso_dir=\"\"\nctl=\"\"\nused_mux=0\nhpid=\"\"\ncleanup() {\n  trap - EXIT INT TERM\n  if [ -n \"$$hpid\" ]; then\n    kill \"$$hpid\" 2>/dev/null || true\n    wait \"$$hpid\" 2>/dev/null || true\n  fi\n  if [ \"$$used_mux\" -eq 1 ]; then\n    ssh -o \"ControlPath=$$ctldir/%C\" -O cancel -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" >/dev/null 2>&1 || true\n  elif [ -n \"$$ctl\" ]; then\n    ssh -S \"$$ctl\" -O exit -- \"$$peer\" >/dev/null 2>&1 || true\n  fi\n  if [ -n \"$$iso_dir\" ]; then\n    rm -rf \"$$iso_dir\"\n  fi\n}\ntrap cleanup EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\nif [ -n \"$$ctldir\" ]; then\n  if ! ssh -o \"ControlPath=$$ctldir/%C\" -O forward -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" </dev/null >/dev/null 2>&1; then\n    ssh -o BatchMode=yes -o ConnectTimeout=3 -o ControlMaster=auto -o \"ControlPath=$$ctldir/%C\" -o ControlPersist=60 -- \"$$peer\" true </dev/null >/dev/null\n    ssh -o \"ControlPath=$$ctldir/%C\" -O forward -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" </dev/null >/dev/null\n  fi\n  used_mux=1\nelse\n  iso_dir=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/cradle-adb.XXXXXX\")\"\n  ctl=\"$$iso_dir/ctl\"\n  ssh -f -N -M -S \"$$ctl\" -o BatchMode=yes -o ConnectTimeout=3 -o ExitOnForwardFailure=yes -o ControlPersist=no -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" </dev/null >/dev/null\nfi\nADB_SERVER_SOCKET=\"tcp:127.0.0.1:$$port\" HYDRAULICS_SESSION_PEER=\"$$peer\" hydraulics \"$$@\" &\nhpid=\"$$!\"\nrc=0\nwait \"$$hpid\" || rc=$$?\nhpid=\"\"\nexit \"$$rc\""
         let args = Vec.new<str>()
         args.push("-c")
         args.push(tunnel_script)

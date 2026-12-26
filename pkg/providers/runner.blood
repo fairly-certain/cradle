@@ -78,18 +78,18 @@ priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
     if deadline_ns > now_ns { deadline_ns - now_ns } else { 0 }
 }
 
-priv fn sys_unix_roundtrip(
+priv fn sys_unix_roundtrip_inner(
     socket_path: str,
     payload: str,
-    timeout_ms: u64,
+    deadline_ns: u64,
 ) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if socket_path.is_empty() {
-        return .None
-    }
     let fd = std.sys.Unix.connect(socket_path) catch {
         std.sys.IoError { .. } => return .None,
     }
     defer std.sys.Net.close_quiet(move fd)
+    if std.sys.Clock.now() >= deadline_ns {
+        return .None
+    }
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
         return .None
     }
@@ -105,7 +105,6 @@ priv fn sys_unix_roundtrip(
         return .None
     }
 
-    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
     let req = std.bytes.Bytes.from_vec(std.bytes.of_str(payload))
     let sent: u64 = 0
@@ -180,6 +179,24 @@ priv fn sys_unix_roundtrip(
     match try std.text.from_utf8_slice(reply.view_of()) {
         .Ok(text) => .Some(text)
         .Err(_) => .None
+    }
+}
+
+priv fn sys_unix_roundtrip(
+    socket_path: str,
+    payload: str,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if socket_path.is_empty() || timeout_ms == 0u64 {
+        return .None
+    }
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    try {
+        with_timeout(std.time.millis(timeout_ms.to_i64())) {
+            sys_unix_roundtrip_inner(socket_path, payload, deadline_ns)
+        }
+    } catch {
+        std.tasks.Timeout {} => .None
     }
 }
 
@@ -304,7 +321,7 @@ priv fn new_cmd(program: str, move args: Vec<str>, timeout_ms: u64) -> std.sys.C
     cmd
 }
 
-pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult {
         let cmd = new_cmd(program, move args, timeout_ms)
         try {
@@ -476,7 +493,7 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
 }
 
 /// Worker-safe Runner layer that does not require `std.sys.Env`, suitable inside `fork { ... }`.
-pub layer Runner.Worker(android_home: str, home_dir: str, xdg_runtime_dir: str): Runner needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+pub layer Runner.Worker(android_home: str, home_dir: str, xdg_runtime_dir: str): Runner needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult {
         let cmd = new_cmd(program, move args, timeout_ms)
         try {

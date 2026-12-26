@@ -146,10 +146,10 @@ test "parse_sw_mobile_status decodes active somewhere emulators and preserves ag
 }
 
 test "parse_adb_mdns_services discovers connectable wireless targets and skips connected or pairing-only entries" {
-    let connected = parse_adb_devices("List of devices attached\n192.168.1.10:37000 device model:Pixel_9\n", "", "")
+    let connected = parse_adb_devices("List of devices attached\n198.51.100.10:37000 device model:Pixel_9\n", "", "")
     let mdns = """
 List of discovered mdns services
-adb-already-conn	_adb-tls-connect._tcp	192.168.1.10:37000
+adb-already-conn	_adb-tls-connect._tcp	198.51.100.10:37000
 adb-SERUSB01-00S9VW	_adb-tls-connect._tcp	198.51.100.42:37891
 adb-SERUSB01-pair	_adb-tls-pairing._tcp	198.51.100.42:41234
 """
@@ -277,14 +277,14 @@ test "encode_qr_v3_l matches ISO format bits, finder patterns, and pairing paylo
 test "parse_adb_mdns_pairing_endpoint matches exact QR service name and extracts host prefix" {
     let mdns = """
 List of discovered mdns services
-ADB_WIFI_a1b2c3d4	_adb-tls-pairing._tcp	192.168.1.55:41235
-adb-phone	_adb-tls-connect._tcp	192.168.1.55:38901
+ADB_WIFI_a1b2c3d4	_adb-tls-pairing._tcp	198.51.100.55:41235
+adb-phone	_adb-tls-connect._tcp	198.51.100.55:38901
 """
-    assert (parse_adb_mdns_pairing_endpoint(mdns, "ADB_WIFI_a1b2c3d4") ?? "") == "192.168.1.55:41235"
+    assert (parse_adb_mdns_pairing_endpoint(mdns, "ADB_WIFI_a1b2c3d4") ?? "") == "198.51.100.55:41235"
     assert parse_adb_mdns_pairing_endpoint(mdns, "ADB_WIFI_other").is_none()
-    let prefix = extract_host_prefix("192.168.1.55:41235")
-    assert prefix == "192.168.1.55:"
-    assert (find_mdns_connect_for_ip(mdns, prefix) ?? "") == "192.168.1.55:38901"
+    let prefix = extract_host_prefix("198.51.100.55:41235")
+    assert prefix == "198.51.100.55:"
+    assert (find_mdns_connect_for_ip(mdns, prefix) ?? "") == "198.51.100.55:38901"
 }
 
 test "resolve_target_with_route selects specific transport on a multi-route device" {
@@ -312,7 +312,7 @@ adb-SERUSB01-00S9VW._adb-tls-connect._tcp device model:OnePlus_13 device:OP13 tr
 test "hydraulics_session_socket_path matches hydraulics encoding, validation, and FNV-1a fallback" {
     let dir = "/run/hydraulics"
     assert hydraulics_session_socket_path(dir, "emulator-5554", 1234) == .Some("/run/hydraulics/emulator-5554.1234.sock")
-    assert hydraulics_session_socket_path(dir, "192.168.1.10:5555", 303) == .Some("/run/hydraulics/192.168.1.10%3A5555.303.sock")
+    assert hydraulics_session_socket_path(dir, "198.51.100.10:5555", 303) == .Some("/run/hydraulics/198.51.100.10%3A5555.303.sock")
     assert hydraulics_session_socket_path(dir, "adb-0123 (2)._adb-tls-connect._tcp", 404) == .Some("/run/hydraulics/adb-0123%20%282%29._adb-tls-connect._tcp.404.sock")
     assert hydraulics_session_socket_path(dir, "../escape", 99) == .Some("/run/hydraulics/..%2Fescape.99.sock")
 
@@ -376,4 +376,59 @@ test "is_valid_activation_token, format_hydraulics_focus_request, and parse_hydr
     assert parse_hydraulics_focus_reply("unknown\n") == "invalid"
     assert parse_hydraulics_focus_reply(" ok\n") == "invalid"
     assert parse_hydraulics_focus_reply("ok extra\n") == "invalid"
+}
+
+test "HydraulicsSession peer defaults empty and find_hydraulics_session_for_target isolates local vs peer" {
+    let raw = r#"[
+        {"serial":"emulator-5554","pid":101,"started_at_ms":1000},
+        {"serial":"emulator-5554","pid":202,"started_at_ms":2000,"peer":"mac"},
+        {"serial":"emulator-5554","pid":303,"started_at_ms":1500,"peer":""}
+    ]"#
+    let sessions = parse_hydraulics_sessions_json(raw)
+    assert sessions.len() == 3
+    assert sessions[0].peer == ""
+    assert sessions[1].peer == "mac"
+    assert sessions[2].peer == ""
+
+    let local_hit = find_hydraulics_session_for_target(sessions.view_of(), "emulator-5554", "")
+    assert local_hit.is_some()
+    if local_hit is .Some(s) {
+        assert s.pid == 303
+        assert s.peer == ""
+    }
+
+    let mac_hit = find_hydraulics_session_for_target(sessions.view_of(), "emulator-5554", "mac")
+    assert mac_hit.is_some()
+    if mac_hit is .Some(s) {
+        assert s.pid == 202
+        assert s.peer == "mac"
+    }
+
+    assert find_hydraulics_session_for_target(sessions.view_of(), "emulator-5554", "linux").is_none()
+}
+
+test "resolve_target_with_route enforces route_filter during prefix fallback" {
+    let local_raw = "List of devices attached\nSERLOC01 device usb:1-1 model:Pixel_9 device:tokay transport_id:1\n"
+    let local_only = parse_adb_devices(local_raw, "", "")
+    assign_unique_slugs(mut local_only)
+    let local_devices = group_devices(local_only.view_of(), Map.new<str, str>())
+    let local_list = ListOutput { devices: local_devices, targets: local_only, warnings: [] }
+
+    let blocked = try resolve_target_with_route(local_list, "pix", "mac")
+    assert blocked.is_err()
+    if blocked is .Err(err) {
+        assert err.kind == .NotFound
+    }
+    let ok_local = resolve_target_with_route(local_list, "pix", "local")?
+    assert ok_local.serial == "SERLOC01"
+
+    let both = parse_adb_devices("List of devices attached\nSERLOC01 device usb:1-1 model:Pixel_8 device:shiba transport_id:1\n", "", "")
+    let peer_t = parse_adb_devices("List of devices attached\nSERMAC01 device usb:2-1 model:Pixel_9 device:tokay transport_id:1\n", "", "mac")
+    both.push(peer_t[0].clone())
+    assign_unique_slugs(mut both)
+    let both_devices = group_devices(both.view_of(), Map.new<str, str>())
+    let both_list = ListOutput { devices: both_devices, targets: both, warnings: [] }
+    let mac_hit = resolve_target_with_route(both_list, "pix", "mac")?
+    assert mac_hit.serial == "SERMAC01"
+    assert mac_hit.peer == "mac"
 }
