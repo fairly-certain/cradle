@@ -38,12 +38,12 @@ jobs:
 
       - name: Build CLI and GUI
         run: |
-          make build
+          make build-all
           ./cradle --version
           ./cradle-gui --help
 
   linux:
-    name: Linux (check, lint, CLI build)
+    name: Linux (check, lint, CLI test & build)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -62,13 +62,14 @@ jobs:
       - name: Fetch locked packages
         run: blood pkg fetch
 
-      - name: Check and lint workspace
+      - name: Check, lint, and test core + CLI
         run: |
           blood check --all-errors
           blood lint
+          blood test --release -k cradle_core. -k cradle_providers. -k cradle.
 
       - name: Build CLI release binary
         run: |
-          make build-cli
+          make build
           ./cradle --version
           ./cradle doctor --json || true
