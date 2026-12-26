@@ -1,0 +1,165 @@
+namespace cradle_gui
+
+@derive(Copy, Eq, Show)
+pub enum Glyph { Usb, Wifi, Computer, Cloud, Search, Refresh, Qr, Camera, Link, Logs, Ports, Return, Check, Alert, Close }
+
+const PI: f32 = 3.1415927
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+priv fn ink(w: f32, c: ui.Color) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: w, ink: c }
+}
+
+priv fn round(w: f32, c: ui.Color) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: w, ink: c, caps: ui.CAP_ROUND }
+}
+
+priv fn rrect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    let x1 = x + w
+    let y1 = y + h
+    c.line(pt(x + r, y), pt(x1 - r, y), st)
+    c.line(pt(x1, y + r), pt(x1, y1 - r), st)
+    c.line(pt(x1 - r, y1), pt(x + r, y1), st)
+    c.line(pt(x, y1 - r), pt(x, y + r), st)
+    c.arc(pt(x + r, y + r), r, PI, PI * 1.5, st)
+    c.arc(pt(x1 - r, y + r), r, PI * 1.5, PI * 2.0, st)
+    c.arc(pt(x1 - r, y1 - r), r, 0.0, PI * 0.5, st)
+    c.arc(pt(x + r, y1 - r), r, PI * 0.5, PI, st)
+}
+
+priv fn block(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, col: ui.Color) {
+    c.line(pt(x, y + h * 0.5), pt(x + w, y + h * 0.5), ink(h, col))
+}
+
+priv fn cloud(mut c: ui.canvas.Ctx, k: f32, ox: f32, oy: f32, st: ui.canvas.StrokeStyle) {
+    c.arc(pt(ox + 4.0 * k, oy + 7.5 * k), 3.5 * k, PI * 0.5, PI * 1.42, st)
+    c.arc(pt(ox + 7.6 * k, oy + 4.8 * k), 4.6 * k, PI * 1.06, PI * 1.86, st)
+    c.arc(pt(ox + 12.4 * k, oy + 7.6 * k), 3.4 * k, PI * 1.42, PI * 2.5, st)
+    c.line(pt(ox + 4.0 * k, oy + 11.0 * k), pt(ox + 12.4 * k, oy + 11.0 * k), st)
+}
+
+pub fn paint_device(mut c: ui.canvas.Ctx, k: f32, form: cradle_core.Form, body: cradle_core.Body, line: ui.Color, screen: ui.Color, bg: ui.Color) {
+    let w: f32 = 1.5 * k
+    if body == .Virtual {
+        rrect(mut c, 2.75 * k, 4.75 * k, 26.5 * k, 22.5 * k, 3.25 * k, ink(w, line))
+        c.line(pt(3.5 * k, 9.75 * k), pt(28.5 * k, 9.75 * k), ink(w, line))
+        let dw: f32 = match form {
+            .Phone => 7.5
+            .Tablet => 12.0
+            .Foldable => 13.0
+        }
+        block(mut c, (16.0 - dw * 0.5) * k, 12.5 * k, dw * k, 12.0 * k, screen)
+        if form == .Foldable {
+            block(mut c, 15.5 * k, 12.5 * k, 1.0 * k, 12.0 * k, bg)
+        }
+        return ()
+    }
+    match form {
+        .Phone => {
+            rrect(mut c, 9.75 * k, 3.75 * k, 12.5 * k, 24.5 * k, 3.25 * k, ink(w, line))
+            block(mut c, 12.0 * k, 6.0 * k, 8.0 * k, 20.0 * k, screen)
+        }
+        .Tablet => {
+            rrect(mut c, 5.75 * k, 3.75 * k, 20.5 * k, 24.5 * k, 3.25 * k, ink(w, line))
+            block(mut c, 8.0 * k, 6.0 * k, 16.0 * k, 20.0 * k, screen)
+        }
+        .Foldable => {
+            rrect(mut c, 3.75 * k, 4.75 * k, 24.5 * k, 22.5 * k, 3.25 * k, ink(w, line))
+            block(mut c, 6.0 * k, 7.0 * k, 9.25 * k, 18.0 * k, screen)
+            block(mut c, 16.75 * k, 7.0 * k, 9.25 * k, 18.0 * k, screen)
+        }
+    }
+    if body == .Cloud {
+        block(mut c, 14.0 * k, 17.5 * k, 18.0 * k, 14.5 * k, bg)
+        cloud(mut c, 1.0 * k, 15.2 * k, 18.6 * k, round(w, line))
+    }
+}
+
+pub fn paint_glyph(mut c: ui.canvas.Ctx, k: f32, g: Glyph, col: ui.Color) {
+    let st = round(1.5 * k, col)
+    let flat = ink(1.5 * k, col)
+    match g {
+        .Usb => {
+            c.line(pt(6.25 * k, 1.5 * k), pt(6.25 * k, 5.0 * k), flat)
+            c.line(pt(9.75 * k, 1.5 * k), pt(9.75 * k, 5.0 * k), flat)
+            rrect(mut c, 3.75 * k, 4.75 * k, 8.5 * k, 6.5 * k, 2.0 * k, flat)
+            c.line(pt(8.0 * k, 11.25 * k), pt(8.0 * k, 15.0 * k), flat)
+        }
+        .Wifi => {
+            c.arc(pt(8.0 * k, 12.5 * k), 9.0 * k, PI * 1.27, PI * 1.73, st)
+            c.arc(pt(8.0 * k, 12.5 * k), 5.25 * k, PI * 1.27, PI * 1.73, st)
+            c.line(pt(8.0 * k, 12.0 * k), pt(8.0 * k, 12.05 * k), round(3.0 * k, col))
+        }
+        .Computer => {
+            rrect(mut c, 2.75 * k, 2.75 * k, 10.5 * k, 7.5 * k, 1.5 * k, flat)
+            c.line(pt(1.0 * k, 13.25 * k), pt(15.0 * k, 13.25 * k), st)
+        }
+        .Cloud => { cloud(mut c, 0.875 * k, 1.0 * k, 2.2 * k, st) }
+        .Search => {
+            c.arc(pt(7.0 * k, 7.0 * k), 4.5 * k, 0.0, PI * 2.0, flat)
+            c.line(pt(10.4 * k, 10.4 * k), pt(14.0 * k, 14.0 * k), st)
+        }
+        .Refresh => {
+            c.arc(pt(8.0 * k, 8.0 * k), 5.5 * k, PI * 0.12, PI * 1.78, st)
+            c.line(pt(13.25 * k, 1.5 * k), pt(13.25 * k, 5.0 * k), st)
+            c.line(pt(13.25 * k, 5.0 * k), pt(9.75 * k, 5.0 * k), st)
+        }
+        .Qr => {
+            rrect(mut c, 1.75 * k, 1.75 * k, 4.5 * k, 4.5 * k, 1.0 * k, flat)
+            rrect(mut c, 9.75 * k, 1.75 * k, 4.5 * k, 4.5 * k, 1.0 * k, flat)
+            rrect(mut c, 1.75 * k, 9.75 * k, 4.5 * k, 4.5 * k, 1.0 * k, flat)
+            block(mut c, 9.0 * k, 9.0 * k, 2.5 * k, 2.5 * k, col)
+            block(mut c, 12.5 * k, 12.5 * k, 2.5 * k, 2.5 * k, col)
+        }
+        .Camera => {
+            rrect(mut c, 1.75 * k, 4.25 * k, 12.5 * k, 9.0 * k, 2.0 * k, flat)
+            c.arc(pt(8.0 * k, 8.75 * k), 2.25 * k, 0.0, PI * 2.0, flat)
+            c.line(pt(6.0 * k, 2.25 * k), pt(10.0 * k, 2.25 * k), st)
+        }
+        .Link => {
+            c.line(pt(4.0 * k, 12.0 * k), pt(12.0 * k, 4.0 * k), st)
+            c.line(pt(6.0 * k, 3.75 * k), pt(12.25 * k, 3.75 * k), st)
+            c.line(pt(12.25 * k, 3.75 * k), pt(12.25 * k, 10.0 * k), st)
+        }
+        .Logs => {
+            c.line(pt(2.0 * k, 3.75 * k), pt(14.0 * k, 3.75 * k), st)
+            c.line(pt(2.0 * k, 8.0 * k), pt(10.5 * k, 8.0 * k), st)
+            c.line(pt(2.0 * k, 12.25 * k), pt(12.5 * k, 12.25 * k), st)
+        }
+        .Ports => {
+            c.line(pt(2.0 * k, 5.0 * k), pt(13.5 * k, 5.0 * k), st)
+            c.line(pt(10.75 * k, 2.25 * k), pt(13.5 * k, 5.0 * k), st)
+            c.line(pt(2.5 * k, 11.0 * k), pt(14.0 * k, 11.0 * k), st)
+            c.line(pt(2.5 * k, 11.0 * k), pt(5.25 * k, 13.75 * k), st)
+        }
+        .Return => {
+            c.line(pt(13.0 * k, 3.5 * k), pt(13.0 * k, 9.0 * k), st)
+            c.line(pt(13.0 * k, 9.0 * k), pt(3.0 * k, 9.0 * k), st)
+            c.line(pt(3.0 * k, 9.0 * k), pt(6.25 * k, 5.75 * k), st)
+            c.line(pt(3.0 * k, 9.0 * k), pt(6.25 * k, 12.25 * k), st)
+        }
+        .Check => {
+            c.line(pt(3.0 * k, 8.5 * k), pt(6.5 * k, 12.0 * k), st)
+            c.line(pt(6.5 * k, 12.0 * k), pt(13.0 * k, 4.5 * k), st)
+        }
+        .Alert => {
+            c.line(pt(8.0 * k, 3.0 * k), pt(8.0 * k, 9.0 * k), st)
+            c.line(pt(8.0 * k, 12.5 * k), pt(8.0 * k, 12.55 * k), round(2.0 * k, col))
+        }
+        .Close => {
+            c.line(pt(4.0 * k, 4.0 * k), pt(12.0 * k, 12.0 * k), st)
+            c.line(pt(12.0 * k, 4.0 * k), pt(4.0 * k, 12.0 * k), st)
+        }
+    }
+}
+
+pub fn glyph<Msg>(mut v: ui.View<Msg>, key: str, g: Glyph, size: f32, col: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| paint_glyph(mut c, size / 16.0, g, col))
+    v.decorative()
+}
+
+pub fn device_icon<Msg>(mut v: ui.View<Msg>, key: str, form: cradle_core.Form, body: cradle_core.Body, size: f32, line: ui.Color, screen: ui.Color, bg: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| paint_device(mut c, size / 32.0, form, body, line, screen, bg))
+    v.decorative()
+}

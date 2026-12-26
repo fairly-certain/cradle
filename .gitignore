@@ -1,0 +1,5 @@
+/cradle
+/cradle-gui
+/.blood/
+*.png
+.DS_Store

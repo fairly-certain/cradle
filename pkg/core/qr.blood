@@ -1,0 +1,459 @@
+namespace cradle_core
+
+pub const QR_SIZE: u64 = 29
+
+@derive(Eq)
+pub struct QrMatrix {
+    pub size: u64
+    pub modules: Vec<bool>
+}
+
+pub fn QrMatrix.get(q: QrMatrix, row: u64, col: u64) -> bool {
+    if row >= q.size || col >= q.size {
+        return false
+    }
+    q.modules[row * q.size + col]
+}
+
+@derive(Eq, Show)
+pub struct PairingSession {
+    pub service_name: str
+    pub password: str
+    pub qr_payload: str
+}
+
+pub fn build_adb_qr_payload(service_name: str, password: str) -> str {
+    "WIFI:T:ADB;S:$service_name;P:$password;;"
+}
+
+pub fn new_pairing_session_from_bytes(rand_bytes: [u8]) -> PairingSession {
+    let hex_chars = "0123456789abcdef"
+    let pass_chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+    let svc_buf = std.bytes.Bytes.new()
+    svc_buf.push_str("ADB_WIFI_")
+    let i: u64 = 0
+    while i < 8 {
+        let b: u64 = if i < rand_bytes.len() { rand_bytes[i].to_u64() } else { (i * 37 + 13) % 256 }
+        svc_buf.push_byte(hex_chars.byte(b % 16))
+        i += 1
+    }
+    let pass_buf = std.bytes.Bytes.new()
+    let j: u64 = 0
+    while j < 12 {
+        let idx = 8 + j
+        let b: u64 = if idx < rand_bytes.len() { rand_bytes[idx].to_u64() } else { (idx * 53 + 7) % 256 }
+        pass_buf.push_byte(pass_chars.byte(b % pass_chars.len()))
+        j += 1
+    }
+    let service_name = svc_buf.to_str() ?? "ADB_WIFI_00000000"
+    let password = pass_buf.to_str() ?? "CradlePair12"
+    let qr_payload = build_adb_qr_payload(service_name, password)
+    PairingSession { service_name, password, qr_payload }
+}
+
+priv fn gf_mul(a_in: u64, b_in: u64) -> u64 {
+    let a = a_in
+    let b = b_in
+    let res: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        if (b & 1) != 0 {
+            res = res ^ a
+        }
+        let hi = a & 0x80
+        a = (a << 1) & 0xFF
+        if hi != 0 {
+            a = a ^ 0x1D
+        }
+        b = b >> 1
+        i += 1
+    }
+    res
+}
+
+// ISO/IEC 18004 Reed-Solomon generator polynomial of degree 15 over GF(256) (0x11D).
+priv fn rs_generator_15() -> Vec<u64> {
+    let poly = Vec.new<u64>()
+    poly.push(1)
+    let root: u64 = 1
+    let deg: u64 = 0
+    while deg < 15 {
+        let next = Vec.filled(poly.len() + 1, 0u64)
+        let i: u64 = 0
+        while i < poly.len() {
+            next[i] = next[i] ^ poly[i]
+            next[i + 1] = next[i + 1] ^ gf_mul(poly[i], root)
+            i += 1
+        }
+        poly = next
+        root = gf_mul(root, 2)
+        deg += 1
+    }
+    poly
+}
+
+priv fn rs_remainder_15(data: [u8]) -> Vec<u8> {
+    let gen = rs_generator_15()
+    let rem = Vec.filled(15, 0u64)
+    let i: u64 = 0
+    while i < data.len() {
+        let factor = data[i].to_u64() ^ rem[0]
+        let j: u64 = 0
+        while j < 14 {
+            rem[j] = rem[j + 1]
+            j += 1
+        }
+        rem[14] = 0
+        let k: u64 = 0
+        while k < 15 {
+            rem[k] = rem[k] ^ gf_mul(gen[k + 1], factor)
+            k += 1
+        }
+        i += 1
+    }
+    let out = Vec.new<u8>()
+    let m: u64 = 0
+    while m < 15 {
+        out.push(rem[m].to_u8())
+        m += 1
+    }
+    out
+}
+
+pub fn qr_format_bits_l(mask: u64) -> u64 {
+    // ECC level L = 01 (2 bits), mask = 3 bits -> 5 data bits, BCH(15,5) poly 0x537, XOR 0x5412
+    let data = (1u64 << 3) | (mask & 7)
+    let rem = data << 10
+    let bit: u64 = 14
+    while bit >= 10 {
+        if ((rem >> bit) & 1) != 0 {
+            rem = rem ^ (0x537u64 << (bit - 10))
+        }
+        bit -= 1
+    }
+    ((data << 10) | rem) ^ 0x5412u64
+}
+
+priv fn set_func(mut modules: Vec<bool>, mut reserved: Vec<bool>, r: u64, c: u64, dark: bool) {
+    let idx = r * QR_SIZE + c
+    modules[idx] = dark
+    reserved[idx] = true
+}
+
+priv fn draw_finder(mut modules: Vec<bool>, mut reserved: Vec<bool>, top: u64, left: u64) {
+    let dr: i64 = -1
+    while dr <= 7 {
+        let dc: i64 = -1
+        while dc <= 7 {
+            let rr = top.to_i64() + dr
+            let cc = left.to_i64() + dc
+            if rr >= 0 && rr < QR_SIZE.to_i64() && cc >= 0 && cc < QR_SIZE.to_i64() {
+                let inside = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6
+                let is_border = dr == 0 || dr == 6 || dc == 0 || dc == 6
+                let is_center = dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4
+                let dark = inside && (is_border || is_center)
+                set_func(mut modules, mut reserved, rr.to_u64(), cc.to_u64(), dark)
+            }
+            dc += 1
+        }
+        dr += 1
+    }
+}
+
+priv fn draw_alignment(mut modules: Vec<bool>, mut reserved: Vec<bool>, center_r: u64, center_c: u64) {
+    let dr: i64 = -2
+    while dr <= 2 {
+        let dc: i64 = -2
+        while dc <= 2 {
+            let ad_r = if dr < 0 { -dr } else { dr }
+            let ad_c = if dc < 0 { -dc } else { dc }
+            let dist = if ad_r > ad_c { ad_r } else { ad_c }
+            let dark = dist == 0 || dist == 2
+            set_func(mut modules, mut reserved, (center_r.to_i64() + dr).to_u64(), (center_c.to_i64() + dc).to_u64(), dark)
+            dc += 1
+        }
+        dr += 1
+    }
+}
+
+priv fn write_format_bits(mut modules: Vec<bool>, mut reserved: Vec<bool>, fmt: u64) {
+    // Copy 1 (top-left): bit 14 at (8,0) .. bit 0 at (0,8)
+    let c1_rows: [u64; 15] = [0, 1, 2, 3, 4, 5, 7, 8, 8, 8, 8, 8, 8, 8, 8]
+    let c1_cols: [u64; 15] = [8, 8, 8, 8, 8, 8, 8, 8, 7, 5, 4, 3, 2, 1, 0]
+    // Copy 2 (top-right + bottom-left): bit 0 at (8,28) .. bit 14 at (28,8)
+    let c2_rows: [u64; 15] = [8, 8, 8, 8, 8, 8, 8, 8, 22, 23, 24, 25, 26, 27, 28]
+    let c2_cols: [u64; 15] = [28, 27, 26, 25, 24, 23, 22, 21, 8, 8, 8, 8, 8, 8, 8]
+    let k: u64 = 0
+    while k < 15 {
+        let dark = ((fmt >> k) & 1) != 0
+        set_func(mut modules, mut reserved, c1_rows[k], c1_cols[k], dark)
+        set_func(mut modules, mut reserved, c2_rows[k], c2_cols[k], dark)
+        k += 1
+    }
+}
+
+priv fn mask_bit(mask: u64, r: u64, c: u64) -> bool {
+    if mask == 0 { return ((r + c) % 2) == 0 }
+    if mask == 1 { return (r % 2) == 0 }
+    if mask == 2 { return (c % 3) == 0 }
+    if mask == 3 { return ((r + c) % 3) == 0 }
+    if mask == 4 { return (((r / 2) + (c / 3)) % 2) == 0 }
+    if mask == 5 { return (((r * c) % 2) + ((r * c) % 3)) == 0 }
+    if mask == 6 { return ((((r * c) % 2) + ((r * c) % 3)) % 2) == 0 }
+    ((((r + c) % 2) + ((r * c) % 3)) % 2) == 0
+}
+
+priv fn penalty_score(modules: [bool]) -> u64 {
+    let score: u64 = 0
+    // Rule 1: horizontal and vertical runs >= 5
+    let r: u64 = 0
+    while r < QR_SIZE {
+        let run_len: u64 = 1
+        let c: u64 = 1
+        while c < QR_SIZE {
+            if modules[r * QR_SIZE + c] == modules[r * QR_SIZE + (c - 1)] {
+                run_len += 1
+            } else {
+                if run_len >= 5 { score += 3 + (run_len - 5) }
+                run_len = 1
+            }
+            c += 1
+        }
+        if run_len >= 5 { score += 3 + (run_len - 5) }
+        r += 1
+    }
+    let c2: u64 = 0
+    while c2 < QR_SIZE {
+        let run_len: u64 = 1
+        let r2: u64 = 1
+        while r2 < QR_SIZE {
+            if modules[r2 * QR_SIZE + c2] == modules[(r2 - 1) * QR_SIZE + c2] {
+                run_len += 1
+            } else {
+                if run_len >= 5 { score += 3 + (run_len - 5) }
+                run_len = 1
+            }
+            r2 += 1
+        }
+        if run_len >= 5 { score += 3 + (run_len - 5) }
+        c2 += 1
+    }
+    // Rule 2: 2x2 solid blocks
+    let rb: u64 = 0
+    while rb + 1 < QR_SIZE {
+        let cb: u64 = 0
+        while cb + 1 < QR_SIZE {
+            let v0 = modules[rb * QR_SIZE + cb]
+            if v0 == modules[rb * QR_SIZE + cb + 1]
+                && v0 == modules[(rb + 1) * QR_SIZE + cb]
+                && v0 == modules[(rb + 1) * QR_SIZE + cb + 1]
+            {
+                score += 3
+            }
+            cb += 1
+        }
+        rb += 1
+    }
+    // Rule 4: dark/light balance
+    let dark_count: u64 = 0
+    let idx: u64 = 0
+    while idx < modules.len() {
+        if modules[idx] { dark_count += 1 }
+        idx += 1
+    }
+    let pct = (dark_count * 100) / modules.len()
+    let diff = if pct >= 50 { pct - 50 } else { 50 - pct }
+    score + (diff / 5) * 10
+}
+
+pub fn encode_qr_v3_l(payload: str) -> QrMatrix fails { TargetError } {
+    if payload.len() > 53 {
+        fail TargetError {
+            kind: .Unsupported,
+            message: "QR payload too long (${payload.len()} bytes; max 53 for Version 3-L)",
+        }
+    }
+
+    // 1. Build 55 data codewords (Byte mode 0100 + 8-bit length + bytes + terminator + pad)
+    let bits = Vec.new<bool>()
+    // Mode 0100
+    bits.push(false)
+    bits.push(true)
+    bits.push(false)
+    bits.push(false)
+    // Length (8 bits)
+    let plen = payload.len()
+    let lb: i64 = 7
+    while lb >= 0 {
+        bits.push(((plen >> lb.to_u64()) & 1) != 0)
+        lb -= 1
+    }
+    // Data bytes
+    let pi: u64 = 0
+    while pi < plen {
+        let byte_val = payload.byte(pi).to_u64()
+        let bi: i64 = 7
+        while bi >= 0 {
+            bits.push(((byte_val >> bi.to_u64()) & 1) != 0)
+            bi -= 1
+        }
+        pi += 1
+    }
+    // Terminator (up to 4 zero bits)
+    let term: u64 = 0
+    while term < 4 && bits.len() < 440 {
+        bits.push(false)
+        term += 1
+    }
+    // Pad to byte boundary
+    while (bits.len() % 8) != 0 {
+        bits.push(false)
+    }
+
+    let data_cw = Vec.new<u8>()
+    let byte_idx: u64 = 0
+    while byte_idx < bits.len() {
+        let val: u64 = 0
+        let k: u64 = 0
+        while k < 8 {
+            val = (val << 1) | (if bits[byte_idx + k] { 1 } else { 0 })
+            k += 1
+        }
+        data_cw.push(val.to_u8())
+        byte_idx += 8
+    }
+    let pad_toggle = false
+    while data_cw.len() < 55 {
+        data_cw.push(if pad_toggle { 0x11u8 } else { 0xECu8 })
+        pad_toggle = !pad_toggle
+    }
+
+    // 2. Append 15 Reed-Solomon ECC codewords -> 70 total codewords
+    let ecc_cw = rs_remainder_15(data_cw.view_of())
+    let all_cw = Vec.new<u8>()
+    let di: u64 = 0
+    while di < data_cw.len() { all_cw.push(data_cw[di]); di += 1 }
+    let ei: u64 = 0
+    while ei < ecc_cw.len() { all_cw.push(ecc_cw[ei]); ei += 1 }
+
+    // 3. Place function patterns and reserve format areas
+    let base_modules = Vec.filled(QR_SIZE * QR_SIZE, false)
+    let reserved = Vec.filled(QR_SIZE * QR_SIZE, false)
+    draw_finder(mut base_modules, mut reserved, 0, 0)
+    draw_finder(mut base_modules, mut reserved, 0, QR_SIZE - 7)
+    draw_finder(mut base_modules, mut reserved, QR_SIZE - 7, 0)
+    draw_alignment(mut base_modules, mut reserved, 22, 22)
+
+    // Timing patterns
+    let t: u64 = 8
+    while t < QR_SIZE - 8 {
+        set_func(mut base_modules, mut reserved, 6, t, (t % 2) == 0)
+        set_func(mut base_modules, mut reserved, t, 6, (t % 2) == 0)
+        t += 1
+    }
+    // Dark module at (4*3 + 9, 8) = (21, 8)
+    set_func(mut base_modules, mut reserved, 21, 8, true)
+    // Reserve format slots
+    write_format_bits(mut base_modules, mut reserved, 0)
+
+    // 4. Zigzag place 560 data+ECC bits (+ 7 zero remainder bits)
+    let total_bits = all_cw.len() * 8
+    let bit_cursor: u64 = 0
+    let col: i64 = (QR_SIZE - 1).to_i64()
+    let upward = true
+    while col > 0 {
+        if col == 6 {
+            col -= 1
+        }
+        let step: u64 = 0
+        while step < QR_SIZE {
+            let row = if upward { QR_SIZE - 1 - step } else { step }
+            let dx: u64 = 0
+            while dx < 2 {
+                let c = (col - dx.to_i64()).to_u64()
+                let idx = row * QR_SIZE + c
+                if !reserved[idx] {
+                    let dark = if bit_cursor < total_bits {
+                        let cw = all_cw[bit_cursor / 8].to_u64()
+                        let shift = 7 - (bit_cursor % 8)
+                        ((cw >> shift) & 1) != 0
+                    } else {
+                        false
+                    }
+                    base_modules[idx] = dark
+                    bit_cursor += 1
+                }
+                dx += 1
+            }
+            step += 1
+        }
+        upward = !upward
+        col -= 2
+    }
+
+    // 5. Evaluate all 8 ISO masks and pick lowest penalty
+    let best_mask: u64 = 0
+    let best_score: u64 = 999999999
+    let best_modules = base_modules.clone()
+
+    let mask: u64 = 0
+    while mask < 8 {
+        let cand = base_modules.clone()
+        let cand_res = reserved.clone()
+        let rr: u64 = 0
+        while rr < QR_SIZE {
+            let cc: u64 = 0
+            while cc < QR_SIZE {
+                let idx = rr * QR_SIZE + cc
+                if !cand_res[idx] && mask_bit(mask, rr, cc) {
+                    cand[idx] = !cand[idx]
+                }
+                cc += 1
+            }
+            rr += 1
+        }
+        write_format_bits(mut cand, mut cand_res, qr_format_bits_l(mask))
+        let sc = penalty_score(cand.view_of())
+        if sc < best_score {
+            best_score = sc
+            best_mask = mask
+            best_modules = cand
+        }
+        mask += 1
+    }
+    let _ = best_mask
+
+    QrMatrix { size: QR_SIZE, modules: best_modules }
+}
+
+// Render QR code using Unicode half-blocks with 2-module white quiet zone.
+// Uses standard black-on-white polarity via ANSI 47;30 (black foreground on white background)
+// so it scans reliably on both dark and light terminal themes.
+pub fn render_qr_terminal(q: QrMatrix) -> str {
+    let quiet: i64 = 2
+    let n = q.size.to_i64()
+    let out = std.bytes.Bytes.new()
+    let r: i64 = -quiet
+    while r < n + quiet {
+        out.push_str("\x1b[30;47m")
+        let c: i64 = -quiet
+        while c < n + quiet {
+            let top_dark = r >= 0 && r < n && c >= 0 && c < n && q.get(r.to_u64(), c.to_u64())
+            let bot_r = r + 1
+            let bot_dark = bot_r >= 0 && bot_r < n && c >= 0 && c < n && q.get(bot_r.to_u64(), c.to_u64())
+            if top_dark && bot_dark {
+                out.push_str("█")
+            } else if top_dark && !bot_dark {
+                out.push_str("▀")
+            } else if !top_dark && bot_dark {
+                out.push_str("▄")
+            } else {
+                out.push_str(" ")
+            }
+            c += 1
+        }
+        out.push_str("\x1b[0m\n")
+        r += 2
+    }
+    out.to_str() ?? ""
+}

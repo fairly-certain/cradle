@@ -1,0 +1,231 @@
+namespace cradle_providers
+
+layer FakeRunner: Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 2 && args[0] == "devices" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "List of devices attached\nSERUSB01 device usb:1-2 model:OnePlus_12 device:OP12 transport_id:1\nadb-SERUSB01-00S9VW._adb-tls-connect._tcp device model:OnePlus_12 device:OP12 transport_id:2\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "emulator" && args.len() >= 1 && args[0] == "-list-avds" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "Pixel_8a\nPixel_Tablet\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "xcrun" {
+            return CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+        }
+        if program == "sw" && args.len() >= 2 && args[0] == "mobile" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: r#"{"sessions":[{"platform":"android","target":"boat-qa","provider":"boat-android-emu","emulators":[{"id":"emu-5554","platform":"android","serial":"emulator-5554","state":"ready","controller":"agent","app_package":"com.example.app"}]}]}"#,
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "ssh" && args.len() >= 5 && args[4] == "mac" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n__CRADLE_MDNS__\nList of discovered mdns services\n__CRADLE_DEVICECTL__\nName                  Hostname   Identifier                                    State                Model                              Reality  \n-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------\nSim iPhone 17                    00000000-1111-2222-3333-444444444444 (UDID)   shutdown             iPhone 17 (iPhone18,3)             simulated\nDesk's iPad                      00008030-0000000000000001 (UDID)              available (paired)   iPad (9th generation) (iPad12,1)   physical \n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" && args.len() >= 2 && args[0] == "mdns" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "List of discovered mdns services\nADB_WIFI_aaaaaaaa\t_adb-tls-pairing._tcp\t192.168.1.99:44444\nadb-phone\t_adb-tls-connect._tcp\t192.168.1.99:38888\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" && args.len() >= 2 && args[0] == "pair" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "Successfully paired to 192.168.1.99:44444\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" && args.len() >= 2 && args[0] == "connect" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "connected to 192.168.1.99:38888\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "ps" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "  7777 /opt/homebrew/bin/scrcpy -s SERUSB01 --stay-awake\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" && args.len() >= 4 && args[2] == "reverse" && args[3] == "--list" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "host-13 tcp:3000 tcp:3000\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" && args.len() >= 3 && args[2] == "logcat" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "12-26 00:00:01 I/System: boot ok\n12-26 00:00:02 E/MyApp: invoice failed\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } {
+        4242
+    }
+
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } {
+        0
+    }
+
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn sleep_ms(_ms: u64) { () }
+}
+
+test "discover_all_with merges local android, avds, sw mobile, and mac ssh peer targets" {
+    provide { FakeRunner } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        cfg.aliases.insert("SERUSB02", "moto")
+        cfg.aliases.insert("00008030-0000000000000001", "ipad")
+
+        let out = discover_all_with(cfg)
+        assert out.warnings.len() == 0
+        assert out.targets.len() == 9
+        assert out.targets[0].name == "oneplus-12"
+        assert out.targets[1].name == "oneplus-12-wifi"
+        assert out.targets[2].name == "adb-phone"
+        assert out.targets[2].transport == "wifi-mdns"
+        assert out.targets[3].name == "pixel-8a"
+        assert out.targets[4].name == "pixel-tablet"
+        assert out.targets[5].name == "boat-qa-emu-5554"
+        assert out.targets[5].owner == "agent"
+        assert out.targets[6].name == "moto"
+        assert out.targets[6].location == "mac:usb"
+        assert out.targets[7].name == "sim-iphone-17"
+        assert out.targets[7].location == "mac:sim"
+        assert out.targets[8].name == "ipad"
+        assert out.targets[8].location == "mac:usb"
+    }
+}
+
+test "mirror_target builds ssh tunnelled scrcpy for peer android and ios-pilot up for physical ipad" {
+    provide { FakeRunner } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        cfg.aliases.insert("SERUSB02", "moto")
+        cfg.aliases.insert("00008030-0000000000000001", "ipad")
+        let out = discover_all_with(cfg)
+
+        let moto = cradle_core.resolve_target(out.targets.view_of(), "moto")?
+        let m = mirror_target(moto, cradle_core.ActionOptions { dry_run: true })?
+        assert m.ok
+        assert m.command[0] == "sh"
+        assert m.message.contains("tunnel ADB from mac")
+
+        let ipad = cradle_core.resolve_target(out.targets.view_of(), "ipad")?
+        let b = boot_target(ipad, true)?
+        assert b.ok
+        assert b.command[0] == "ios-pilot"
+        assert b.command.contains("--ssh")
+    }
+}
+
+test "forward_ports refuses existing route conflict unless forced" {
+    provide { FakeRunner } {
+        let out = discover_all()
+        let phone = out.targets[0].clone()
+        let ports: Vec<u64> = [3000, 8081]
+        let refused: Option<cradle_core.ActionOutput> = try { forward_ports(phone, ports.view_of(), cradle_core.ActionOptions {})? }
+        assert refused.is_none()
+
+        let ok = forward_ports(phone, ports.view_of(), cradle_core.ActionOptions { force: true })?
+        assert ok.ok
+        assert ok.command.len() == 2
+    }
+}
+
+test "read_logs filters by app string" {
+    provide { FakeRunner } {
+        let out = discover_all()
+        let phone = out.targets[0].clone()
+        let filtered = read_logs(phone, 50, "MyApp")?
+        assert filtered.contains("invoice failed")
+        assert !filtered.contains("boot ok")
+    }
+}
+
+test "mirror_target refuses to open duplicate scrcpy when serial is already mirrored" {
+    provide { FakeRunner } {
+        let out = discover_all()
+        let phone = out.targets[0].clone() // serial SERUSB01 is already in FakeRunner ps output
+        let res = mirror_target(phone, cradle_core.ActionOptions {})?
+        assert res.ok
+        assert res.command.len() == 0
+        assert res.message.contains("already running")
+        assert res.message.contains("7777")
+    }
+}
+
+test "poll_qr_pairing_once detects mDNS pairing service, pairs, and auto-connects" {
+    provide { FakeRunner } {
+        let sess = create_pairing_session()
+        assert sess.service_name == "ADB_WIFI_aaaaaaaa"
+        let st = poll_qr_pairing_once(sess)?
+        match st {
+            .Paired { endpoint, connected_endpoint, .. } => {
+                assert endpoint == "192.168.1.99:44444"
+                assert !connected_endpoint.is_empty()
+            }
+            .Waiting => assert false
+        }
+    }
+}
+
+test "run_doctor reports installed host tools and peer reachability" {
+    provide { FakeRunner } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        let doc = run_doctor(cfg)
+        assert doc.ok
+        assert doc.tools.len() == 7
+        assert doc.peers.len() == 1
+        assert doc.peers[0].peer == "mac"
+    }
+}

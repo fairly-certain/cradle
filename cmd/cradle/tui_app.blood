@@ -1,0 +1,261 @@
+namespace cradle
+
+@derive(Copy, Eq)
+pub enum TuiMsg {
+    Noop
+}
+
+pub struct TuiState {
+    pub targets: Vec<cradle_core.Target>
+    pub warnings: Vec<str>
+    pub query: str
+    pub selected: u64
+    pub status_msg: str
+    pub pending_action: str
+    pub pending_target: str
+    pub filter_mode: bool
+}
+
+pub fn new_tui_state(move out: cradle_core.ListOutput) -> TuiState {
+    let msg = if out.targets.len() == 0 {
+        "No Android devices or AVDs found. Press [r] to refresh or [q] to quit."
+    } else {
+        "Enter/m: mirror or boot | p: reverse 3000,8081 | d: debug menu | /: filter | r: refresh | q: quit"
+    }
+    TuiState {
+        targets: out.targets,
+        warnings: out.warnings,
+        query: "",
+        selected: 0,
+        status_msg: msg,
+        pending_action: "",
+        pending_target: "",
+        filter_mode: false,
+    }
+}
+
+fn pad_col(s: str, width: u64) -> str {
+    let n = s.len()
+    if n >= width {
+        return s[0..width].clone()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(s)
+    let i: u64 = n
+    while i < width {
+        out.push_byte(32)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn clamp_selection(mut s: TuiState, visible_len: u64) {
+    if visible_len == 0 {
+        s.selected = 0
+    } else if s.selected >= visible_len {
+        s.selected = visible_len - 1
+    }
+}
+
+pub fn draw_picker(mut s: TuiState, mut v: tui.View<TuiMsg>) {
+    let visible = cradle_core.filter_targets(s.targets.view_of(), s.query)
+    clamp_selection(mut s, visible.len())
+
+    v.col(tui.Box { padding: tui.Insets.all(1), gap: 1 }) { mut v =>
+        // Header
+        v.row(tui.Box { gap: 2 }) { mut v =>
+            v.text("cradle", .{ bold: true })
+            v.text("Mobile Device Launcher", .{ dim: true })
+            v.text("(${visible.len()}/${s.targets.len()} targets)", .{ dim: true })
+        }
+
+        // Filter bar
+        let filter_label = if s.filter_mode {
+            "Filter [/]: ${s.query}_"
+        } else if !s.query.is_empty() {
+            "Filter: ${s.query}  (Esc clears)"
+        } else {
+            "Press / to filter targets"
+        }
+        v.text_untrusted(filter_label, .{ dim: !s.filter_mode && s.query.is_empty() })
+
+        // Column header
+        let hdr = "  ${pad_col("NAME", 26)} ${pad_col("PLATFORM", 9)} ${pad_col("WHERE", 14)} ${pad_col("STATE", 12)} ${pad_col("OWNER", 7)} ${pad_col("MODEL", 24)}"
+        v.text(hdr, .{ bold: true, dim: true })
+
+        // Device rows
+        if visible.len() == 0 {
+            v.text("  (no matching targets)", .{ dim: true })
+        } else {
+            let idx: u64 = 0
+            while idx < visible.len() {
+                let t = s.targets[visible[idx]]
+                let is_sel = idx == s.selected
+                let marker = if is_sel { "> " } else { "  " }
+                let row_txt = "${marker}${pad_col(t.name, 26)} ${pad_col(t.platform, 9)} ${pad_col(t.location, 14)} ${pad_col(t.state, 12)} ${pad_col(t.owner, 7)} ${pad_col(t.model, 24)}"
+                v.text_untrusted(row_txt, .{ bold: is_sel, reverse: is_sel })
+                idx += 1
+            }
+        }
+
+        // Warnings if any
+        if s.warnings.len() > 0 {
+            v.text_untrusted("Warning: ${s.warnings[0]}", .{ dim: true })
+        }
+
+        // Footer / status bar
+        v.text_untrusted(s.status_msg, .{ dim: true })
+    }
+}
+
+fn pop_last_char(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let idx = s.floor_char_boundary(s.len() - 1)
+    s[0..idx].clone()
+}
+
+pub fn handle_picker_event(mut s: TuiState, ev: terminal.Event) -> tui.Action {
+    let visible = cradle_core.filter_targets(s.targets.view_of(), s.query)
+    clamp_selection(mut s, visible.len())
+
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE {
+                return .None
+            }
+            // Ctrl-C quits cleanly
+            if code == 99u32 && (mods & terminal.MOD_CTRL) != 0 {
+                return .Quit
+            }
+            if s.filter_mode {
+                if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER {
+                    s.filter_mode = false
+                    return .Redraw
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    s.query = pop_last_char(s.query)
+                    s.selected = 0
+                    return .Redraw
+                }
+                if code >= 32u32 && code <= 126u32 && mods == 0 {
+                    let b = std.bytes.Bytes.new()
+                    b.push_str(s.query)
+                    b.push_byte(code.to_u8())
+                    s.query = b.to_str() ?? s.query
+                    s.selected = 0
+                    return .Redraw
+                }
+                return .None
+            }
+
+            if code == 113u32 || code == terminal.KEY_ESCAPE {
+                // 'q' or Esc: if query is non-empty on Esc, clear query first
+                if code == terminal.KEY_ESCAPE && !s.query.is_empty() {
+                    s.query = ""
+                    s.selected = 0
+                    return .Redraw
+                }
+                return .Quit
+            }
+            if code == 47u32 { // '/'
+                s.filter_mode = true
+                return .Redraw
+            }
+            if code == terminal.KEY_UP || code == 107u32 { // Up / 'k'
+                if s.selected > 0 {
+                    s.selected -= 1
+                }
+                return .Redraw
+            }
+            if code == terminal.KEY_DOWN || code == 106u32 { // Down / 'j'
+                if visible.len() > 0 && s.selected + 1 < visible.len() {
+                    s.selected += 1
+                }
+                return .Redraw
+            }
+            if code == 114u32 { // 'r' refresh
+                s.pending_action = "refresh"
+                s.pending_target = ""
+                return .Quit
+            }
+            if visible.len() > 0 {
+                let chosen = s.targets[visible[s.selected]]
+                if code == terminal.KEY_ENTER || code == 109u32 { // Enter / 'm'
+                    s.pending_action = "mirror"
+                    s.pending_target = chosen.name.clone()
+                    return .Quit
+                }
+                if code == 112u32 { // 'p' dev ports
+                    s.pending_action = "forward"
+                    s.pending_target = chosen.name.clone()
+                    return .Quit
+                }
+                if code == 100u32 { // 'd' debug menu
+                    s.pending_action = "debug"
+                    s.pending_target = chosen.name.clone()
+                    return .Quit
+                }
+                if code == 108u32 { // 'l' logs
+                    s.pending_action = "logs"
+                    s.pending_target = chosen.name.clone()
+                    return .Quit
+                }
+                if code == 98u32 { // 'b' boot
+                    s.pending_action = "boot"
+                    s.pending_target = chosen.name.clone()
+                    return .Quit
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn run_tui_once(mut state: TuiState) -> i32 needs { std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let config = tui.RunConfig { title: "cradle" }
+    let rt = tui.Runtime.new<TuiMsg>(100, 28, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<TuiMsg>(16)
+    defer std.sync.Channel.release(inbox)
+
+    tui.run(
+        mut rt,
+        mut state,
+        config,
+        wake,
+        inbox,
+        { mut s, mut v => draw_picker(mut s, mut v) },
+        { _s, move _msg => .None },
+        { mut s, ev, _ => handle_picker_event(mut s, ev) },
+    )
+}
+
+test "tui picker renders targets and filters via slash search" {
+    let avds = cradle_core.parse_avd_list("Pixel_8a\nPixel_Tablet\n")
+    cradle_core.assign_unique_slugs(mut avds)
+    let state = new_tui_state(move cradle_core.ListOutput { targets: avds, warnings: [] })
+    let app = tui.TestApp.new<TuiMsg>(96, 16)
+    app.draw { mut v => draw_picker(mut state, mut v) }
+    assert app.contains("pixel-8a")
+    assert app.contains("pixel-tablet")
+
+    // Filter down to tablet
+    let _ = handle_picker_event(mut state, .Key { code: 47u32, mods: 0, kind: terminal.KEY_PRESS })
+    let _ = handle_picker_event(mut state, .Key { code: 116u32, mods: 0, kind: terminal.KEY_PRESS }) // t
+    let _ = handle_picker_event(mut state, .Key { code: 97u32, mods: 0, kind: terminal.KEY_PRESS })  // a
+    let _ = handle_picker_event(mut state, .Key { code: 98u32, mods: 0, kind: terminal.KEY_PRESS })  // b
+    let _ = handle_picker_event(mut state, .Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS })
+    app.draw { mut v => draw_picker(mut state, mut v) }
+    assert app.contains("pixel-tablet")
+    assert !app.contains("pixel-8a")
+
+    // Enter selects mirror for pixel-tablet
+    let act = handle_picker_event(mut state, .Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS })
+    assert act == .Quit
+    assert state.pending_action == "mirror"
+    assert state.pending_target == "pixel-tablet"
+}

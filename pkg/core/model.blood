@@ -1,0 +1,144 @@
+namespace cradle_core
+
+@derive(std.Json, Eq)
+pub struct Target {
+    pub name: str
+    pub serial: str
+    pub platform: str
+    pub location: str
+    pub transport: str
+    pub state: str
+    pub owner: str
+    pub model: str
+    pub peer: str
+    pub hardware_id: str = ""
+    pub capabilities: Vec<str>
+    pub limitations: Vec<str>
+}
+
+@derive(std.Json, Eq)
+pub struct PortRoute {
+    pub direction: str
+    pub local: str
+    pub remote: str
+    pub serial: str
+}
+
+@derive(std.Json)
+pub struct ListOutput {
+    pub devices: Vec<Device> = []
+    pub targets: Vec<Target>
+    pub warnings: Vec<str>
+}
+
+@derive(std.Json)
+pub struct DescribeOutput {
+    pub target: Target
+    pub routes: Vec<PortRoute>
+    pub warnings: Vec<str>
+}
+
+@derive(std.Json)
+pub struct RoutesOutput {
+    pub target: str
+    pub serial: str
+    pub routes: Vec<PortRoute>
+}
+
+@derive(std.Json)
+pub struct ActionOutput {
+    pub ok: bool
+    pub action: str
+    pub target: str
+    pub command: Vec<str>
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct ErrorOutput {
+    pub ok: bool = false
+    pub error_kind: str
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct ToolCheck {
+    pub name: str
+    pub available: bool
+    pub role: str
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct PeerCheck {
+    pub peer: str
+    pub reachable: bool
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct DoctorOutput {
+    pub ok: bool
+    pub config_path: str
+    pub config_exists: bool
+    pub tools: Vec<ToolCheck>
+    pub peers: Vec<PeerCheck>
+}
+
+@derive(Copy, Eq, Show)
+pub enum TargetErrorKind {
+    NotFound
+    Ambiguous
+    BusyOwner
+    RouteConflict
+    Unsupported
+}
+
+pub fn TargetErrorKind.code(k: TargetErrorKind) -> str {
+    match k {
+        .NotFound => "NotFound"
+        .Ambiguous => "Ambiguous"
+        .BusyOwner => "BusyOwner"
+        .RouteConflict => "RouteConflict"
+        .Unsupported => "Unsupported"
+    }
+}
+
+@derive(Eq, Show)
+pub struct TargetError {
+    pub kind: TargetErrorKind
+    pub message: str
+}
+
+@derive(Copy, Eq)
+pub struct ActionOptions {
+    pub force: bool = false
+    pub dry_run: bool = false
+    pub new_display: bool = false
+}
+
+pub struct CradleConfig {
+    pub peers: Vec<str>
+    pub wireless: Vec<str>
+    pub peer_timeout_ms: u64
+    pub default_ports: Vec<u64>
+    pub scrcpy_args: Vec<str>
+    pub aliases: Map<str, str>
+    pub enable_sw: bool
+    pub enable_ios_pilot: bool
+}
+
+pub fn default_config() -> CradleConfig {
+    let ports: Vec<u64> = [3000, 8081]
+    let scrcpy: Vec<str> = ["--stay-awake"]
+    CradleConfig {
+        peers: Vec.new<str>(),
+        wireless: Vec.new<str>(),
+        peer_timeout_ms: 3000,
+        default_ports: ports,
+        scrcpy_args: scrcpy,
+        aliases: Map.new<str, str>(),
+        enable_sw: true,
+        enable_ios_pilot: true,
+    }
+}

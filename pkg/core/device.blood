@@ -1,0 +1,346 @@
+namespace cradle_core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Form { Phone, Tablet, Foldable }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Body { Physical, Virtual, Cloud }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Wire { Usb, Wifi, Paired, Virtual, Cloud }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Health { Ready, Reachable, Stopped, NeedsYou, Offline }
+
+/// One reachable route to a physical or virtual device. `target` indexes `ListOutput.targets`.
+@derive(Eq, Show, std.Json)
+pub struct Route {
+    pub target: u64
+    pub wire: Wire
+    pub peer: str
+    pub serial: str
+    pub health: Health
+}
+
+/// Deduplicated device collapsing USB, Wi-Fi, mDNS, and SSH-peer routes for one hardware unit.
+@derive(Eq, Show, std.Json)
+pub struct Device {
+    pub id: str
+    pub title: str
+    pub detail: str
+    pub search_blob: str
+    pub form: Form
+    pub body: Body
+    pub routes: Vec<Route>
+    pub health: Health
+}
+
+/// Strongest hardware evidence first. Never merge on model name alone.
+pub fn hardware_id(t: Target, by_endpoint: Map<str, str>) -> str {
+    if t.transport == "avd" || t.transport == "emulator" || t.transport == "sw-bridge" {
+        return "${t.peer}/${t.serial}"
+    }
+    if !t.hardware_id.is_empty() {
+        return t.hardware_id.clone()
+    }
+    if extract_serial_from_mdns(t.serial) is .Some(hw) {
+        return hw
+    }
+    if by_endpoint.lookup(t.serial) is .Some(hw) {
+        return hw
+    }
+    t.serial.clone()
+}
+
+priv fn wire_of(t: Target) -> Wire {
+    if t.transport == "usb" { return .Usb }
+    if t.transport.starts_with("wifi") { return .Wifi }
+    if t.transport == "ios-usb" { return .Paired }
+    if t.transport == "sw-bridge" { return .Cloud }
+    .Virtual
+}
+
+priv fn health_of(t: Target) -> Health {
+    if t.state == "ready" { return .Ready }
+    if t.state == "available" || t.state == "disconnected" { return .Reachable }
+    if t.state == "stopped" { return .Stopped }
+    if t.state == "unauthorized" { return .NeedsYou }
+    .Offline
+}
+
+/// Lower is better: ready beats reachable, local beats peer, USB beats Wi-Fi, mDNS TLS beats raw IP.
+pub fn route_rank(r: Route) -> u64 {
+    let h: u64 = match r.health {
+        .Ready => 0
+        .Reachable => 1
+        .NeedsYou => 2
+        .Stopped => 3
+        .Offline => 4
+    }
+    let far: u64 = if r.peer.is_empty() { 0 } else { 1 }
+    let radio: u64 = if r.wire == .Usb { 0 } else { 1 }
+    let raw_ip: u64 = if r.wire == .Wifi && !r.serial.contains("_adb-tls-connect._tcp") { 1 } else { 0 }
+    h * 8 + far * 4 + radio * 2 + raw_ip
+}
+
+priv fn lower_ascii(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+        i += 1
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn form_of(t: Target) -> Form {
+    let m = lower_ascii(t.model)
+    let n = lower_ascii(t.name)
+    if m.contains("foldable") || n.contains("fold") { return .Foldable }
+    if m.contains("tablet") || m.contains("ipad") || n.contains("tablet") || n.contains("ipad") { return .Tablet }
+    .Phone
+}
+
+priv fn split_api(model: str) -> (str, str) {
+    let low = lower_ascii(model)
+    let i: u64 = 0
+    while i + 4 < low.len() {
+        if low[i..i + 4] == " api" {
+            let api_num = low[i + 4..low.len()].trim()
+            return (model[0..i].clone(), "Android, API $api_num")
+        }
+        i += 1
+    }
+    (model.clone(), "Android")
+}
+
+priv fn clean_title(t: Target, aliases: Map<str, str>) -> (str, str) {
+    let (named, android_detail) = split_api(t.model)
+    let title = named.clone()
+    let cut: u64 = named.len()
+    while cut > 1 {
+        cut -= 1
+        if named[cut - 1..cut + 1] == " (" {
+            title = named[0..cut - 1].clone()
+            break
+        }
+    }
+    if aliases.lookup(t.serial) is .Some(nick) {
+        title = nick
+    } else if !t.hardware_id.is_empty() && aliases.lookup(t.hardware_id) is .Some(nick) {
+        title = nick
+    }
+    let detail = if t.platform == "ios" {
+        "iOS"
+    } else if t.transport == "sw-bridge" {
+        "Android"
+    } else {
+        android_detail
+    }
+    (title, detail)
+}
+
+pub fn group_devices(targets: [Target], aliases: Map<str, str>) -> Vec<Device> {
+    let by_endpoint = Map.new<str, str>()
+    let i: u64 = 0
+    while i < targets.len() {
+        if targets[i].transport == "wifi-mdns" {
+            if !targets[i].hardware_id.is_empty() {
+                by_endpoint.insert(targets[i].serial.clone(), targets[i].hardware_id.clone())
+            } else if extract_serial_from_mdns(targets[i].name) is .Some(hw) {
+                by_endpoint.insert(targets[i].serial.clone(), hw)
+            }
+        }
+        i += 1
+    }
+
+    let out = Vec.new<Device>()
+    let seen = Map.new<str, u64>()
+    let k: u64 = 0
+    while k < targets.len() {
+        let t = targets[k]
+        let id = hardware_id(t, by_endpoint)
+        let route = Route { target: k, wire: wire_of(t), peer: t.peer.clone(), serial: t.serial.clone(), health: health_of(t) }
+        let extra_search = "${t.name} ${t.model} ${t.platform} ${t.location} ${t.transport} ${t.serial}"
+        if seen.lookup(id) is .Some(at) {
+            out[at].search_blob = "${out[at].search_blob} $extra_search"
+            if out[at].title == "wireless" || out[at].title.is_empty() {
+                let (cand_title, cand_detail) = clean_title(t, aliases)
+                if !cand_title.is_empty() && cand_title != "wireless" {
+                    out[at].title = cand_title
+                    out[at].detail = cand_detail
+                    out[at].form = form_of(t)
+                }
+            }
+            let dup_idx: Option<u64> = .None
+            let r: u64 = 0
+            while r < out[at].routes.len() {
+                if out[at].routes[r].wire == route.wire && out[at].routes[r].peer == route.peer {
+                    dup_idx = .Some(r)
+                    break
+                }
+                r += 1
+            }
+            match dup_idx {
+                .Some(existing) => {
+                    if route_rank(route) < route_rank(out[at].routes[existing]) {
+                        out[at].routes[existing] = move route
+                    }
+                }
+                .None => out[at].routes.push(move route)
+            }
+        } else {
+            seen.insert(id.clone(), out.len())
+            let (title, detail) = clean_title(t, aliases)
+            let body: Body = match route.wire {
+                .Virtual => .Virtual
+                .Cloud => .Cloud
+                _ => .Physical
+            }
+            let health = route.health
+            let routes = Vec.new<Route>()
+            routes.push(move route)
+            out.push(Device {
+                id,
+                title,
+                detail,
+                search_blob: "$title $extra_search",
+                form: form_of(t),
+                body,
+                routes,
+                health,
+            })
+        }
+        k += 1
+    }
+
+    let d: u64 = 0
+    while d < out.len() {
+        let n = out[d].routes.len()
+        let a: u64 = 0
+        while a < n {
+            let best = a
+            let b = a + 1
+            while b < n {
+                if route_rank(out[d].routes[b]) < route_rank(out[d].routes[best]) {
+                    best = b
+                }
+                b += 1
+            }
+            if best != a {
+                let tmp = out[d].routes[a].clone()
+                out[d].routes[a] = out[d].routes[best].clone()
+                out[d].routes[best] = tmp
+            }
+            a += 1
+        }
+        out[d].health = out[d].routes[0].health
+        d += 1
+    }
+    out
+}
+
+pub fn section_of(d: Device) -> u64 {
+    if d.health == .Offline { return 2 }
+    if d.body == .Physical { return 0 }
+    1
+}
+
+pub fn row_height(d: Device) -> f32 {
+    if d.health == .Stopped { 40.0 } else { 56.0 }
+}
+
+pub fn route_pref_key(r: Route) -> str {
+    "${r.wire}:${r.peer}"
+}
+
+pub fn active_route_index(d: Device, preferred_routes: Map<str, str>) -> u64 {
+    if preferred_routes.lookup(d.id) is .Some(want_key) {
+        let i: u64 = 0
+        while i < d.routes.len() {
+            if route_pref_key(d.routes[i]) == want_key {
+                return i
+            }
+            i += 1
+        }
+    }
+    0
+}
+
+pub fn is_device_live(d: Device, live_serials: [str]) -> bool {
+    let r: u64 = 0
+    while r < d.routes.len() {
+        let s = d.routes[r].serial
+        let j: u64 = 0
+        while j < live_serials.len() {
+            if live_serials[j] == s {
+                return true
+            }
+            j += 1
+        }
+        r += 1
+    }
+    false
+}
+
+priv fn route_matches_filter(r: Route, filter: str) -> bool {
+    let f = lower_ascii(filter.trim())
+    if f.is_empty() {
+        return true
+    }
+    if f == "usb" { return r.wire == .Usb }
+    if f == "wifi" || f == "wi-fi" { return r.wire == .Wifi }
+    if f == "local" { return r.peer.is_empty() }
+    if f == "cloud" || f == "sw" || f == "somewhere" { return r.wire == .Cloud }
+    if f == "paired" { return r.wire == .Paired }
+    lower_ascii(r.peer) == f
+}
+
+/// Resolve a query against deduplicated devices first (honoring optional `--route usb|wifi|local|<peer>`),
+/// falling back to raw target resolution for exact serial/slug compatibility.
+pub fn resolve_target_with_route(list: ListOutput, query: str, route_filter: str) -> Target fails { TargetError } {
+    let q = query.trim()
+    if q.is_empty() {
+        fail TargetError { kind: .NotFound, message: "empty target query" }
+    }
+    let q_slug = slugify(q)
+    let matched_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < list.devices.len() {
+        let d = list.devices[i]
+        if d.id == q || slugify(d.title) == q_slug {
+            matched_idx = .Some(i)
+            break
+        }
+        let r: u64 = 0
+        while r < d.routes.len() {
+            let t = list.targets[d.routes[r].target]
+            if t.name == q || t.serial == q {
+                matched_idx = .Some(i)
+                break
+            }
+            r += 1
+        }
+        if matched_idx.is_some() { break }
+        i += 1
+    }
+
+    if matched_idx is .Some(di) {
+        let d = list.devices[di]
+        let rf = route_filter.trim()
+        let r: u64 = 0
+        while r < d.routes.len() {
+            if route_matches_filter(d.routes[r], rf) {
+                return list.targets[d.routes[r].target].clone()
+            }
+            r += 1
+        }
+        fail TargetError {
+            kind: .NotFound,
+            message: "device '${d.title}' has no route matching '$rf'",
+        }
+    }
+
+    resolve_target(list.targets.view_of(), q)?
+}

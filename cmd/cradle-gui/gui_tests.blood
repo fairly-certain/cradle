@@ -1,0 +1,184 @@
+namespace cradle_gui
+
+layer FakeGuiRunner: cradle_providers.Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        if program == "adb" && args.len() >= 2 && args[0] == "devices" {
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: "List of devices attached\nSERUSB01 device usb:1-2 model:Pixel_9 device:P9 transport_id:1\n198.51.100.42:32861 device product:Pixel_9 model:Pixel_9 device:P9 transport_id:44\nadb-SERUSB01-00S9VW._adb-tls-connect._tcp device product:Pixel_9 model:Pixel_9 device:P9 transport_id:2\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" && args.len() >= 5 && args[2] == "shell" && args[3] == "getprop" && args[4] == "ro.serialno" {
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: "SERUSB01\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "emulator" && args.len() >= 1 && args[0] == "-list-avds" {
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: "Pixel_Tablet\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "xcrun" {
+            return cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+        }
+        if program == "sw" && args.len() >= 2 && args[0] == "mobile" {
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: r#"{"sessions":[{"platform":"android","target":"boat-qa","provider":"boat-android-emu","emulators":[{"id":"emu-5554","platform":"android","serial":"emulator-5554","state":"ready","controller":"agent","app_package":"com.example.app"}]}]}"#,
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "ssh" && args.len() >= 5 && args[4] == "mac" {
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n__CRADLE_MDNS__\nList of discovered mdns services\n__CRADLE_DEVICECTL__\nName                  Hostname   Identifier                                    State                Model                              Reality  \n-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------\nDesk’s iPad                      00008030-0000000000000001 (UDID)              available (paired)   iPad (9th generation) (iPad12,1)   physical \n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" && args.len() >= 4 && args[2] == "reverse" && args[3] == "--list" {
+            return cradle_providers.CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+        }
+        if program == "adb" && args.len() >= 3 && args[2] == "logcat" {
+            return cradle_providers.CmdResult { exit_code: 0, stdout: "12-26 01:00:00 I/App: hello\n", stderr: "", timed_out: false, missing: false }
+        }
+        cradle_providers.CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 9001 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn sleep_ms(_ms: u64) { () }
+}
+
+test "cradle-gui deduplicates USB, mDNS TLS, and IP:port routes for the same phone into one device" {
+    provide { FakeGuiRunner } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        cfg.aliases.insert("SERUSB01", "OnePlus")
+        let discovered = cradle_providers.discover_all_with(cfg)
+        // 3 raw Pixel_9 targets + 1 AVD + 1 sw + 2 mac = 7 raw targets -> 5 unique devices!
+        assert discovered.targets.len() == 7
+        let state = new_gui_state(move cfg, move discovered, Vec.new<str>(), true)
+        assert state.devices.len() == 5
+        assert state.visible_devices.len() == 5
+
+        // First visible device is OnePlus (physical, ready, local USB preferred over Wi-Fi)
+        let .Some(dev) = selected_device(state) else { assert false; return () }
+        assert dev.id == "SERUSB01"
+        assert dev.title == "OnePlus"
+        assert dev.routes.len() == 2
+        assert dev.routes[0].wire == .Usb
+        assert dev.routes[1].wire == .Wifi
+
+        // Switching route in inspector selects the Wi-Fi transport target
+        let cmds = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut state, .SelectRoute { device_id: "SERUSB01", route_key: cradle_core.route_pref_key(dev.routes[1]) }, mut cmds)
+        let .Some(active_t) = selected_active_target(state) else { assert false; return () }
+        assert active_t.transport == "wifi"
+    }
+}
+
+test "cradle-gui renders grouped sections, vector icons, and inspector cleanly into FakeShell" {
+    provide { FakeGuiRunner } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        let discovered = cradle_providers.discover_all_with(cfg)
+        let state = new_gui_state(move cfg, move discovered, Vec.new<str>(), true)
+
+        let scene = ui.Scene.open<GuiMsg>(1024, 960.0, 640.0)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+        assert shell.presented >= 1
+        assert shell.quads > 0
+        assert shell.runs > 0
+        assert scene.a11y_count() > 0
+    }
+}
+
+test "cradle-gui fuzzy search narrows devices and preserves selection by device id" {
+    provide { FakeGuiRunner } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        let discovered = cradle_providers.discover_all_with(cfg)
+        let state = new_gui_state(move cfg, move discovered, Vec.new<str>(), true)
+
+        let cmds = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut state, .QueryChanged { text: "moto" }, mut cmds)
+        assert state.visible_devices.len() >= 1
+        let .Some(moto) = selected_device(state) else { assert false; return () }
+        assert moto.id == "SERUSB02"
+
+        // Clearing search keeps moto selected by id rather than jumping back to row 0
+        on_gui_msg(mut state, .EscapePressed, mut cmds)
+        assert state.query == ""
+        assert state.selected_id == "SERUSB02"
+    }
+}
+
+test "cradle-gui keyboard tape navigation, logs drawer, and Pair QR panel work cleanly" {
+    provide { FakeGuiRunner } {
+        let cfg = cradle_core.default_config()
+        let discovered = cradle_providers.discover_all_with(cfg)
+        let state = new_gui_state(move cfg, move discovered, Vec.new<str>(), true)
+        // Order: 0 = OnePlus (Devices), 1 = boat-qa (Emu/Sim running), 2 = Pixel Tablet (Emu/Sim stopped)
+
+        let scene = ui.Scene.open<GuiMsg>(1024, 960.0, 640.0)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+        let tape = ui.Tape {
+            steps: [
+                .Key { key: .Down },
+                .Key { key: .Down },
+                .Key { key: .Enter },
+            ],
+        }
+        let _ = tape.run_with(
+            mut scene,
+            mut state,
+            mut shell,
+            text,
+            |s, mut v| draw_gui(s, mut v),
+            |mut s, move msg, move cmds| {
+                on_gui_msg(mut s, move msg, mut cmds)
+                cmds
+            },
+        )
+        assert state.pending_op == .Boot
+        execute_pending(mut state)
+        assert state.action_error == ""
+        assert state.action_note.contains("Pixel_Tablet")
+
+        // Pair QR panel renders 29x29 QR card cleanly
+        let cmds = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut state, .OpenPairQr, mut cmds)
+        execute_pending(mut state)
+        assert state.pair_qr.is_some()
+        scene.invalidate()
+        let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+        assert shell.quads > 200
+    }
+}

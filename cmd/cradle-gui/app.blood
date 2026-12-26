@@ -1,0 +1,1285 @@
+namespace cradle_gui
+
+@derive(Copy, Eq, Show)
+pub enum PendingOp {
+    None
+    Refresh
+    Mirror
+    Boot
+    Forward
+    Debug
+    Shot
+    OpenLink
+    LoadLogs
+    StartPairQr
+    PollPairQr
+}
+
+@derive(Eq, Show)
+pub enum GuiMsg {
+    BeginPoll
+    PollWorker
+    QueryChanged { text: str }
+    FocusSearch
+    SelectDevice { id: str }
+    SelectRoute { device_id: str, route_key: str }
+    MoveSelection { delta: i64 }
+    QuickLaunch { slot: u64 }
+    TriggerPrimary
+    TriggerForward
+    TriggerDebug
+    TriggerShot
+    ToggleLinkInput
+    LinkChanged { text: str }
+    SubmitLink
+    ToggleLogs
+    CloseLogs
+    TriggerRefresh
+    OpenPairQr
+    ClosePairQr
+    PollPairQr { gen: u64 }
+    EscapePressed
+    Quit
+}
+
+pub struct Ink {
+    pub bg: ui.Color
+    pub panel: ui.Color
+    pub hover: ui.Color
+    pub select: ui.Color
+    pub line: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub dim: ui.Color
+    pub live: ui.Color
+    pub warn: ui.Color
+    pub err: ui.Color
+}
+
+priv fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn inks() -> Ink {
+    Ink {
+        bg: hex(0x111214),
+        panel: hex(0x18191C),
+        hover: hex(0x1C1E21),
+        select: hex(0x282B30),
+        line: hex(0x2B2E33),
+        text: hex(0xEDEEF0),
+        muted: hex(0x9BA0A8),
+        dim: hex(0x4A4F57),
+        live: hex(0x3DD68C),
+        warn: hex(0xF2B84B),
+        err: hex(0xFF7A70),
+    }
+}
+
+pub struct DiscoveryBatch {
+    pub list: cradle_core.ListOutput
+    pub live_serials: Vec<str>
+}
+
+pub struct GuiState {
+    pub config: cradle_core.CradleConfig
+    pub all_targets: Vec<cradle_core.Target>
+    pub devices: Vec<cradle_core.Device>
+    pub visible_devices: Vec<u64>
+    pub live_serials: Vec<str>
+    pub warnings: Vec<str>
+    pub preferred_routes: Map<str, str>
+    pub selected_id: str = ""
+    pub query: str = ""
+    pub dry_run: bool = false
+    pub loading: bool = false
+    pub action_note: str = ""
+    pub action_error: str = ""
+    pub pending_op: PendingOp = .None
+    pub link_open: bool = false
+    pub link_url: str = ""
+    pub logs_open: bool = false
+    pub logs_text: str = ""
+    pub logs_device: str = ""
+    pub pair_session: Option<cradle_core.PairingSession> = .None
+    pub pair_qr: Option<cradle_core.QrMatrix> = .None
+    pub pair_gen: u64 = 0
+}
+
+pub fn new_loading_state(move config: cradle_core.CradleConfig, dry_run: bool) -> GuiState {
+    GuiState {
+        config,
+        all_targets: Vec.new<cradle_core.Target>(),
+        devices: Vec.new<cradle_core.Device>(),
+        visible_devices: Vec.new<u64>(),
+        live_serials: Vec.new<str>(),
+        warnings: Vec.new<str>(),
+        preferred_routes: Map.new<str, str>(),
+        dry_run,
+        loading: true,
+    }
+}
+
+pub fn new_gui_state(move config: cradle_core.CradleConfig, move discovered: cradle_core.ListOutput, move live_serials: Vec<str>, dry_run: bool) -> GuiState {
+    let state = new_loading_state(move config, dry_run)
+    apply_discovery(mut state, move discovered, move live_serials)
+    state
+}
+
+pub fn apply_discovery(mut state: GuiState, move discovered: cradle_core.ListOutput, move live_serials: Vec<str>) {
+    state.loading = false
+    state.all_targets = discovered.targets
+    state.warnings = discovered.warnings
+    state.live_serials = live_serials
+    state.devices = discovered.devices
+    recompute_visible(mut state)
+}
+
+pub fn recompute_visible(mut state: GuiState) {
+    let out = Vec.new<u64>()
+    let trimmed = state.query.trim()
+    if trimmed.is_empty() {
+        // Section order: Devices (0), Emulators and simulators (1), Not reachable (2).
+        // Within each section: running/reachable first, stopped second.
+        let sec: u64 = 0
+        while sec < 3 {
+            let pass: u64 = 0
+            while pass < 2 {
+                let i: u64 = 0
+                while i < state.devices.len() {
+                    let d = state.devices[i]
+                    let is_stopped = d.health == .Stopped
+                    if cradle_core.section_of(d) == sec && is_stopped == (pass == 1) {
+                        out.push(i)
+                    }
+                    i += 1
+                }
+                pass += 1
+            }
+            sec += 1
+        }
+    } else {
+        let lines = Vec.new<str>()
+        let i: u64 = 0
+        while i < state.devices.len() {
+            lines.push(state.devices[i].search_blob.clone())
+            i += 1
+        }
+        let matcher = fuzzy.Matcher.new(.Smart)
+        let ranked = matcher.rank_lines(trimmed, lines.view_of(), state.devices.len(), .Fuzzy)
+        let r: u64 = 0
+        while r < ranked.len() {
+            if ranked[r].index < state.devices.len() {
+                out.push(ranked[r].index)
+            }
+            r += 1
+        }
+    }
+
+    state.visible_devices = out
+
+    // Preserve selection by device id across refreshes.
+    if state.visible_devices.len() == 0 {
+        state.selected_id = ""
+        return ()
+    }
+    let found = false
+    let k: u64 = 0
+    while k < state.visible_devices.len() {
+        if state.devices[state.visible_devices[k]].id == state.selected_id {
+            found = true
+            break
+        }
+        k += 1
+    }
+    if !found {
+        state.selected_id = state.devices[state.visible_devices[0]].id.clone()
+    }
+}
+
+pub fn selected_device(state: GuiState) -> Option<cradle_core.Device> {
+    if state.selected_id.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < state.devices.len() {
+        if state.devices[i].id == state.selected_id {
+            return .Some(state.devices[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn selected_active_target(state: GuiState) -> Option<cradle_core.Target> {
+    let .Some(dev) = selected_device(state) else { return .None }
+    if dev.routes.len() == 0 {
+        return .None
+    }
+    let r_idx = cradle_core.active_route_index(dev, state.preferred_routes)
+    let t_idx = dev.routes[r_idx].target
+    if t_idx >= state.all_targets.len() {
+        return .None
+    }
+    .Some(state.all_targets[t_idx].clone())
+}
+
+priv fn has_cap(t: cradle_core.Target, cap: str) -> bool {
+    let i: u64 = 0
+    while i < t.capabilities.len() {
+        if t.capabilities[i] == cap {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn primary_action_label(t: cradle_core.Target, is_live: bool) -> str {
+    if is_live {
+        return "Show mirror"
+    }
+    if t.state == "stopped" && (t.transport == "avd" || t.transport == "ios-sim") {
+        return "Start"
+    }
+    if t.transport == "wifi-mdns" || t.transport == "wifi-cfg" {
+        return "Connect & mirror"
+    }
+    if t.peer == "sw" {
+        return "Open desktop"
+    }
+    if t.transport == "ios-usb" {
+        if t.peer.is_empty() {
+            return "Mirror in QuickTime"
+        }
+        return "Start ios-pilot"
+    }
+    if t.transport == "ios-sim" {
+        return "Show simulator"
+    }
+    "Mirror"
+}
+
+priv fn selected_visible_pos(state: GuiState) -> Option<u64> {
+    let i: u64 = 0
+    while i < state.visible_devices.len() {
+        if state.devices[state.visible_devices[i]].id == state.selected_id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Top y and height of the selected row inside the list, matching the exact layout constants.
+priv fn selected_geometry(state: GuiState) -> (f32, f32, bool) {
+    if state.visible_devices.len() == 0 || state.selected_id.is_empty() {
+        return (0.0, 0.0, false)
+    }
+    let searching = !state.query.trim().is_empty()
+    let y: f32 = 0.0
+    let last_sec: u64 = 99
+    let i: u64 = 0
+    while i < state.visible_devices.len() {
+        let d = state.devices[state.visible_devices[i]]
+        if !searching {
+            let sec = cradle_core.section_of(d)
+            if sec != last_sec {
+                y += 36.0
+                last_sec = sec
+            }
+        }
+        let h = cradle_core.row_height(d)
+        if d.id == state.selected_id {
+            return (y, h, true)
+        }
+        y += h
+        i += 1
+    }
+    (0.0, 0.0, false)
+}
+
+pub fn on_gui_msg(mut state: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) {
+    match msg {
+        .BeginPoll => {
+            if state.loading {
+                cmds.after(std.time.millis(33), .PollWorker)
+            }
+        }
+        .PollWorker => {
+            if state.loading {
+                cmds.after(std.time.millis(33), .PollWorker)
+            }
+        }
+        .QueryChanged { text } => {
+            state.query = text
+            recompute_visible(mut state)
+        }
+        .FocusSearch => {
+            cmds.focus(ui.key("root").child("main").child("bar").child("find").child("search-input"))
+        }
+        .SelectDevice { id } => {
+            state.selected_id = id
+            state.action_error = ""
+            state.action_note = ""
+            state.link_open = false
+            if state.pair_session.is_some() {
+                state.pair_gen += 1
+                state.pair_session = .None
+                state.pair_qr = .None
+            }
+        }
+        .SelectRoute { device_id, route_key } => {
+            state.preferred_routes.insert(device_id, route_key)
+            state.action_error = ""
+            state.action_note = ""
+        }
+        .MoveSelection { delta } => {
+            let n = state.visible_devices.len()
+            if n > 0 {
+                let cur = selected_visible_pos(state).unwrap_or(0)
+                let next = if delta < 0 {
+                    if cur > 0 { cur - 1 } else { 0 }
+                } else if delta > 0 {
+                    if cur + 1 < n { cur + 1 } else { n - 1 }
+                } else {
+                    cur
+                }
+                state.selected_id = state.devices[state.visible_devices[next]].id.clone()
+                state.action_error = ""
+                state.action_note = ""
+                state.link_open = false
+            }
+        }
+        .QuickLaunch { slot } => {
+            if slot < state.visible_devices.len() {
+                state.selected_id = state.devices[state.visible_devices[slot]].id.clone()
+                state.action_error = ""
+                state.action_note = ""
+                if selected_active_target(state) is .Some(t) {
+                    if t.state == "stopped" && has_cap(t, "boot") {
+                        state.pending_op = .Boot
+                    } else if has_cap(t, "mirror") {
+                        state.pending_op = .Mirror
+                    } else if has_cap(t, "boot") {
+                        state.pending_op = .Boot
+                    }
+                }
+            }
+        }
+        .TriggerPrimary => {
+            if state.link_open {
+                state.pending_op = .OpenLink
+                return ()
+            }
+            if selected_active_target(state) is .Some(t) {
+                state.action_error = ""
+                if t.state == "stopped" && has_cap(t, "boot") {
+                    state.pending_op = .Boot
+                } else if has_cap(t, "mirror") {
+                    state.pending_op = .Mirror
+                } else if has_cap(t, "boot") {
+                    state.pending_op = .Boot
+                } else {
+                    state.action_error = "${t.name} is not ready (${t.state})"
+                }
+            }
+        }
+        .TriggerForward => {
+            state.action_error = ""
+            state.pending_op = .Forward
+        }
+        .TriggerDebug => {
+            state.action_error = ""
+            state.pending_op = .Debug
+        }
+        .TriggerShot => {
+            state.action_error = ""
+            state.pending_op = .Shot
+        }
+        .ToggleLinkInput => {
+            state.link_open = !state.link_open
+            state.action_error = ""
+            if state.link_open {
+                cmds.focus(ui.key("root").child("side").child("actions").child("link-box").child("link-input"))
+            }
+        }
+        .LinkChanged { text } => {
+            state.link_url = text
+        }
+        .SubmitLink => {
+            if !state.link_url.trim().is_empty() {
+                state.action_error = ""
+                state.pending_op = .OpenLink
+            }
+        }
+        .ToggleLogs => {
+            if state.logs_open {
+                state.logs_open = false
+            } else {
+                state.logs_open = true
+                state.logs_text = "Loading logs..."
+                state.pending_op = .LoadLogs
+            }
+        }
+        .CloseLogs => {
+            state.logs_open = false
+        }
+        .TriggerRefresh => {
+            state.loading = true
+            state.action_error = ""
+            state.pending_op = .Refresh
+        }
+        .OpenPairQr => {
+            state.pair_gen += 1
+            state.action_error = ""
+            state.action_note = ""
+            state.pending_op = .StartPairQr
+            cmds.after(std.time.millis(1200), .PollPairQr { gen: state.pair_gen })
+        }
+        .ClosePairQr => {
+            state.pair_gen += 1
+            state.pair_session = .None
+            state.pair_qr = .None
+        }
+        .PollPairQr { gen } => {
+            if state.pair_session.is_some() && gen == state.pair_gen {
+                state.pending_op = .PollPairQr
+                cmds.after(std.time.millis(1200), .PollPairQr { gen })
+            }
+        }
+        .EscapePressed => {
+            if state.pair_session.is_some() {
+                state.pair_gen += 1
+                state.pair_session = .None
+                state.pair_qr = .None
+            } else if state.link_open {
+                state.link_open = false
+            } else if state.logs_open {
+                state.logs_open = false
+            } else if !state.query.is_empty() {
+                state.query = ""
+                recompute_visible(mut state)
+            }
+        }
+        .Quit => {
+            cmds.quit()
+        }
+    }
+}
+
+pub fn execute_pending(mut state: GuiState) needs { cradle_providers.Runner } {
+    let op = state.pending_op
+    state.pending_op = .None
+    if op == .None {
+        return ()
+    }
+    if op == .Refresh {
+        let discovered = cradle_providers.discover_all_with(state.config)
+        let live = cradle_providers.active_scrcpy_serials()
+        apply_discovery(mut state, move discovered, move live)
+        state.action_note = "Refreshed"
+        return ()
+    }
+    if op == .StartPairQr {
+        let sess = cradle_providers.create_pairing_session()
+        match try { cradle_core.encode_qr_v3_l(sess.qr_payload)? } {
+            .Ok { value } => {
+                state.pair_session = .Some(sess)
+                state.pair_qr = .Some(value)
+                state.action_error = ""
+            }
+            .Err { error } => {
+                state.action_error = error.message
+            }
+        }
+        return ()
+    }
+    if op == .PollPairQr {
+        let .Some(sess) = state.pair_session else { return () }
+        try {
+            let poll_res = cradle_providers.poll_qr_pairing_once(sess)?
+            match poll_res {
+                .Waiting => ()
+                .Paired { message, .. } => {
+                    state.pair_gen += 1
+                    state.pair_session = .None
+                    state.pair_qr = .None
+                    let discovered = cradle_providers.discover_all_with(state.config)
+                    let live = cradle_providers.active_scrcpy_serials()
+                    apply_discovery(mut state, move discovered, move live)
+                    state.action_note = message
+                    state.action_error = ""
+                }
+            }
+        } catch {
+            cradle_providers.ProviderError { message, .. } => {
+                state.action_error = message
+            }
+        }
+        return ()
+    }
+
+    let .Some(t) = selected_active_target(state) else {
+        state.action_error = "No device selected"
+        return ()
+    }
+    let options = cradle_core.ActionOptions { dry_run: state.dry_run }
+    match op {
+        .Mirror => {
+            try {
+                let res = cradle_providers.mirror_target(t, options)?
+                if !state.dry_run && !state.live_serials.contains(t.serial) {
+                    state.live_serials.push(t.serial.clone())
+                }
+                state.action_note = res.message
+                state.action_error = ""
+            } catch {
+                cradle_core.TargetError { message, .. } => { state.action_error = message }
+                cradle_providers.ProviderError { message, .. } => { state.action_error = message }
+            }
+        }
+        .Boot => {
+            try {
+                let res = cradle_providers.boot_target(t, state.dry_run)?
+                state.action_note = res.message
+                state.action_error = ""
+            } catch {
+                cradle_core.TargetError { message, .. } => { state.action_error = message }
+                cradle_providers.ProviderError { message, .. } => { state.action_error = message }
+            }
+        }
+        .Forward => {
+            let ports = state.config.default_ports
+            try {
+                let res = cradle_providers.forward_ports(t, ports.view_of(), options)?
+                state.action_note = res.message
+                state.action_error = ""
+            } catch {
+                cradle_core.TargetError { message, .. } => { state.action_error = message }
+                cradle_providers.ProviderError { message, .. } => { state.action_error = message }
+            }
+        }
+        .Debug => {
+            try {
+                let res = cradle_providers.send_debug_menu(t, options)?
+                state.action_note = res.message
+                state.action_error = ""
+            } catch {
+                cradle_core.TargetError { message, .. } => { state.action_error = message }
+                cradle_providers.ProviderError { message, .. } => { state.action_error = message }
+            }
+        }
+        .Shot => {
+            let dest = "/tmp/cradle-shot-${t.name}.png"
+            try {
+                let res = cradle_providers.capture_screenshot(t, dest, false)?
+                state.action_note = res.message
+                state.action_error = ""
+            } catch {
+                cradle_core.TargetError { message, .. } => { state.action_error = message }
+                cradle_providers.ProviderError { message, .. } => { state.action_error = message }
+            }
+        }
+        .OpenLink => {
+            let url = state.link_url.trim()
+            if url.is_empty() {
+                state.action_error = "Enter a URL to open"
+                return ()
+            }
+            try {
+                let res = cradle_providers.open_deeplink(t, url, options)?
+                state.link_open = false
+                state.action_note = res.message
+                state.action_error = ""
+            } catch {
+                cradle_core.TargetError { message, .. } => { state.action_error = message }
+                cradle_providers.ProviderError { message, .. } => { state.action_error = message }
+            }
+        }
+        .LoadLogs => {
+            try {
+                let txt = cradle_providers.read_logs(t, 40, "")?
+                state.logs_device = t.name.clone()
+                state.logs_text = if txt.trim().is_empty() { "(no recent log lines)" } else { txt }
+                state.action_error = ""
+            } catch {
+                cradle_core.TargetError { message, .. } => { state.logs_open = false; state.action_error = message }
+                cradle_providers.ProviderError { message, .. } => { state.logs_open = false; state.action_error = message }
+            }
+        }
+        .None => ()
+        .Refresh => ()
+        .StartPairQr => ()
+        .PollPairQr => ()
+    }
+}
+
+priv fn say(mut v: ui.View<GuiMsg>, key: str, s: str, size: f32, face: u8, col: ui.Color) {
+    v.text(key, s, v.style(ui.Style.plain().with_color(col).with_font(ui.Font.sized(size, face))))
+}
+
+priv fn wire_glyph(w: cradle_core.Wire) -> Glyph {
+    match w {
+        .Usb => .Usb
+        .Wifi => .Wifi
+        .Paired => .Computer
+        .Virtual => .Computer
+        .Cloud => .Cloud
+    }
+}
+
+priv fn wire_word(r: cradle_core.Route) -> str {
+    match r.wire {
+        .Usb => "USB"
+        .Wifi => "Wi-Fi"
+        .Paired => "Paired"
+        .Virtual => if r.peer.is_empty() { "This computer" } else { r.peer.clone() }
+        .Cloud => "Somewhere"
+    }
+}
+
+priv fn chord_label(letter: str) -> str {
+    if std.os.macos() { "⌘$letter" } else { "Ctrl $letter" }
+}
+
+priv fn format_ports_label(ports: [u64]) -> str {
+    if ports.len() == 0 {
+        return "Forward 3000, 8081"
+    }
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < ports.len() {
+        parts.push("${ports[i]}")
+        i += 1
+    }
+    "Forward ${std.text.join(parts, ", ")}"
+}
+
+priv fn draw_qr_matrix(mut v: ui.View<GuiMsg>, q: cradle_core.QrMatrix, cell_pt: f32) {
+    let black = v.style(ui.Style.plain().with_bg(ui.Color.srgb(0, 0, 0, 1.0)))
+    let white = v.style(ui.Style.plain().with_bg(ui.Color.srgb(255, 255, 255, 1.0)))
+    v.col(
+        "qr-card",
+        ui.Box {
+            style: v.style(
+                ui.Style.plain()
+                    .with_bg(ui.Color.srgb(255, 255, 255, 1.0))
+                    .with_radius(14.0)
+                    .with_corners(.Squircle)
+                    .with_pad_all(cell_pt * 2.5)
+            ),
+            w: .Hug,
+            h: .Hug,
+            gap: 0.0,
+        },
+        |mut v| {
+            let r: u64 = 0
+            while r < q.size {
+                v.row_at("qr-row", r, ui.Box { w: .Hug, h: .Fixed { pt: cell_pt }, gap: 0.0 }, |mut v| {
+                    let c: u64 = 0
+                    while c < q.size {
+                        let is_dark = q.get(r, c)
+                        let start_c = c
+                        while c < q.size && q.get(r, c) == is_dark {
+                            c += 1
+                        }
+                        let run_w = (c - start_c).to_f32() * cell_pt
+                        let run_style = if is_dark { black } else { white }
+                        v.rect("q-$r-$start_c", ui.Box { style: run_style, w: .Fixed { pt: run_w }, h: .Fixed { pt: cell_pt } })
+                    }
+                })
+                r += 1
+            }
+        },
+    )
+}
+
+priv fn draw_device_row(mut v: ui.View<GuiMsg>, d: cradle_core.Device, state: GuiState, c: Ink) {
+    let sel = d.id == state.selected_id
+    let is_live = cradle_core.is_device_live(d, state.live_serials.view_of())
+    let up = d.health == .Ready || d.health == .Reachable
+    let needs_you = d.health == .NeedsYou
+    let tall = d.health != .Stopped
+    let h = cradle_core.row_height(d)
+    let active_r = cradle_core.active_route_index(d, state.preferred_routes)
+
+    v.row(
+        "dev-${d.id}",
+        ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: h },
+            gap: 12.0,
+            align: .Center,
+            pad: ui.Insets.xy(12.0, 0.0),
+            style: v.style(
+                ui.Style.plain()
+                    .with_radius(10.0)
+                    .with_corners(.Squircle)
+                    .with_hover_bg(if sel { ui.Color.clear() } else { c.hover })
+            ),
+        },
+        |mut v| {
+            let screen = if is_live { c.live } else if needs_you { c.warn } else if up { c.text } else { c.dim }
+            let outline = if needs_you { c.warn } else if up { c.text } else { c.muted }
+            v.row("slot", ui.Box { w: .Fixed { pt: 32.0 }, h: .Hug, justify: .Center }, |mut v| {
+                device_icon(mut v, "icon", d.form, d.body, if tall { 32.0 } else { 24.0 }, outline, screen, if sel { c.select } else { c.bg })
+            })
+
+            v.col("names", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+                say(mut v, "title", d.title, if tall { 14.0 } else { 13.0 }, ui.FACE_MEDIUM, if up || needs_you { c.text } else { c.muted })
+                if tall {
+                    if needs_you {
+                        say(mut v, "detail", "Accept the prompt on the phone", 12.0, ui.FACE_REGULAR, c.warn)
+                    } else {
+                        say(mut v, "detail", d.detail, 12.0, ui.FACE_REGULAR, c.muted)
+                    }
+                }
+            })
+
+            if is_live {
+                say(mut v, "live", "Mirroring", 12.0, ui.FACE_MEDIUM, c.live)
+            }
+            if !tall {
+                say(mut v, "api", d.detail, 12.0, ui.FACE_REGULAR, c.muted)
+            }
+            if d.health == .Offline {
+                say(mut v, "off", "Not reachable", 12.0, ui.FACE_REGULAR, c.muted)
+            }
+            if tall && d.health != .Offline && !needs_you {
+                // Active connection gets icon + word; additional distinct wire types get muted icons.
+                let act = d.routes[active_r]
+                v.row("wire-active", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 6.0, align: .Center }, |mut v| {
+                    glyph(mut v, "g", wire_glyph(act.wire), 16.0, c.text)
+                    let label = if act.peer.is_empty() || act.wire == .Virtual || act.wire == .Cloud {
+                        wire_word(act)
+                    } else {
+                        "${wire_word(act)}, ${act.peer}"
+                    }
+                    say(mut v, "w", label, 12.0, ui.FACE_REGULAR, c.text)
+                })
+
+                let r: u64 = 0
+                while r < d.routes.len() {
+                    if r != active_r {
+                        let rt = d.routes[r]
+                        let same_as_active = rt.wire == act.wire
+                        let seen_before = false
+                        let q: u64 = 0
+                        while q < r {
+                            if q != active_r && d.routes[q].wire == rt.wire {
+                                seen_before = true
+                            }
+                            q += 1
+                        }
+                        if !same_as_active && !seen_before {
+                            v.row_at("wire-alt", r, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center }, |mut v| {
+                                glyph(mut v, "g", wire_glyph(rt.wire), 16.0, c.muted)
+                            })
+                        }
+                    }
+                    r += 1
+                }
+            }
+        },
+    )
+    v.on_click(.SelectDevice { id: d.id.clone() })
+}
+
+priv fn draw_action_row(mut v: ui.View<GuiMsg>, key: str, g: Glyph, label: str, chord: str, c: Ink, move msg: GuiMsg) {
+    v.row(
+        key,
+        ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 36.0 },
+            gap: 10.0,
+            align: .Center,
+            pad: ui.Insets.xy(10.0, 0.0),
+            style: v.style(
+                ui.Style.plain()
+                    .with_radius(8.0)
+                    .with_corners(.Squircle)
+                    .with_hover_bg(c.select)
+            ),
+        },
+        |mut v| {
+            glyph(mut v, "g", g, 16.0, c.muted)
+            v.col("l", ui.Box { w: .Fill, h: .Hug }, |mut v| say(mut v, "t", label, 13.0, ui.FACE_REGULAR, c.text))
+            say(mut v, "k", chord, 12.0, ui.FACE_TABULAR_MONO, c.muted)
+        },
+    )
+    v.on_click(move msg)
+}
+
+priv fn draw_portrait(mut v: ui.View<GuiMsg>, d: cradle_core.Device, is_live: bool, up: bool, c: Ink) {
+    let (tw, th): (f32, f32) = match d.form {
+        .Phone => (80.0, 168.0)
+        .Tablet => (124.0, 164.0)
+        .Foldable => (152.0, 160.0)
+    }
+    let w = v.spring("pw", tw, ui.motion.SETTLE)
+    let h = v.spring("ph", th, ui.motion.SETTLE)
+    let edge = if is_live { c.live } else if d.health == .NeedsYou { c.warn } else if up { c.text } else { c.dim }
+    v.col(
+        "body",
+        ui.Box {
+            w: .Fixed { pt: w },
+            h: .Fixed { pt: h },
+            align: .Center,
+            justify: .Center,
+            style: v.style(
+                ui.Style {
+                    clip_children: true,
+                    ..ui.Style.plain()
+                        .with_bg(c.bg)
+                        .with_border(2.0, edge)
+                        .with_radius(18.0)
+                        .with_corners(.Squircle)
+                }
+            ),
+        },
+        |mut v| {
+            if d.body == .Cloud {
+                glyph(mut v, "pcloud", .Cloud, 28.0, edge)
+            } else if d.body == .Virtual {
+                glyph(mut v, "pvm", .Computer, 28.0, edge)
+            }
+        },
+    )
+}
+
+priv fn draw_inspector(mut v: ui.View<GuiMsg>, d: cradle_core.Device, t: cradle_core.Target, state: GuiState, c: Ink) {
+    let is_live = cradle_core.is_device_live(d, state.live_serials.view_of())
+    let up = d.health == .Ready || d.health == .Reachable
+    let active_r = cradle_core.active_route_index(d, state.preferred_routes)
+
+    v.row("hero", ui.Box { w: .Fill, h: .Fixed { pt: 176.0 }, align: .Center, justify: .Center }, |mut v| {
+        draw_portrait(mut v, d, is_live, up, c)
+    })
+
+    v.col("who", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+        say(mut v, "name", d.title, 20.0, ui.FACE_SEMIBOLD, c.text)
+        say(mut v, "what", d.detail, 13.0, ui.FACE_REGULAR, c.muted)
+    })
+
+    // Connections switcher
+    v.col(
+        "routes",
+        ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 2.0,
+            pad: ui.Insets.all(4.0),
+            style: v.style(ui.Style.plain().with_bg(c.bg).with_radius(12.0).with_corners(.Squircle)),
+        },
+        |mut v| {
+            let r: u64 = 0
+            while r < d.routes.len() {
+                let rt = d.routes[r]
+                let on = r == active_r
+                let rk = cradle_core.route_pref_key(rt)
+                v.row_at(
+                    "route",
+                    r,
+                    ui.Box {
+                        w: .Fill,
+                        h: .Fixed { pt: 32.0 },
+                        gap: 10.0,
+                        align: .Center,
+                        pad: ui.Insets.xy(10.0, 0.0),
+                        style: v.style(
+                            ui.Style.plain()
+                                .with_bg(if on { c.select } else { ui.Color.clear() })
+                                .with_hover_bg(c.select)
+                                .with_radius(8.0)
+                                .with_corners(.Squircle)
+                        ),
+                    },
+                    |mut v| {
+                        glyph(mut v, "g", wire_glyph(rt.wire), 16.0, if on { c.text } else { c.muted })
+                        v.col("l", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                            let where_str = if rt.peer.is_empty() { "this computer" } else { rt.peer.clone() }
+                            let label = if rt.wire == .Virtual {
+                                "Runs on $where_str"
+                            } else if rt.wire == .Cloud {
+                                "Somewhere sandbox"
+                            } else {
+                                "${wire_word(rt)} on $where_str"
+                            }
+                            say(mut v, "t", label, 13.0, ui.FACE_REGULAR, if on { c.text } else { c.muted })
+                        })
+                        if on && d.routes.len() > 1 {
+                            glyph(mut v, "on", .Check, 16.0, c.text)
+                        }
+                    },
+                )
+                v.on_click(.SelectRoute { device_id: d.id.clone(), route_key: rk })
+                r += 1
+            }
+        },
+    )
+
+    // Primary button
+    if has_cap(t, "mirror") || has_cap(t, "boot") {
+        v.row(
+            "primary",
+            ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: 44.0 },
+                gap: 8.0,
+                align: .Center,
+                justify: .Center,
+                style: v.style(
+                    ui.Style.plain()
+                        .with_bg(c.text)
+                        .with_hover_bg(hex(0xFFFFFF))
+                        .with_radius(12.0)
+                        .with_corners(.Squircle)
+                ),
+            },
+            |mut v| {
+                say(mut v, "t", primary_action_label(t, is_live), 14.0, ui.FACE_SEMIBOLD, c.bg)
+                glyph(mut v, "ret", .Return, 16.0, c.bg)
+            },
+        )
+        v.on_click(.TriggerPrimary)
+    } else if d.health == .NeedsYou {
+        v.row("warn-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            glyph(mut v, "wg", .Alert, 16.0, c.warn)
+            say(mut v, "wt", "Accept the USB debugging prompt on the phone", 12.0, ui.FACE_REGULAR, c.warn)
+        })
+    } else if d.health == .Offline {
+        say(mut v, "off-note", "Unlock and connect the device over USB or Wi-Fi.", 12.0, ui.FACE_REGULAR, c.muted)
+    }
+
+    // Inline error or action feedback under primary CTA
+    if !state.action_error.is_empty() {
+        say(mut v, "err-msg", state.action_error, 12.0, ui.FACE_REGULAR, c.err)
+    } else if !state.action_note.is_empty() {
+        say(mut v, "ok-msg", state.action_note, 12.0, ui.FACE_REGULAR, c.muted)
+    } else if t.owner != "idle" && t.owner != "human" {
+        say(mut v, "owner-warn", "Held by ${t.owner} (view-only until takeover)", 12.0, ui.FACE_REGULAR, c.warn)
+    }
+
+    // Capability-filtered actions
+    v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+        if has_cap(t, "open") {
+            draw_action_row(mut v, "act-link", .Link, "Open link", chord_label("L"), c, .ToggleLinkInput)
+            if state.link_open {
+                v.row(
+                    "link-box",
+                    ui.Box {
+                        w: .Fill,
+                        h: .Fixed { pt: 36.0 },
+                        gap: 6.0,
+                        align: .Center,
+                        pad: ui.Insets.xy(8.0, 0.0),
+                        style: v.style(ui.Style.plain().with_bg(c.bg).with_radius(8.0).with_corners(.Squircle)),
+                    },
+                    |mut v| {
+                        v.field(
+                            "link-input",
+                            "https:// or myapp://...",
+                            state.link_url,
+                            ui.FieldSpec {
+                                w: .Fill,
+                                h: .Fixed { pt: 32.0 },
+                                style: v.style(
+                                    ui.Style.plain()
+                                        .with_bg(ui.Color.clear())
+                                        .with_border(0.0, ui.Color.clear())
+                                        .with_color(c.text)
+                                        .with_font(ui.Font.sized(12.0, ui.FACE_REGULAR))
+                                ),
+                            },
+                            |move text| GuiMsg.LinkChanged { text },
+                        )
+                        v.on_key(.Enter, ui.Mods {}, .SubmitLink)
+                        v.on_key(.Escape, ui.Mods {}, .EscapePressed)
+                    },
+                )
+            }
+        }
+        if has_cap(t, "shot") {
+            draw_action_row(mut v, "act-shot", .Camera, "Screenshot", chord_label("S"), c, .TriggerShot)
+        }
+        if has_cap(t, "forward") {
+            draw_action_row(mut v, "act-fwd", .Ports, format_ports_label(state.config.default_ports.view_of()), chord_label("F"), c, .TriggerForward)
+        }
+        if has_cap(t, "logs") {
+            draw_action_row(mut v, "act-logs", .Logs, "Logs", chord_label("J"), c, .ToggleLogs)
+        }
+    })
+}
+
+priv fn draw_pair_inspector(mut v: ui.View<GuiMsg>, qr: cradle_core.QrMatrix, state: GuiState, c: Ink) {
+    v.col("pair-head", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+        say(mut v, "pair-title", "Pair phone", 20.0, ui.FACE_SEMIBOLD, c.text)
+        say(mut v, "pair-sub", "Developer options -> Wireless debugging -> Pair device with QR code", 12.0, ui.FACE_REGULAR, c.muted)
+    })
+
+    v.row("qr-wrap", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets.xy(0.0, 8.0) }, |mut v| {
+        draw_qr_matrix(mut v, qr, 5.5)
+    })
+
+    say(mut v, "pair-wait", "Waiting for your phone...", 13.0, ui.FACE_MEDIUM, c.text)
+    if !state.action_error.is_empty() {
+        say(mut v, "pair-err", state.action_error, 12.0, ui.FACE_REGULAR, c.err)
+    }
+
+    v.row("pair-btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+        v.row(
+            "btn-new-qr",
+            ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: 36.0 },
+                align: .Center,
+                justify: .Center,
+                style: v.style(ui.Style.plain().with_bg(c.bg).with_hover_bg(c.select).with_radius(10.0).with_corners(.Squircle)),
+            },
+            |mut v| say(mut v, "t", "New code", 13.0, ui.FACE_MEDIUM, c.text),
+        )
+        v.on_click(.OpenPairQr)
+
+        v.row(
+            "btn-close-qr",
+            ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: 36.0 },
+                align: .Center,
+                justify: .Center,
+                style: v.style(ui.Style.plain().with_bg(c.bg).with_hover_bg(c.select).with_radius(10.0).with_corners(.Squircle)),
+            },
+            |mut v| say(mut v, "t", "Close", 13.0, ui.FACE_MEDIUM, c.muted),
+        )
+        v.on_click(.ClosePairQr)
+    })
+}
+
+pub fn draw_gui(state: GuiState, mut v: ui.View<GuiMsg>) {
+    let c = inks()
+
+    // Global keyboard bindings (Cmd on macOS, Ctrl on Linux arrives as cmd in pkg/ui)
+    v.key(.Down, ui.Mods {}, .MoveSelection { delta: 1 })
+    v.key(.Up, ui.Mods {}, .MoveSelection { delta: -1 })
+    v.key(.Enter, ui.Mods {}, .TriggerPrimary)
+    v.key(.Escape, ui.Mods {}, .EscapePressed)
+    v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, .FocusSearch)     // K
+    v.key(.Char { ch: 114u32 }, ui.Mods { cmd: true }, .TriggerRefresh)  // R
+    v.key(.Char { ch: 112u32 }, ui.Mods { cmd: true }, .OpenPairQr)      // P
+    v.key(.Char { ch: 108u32 }, ui.Mods { cmd: true }, .ToggleLinkInput) // L
+    v.key(.Char { ch: 115u32 }, ui.Mods { cmd: true }, .TriggerShot)     // S
+    v.key(.Char { ch: 102u32 }, ui.Mods { cmd: true }, .TriggerForward)  // F
+    v.key(.Char { ch: 106u32 }, ui.Mods { cmd: true }, .ToggleLogs)      // J
+    v.key(.Char { ch: 113u32 }, ui.Mods { cmd: true }, .Quit)            // Q
+    v.key(.Char { ch: 119u32 }, ui.Mods { cmd: true }, .Quit)            // W
+    let num_i: u64 = 0
+    while num_i < 9 {
+        v.key(.Char { ch: (49 + num_i).to_u32() }, ui.Mods { cmd: true }, .QuickLaunch { slot: num_i })
+        num_i += 1
+    }
+
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style.plain().with_bg(c.bg)) }, |mut v| {
+        // Left column: search bar + scrollable device list + optional logs drawer
+        v.col("main", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            // Top bar (h = 60)
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }, |mut v| {
+                v.row(
+                    "find",
+                    ui.Box {
+                        w: .Fill,
+                        h: .Fixed { pt: 36.0 },
+                        gap: 8.0,
+                        align: .Center,
+                        pad: ui.Insets.xy(10.0, 0.0),
+                        style: v.style(ui.Style.plain().with_bg(c.panel).with_radius(10.0).with_corners(.Squircle)),
+                    },
+                    |mut v| {
+                        glyph(mut v, "g", .Search, 16.0, c.muted)
+                        v.field(
+                            "search-input",
+                            "Find a device",
+                            state.query,
+                            ui.FieldSpec {
+                                w: .Fill,
+                                h: .Fixed { pt: 32.0 },
+                                style: v.style(
+                                    ui.Style.plain()
+                                        .with_bg(ui.Color.clear())
+                                        .with_border(0.0, ui.Color.clear())
+                                        .with_color(c.text)
+                                        .with_font(ui.Font.sized(14.0, ui.FACE_REGULAR))
+                                ),
+                            },
+                            |move text| GuiMsg.QueryChanged { text },
+                        )
+                        // Attach Up/Down/Enter/Escape directly so macOS field focus doesn't eat them
+                        v.on_key(.Down, ui.Mods {}, .MoveSelection { delta: 1 })
+                        v.on_key(.Up, ui.Mods {}, .MoveSelection { delta: -1 })
+                        v.on_key(.Enter, ui.Mods {}, .TriggerPrimary)
+                        v.on_key(.Escape, ui.Mods {}, .EscapePressed)
+                    },
+                )
+
+                let pair_on = state.pair_session.is_some()
+                v.row(
+                    "pair",
+                    ui.Box {
+                        w: .Hug,
+                        h: .Fixed { pt: 36.0 },
+                        gap: 8.0,
+                        align: .Center,
+                        pad: ui.Insets.xy(12.0, 0.0),
+                        style: v.style(
+                            ui.Style.plain()
+                                .with_bg(if pair_on { c.select } else { c.panel })
+                                .with_hover_bg(c.select)
+                                .with_radius(10.0)
+                                .with_corners(.Squircle)
+                        ),
+                    },
+                    |mut v| {
+                        glyph(mut v, "g", .Qr, 16.0, c.text)
+                        say(mut v, "t", "Pair phone", 13.0, ui.FACE_MEDIUM, c.text)
+                    },
+                )
+                v.on_click(if pair_on { .ClosePairQr } else { .OpenPairQr })
+
+                v.row(
+                    "refresh",
+                    ui.Box {
+                        w: .Fixed { pt: 36.0 },
+                        h: .Fixed { pt: 36.0 },
+                        align: .Center,
+                        justify: .Center,
+                        style: v.style(ui.Style.plain().with_bg(c.panel).with_hover_bg(c.select).with_radius(10.0).with_corners(.Squircle)),
+                    },
+                    |mut v| glyph(mut v, "g", .Refresh, 16.0, if state.loading { c.live } else { c.muted }),
+                )
+                v.on_click(.TriggerRefresh)
+            })
+
+            // Scrollable device list with spring selection highlight drawn underneath
+            v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 0.0, bottom: 12.0 } }, |mut v| {
+                if state.loading && state.devices.len() == 0 {
+                    v.col("loading-box", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(16.0) }, |mut v| {
+                        say(mut v, "load-t", "Looking for devices...", 13.0, ui.FACE_REGULAR, c.muted)
+                    })
+                } else if state.visible_devices.len() == 0 {
+                    v.col("empty-box", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(16.0) }, |mut v| {
+                        say(mut v, "empty-t", "No matching devices", 14.0, ui.FACE_MEDIUM, c.text)
+                        say(mut v, "empty-h", "Clear search or pair a phone over Wi-Fi.", 12.0, ui.FACE_REGULAR, c.muted)
+                    })
+                } else {
+                    v.stack("pile", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                        let (top, tall, has_sel) = selected_geometry(state)
+                        let y = v.spring("sel-y", top, ui.motion.LEAD)
+                        let hh = v.spring("sel-h", tall, ui.motion.LEAD)
+                        if has_sel {
+                            v.col("under", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                                v.spacer("push", .Fill, .Fixed { pt: y })
+                                v.rect(
+                                    "hl",
+                                    ui.Box {
+                                        w: .Fill,
+                                        h: .Fixed { pt: hh },
+                                        style: v.style(ui.Style.plain().with_bg(c.select).with_radius(10.0).with_corners(.Squircle)),
+                                    },
+                                )
+                            })
+                            v.decorative()
+                        }
+
+                        v.col("rows", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                            let names: [str; 3] = ["Devices", "Emulators and simulators", "Not reachable"]
+                            let searching = !state.query.trim().is_empty()
+                            let last_sec: u64 = 99
+                            let i: u64 = 0
+                            while i < state.visible_devices.len() {
+                                let d = state.devices[state.visible_devices[i]]
+                                if !searching {
+                                    let sec = cradle_core.section_of(d)
+                                    if sec != last_sec {
+                                        v.row_at(
+                                            "sec",
+                                            sec,
+                                            ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .End, pad: ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 8.0 } },
+                                            |mut v| say(mut v, "t", names[sec], 12.0, ui.FACE_MEDIUM, c.muted),
+                                        )
+                                        last_sec = sec
+                                    }
+                                }
+                                draw_device_row(mut v, d, state, c)
+                                i += 1
+                            }
+                        })
+                    })
+                }
+            })
+
+            // Optional 200 pt bottom logs drawer
+            if state.logs_open {
+                v.rect("logs-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style.plain().with_bg(c.line)) })
+                v.col(
+                    "logs-drawer",
+                    ui.Box {
+                        w: .Fill,
+                        h: .Fixed { pt: 200.0 },
+                        gap: 8.0,
+                        pad: ui.Insets.all(12.0),
+                        style: v.style(ui.Style.plain().with_bg(c.panel)),
+                    },
+                    |mut v| {
+                        v.row("logs-head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                            say(mut v, "lt", "Logs · ${state.logs_device}", 12.0, ui.FACE_MEDIUM, c.muted)
+                            v.row(
+                                "logs-x",
+                                ui.Box {
+                                    w: .Fixed { pt: 24.0 },
+                                    h: .Fixed { pt: 24.0 },
+                                    align: .Center,
+                                    justify: .Center,
+                                    style: v.style(ui.Style.plain().with_hover_bg(c.select).with_radius(6.0).with_corners(.Squircle)),
+                                },
+                                |mut v| glyph(mut v, "gx", .Close, 12.0, c.muted),
+                            )
+                            v.on_click(.CloseLogs)
+                        })
+                        v.scroll("logs-body", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }, |mut v| {
+                            let log_lines = state.logs_text.lines()
+                            let li: u64 = 0
+                            while li < log_lines.len() {
+                                say(mut v, "ll-$li", log_lines[li], 11.5, ui.FACE_MONO, c.muted)
+                                li += 1
+                            }
+                        })
+                    },
+                )
+            }
+        })
+
+        // Single 1 pt vertical divider
+        v.rect("rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(c.line)) })
+
+        // Right column: fixed 320 pt inspector
+        v.col(
+            "side",
+            ui.Box {
+                w: .Fixed { pt: 320.0 },
+                h: .Fill,
+                gap: 16.0,
+                pad: ui.Insets.all(20.0),
+                style: v.style(ui.Style.plain().with_bg(c.panel)),
+            },
+            |mut v| {
+                if state.pair_qr is .Some(qr) {
+                    draw_pair_inspector(mut v, qr, state, c)
+                } else if selected_device(state) is .Some(dev) {
+                    if selected_active_target(state) is .Some(tgt) {
+                        draw_inspector(mut v, dev, tgt, state, c)
+                    }
+                } else if !state.loading {
+                    say(mut v, "no-sel", "Select a device to inspect and mirror.", 13.0, ui.FACE_REGULAR, c.muted)
+                }
+            },
+        )
+    })
+}

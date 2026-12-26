@@ -1,0 +1,762 @@
+namespace cradle
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$s\n")?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("cradle: stdout write failed")
+    }
+}
+
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("cradle: $s")
+}
+
+priv fn emit_error(kind: str, message: str, as_json: bool) needs { std.sys.Stdio } {
+    if as_json {
+        write_line(std.json.encode(cradle_core.ErrorOutput { ok: false, error_kind: kind.clone(), message: message.clone() }))
+    } else {
+        write_err(message)
+    }
+}
+
+fn has_flag(args: [str], flag: str) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == flag {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn flag_value(args: [str], flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn flag_values(args: [str], flag: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            out.push(args[i + 1].clone())
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+fn positional_args(args: [str], skip_flags_with_value: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("-") {
+            let takes_val = false
+            let j: u64 = 0
+            while j < skip_flags_with_value.len() {
+                if skip_flags_with_value[j] == a {
+                    takes_val = true
+                }
+                j += 1
+            }
+            if takes_val {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            out.push(a.clone())
+            i += 1
+        }
+    }
+    out
+}
+
+fn print_help() needs { std.sys.Stdio } {
+    write_line("""
+cradle 0.1.0 - Native Mobile Device Launcher (Blood)
+
+USAGE:
+  cradle [--peer HOST ...]                    Launch interactive TUI picker
+  cradle init [--force] [--json]              Create ~/.config/cradle/config.toml
+  cradle doctor [--peer HOST ...] [--json]    Check host tools, config, and SSH peers
+  cradle list [--peer HOST ...] [--raw] [--json]
+                                              Discover deduplicated local, wireless, sw, and peer devices
+  cradle describe <target> [--route R] [--peer HOST] [--json]
+                                              Show capabilities, limitations, and active routes
+  cradle pair [--qr] [--timeout SEC] [--dry-run] [--json]
+  cradle pair <host:port> <code> [--dry-run] [--json]
+                                              Pair wireless Android via QR code or pairing code
+  cradle connect <host:port> [--dry-run] [--json]
+                                              Connect to a wireless Android device over TCP/IP
+  cradle mirror <target> [--route R] [--peer HOST] [--new-display] [--dry-run] [--json]
+                                              Mirror screen (dedupes scrcpy, auto-tunnels SSH peers, Simulator, QuickTime)
+  cradle boot <target> [--route R] [--peer HOST] [--dry-run] [--json]
+                                              Boot AVD, iOS Simulator, or start ios-pilot session
+  cradle open <target> <url> [--route R] [--peer HOST] [--force] [--dry-run] [--json]
+  cradle open --all-android <url> [--peer HOST] [--force] [--dry-run] [--json]
+                                              Open deep link (refuses agent-owned targets without --force)
+  cradle routes <target> [--route R] [--peer HOST] [--json]
+                                              Inspect existing adb reverse port routes
+  cradle forward <target> [port ...] [--route R] [--peer HOST] [--force] [--dry-run] [--json]
+                                              Reverse dev ports (defaults from config.toml; refuses conflicts without --force)
+  cradle debug <target> [--route R] [--peer HOST] [--force] [--dry-run] [--json]
+                                              Send Android debug menu keyevent (82)
+  cradle logs <target> [--route R] [--peer HOST] [--lines N] [--app FILTER] [--follow]
+                                              Read bounded log slice or follow live logcat
+  cradle shot <target> [--route R] [--peer HOST] [--out PATH] [--to-shelf] [--json]
+                                              Capture PNG screenshot (and optionally push to shelf)
+""")
+}
+
+priv fn wire_label(r: cradle_core.Route) -> str {
+    let base = match r.wire {
+        .Usb => "usb"
+        .Wifi => "wifi"
+        .Paired => "paired"
+        .Virtual => "virtual"
+        .Cloud => "sw"
+    }
+    if r.peer.is_empty() || r.wire == .Cloud {
+        base
+    } else {
+        "${r.peer}:$base"
+    }
+}
+
+priv fn format_routes_summary(routes: [cradle_core.Route]) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < routes.len() {
+        parts.push(wire_label(routes[i]))
+        i += 1
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn print_devices_table(out: cradle_core.ListOutput) needs { std.sys.Stdio } {
+    if out.devices.len() == 0 {
+        write_line("No mobile devices found.")
+    } else {
+        write_line("${pad_col("DEVICE", 26)} ${pad_col("DETAIL", 18)} ${pad_col("STATE", 12)} ${pad_col("ROUTES", 22)} ID")
+        let i: u64 = 0
+        while i < out.devices.len() {
+            let d = out.devices[i]
+            let st = match d.health {
+                .Ready => "ready"
+                .Reachable => "available"
+                .Stopped => "stopped"
+                .NeedsYou => "needs-auth"
+                .Offline => "offline"
+            }
+            let r_str = format_routes_summary(d.routes.view_of())
+            write_line("${pad_col(d.title, 26)} ${pad_col(d.detail, 18)} ${pad_col(st, 12)} ${pad_col(r_str, 22)} ${d.id}")
+            i += 1
+        }
+    }
+    let w: u64 = 0
+    while w < out.warnings.len() {
+        write_err("warning: ${out.warnings[w]}")
+        w += 1
+    }
+}
+
+priv fn print_raw_targets_table(out: cradle_core.ListOutput) needs { std.sys.Stdio } {
+    if out.targets.len() == 0 {
+        write_line("No mobile targets found.")
+    } else {
+        write_line("${pad_col("NAME", 26)} ${pad_col("PLATFORM", 9)} ${pad_col("WHERE", 14)} ${pad_col("STATE", 12)} ${pad_col("OWNER", 8)} MODEL")
+        let i: u64 = 0
+        while i < out.targets.len() {
+            let t = out.targets[i]
+            write_line("${pad_col(t.name, 26)} ${pad_col(t.platform, 9)} ${pad_col(t.location, 14)} ${pad_col(t.state, 12)} ${pad_col(t.owner, 8)} ${t.model}")
+            i += 1
+        }
+    }
+    let w: u64 = 0
+    while w < out.warnings.len() {
+        write_err("warning: ${out.warnings[w]}")
+        w += 1
+    }
+}
+
+priv fn emit_action(res: cradle_core.ActionOutput, as_json: bool) needs { std.sys.Stdio } {
+    if as_json {
+        write_line(std.json.encode(res))
+    } else {
+        write_line(res.message)
+    }
+}
+
+@derive(std.Json)
+priv struct QrPreviewOutput {
+    pub service_name: str
+    pub password: str
+    pub qr_payload: str
+    pub size: u64
+    pub rows: Vec<str>
+}
+
+priv fn qr_rows_ascii(q: cradle_core.QrMatrix) -> Vec<str> {
+    let rows = Vec.new<str>()
+    let r: u64 = 0
+    while r < q.size {
+        let line = std.bytes.Bytes.new()
+        let c: u64 = 0
+        while c < q.size {
+            line.push_byte(if q.get(r, c) { 35u8 } else { 46u8 })
+            c += 1
+        }
+        rows.push(line.to_str() ?? "")
+        r += 1
+    }
+    rows
+}
+
+priv fn cmd_pair_qr(timeout_sec: u64, dry_run: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let session = cradle_providers.create_pairing_session()
+    let qr = match try { cradle_core.encode_qr_v3_l(session.qr_payload)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    if dry_run {
+        if as_json {
+            let preview = QrPreviewOutput {
+                service_name: session.service_name,
+                password: session.password,
+                qr_payload: session.qr_payload,
+                size: qr.size,
+                rows: qr_rows_ascii(qr),
+            }
+            write_line(std.json.encode(preview))
+        } else {
+            write_line(cradle_core.render_qr_terminal(qr))
+            write_line("Payload: ${session.qr_payload}")
+        }
+        return 0
+    }
+
+    if !as_json {
+        write_line(cradle_core.render_qr_terminal(qr))
+        write_line("On Android: Settings -> Developer options -> Wireless debugging -> Pair device with QR code")
+        write_line("Waiting up to ${timeout_sec}s for scan (Ctrl+C to cancel)...")
+    }
+
+    let elapsed: u64 = 0
+    while elapsed < timeout_sec {
+        try {
+            let poll_res = cradle_providers.poll_qr_pairing_once(session)?
+            match poll_res {
+                .Paired { endpoint, message, .. } => {
+                    emit_action(
+                        cradle_core.ActionOutput {
+                            ok: true,
+                            action: "pair-qr",
+                            target: endpoint,
+                            command: Vec.new<str>(),
+                            message,
+                        },
+                        as_json,
+                    )
+                    return 0
+                }
+                .Waiting => ()
+            }
+        } catch {
+            cradle_providers.ProviderError { kind, message } => {
+                emit_error(kind.code(), message, as_json)
+                return 1
+            }
+        }
+        cradle_providers.Runner.sleep_ms(1000)
+        elapsed += 1
+    }
+    emit_error("TimedOut", "timed out after ${timeout_sec}s waiting for Android QR pairing scan", as_json)
+    1
+}
+
+priv fn cmd_init(force: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    try {
+        let path = cradle_providers.init_config(force)?
+        emit_action(
+            cradle_core.ActionOutput {
+                ok: true,
+                action: "init",
+                target: path.clone(),
+                command: Vec.new<str>(),
+                message: "wrote default config to $path",
+            },
+            as_json,
+        )
+        0
+    } catch {
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_doctor(cfg: cradle_core.CradleConfig, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let doc = cradle_providers.run_doctor(cfg)
+    if as_json {
+        write_line(std.json.encode(doc))
+    } else {
+        let cfg_st = if doc.config_exists { "found" } else { "not created (run 'cradle init')" }
+        write_line("config: ${doc.config_path} ($cfg_st)")
+        write_line("")
+        write_line("${pad_col("TOOL", 16)} ${pad_col("STATUS", 10)} ROLE")
+        let i: u64 = 0
+        while i < doc.tools.len() {
+            let t = doc.tools[i]
+            let st = if t.available { "ok" } else { "missing" }
+            write_line("${pad_col(t.name, 16)} ${pad_col(st, 10)} ${t.role}")
+            i += 1
+        }
+        if doc.peers.len() > 0 {
+            write_line("")
+            write_line("${pad_col("PEER", 16)} ${pad_col("STATUS", 10)} DETAIL")
+            let p: u64 = 0
+            while p < doc.peers.len() {
+                let pr = doc.peers[p]
+                let st = if pr.reachable { "ok" } else { "offline" }
+                write_line("${pad_col(pr.peer, 16)} ${pad_col(st, 10)} ${pr.detail}")
+                p += 1
+            }
+        }
+    }
+    if doc.ok { 0 } else { 1 }
+}
+
+priv fn cmd_list(cfg: cradle_core.CradleConfig, raw_mode: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let out = cradle_providers.discover_all_with(cfg)
+    if as_json {
+        write_line(std.json.encode(out))
+    } else if raw_mode {
+        print_raw_targets_table(out)
+    } else {
+        print_devices_table(out)
+    }
+    0
+}
+
+priv fn cmd_describe(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let list = cradle_providers.discover_all_with(cfg)
+    let t = match try { cradle_core.resolve_target_with_route(list, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    let desc = cradle_providers.describe_target(t)
+    if as_json {
+        write_line(std.json.encode(desc))
+    } else {
+        let dt = desc.target
+        write_line("name:         ${dt.name}")
+        write_line("serial:       ${dt.serial}")
+        if !dt.hardware_id.is_empty() {
+            write_line("hardware_id:  ${dt.hardware_id}")
+        }
+        write_line("platform:     ${dt.platform} (${dt.transport}, ${dt.location})")
+        write_line("state:        ${dt.state} (owner: ${dt.owner})")
+        write_line("model:        ${dt.model}")
+        write_line("capabilities: ${std.text.join(dt.capabilities, ", ")}")
+        if dt.limitations.len() > 0 {
+            write_line("limitations:  ${std.text.join(dt.limitations, "; ")}")
+        }
+        write_line("routes:       ${desc.routes.len()}")
+        let i: u64 = 0
+        while i < desc.routes.len() {
+            let r = desc.routes[i]
+            write_line("  ${r.direction}: ${r.remote} -> ${r.local}")
+            i += 1
+        }
+    }
+    0
+}
+
+priv fn cmd_mirror(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let list = cradle_providers.discover_all_with(cfg)
+    let t = match try { cradle_core.resolve_target_with_route(list, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let out = cradle_providers.mirror_target(t, opts)?
+        emit_action(out, as_json)
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_boot(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, dry_run: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let list = cradle_providers.discover_all_with(cfg)
+    let t = match try { cradle_core.resolve_target_with_route(list, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let out = cradle_providers.boot_target(t, dry_run)?
+        emit_action(out, as_json)
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_open(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, all_android: bool, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let list = cradle_providers.discover_all_with(cfg)
+    if all_android {
+        if pos.len() < 1 {
+            emit_error("InvalidArgs", "usage: cradle open --all-android <url>", as_json)
+            return 2
+        }
+        let url = pos[0]
+        let sent: u64 = 0
+        let i: u64 = 0
+        while i < list.devices.len() {
+            let d = list.devices[i]
+            if d.routes.len() > 0 {
+                let t = list.targets[d.routes[0].target]
+                if t.platform == "android" && t.state == "ready" {
+                    try {
+                        let out = cradle_providers.open_deeplink(t, url, opts)?
+                        emit_action(out, as_json)
+                        sent += 1
+                    } catch {
+                        cradle_core.TargetError { message, .. } => write_err("skipped ${t.name}: $message")
+                        cradle_providers.ProviderError { message, .. } => write_err("failed ${t.name}: $message")
+                    }
+                }
+            }
+            i += 1
+        }
+        if sent == 0 {
+            emit_error("NotFound", "no ready Android targets received the deep link", as_json)
+            return 1
+        }
+        return 0
+    }
+    if pos.len() < 2 {
+        emit_error("InvalidArgs", "usage: cradle open <target> <url>", as_json)
+        return 2
+    }
+    let t = match try { cradle_core.resolve_target_with_route(list, pos[0], route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let out = cradle_providers.open_deeplink(t, pos[1], opts)?
+        emit_action(out, as_json)
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_routes(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let list = cradle_providers.discover_all_with(cfg)
+    let t = match try { cradle_core.resolve_target_with_route(list, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let routes = cradle_providers.list_routes(t)?
+        if as_json {
+            write_line(std.json.encode(cradle_core.RoutesOutput { target: t.name.clone(), serial: t.serial.clone(), routes }))
+        } else if routes.len() == 0 {
+            write_line("No active reverse routes on ${t.name}.")
+        } else {
+            let i: u64 = 0
+            while i < routes.len() {
+                let r = routes[i]
+                write_line("${r.direction}: ${r.remote} -> ${r.local}")
+                i += 1
+            }
+        }
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_forward(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    if pos.len() < 1 {
+        emit_error("InvalidArgs", "usage: cradle forward <target> [port ...]", as_json)
+        return 2
+    }
+    let list = cradle_providers.discover_all_with(cfg)
+    let t = match try { cradle_core.resolve_target_with_route(list, pos[0], route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    let ports = Vec.new<u64>()
+    if pos.len() == 1 {
+        let d: u64 = 0
+        while d < cfg.default_ports.len() {
+            ports.push(cfg.default_ports[d])
+            d += 1
+        }
+        if ports.len() == 0 {
+            ports.push(3000)
+            ports.push(8081)
+        }
+    } else {
+        let i: u64 = 1
+        while i < pos.len() {
+            let parsed_p: Option<u64> = try { std.num.parse_u64(pos[i])? }
+            let p = match parsed_p {
+                .Some(value) => value
+                .None => { emit_error("InvalidArgs", "invalid port '${pos[i]}'", as_json); return 2 }
+            }
+            if p == 0 || p > 65535 {
+                emit_error("InvalidArgs", "port out of range: $p", as_json)
+                return 2
+            }
+            ports.push(p)
+            i += 1
+        }
+    }
+    try {
+        let out = cradle_providers.forward_ports(t, ports.view_of(), opts)?
+        emit_action(out, as_json)
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_debug(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let list = cradle_providers.discover_all_with(cfg)
+    let t = match try { cradle_core.resolve_target_with_route(list, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let out = cradle_providers.send_debug_menu(t, opts)?
+        emit_action(out, as_json)
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_logs(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, lines: u64, app_filter: str, follow: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let list = cradle_providers.discover_all_with(cfg)
+    let t = match try { cradle_core.resolve_target_with_route(list, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        if follow {
+            let code = cradle_providers.follow_logs(t)?
+            if code == 0 { 0 } else { 1 }
+        } else {
+            let txt = cradle_providers.read_logs(t, lines, app_filter)?
+            write_line(txt)
+            0
+        }
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_shot(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, out_path: str, to_shelf: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let list = cradle_providers.discover_all_with(cfg)
+    let t = match try { cradle_core.resolve_target_with_route(list, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    let dest = if out_path.is_empty() { "/tmp/cradle-shot-${t.name}.png" } else { out_path.clone() }
+    try {
+        let out = cradle_providers.capture_screenshot(t, dest, to_shelf)?
+        emit_action(out, as_json)
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn run_interactive(cfg: cradle_core.CradleConfig) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    loop (keep_going: bool = true) {
+        if !keep_going {
+            return 0
+        }
+        let discovered = cradle_providers.discover_all_with(cfg)
+        let state = new_tui_state(move discovered)
+        let _ = run_tui_once(mut state)
+        if state.pending_action == "refresh" {
+            continue(true)
+        }
+        if state.pending_action == "mirror" {
+            return cmd_mirror(cfg, state.pending_target, "", cradle_core.ActionOptions {}, false)
+        }
+        if state.pending_action == "boot" {
+            return cmd_boot(cfg, state.pending_target, "", false, false)
+        }
+        if state.pending_action == "forward" {
+            let p: Vec<str> = [state.pending_target.clone()]
+            return cmd_forward(cfg, p.view_of(), "", cradle_core.ActionOptions {}, false)
+        }
+        if state.pending_action == "debug" {
+            return cmd_debug(cfg, state.pending_target, "", cradle_core.ActionOptions {}, false)
+        }
+        if state.pending_action == "logs" {
+            return cmd_logs(cfg, state.pending_target, "", 100, "", true, false)
+        }
+        return 0
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, cradle_providers.Runner.Live, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let args = std.os.args()
+        let extra_peers = flag_values(args.view_of(), "--peer")
+        let cfg = cradle_providers.load_config(extra_peers.view_of())
+
+        if args.len() == 0 {
+            return run_interactive(cfg)
+        }
+        let sub = args[0]
+        if sub == "-h" || sub == "--help" || sub == "help" {
+            print_help()
+            return 0
+        }
+        if sub == "-V" || sub == "--version" || sub == "version" {
+            write_line("cradle ${cradle_core.version()}")
+            return 0
+        }
+        if sub == "--peer" {
+            return run_interactive(cfg)
+        }
+
+        let as_json = has_flag(args.view_of(), "--json")
+        let dry_run = has_flag(args.view_of(), "--dry-run")
+        let force = has_flag(args.view_of(), "--force")
+        let route_filter = flag_value(args.view_of(), "--route").unwrap_or("")
+
+        let opts = cradle_core.ActionOptions {
+            force,
+            dry_run,
+            new_display: has_flag(args.view_of(), "--new-display"),
+        }
+
+        let common_skip: Vec<str> = ["--peer", "--route"]
+
+        if sub == "init" {
+            return cmd_init(force, as_json)
+        }
+        if sub == "doctor" {
+            return cmd_doctor(cfg, as_json)
+        }
+        if sub == "pair" {
+            let skip: Vec<str> = ["--peer", "--route", "--timeout"]
+            let pos = positional_args(args.view_of(), skip.view_of())
+            if has_flag(args.view_of(), "--qr") || pos.len() == 0 {
+                let timeout_sec: u64 = match flag_value(args.view_of(), "--timeout") {
+                    .Some(raw) => {
+                        let parsed: Option<u64> = try { std.num.parse_u64(raw)? }
+                        parsed.unwrap_or(90)
+                    }
+                    .None => 90
+                }
+                return cmd_pair_qr(timeout_sec, dry_run, as_json)
+            }
+            if pos.len() < 2 { emit_error("InvalidArgs", "usage: cradle pair [--qr] | cradle pair <host:port> <pairing-code> [--dry-run]", as_json); return 2 }
+            try {
+                let out = cradle_providers.pair_wireless(pos[0], pos[1], dry_run)?
+                emit_action(out, as_json)
+                return 0
+            } catch {
+                cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); return 1 }
+            }
+        }
+        if sub == "connect" {
+            let pos = positional_args(args.view_of(), common_skip.view_of())
+            if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle connect <host:port> [--dry-run]", as_json); return 2 }
+            try {
+                let out = cradle_providers.connect_wireless(pos[0], "", dry_run)?
+                emit_action(out, as_json)
+                return 0
+            } catch {
+                cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); return 1 }
+            }
+        }
+        if sub == "list" || sub == "ls" {
+            return cmd_list(cfg, has_flag(args.view_of(), "--raw"), as_json)
+        }
+        if sub == "describe" || sub == "info" {
+            let pos = positional_args(args.view_of(), common_skip.view_of())
+            if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle describe <target> [--route R] [--peer HOST] [--json]", as_json); return 2 }
+            return cmd_describe(cfg, pos[0], route_filter, as_json)
+        }
+        if sub == "mirror" || sub == "m" {
+            let pos = positional_args(args.view_of(), common_skip.view_of())
+            if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle mirror <target> [--route R] [--peer HOST] [--new-display] [--dry-run]", as_json); return 2 }
+            return cmd_mirror(cfg, pos[0], route_filter, opts, as_json)
+        }
+        if sub == "boot" {
+            let pos = positional_args(args.view_of(), common_skip.view_of())
+            if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle boot <target> [--route R] [--peer HOST] [--dry-run]", as_json); return 2 }
+            return cmd_boot(cfg, pos[0], route_filter, dry_run, as_json)
+        }
+        if sub == "open" {
+            let pos = positional_args(args.view_of(), common_skip.view_of())
+            return cmd_open(cfg, pos.view_of(), route_filter, has_flag(args.view_of(), "--all-android"), opts, as_json)
+        }
+        if sub == "routes" {
+            let pos = positional_args(args.view_of(), common_skip.view_of())
+            if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle routes <target> [--route R] [--peer HOST] [--json]", as_json); return 2 }
+            return cmd_routes(cfg, pos[0], route_filter, as_json)
+        }
+        if sub == "forward" || sub == "ports" {
+            let pos = positional_args(args.view_of(), common_skip.view_of())
+            return cmd_forward(cfg, pos.view_of(), route_filter, opts, as_json)
+        }
+        if sub == "debug" {
+            let pos = positional_args(args.view_of(), common_skip.view_of())
+            if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle debug <target> [--route R] [--peer HOST] [--force] [--dry-run]", as_json); return 2 }
+            return cmd_debug(cfg, pos[0], route_filter, opts, as_json)
+        }
+        if sub == "logs" {
+            let skip: Vec<str> = ["--peer", "--route", "--lines", "--app"]
+            let pos = positional_args(args.view_of(), skip.view_of())
+            if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle logs <target> [--route R] [--peer HOST] [--lines N] [--app FILTER] [--follow]", as_json); return 2 }
+            let lines_val: u64 = match flag_value(args.view_of(), "--lines") {
+                .Some(raw) => {
+                    let parsed: Option<u64> = try { std.num.parse_u64(raw)? }
+                    parsed.unwrap_or(100)
+                }
+                .None => 100
+            }
+            let app_filter = flag_value(args.view_of(), "--app").unwrap_or("")
+            return cmd_logs(cfg, pos[0], route_filter, lines_val, app_filter, has_flag(args.view_of(), "--follow"), as_json)
+        }
+        if sub == "shot" {
+            let skip: Vec<str> = ["--peer", "--route", "--out"]
+            let pos = positional_args(args.view_of(), skip.view_of())
+            if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle shot <target> [--route R] [--peer HOST] [--out PATH] [--to-shelf]", as_json); return 2 }
+            let out_path = flag_value(args.view_of(), "--out").unwrap_or("")
+            return cmd_shot(cfg, pos[0], route_filter, out_path, has_flag(args.view_of(), "--to-shelf"), as_json)
+        }
+
+        emit_error("InvalidArgs", "unknown command '$sub' (run 'cradle --help')", as_json)
+        2
+    }
+}

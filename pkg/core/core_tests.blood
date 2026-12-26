@@ -1,0 +1,236 @@
+namespace cradle_core
+
+test "slugify normalizes models and avd names" {
+    assert slugify("Pixel_8a") == "pixel-8a"
+    assert slugify("OnePlus 12 (Pro)") == "oneplus-12-pro"
+    assert slugify("  moto_g_power  ") == "moto-g-power"
+    assert slugify("___") == "device"
+}
+
+test "parse_adb_devices parses usb, wifi, emulator, unauthorized" {
+    let raw = """
+List of devices attached
+* daemon not running; starting now at tcp:5037
+SERUSB01               device usb:1-2 product:OP594DL1 model:OnePlus_12 device:OP594DL1 transport_id:1
+adb-SERUSB01-00S9VW._adb-tls-connect._tcp device product:OP594DL1 model:OnePlus_12 device:OP594DL1 transport_id:2
+emulator-5554          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 device:emu64xa transport_id:3
+SERUSB02               unauthorized usb:1-4 transport_id:4
+"""
+    let list = parse_adb_devices(raw, "", "")
+    assert list.len() == 4
+    assert list[0].serial == "SERUSB01"
+    assert list[0].transport == "usb"
+    assert list[0].state == "ready"
+    assert list[0].name == "oneplus-12"
+    assert list[1].transport == "wifi"
+    assert list[2].transport == "emulator"
+    assert list[2].location == "local-emu"
+    assert list[3].state == "unauthorized"
+    assert list[3].capabilities.len() == 0
+
+    assign_unique_slugs(mut list)
+    assert list[0].name == "oneplus-12"
+    assert list[1].name == "oneplus-12-wifi"
+}
+
+test "parse_avd_list ignores logs and builds stopped targets" {
+    let raw = """
+INFO    | Storing crashdata in: /tmp/android-emu
+Pixel_8a
+Pixel_Tablet
+"""
+    let avds = parse_avd_list(raw)
+    assert avds.len() == 2
+    assert avds[0].name == "pixel-8a"
+    assert avds[0].serial == "Pixel_8a"
+    assert avds[0].state == "stopped"
+    assert avds[1].name == "pixel-tablet"
+}
+
+test "parse_adb_reverse_list and route conflict detection" {
+    let raw = "host-13 tcp:3000 tcp:3000\nhost-14 tcp:8081 tcp:8081\n"
+    let routes = parse_adb_reverse_list(raw, "SERUSB01")
+    assert routes.len() == 2
+    assert routes[0].remote == "tcp:3000"
+    assert routes[0].local == "tcp:3000"
+    assert find_route_conflict(routes.view_of(), 3000).is_some()
+    assert find_route_conflict(routes.view_of(), 9000).is_none()
+}
+
+test "filter_targets fuzzy matches and resolve_target handles prefix and ambiguity" {
+    let avds = parse_avd_list("Pixel_8a\nPixel_Tablet\nOnePlus_12\n")
+    assign_unique_slugs(mut avds)
+
+    let hits = filter_targets(avds.view_of(), "tab")
+    assert hits.len() == 1
+    assert avds[hits[0]].name == "pixel-tablet"
+
+    let exact = resolve_target(avds.view_of(), "oneplus-12")?
+    assert exact.serial == "OnePlus_12"
+
+    let uniq_prefix = resolve_target(avds.view_of(), "one")?
+    assert uniq_prefix.name == "oneplus-12"
+
+    let amb = try resolve_target(avds.view_of(), "pixel")
+    assert amb.is_err()
+}
+
+test "check_owner_guard refuses agent-owned target unless forced" {
+    let list = parse_avd_list("Pixel_8a\n")
+    list[0].owner = "agent"
+    let blocked = try check_owner_guard(list[0], false)
+    assert blocked.is_err()
+    check_owner_guard(list[0], true)?
+}
+
+test "parse_config reads peers, aliases, ports, and toggles" {
+    let raw = """
+peers = ["mac", "tail-mac"]
+peer_timeout_ms = 2000
+default_ports = [4000, 8081]
+enable_sw = false
+
+[aliases]
+"SERUSB02" = "moto"
+"00008030-0000000000000001" = "ipad"
+"""
+    let cfg = parse_config(raw)?
+    assert cfg.peers.len() == 2
+    assert cfg.peers[0] == "mac"
+    assert cfg.peer_timeout_ms == 2000
+    assert cfg.default_ports.len() == 2
+    assert cfg.default_ports[0] == 4000
+    assert !cfg.enable_sw
+    assert (cfg.aliases.lookup("SERUSB02") ?? "") == "moto"
+}
+
+test "parse_devicectl_table handles simulators, paired physical iPad, and unavailable iPhone" {
+    let raw = """
+Name                  Hostname   Identifier                                    State                Model                              Reality  
+-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------
+Sim iPhone 17                    00000000-1111-2222-3333-444444444444 (UDID)   shutdown             iPhone 17 (iPhone18,3)             simulated
+Desk’s iPad                      00008030-0000000000000001 (UDID)              available (paired)   iPad (9th generation) (iPad12,1)   physical 
+iPhone                           00008101-0000000000000002 (UDID)              unavailable          iPhone 12 (iPhone13,2)             physical 
+"""
+    let list = parse_devicectl_table(raw, "mac")
+    assert list.len() == 3
+    assert list[0].name == "sim-iphone-17"
+    assert list[0].serial == "00000000-1111-2222-3333-444444444444"
+    assert list[0].transport == "ios-sim"
+    assert list[0].state == "stopped"
+    assert list[0].peer == "mac"
+
+    assert list[1].name == "desk-s-ipad"
+    assert list[1].model == "iPad (9th generation) (iPad12,1)"
+    assert list[1].transport == "ios-usb"
+    assert list[1].state == "ready"
+    assert list[1].location == "mac:usb"
+
+    assert list[2].state == "unavailable"
+    assert list[2].capabilities.len() == 0
+
+    let aliases = Map.new<str, str>()
+    aliases.insert("00008030-0000000000000001", "ipad")
+    apply_aliases(mut list, aliases)
+    assert list[1].name == "ipad"
+}
+
+test "parse_sw_mobile_status decodes active somewhere emulators and preserves agent owner" {
+    let raw = r#"{"sessions":[{"platform":"android","target":"qa-box","provider":"boat-android-emu","emulators":[{"id":"emu-5554","platform":"android","serial":"emulator-5554","state":"ready","controller":"agent","app_package":"com.example.app"}]}]}"#
+    let list = parse_sw_mobile_status(raw)
+    assert list.len() == 1
+    assert list[0].name == "qa-box-emu-5554"
+    assert list[0].owner == "agent"
+    assert list[0].location == "sw:boat-android-emu"
+    assert list[0].peer == "sw"
+}
+
+test "parse_adb_mdns_services discovers connectable wireless targets and skips connected or pairing-only entries" {
+    let connected = parse_adb_devices("List of devices attached\n192.168.1.10:37000 device model:Pixel_9\n", "", "")
+    let mdns = """
+List of discovered mdns services
+adb-already-conn	_adb-tls-connect._tcp	192.168.1.10:37000
+adb-SERUSB01-00S9VW	_adb-tls-connect._tcp	198.51.100.42:37891
+adb-SERUSB01-pair	_adb-tls-pairing._tcp	198.51.100.42:41234
+"""
+    let found = parse_adb_mdns_services(mdns, "", connected.view_of())
+    assert found.len() == 1
+    assert found[0].name == "adb-serusb01-00s9vw"
+    assert found[0].serial == "198.51.100.42:37891"
+    assert found[0].transport == "wifi-mdns"
+    assert found[0].state == "available"
+    assert found[0].location == "lan:mdns"
+}
+
+test "find_scrcpy_pid_in_ps matches exact serial token without substring false positives" {
+    let ps = """
+  1234 /opt/homebrew/bin/scrcpy -s SERUSB02 --stay-awake
+  5678 /opt/homebrew/bin/scrcpy -s SERUSB022 --stay-awake
+  9999 /usr/bin/python3 scrcpy_helper.py -s SERUSB02
+"""
+    assert (find_scrcpy_pid_in_ps(ps, "SERUSB02") ?? "") == "1234"
+    assert (find_scrcpy_pid_in_ps(ps, "SERUSB022") ?? "") == "5678"
+    assert find_scrcpy_pid_in_ps(ps, "SERU").is_none()
+}
+
+test "encode_qr_v3_l matches ISO format bits, finder patterns, and pairing payload" {
+    assert qr_format_bits_l(0) == 0x77C4
+    assert qr_format_bits_l(1) == 0x72F3
+    assert qr_format_bits_l(7) == 0x6976
+
+    let sess = new_pairing_session_from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20])
+    assert sess.service_name.starts_with("ADB_WIFI_")
+    assert sess.password.len() == 12
+    assert sess.qr_payload == "WIFI:T:ADB;S:${sess.service_name};P:${sess.password};;"
+
+    let qr = encode_qr_v3_l(sess.qr_payload)?
+    assert qr.size == 29
+    assert qr.modules.len() == 841
+    // Top-left finder corner & center
+    assert qr.get(0, 0)
+    assert !qr.get(1, 1)
+    assert qr.get(3, 3)
+    // Dark module at (21, 8)
+    assert qr.get(21, 8)
+    // Alignment pattern center at (22, 22)
+    assert qr.get(22, 22)
+    assert !qr.get(21, 21)
+
+    let term = render_qr_terminal(qr)
+    assert term.contains("█")
+}
+
+test "parse_adb_mdns_pairing_endpoint matches exact QR service name and extracts host prefix" {
+    let mdns = """
+List of discovered mdns services
+ADB_WIFI_a1b2c3d4	_adb-tls-pairing._tcp	192.168.1.55:41235
+adb-phone	_adb-tls-connect._tcp	192.168.1.55:38901
+"""
+    assert (parse_adb_mdns_pairing_endpoint(mdns, "ADB_WIFI_a1b2c3d4") ?? "") == "192.168.1.55:41235"
+    assert parse_adb_mdns_pairing_endpoint(mdns, "ADB_WIFI_other").is_none()
+    let prefix = extract_host_prefix("192.168.1.55:41235")
+    assert prefix == "192.168.1.55:"
+    assert (find_mdns_connect_for_ip(mdns, prefix) ?? "") == "192.168.1.55:38901"
+}
+
+test "resolve_target_with_route selects specific transport on a multi-route device" {
+    let raw = """
+List of devices attached
+SERUSB01 device usb:1-2 model:OnePlus_13 device:OP13 transport_id:1
+adb-SERUSB01-00S9VW._adb-tls-connect._tcp device model:OnePlus_13 device:OP13 transport_id:2
+"""
+    let targets = parse_adb_devices(raw, "", "")
+    let aliases = Map.new<str, str>()
+    aliases.insert("SERUSB01", "OnePlus")
+    apply_aliases(mut targets, aliases)
+    assign_unique_slugs(mut targets)
+    let devices = group_devices(targets.view_of(), aliases)
+    assert devices.len() == 1
+    assert devices[0].routes.len() == 2
+
+    let list = ListOutput { devices, targets, warnings: [] }
+    let def_t = resolve_target_with_route(list, "oneplus", "")?
+    assert def_t.transport == "usb"
+    let wifi_t = resolve_target_with_route(list, "oneplus", "wifi")?
+    assert wifi_t.transport == "wifi"
+}

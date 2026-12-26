@@ -1,0 +1,619 @@
+namespace cradle_core
+
+pub fn slugify(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_dash = true
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let is_upper = b >= 65 && b <= 90
+        let is_lower = b >= 97 && b <= 122
+        let is_digit = b >= 48 && b <= 57
+        if is_upper {
+            out.push_byte(b + 32)
+            prev_dash = false
+        } else if is_lower || is_digit {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte(45) // '-'
+            prev_dash = true
+        }
+        i += 1
+    }
+    let s = out.to_str() ?? ""
+    if s.ends_with("-") && s.len() > 1 {
+        s[0..s.len() - 1].clone()
+    } else if s.is_empty() {
+        "device"
+    } else {
+        s.clone()
+    }
+}
+
+fn split_ws(line: str) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (line.byte(i) == 32 || line.byte(i) == 9 || line.byte(i) == 13) {
+            i += 1
+        }
+        let start = i
+        while i < n && line.byte(i) != 32 && line.byte(i) != 9 && line.byte(i) != 13 {
+            i += 1
+        }
+        if i > start {
+            parts.push(line[start..i].clone())
+        }
+    }
+    parts
+}
+
+fn kv_value(tokens: [str], prefix: str) -> str {
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok.starts_with(prefix) {
+            return tok[prefix.len()..tok.len()].clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+fn detect_android_transport(serial: str, tokens: [str]) -> str {
+    if serial.starts_with("emulator-") {
+        return "emulator"
+    }
+    if serial.contains("_adb-tls-connect._tcp") || serial.contains(":") {
+        return "wifi"
+    }
+    let usb_val = kv_value(tokens, "usb:")
+    if !usb_val.is_empty() {
+        return "usb"
+    }
+    "usb"
+}
+
+pub fn extract_serial_from_mdns(name: str) -> Option<str> {
+    if !name.starts_with("adb-") {
+        return .None
+    }
+    let rest = name[4..name.len()]
+    let dot = rest.len()
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest.byte(i) == 46 {
+            dot = i
+            break
+        }
+        i += 1
+    }
+    let j = dot
+    while j > 0 {
+        j -= 1
+        if rest.byte(j) == 45 {
+            if j > 0 {
+                return .Some(rest[0..j].clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn parse_adb_devices(output: str, location: str, peer_host: str) -> Vec<Target> {
+    let targets = Vec.new<Target>()
+    let lines = output.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty()
+            && !line.starts_with("List of devices")
+            && !line.starts_with("*")
+        {
+            let tokens = split_ws(line)
+            if tokens.len() >= 2 {
+                let serial = tokens[0].clone()
+                let raw_state = tokens[1].clone()
+                let transport = detect_android_transport(serial, tokens.view_of())
+                let model = kv_value(tokens.view_of(), "model:")
+                let device_code = kv_value(tokens.view_of(), "device:")
+                let display_model = if !model.is_empty() {
+                    model.replace("_", " ")
+                } else if !device_code.is_empty() {
+                    device_code
+                } else {
+                    serial.clone()
+                }
+                let base_name = if !model.is_empty() {
+                    slugify(model)
+                } else if !device_code.is_empty() {
+                    slugify(device_code)
+                } else {
+                    slugify(serial)
+                }
+                let state = if raw_state == "device" {
+                    "ready"
+                } else {
+                    raw_state.clone()
+                }
+                let caps = Vec.new<str>()
+                let limits = Vec.new<str>()
+                if state == "ready" {
+                    caps.push("mirror")
+                    caps.push("logs")
+                    caps.push("open")
+                    caps.push("routes")
+                    caps.push("forward")
+                    caps.push("shot")
+                    caps.push("debug")
+                } else if state == "unauthorized" {
+                    limits.push("accept USB debugging prompt on device")
+                } else if state == "offline" {
+                    limits.push("device offline; reconnect USB or wireless ADB")
+                } else {
+                    limits.push("device state is '$state'")
+                }
+                if transport != "emulator" {
+                    limits.push("checkpoint unsupported on physical hardware")
+                }
+                let loc = if !location.is_empty() {
+                    location.clone()
+                } else if !peer_host.is_empty() {
+                    "${peer_host}:${transport}"
+                } else if transport == "emulator" {
+                    "local-emu"
+                } else {
+                    "local"
+                }
+                let hw_id = if transport == "usb" {
+                    serial.clone()
+                } else if extract_serial_from_mdns(serial) is .Some(extracted) {
+                    extracted
+                } else {
+                    ""
+                }
+                targets.push(Target {
+                    name: base_name,
+                    serial,
+                    platform: "android",
+                    location: loc,
+                    transport,
+                    state,
+                    owner: "idle",
+                    model: display_model,
+                    peer: peer_host.clone(),
+                    hardware_id: hw_id,
+                    capabilities: caps,
+                    limitations: limits,
+                })
+            }
+        }
+        i += 1
+    }
+    targets
+}
+
+pub fn parse_avd_list(output: str) -> Vec<Target> {
+    let targets = Vec.new<Target>()
+    let lines = output.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty()
+            && !line.starts_with("INFO")
+            && !line.starts_with("WARNING")
+            && !line.starts_with("ERROR")
+            && !line.contains(" ")
+        {
+            let caps = Vec.new<str>()
+            caps.push("boot")
+            caps.push("mirror")
+            let limits = Vec.new<str>()
+            limits.push("stopped AVD; boot before logs/open/routes")
+            targets.push(Target {
+                name: slugify(line),
+                serial: line.clone(),
+                platform: "android",
+                location: "local-avd",
+                transport: "avd",
+                state: "stopped",
+                owner: "idle",
+                model: line.replace("_", " "),
+                peer: "",
+                capabilities: caps,
+                limitations: limits,
+            })
+        }
+        i += 1
+    }
+    targets
+}
+
+pub fn parse_adb_reverse_list(output: str, serial: str) -> Vec<PortRoute> {
+    let routes = Vec.new<PortRoute>()
+    let lines = output.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            let tokens = split_ws(line)
+            if tokens.len() >= 3 {
+                routes.push(PortRoute {
+                    direction: "reverse",
+                    remote: tokens[1].clone(),
+                    local: tokens[2].clone(),
+                    serial: serial.clone(),
+                })
+            }
+        }
+        i += 1
+    }
+    routes
+}
+
+pub fn assign_unique_slugs(mut targets: Vec<Target>) {
+    // First pass: append -wifi if another target shares the base slug over a non-wifi transport.
+    let counts = Map.new<str, u64>()
+    let i: u64 = 0
+    while i < targets.len() {
+        let n = targets[i].name.clone()
+        let cur = counts.lookup(n) ?? 0
+        counts.insert(n, cur + 1)
+        i += 1
+    }
+
+    let j: u64 = 0
+    while j < targets.len() {
+        let n = targets[j].name.clone()
+        let c = counts.lookup(n) ?? 0
+        if c > 1 && targets[j].transport == "wifi" {
+            let suffixed = "${n}-wifi"
+            targets[j].name = suffixed
+        }
+        j += 1
+    }
+
+    // Second pass: guarantee uniqueness with deterministic -2, -3 suffixes.
+    let seen = Map.new<str, u64>()
+    let k: u64 = 0
+    while k < targets.len() {
+        let base = targets[k].name.clone()
+        let prev = seen.lookup(base) ?? 0
+        if prev == 0 {
+            seen.insert(base, 1)
+        } else {
+            let next_num = prev + 1
+            seen.insert(base.clone(), next_num)
+            let candidate = "${base}-${next_num}"
+            while seen.contains(candidate) {
+                next_num += 1
+                candidate = "${base}-${next_num}"
+            }
+            seen.insert(candidate.clone(), 1)
+            targets[k].name = candidate
+        }
+        k += 1
+    }
+}
+
+pub fn target_search_line(t: Target) -> str {
+    "${t.name} ${t.model} ${t.platform} ${t.location} ${t.transport} ${t.state} ${t.serial}"
+}
+
+pub fn filter_targets(targets: [Target], query: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let q = query.trim()
+    if q.is_empty() {
+        let i: u64 = 0
+        while i < targets.len() {
+            out.push(i)
+            i += 1
+        }
+        return out
+    }
+    let lines = Vec.new<str>()
+    let i: u64 = 0
+    while i < targets.len() {
+        lines.push(target_search_line(targets[i]))
+        i += 1
+    }
+    let m = fuzzy.Matcher.new(.Smart)
+    let ranked = m.rank_lines(q, lines.view_of(), targets.len(), .Fuzzy)
+    let j: u64 = 0
+    while j < ranked.len() {
+        out.push(ranked[j].index)
+        j += 1
+    }
+    out
+}
+
+pub fn resolve_target(targets: [Target], query: str) -> Target fails { TargetError } {
+    let q = query.trim()
+    if q.is_empty() {
+        fail TargetError { kind: .NotFound, message: "empty target query" }
+    }
+    // 1. Exact slug match
+    let i: u64 = 0
+    while i < targets.len() {
+        if targets[i].name == q {
+            return targets[i].clone()
+        }
+        i += 1
+    }
+    // 2. Exact serial match
+    let j: u64 = 0
+    while j < targets.len() {
+        if targets[j].serial == q {
+            return targets[j].clone()
+        }
+        j += 1
+    }
+    // 3. Unique case-insensitive prefix match on slug
+    let q_slug = slugify(q)
+    let hits = Vec.new<u64>()
+    let k: u64 = 0
+    while k < targets.len() {
+        if targets[k].name.starts_with(q_slug) {
+            hits.push(k)
+        }
+        k += 1
+    }
+    if hits.len() == 1 {
+        return targets[hits[0]].clone()
+    }
+    if hits.len() > 1 {
+        let names = Vec.new<str>()
+        let h: u64 = 0
+        while h < hits.len() {
+            names.push(targets[hits[h]].name.clone())
+            h += 1
+        }
+        fail TargetError { kind: .Ambiguous, message: "ambiguous target '$q' (matches: ${std.text.join(names, ", ")})" }
+    }
+    fail TargetError { kind: .NotFound, message: "no target matching '$q'" }
+}
+
+pub fn check_owner_guard(t: Target, force: bool) fails { TargetError } {
+    if !force && t.owner != "idle" && t.owner != "human" {
+        fail TargetError { kind: .BusyOwner, message: "target '${t.name}' is currently owned by ${t.owner} (pass --force to override)" }
+    }
+}
+
+pub fn check_capability(t: Target, action: str) fails { TargetError } {
+    let i: u64 = 0
+    while i < t.capabilities.len() {
+        if t.capabilities[i] == action {
+            return ()
+        }
+        i += 1
+    }
+    let reason = if t.limitations.len() > 0 {
+        t.limitations[0].clone()
+    } else {
+        "capability '$action' not advertised"
+    }
+    fail TargetError { kind: .Unsupported, message: "target '${t.name}' cannot run '$action': $reason" }
+}
+
+pub fn find_route_conflict(existing: [PortRoute], port: u64) -> Option<PortRoute> {
+    let spec = "tcp:$port"
+    let i: u64 = 0
+    while i < existing.len() {
+        if existing[i].remote == spec {
+            return .Some(existing[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn already_known_wireless(connected: [Target], serial_or_svc: str, host_port: str) -> bool {
+    let i: u64 = 0
+    while i < connected.len() {
+        let s = connected[i].serial
+        if s == host_port || s == serial_or_svc || (!serial_or_svc.is_empty() && s.starts_with(serial_or_svc)) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn parse_adb_mdns_services(output: str, peer_host: str, already_connected: [Target]) -> Vec<Target> {
+    let targets = Vec.new<Target>()
+    let lines = output.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() && !line.starts_with("List of discovered") {
+            let tokens = split_ws(line)
+            if tokens.len() >= 3 {
+                let svc_name = tokens[0].clone()
+                let reg_type = tokens[1]
+                let host_port = tokens[2].clone()
+                if reg_type.contains("_adb-tls-connect.") || reg_type.contains("_adb._tcp") {
+                    if !already_known_wireless(already_connected, svc_name, host_port) {
+                        let loc = if peer_host.is_empty() { "lan:mdns" } else { "${peer_host}:mdns" }
+                        let caps: Vec<str> = ["mirror", "connect"]
+                        let limits: Vec<str> = [
+                            "wireless ADB discovered via mDNS; connect before logs/routes",
+                            "checkpoint unsupported on physical hardware",
+                        ]
+                        let hw_id = extract_serial_from_mdns(svc_name).unwrap_or("")
+                        targets.push(Target {
+                            name: slugify(svc_name),
+                            serial: host_port.clone(),
+                            platform: "android",
+                            location: loc,
+                            transport: "wifi-mdns",
+                            state: "available",
+                            owner: "idle",
+                            model: "wireless ($host_port)",
+                            peer: peer_host.clone(),
+                            hardware_id: hw_id,
+                            capabilities: caps,
+                            limitations: limits,
+                        })
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    targets
+}
+
+pub fn parse_configured_wireless(endpoints: [str], already_connected: [Target]) -> Vec<Target> {
+    let targets = Vec.new<Target>()
+    let i: u64 = 0
+    while i < endpoints.len() {
+        let ep = endpoints[i].trim()
+        if !ep.is_empty() && !already_known_wireless(already_connected, "", ep) {
+            let caps: Vec<str> = ["mirror", "connect"]
+            let limits: Vec<str> = [
+                "configured wireless ADB endpoint; connect before logs/routes",
+                "checkpoint unsupported on physical hardware",
+            ]
+            targets.push(Target {
+                name: slugify("wifi-$ep"),
+                serial: ep.clone(),
+                platform: "android",
+                location: "lan:cfg",
+                transport: "wifi-cfg",
+                state: "disconnected",
+                owner: "idle",
+                model: "wireless ($ep)",
+                peer: "",
+                capabilities: caps,
+                limitations: limits,
+            })
+        }
+        i += 1
+    }
+    targets
+}
+
+pub fn parse_adb_mdns_pairing_endpoint(output: str, service_name: str) -> Option<str> {
+    if service_name.is_empty() {
+        return .None
+    }
+    let lines = output.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() && !line.starts_with("List of discovered") {
+            let tokens = split_ws(line)
+            if tokens.len() >= 3 {
+                let svc = tokens[0]
+                let reg_type = tokens[1]
+                let host_port = tokens[2]
+                if svc == service_name && reg_type.contains("_adb-tls-pairing.") {
+                    return .Some(host_port.clone())
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn find_mdns_connect_for_ip(output: str, ip_prefix: str) -> Option<str> {
+    if ip_prefix.is_empty() {
+        return .None
+    }
+    let lines = output.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() && !line.starts_with("List of discovered") {
+            let tokens = split_ws(line)
+            if tokens.len() >= 3 {
+                let reg_type = tokens[1]
+                let host_port = tokens[2]
+                if reg_type.contains("_adb-tls-connect.") && host_port.starts_with(ip_prefix) {
+                    return .Some(host_port.clone())
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn extract_host_prefix(endpoint: str) -> str {
+    let idx: Option<u64> = try { endpoint.find(":")? }
+    match idx {
+        .Some(pos) => endpoint[0..pos + 1].clone()
+        .None => ""
+    }
+}
+
+pub fn find_all_scrcpy_serials_in_ps(ps_output: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let lines = ps_output.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let tokens = split_ws(lines[i].trim())
+        if tokens.len() >= 4 {
+            let is_scrcpy = false
+            let found_serial = ""
+            let k: u64 = 1
+            while k < tokens.len() {
+                let tok = tokens[k]
+                if tok == "scrcpy" || tok.ends_with("/scrcpy") {
+                    is_scrcpy = true
+                }
+                if (tok == "-s" || tok == "--serial") && k + 1 < tokens.len() {
+                    found_serial = tokens[k + 1].clone()
+                }
+                if tok.starts_with("--serial=") && tok.len() > 9 {
+                    found_serial = tok[9..tok.len()].clone()
+                }
+                k += 1
+            }
+            if is_scrcpy && !found_serial.is_empty() && !out.contains(found_serial) {
+                out.push(found_serial)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn find_scrcpy_pid_in_ps(ps_output: str, serial: str) -> Option<str> {
+    if serial.is_empty() {
+        return .None
+    }
+    let lines = ps_output.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let tokens = split_ws(lines[i].trim())
+        if tokens.len() >= 4 {
+            let pid = tokens[0]
+            let is_scrcpy = false
+            let has_serial = false
+            let k: u64 = 1
+            while k < tokens.len() {
+                let tok = tokens[k]
+                if tok == "scrcpy" || tok.ends_with("/scrcpy") {
+                    is_scrcpy = true
+                }
+                if (tok == "-s" || tok == "--serial") && k + 1 < tokens.len() && tokens[k + 1] == serial {
+                    has_serial = true
+                }
+                if tok == "--serial=$serial" {
+                    has_serial = true
+                }
+                k += 1
+            }
+            if is_scrcpy && has_serial {
+                return .Some(pid.clone())
+            }
+        }
+        i += 1
+    }
+    .None
+}

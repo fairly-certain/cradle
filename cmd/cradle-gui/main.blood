@@ -1,0 +1,203 @@
+namespace cradle_gui
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$s\n")?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("cradle-gui: stdout write failed")
+    }
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == flag {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn flag_value(args: [str], flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn flag_values(args: [str], flag: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            out.push(args[i + 1].clone())
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+@derive(Copy, std.Json)
+priv struct HeadlessCheckReport {
+    pub ok: bool
+    pub targets: u64
+    pub devices: u64
+    pub quads: u64
+    pub runs: u64
+    pub a11y_nodes: u64
+    pub presented: u64
+}
+
+priv fn run_headless_check(state: GuiState) -> u8 needs { std.sys.Stdio } {
+    let scene = ui.Scene.open<GuiMsg>(1024, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+    let report = HeadlessCheckReport {
+        ok: shell.presented > 0 && shell.quads > 0 && shell.runs > 0,
+        targets: state.all_targets.len(),
+        devices: state.devices.len(),
+        quads: shell.quads,
+        runs: shell.runs,
+        a11y_nodes: scene.a11y_count(),
+        presented: shell.presented,
+    }
+    write_line(std.json.encode(report))
+    if report.ok { 0 } else { 1 }
+}
+
+priv fn render_offscreen_png(mut state: GuiState, out_path: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let sh = ui.Window.open(960.0, 640.0, "Cradle", .Dark, .Headless { scale: .Retina2x, min_w_pt: 0.0, min_h_pt: 0.0 })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("cradle-gui: headless Vulkan/Metal window unavailable")
+        return 2
+    }
+    let scene = ui.Scene.open<GuiMsg>(1024, 960.0, 640.0)
+    let tick: u64 = 0
+    while tick < 20 {
+        scene.input_with(
+            mut state,
+            .Tick { now_ns: 1_000_000_000u64 + tick * 16_666_667u64 },
+            |s, mut v| draw_gui(s, mut v),
+            |mut s, move msg, move cmds| { on_gui_msg(mut s, move msg, mut cmds); cmds },
+        )
+        let kind = scene.step_host_with(state, mut sh, |s, mut v| draw_gui(s, mut v))
+        let _ = sh.present_offscreen(mut scene, kind, false)
+        tick += 1
+    }
+    let ok = sh.screenshot(out_path)
+    sh.close()
+    if ok {
+        write_line("rendered screenshot to $out_path")
+        0
+    } else {
+        std.sys.Stdio.eprintln("cradle-gui: failed to write screenshot to $out_path")
+        1
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, cradle_providers.Runner.Live, ui.WindowHost } {
+        let args = std.os.args()
+        if has_flag(args.view_of(), "--help") || has_flag(args.view_of(), "-h") {
+            write_line("cradle-gui 0.1.0 - Native Blood Desktop Launcher for cradle\n\nUSAGE:\n  cradle-gui [--peer HOST ...] [--dry-run] [--headless-check] [--screenshot PATH]")
+            return 0
+        }
+        let extra_peers = flag_values(args.view_of(), "--peer")
+        let cfg = cradle_providers.load_config(extra_peers.view_of())
+        let dry_run = has_flag(args.view_of(), "--dry-run")
+
+        if has_flag(args.view_of(), "--headless-check") {
+            let discovered = cradle_providers.discover_all_with(cfg)
+            let live = cradle_providers.active_scrcpy_serials()
+            let state = new_gui_state(move cfg, move discovered, move live, dry_run)
+            return run_headless_check(state)
+        }
+
+        if flag_value(args.view_of(), "--screenshot") is .Some(out_path) {
+            let discovered = cradle_providers.discover_all_with(cfg)
+            let live = cradle_providers.active_scrcpy_serials()
+            let state = new_gui_state(move cfg, move discovered, move live, dry_run)
+            return render_offscreen_png(mut state, out_path)
+        }
+
+        // Read env vars on main thread so background discovery worker needs no std.sys.Env.
+        let android_home = cradle_providers.Runner.env_var("ANDROID_HOME")
+            ?? (cradle_providers.Runner.env_var("ANDROID_SDK_ROOT") ?? "")
+        let home_dir = cradle_providers.Runner.env_var("HOME") ?? ""
+        let worker_cfg = cfg.clone()
+
+        let results = std.sync.Channel.new<DiscoveryBatch>(1)
+        let state = new_loading_state(move cfg, dry_run)
+
+        scope {
+            let initial_job = fork {
+                provide { cradle_providers.Runner.Worker(android_home, home_dir) } {
+                    let found = cradle_providers.discover_all_with(worker_cfg)
+                    let live = cradle_providers.active_scrcpy_serials()
+                    let _ = results.try_send(DiscoveryBatch { list: move found, live_serials: move live })
+                }
+            }
+
+            let mode = ui.SurfaceMode.Standard {
+                min_w_pt: 760.0,
+                min_h_pt: 480.0,
+            }
+            let sh = ui.Window.open(960.0, 640.0, "Cradle", ui.tokens.Theme.Dark, mode)
+            if !sh.is_open() {
+                std.tasks.Task.join_ok(move initial_job)
+                std.sync.Channel.release(move results)
+                return 2
+            }
+            let _ = sh.set_min_size(760.0, 480.0)
+            let scene = ui.Scene.open<GuiMsg>(1024, 960.0, 640.0)
+
+            // Kick off startup worker polling timer so the window paints immediately (~70ms).
+            ui.dispatch_with(
+                mut scene,
+                mut state,
+                .BeginPoll,
+                |s, mut v| draw_gui(s, mut v),
+                |mut s, move msg, move cmds| {
+                    on_gui_msg(mut s, move msg, mut cmds)
+                    cmds
+                },
+            )
+
+            sh.run_with(
+                mut scene,
+                mut state,
+                16u64,
+                |s, mut v| draw_gui(s, mut v),
+                |mut s, move msg, move cmds| {
+                    on_gui_msg(mut s, move msg, mut cmds)
+                    match results.try_recv() {
+                        .Ok { value } => {
+                            let DiscoveryBatch { list, live_serials } = move value
+                            apply_discovery(mut s, move list, move live_serials)
+                        }
+                        .Err { .. } => ()
+                    }
+                    if s.pending_op != .None {
+                        provide { std.sys.Host, cradle_providers.Runner.Live } {
+                            execute_pending(mut s)
+                        }
+                    }
+                    cmds
+                },
+            )
+
+            sh.close()
+            std.tasks.Task.join_ok(move initial_job)
+        }
+        std.sync.Channel.release(move results)
+        0
+    }
+}

@@ -1,0 +1,145 @@
+namespace cradle_core
+
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+pub fn parse_config(text: str) -> CradleConfig fails { ConfigError } {
+    let doc = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { .. } => fail ConfigError { message: "failed to parse cradle config.toml" }
+    }
+    let cfg = default_config()
+
+    if doc.get_array("peers") is .Some(arr) {
+        let peers = Vec.new<str>()
+        let i: u64 = 0
+        while i < arr.len() {
+            if arr[i] is .Str { v } {
+                let trimmed = v.trim()
+                if !trimmed.is_empty() {
+                    peers.push(trimmed)
+                }
+            }
+            i += 1
+        }
+        cfg.peers = peers
+    }
+
+    if doc.get_array("wireless") is .Some(arr) {
+        let wireless = Vec.new<str>()
+        let i: u64 = 0
+        while i < arr.len() {
+            if arr[i] is .Str { v } {
+                let trimmed = v.trim()
+                if !trimmed.is_empty() {
+                    wireless.push(trimmed)
+                }
+            }
+            i += 1
+        }
+        cfg.wireless = wireless
+    }
+
+    if doc.get_int("peer_timeout_ms") is .Some(ms) {
+        if ms >= 200 && ms <= 30000 {
+            cfg.peer_timeout_ms = ms.to_u64()
+        }
+    }
+
+    if doc.get_bool("enable_sw") is .Some(b) {
+        cfg.enable_sw = b
+    }
+
+    if doc.get_bool("enable_ios_pilot") is .Some(b) {
+        cfg.enable_ios_pilot = b
+    }
+
+    if doc.get_array("default_ports") is .Some(arr) {
+        let ports = Vec.new<u64>()
+        let i: u64 = 0
+        while i < arr.len() {
+            if arr[i] is .Int { v } {
+                if v > 0 && v <= 65535 {
+                    ports.push(v.to_u64())
+                }
+            }
+            i += 1
+        }
+        if ports.len() > 0 {
+            cfg.default_ports = ports
+        }
+    }
+
+    if doc.get_array("scrcpy_args") is .Some(arr) {
+        let sargs = Vec.new<str>()
+        let i: u64 = 0
+        while i < arr.len() {
+            if arr[i] is .Str { v } {
+                if !v.is_empty() {
+                    sargs.push(v.clone())
+                }
+            }
+            i += 1
+        }
+        cfg.scrcpy_args = sargs
+    }
+
+    if doc.get_table("aliases") is .Some(tbl) {
+        if tbl is .Table { entries } {
+            let i: u64 = 0
+            while i < entries.len() {
+                if entries[i].value is .Str { v } {
+                    let alias_trimmed = v.trim()
+                    if !entries[i].key.is_empty() && !alias_trimmed.is_empty() {
+                        cfg.aliases.insert(entries[i].key.clone(), alias_trimmed)
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+
+    cfg
+}
+
+pub fn apply_aliases(mut targets: Vec<Target>, aliases: Map<str, str>) {
+    let i: u64 = 0
+    while i < targets.len() {
+        let ser = targets[i].serial.clone()
+        let hw = targets[i].hardware_id.clone()
+        if aliases.lookup(ser) is .Some(nick) {
+            targets[i].name = slugify(nick)
+        } else if !hw.is_empty() && aliases.lookup(hw) is .Some(nick) {
+            targets[i].name = slugify(nick)
+        } else {
+            let cur = targets[i].name.clone()
+            if aliases.lookup(cur) is .Some(nick) {
+                targets[i].name = slugify(nick)
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn sample_config_toml() -> str {
+    """
+# cradle configuration (~/.config/cradle/config.toml)
+# List SSH aliases for companion machines (e.g. ["mac"] on Linux or ["linux-box"] on Mac).
+peers = []
+# Optional static wireless ADB endpoints (e.g. ["192.168.1.42:5555"]):
+wireless = []
+peer_timeout_ms = 3000
+default_ports = [3000, 8081]
+scrcpy_args = ["--stay-awake"]
+enable_sw = true
+enable_ios_pilot = true
+
+[aliases]
+# Map a hardware serial, UDID, or auto-slug to a clean display name:
+# "SERIAL12345" = "Pixel 9"
+# "00008030-0000000000000000" = "Test iPad"
+"""
+}

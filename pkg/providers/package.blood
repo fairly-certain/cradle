@@ -1,0 +1,8 @@
+Package {
+    name: "cradle_providers"
+    version: "0.1.0"
+    caps: [.Process, .Env, .Fs, .Clock, .Scheduler, .Random]
+    deps: [
+        Dep { name: "cradle_core", source: .Path { path: "../core" }, caps: [] }
+    ]
+}

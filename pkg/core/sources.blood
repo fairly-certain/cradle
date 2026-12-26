@@ -1,0 +1,248 @@
+namespace cradle_core
+
+@derive(std.Json)
+priv struct SwEmulator {
+    pub id: str = ""
+    pub platform: str = ""
+    pub serial: str = ""
+    pub state: str = ""
+    pub controller: str = ""
+    pub app_package: str = ""
+}
+
+@derive(std.Json)
+priv struct SwSession {
+    pub platform: str = ""
+    pub target: str = ""
+    pub provider: str = ""
+    pub emulators: Vec<SwEmulator> = []
+}
+
+@derive(std.Json)
+priv struct SwStatusDoc {
+    pub sessions: Vec<SwSession> = []
+}
+
+pub fn parse_sw_mobile_status(json_text: str) -> Vec<Target> {
+    let targets = Vec.new<Target>()
+    let parsed: Option<SwStatusDoc> = try { std.json.decode<SwStatusDoc>(json_text)? }
+    let .Some(doc) = parsed else { return targets }
+
+    let s_idx: u64 = 0
+    while s_idx < doc.sessions.len() {
+        let sess = doc.sessions[s_idx]
+        let e_idx: u64 = 0
+        while e_idx < sess.emulators.len() {
+            let emu = sess.emulators[e_idx]
+            let plat = if !emu.platform.is_empty() { emu.platform.clone() } else { sess.platform.clone() }
+            let serial = if !emu.serial.is_empty() { emu.serial.clone() } else { emu.id.clone() }
+            let raw_name = if !sess.target.is_empty() { "${sess.target}-${emu.id}" } else { emu.id.clone() }
+            let st = if emu.state.is_empty() { "unknown" } else { emu.state.clone() }
+            let ctrl = if emu.controller.is_empty() { "idle" } else { emu.controller.clone() }
+            let loc = if sess.provider.is_empty() { "somewhere" } else { "sw:${sess.provider}" }
+            let model = if !emu.app_package.is_empty() {
+                "sw (${emu.app_package})"
+            } else {
+                "somewhere ${plat}"
+            }
+            let caps = Vec.new<str>()
+            let limits = Vec.new<str>()
+            if st == "ready" {
+                caps.push("mirror")
+                caps.push("describe")
+            }
+            if ctrl == "agent" {
+                limits.push("agent currently holds control; view-only until takeover")
+            }
+            targets.push(Target {
+                name: slugify(raw_name),
+                serial,
+                platform: if plat.is_empty() { "android" } else { plat },
+                location: loc,
+                transport: "sw-bridge",
+                state: st,
+                owner: ctrl,
+                model,
+                peer: "sw",
+                capabilities: caps,
+                limitations: limits,
+            })
+            e_idx += 1
+        }
+        s_idx += 1
+    }
+    targets
+}
+
+@derive(Copy)
+priv struct ColSpan {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn parse_dash_columns(line: str) -> Vec<ColSpan> {
+    let cols = Vec.new<ColSpan>()
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && line.byte(i) != 45 { // '-'
+            i += 1
+        }
+        let start = i
+        while i < n && line.byte(i) == 45 {
+            i += 1
+        }
+        if i > start {
+            cols.push(ColSpan { start, end: i })
+        }
+    }
+    cols
+}
+
+priv fn char_col_to_byte(line: str, col: u64) -> u64 {
+    let n = line.len()
+    let byte_i: u64 = 0
+    let char_i: u64 = 0
+    while byte_i < n && char_i < col {
+        let b = line.byte(byte_i)
+        if b < 128 || b >= 192 {
+            char_i += 1
+        }
+        byte_i += 1
+    }
+    while byte_i < n {
+        let b = line.byte(byte_i)
+        if b < 128 || b >= 192 {
+            break
+        }
+        byte_i += 1
+    }
+    byte_i
+}
+
+priv fn slice_col(line: str, span: ColSpan, is_last: bool) -> str {
+    let n = line.len()
+    let lo = char_col_to_byte(line, span.start)
+    if lo >= n {
+        return ""
+    }
+    let hi = if is_last { n } else { char_col_to_byte(line, span.end) }
+    if hi <= lo {
+        return ""
+    }
+    line[lo..hi].trim()
+}
+
+priv fn strip_udid_suffix(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.ends_with(" (UDID)") {
+        trimmed[0..trimmed.len() - 7].trim()
+    } else {
+        trimmed
+    }
+}
+
+pub fn parse_devicectl_table(output: str, peer_host: str) -> Vec<Target> {
+    let targets = Vec.new<Target>()
+    let lines = output.lines()
+    let dash_idx: u64 = 0
+    let found_dash = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let l = lines[i]
+        if l.starts_with("---") {
+            dash_idx = i
+            found_dash = true
+            break
+        }
+        i += 1
+    }
+    if !found_dash {
+        return targets
+    }
+    let cols = parse_dash_columns(lines[dash_idx])
+    if cols.len() < 5 {
+        return targets
+    }
+
+    // Standard devicectl columns: Name | Hostname | Identifier | State | Model | [Reality]
+    let has_reality = cols.len() >= 6
+    let r: u64 = dash_idx + 1
+    while r < lines.len() {
+        let line = lines[r]
+        if !line.trim().is_empty() {
+            let name_raw = slice_col(line, cols[0], false)
+            let id_raw = strip_udid_suffix(slice_col(line, cols[2], false))
+            let state_raw = slice_col(line, cols[3], false)
+            let model_raw = slice_col(line, cols[4], !has_reality)
+            let reality = if has_reality {
+                slice_col(line, cols[5], true)
+            } else {
+                "physical"
+            }
+
+            if !id_raw.is_empty() {
+                let is_sim = reality == "simulated"
+                let transport = if is_sim { "ios-sim" } else { "ios-usb" }
+                let loc = if peer_host.is_empty() {
+                    if is_sim { "local-sim" } else { "local" }
+                } else {
+                    if is_sim { "${peer_host}:sim" } else { "${peer_host}:usb" }
+                }
+                let state = if state_raw.starts_with("available") || state_raw.starts_with("connected") || state_raw == "booted" {
+                    "ready"
+                } else if state_raw == "shutdown" {
+                    "stopped"
+                } else {
+                    state_raw.clone()
+                }
+                let caps = Vec.new<str>()
+                let limits = Vec.new<str>()
+                if is_sim {
+                    caps.push("boot")
+                    caps.push("mirror")
+                    if state == "ready" {
+                        caps.push("open")
+                        caps.push("shot")
+                        caps.push("logs")
+                    } else {
+                        limits.push("shutdown simulator; boot before open/shot/logs")
+                    }
+                } else {
+                    if state == "ready" {
+                        caps.push("mirror")
+                        caps.push("boot")
+                        caps.push("shot")
+                        caps.push("logs")
+                        if peer_host.is_empty() {
+                            limits.push("mirrors via QuickTime Player on macOS (or ios-pilot if installed)")
+                        } else {
+                            limits.push("uses external ios-pilot CLI; native HEVC mirroring planned in Phase 2")
+                        }
+                    } else {
+                        limits.push("device unavailable; unlock and connect via USB or Wi-Fi")
+                    }
+                    limits.push("checkpoint unsupported on physical hardware")
+                }
+                let display_model = if !model_raw.is_empty() { model_raw } else { name_raw.clone() }
+                let base_slug = if !name_raw.is_empty() { slugify(name_raw) } else { slugify(id_raw) }
+                targets.push(Target {
+                    name: base_slug,
+                    serial: id_raw.clone(),
+                    platform: "ios",
+                    location: loc,
+                    transport,
+                    state,
+                    owner: "idle",
+                    model: display_model,
+                    peer: peer_host.clone(),
+                    hardware_id: id_raw,
+                    capabilities: caps,
+                    limitations: limits,
+                })
+            }
+        }
+        r += 1
+    }
+    targets
+}
