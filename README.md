@@ -103,6 +103,7 @@ cradle doctor [--peer mac] [--json]
 ```bash
 git clone https://github.com/fairly-certain/cradle.git
 cd cradle
+blood pkg fetch
 make check    # blood check --all-errors, blood lint, blood test --release
 make install  # installs ~/.local/bin/cradle and ~/.local/bin/cradle-gui
 cradle init   # creates ~/.config/cradle/config.toml

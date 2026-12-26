@@ -17,7 +17,7 @@ jobs:
     name: macOS (check, lint, test, build)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
@@ -29,6 +29,9 @@ jobs:
           ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch locked packages
+        run: blood pkg fetch
 
       - name: Check, lint, and test
         run: make check
@@ -43,7 +46,7 @@ jobs:
     name: Linux (check, lint, CLI build)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
@@ -55,6 +58,9 @@ jobs:
           ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch locked packages
+        run: blood pkg fetch
 
       - name: Check and lint workspace
         run: |
