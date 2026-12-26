@@ -137,6 +137,7 @@ layer FakeRunner: Runner {
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
 }
 
 test "discover_all_with merges local android, avds, sw mobile, and mac ssh peer targets" {
@@ -339,6 +340,7 @@ layer FakeStaleFocusRunner(move focus_calls: std.sync.Atomic<u64>): Runner {
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
 }
 
 layer FakeMissingHydraulicsRunner: Runner {
@@ -360,6 +362,7 @@ layer FakeMissingHydraulicsRunner: Runner {
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
 }
 
 test "mirror_target invokes focus-serial for stale session and falls back to spawning fresh hydraulics" {
@@ -478,6 +481,7 @@ layer FakeLinuxProcRunner(move hyd_calls: std.sync.Shared<std.sync.Atomic<u64>>)
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
 }
 
 test "list_hydraulics_sessions reads session files in-process on Linux /proc without spawning hydraulics" {
@@ -536,6 +540,7 @@ layer FakeFastPathRunner(move ssh_calls: std.sync.Shared<std.sync.Atomic<u64>>, 
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
 }
 
 test "resolve_target_local_first skips slow peer and sw discovery for exact local ready usb/emulator targets" {
@@ -634,6 +639,7 @@ layer FakeMuxRunner(move saw_mux_probe: std.sync.Shared<std.sync.Atomic<u64>>, m
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
 }
 
 test "ssh_control_dir enables ControlMaster multiplexing and -O forward/-O cancel in peer tunnel" {
@@ -715,6 +721,7 @@ layer FakeRouteFallbackRunner(move adb_devices_calls: std.sync.Shared<std.sync.A
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
 }
 
 test "resolve_target_local_first falls back on --route local offline usb and does not double-run adb on --route wifi" {
@@ -768,6 +775,7 @@ layer FakeXdgDirRunner(xdg_dir: str): Runner {
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
 }
 
 test "ssh_control_dir rejects paths of length 46..=55, whitespace, and percent" {
@@ -845,4 +853,246 @@ test "fs_ensure_private_dir validates mode, type, and symlink refusal on live fi
         assert !symlink_ok
         assert !wide_ok
     }
+}
+
+layer FakeMacSessionsRunner(move hyd_calls: std.sync.Shared<std.sync.Atomic<u64>>): Runner {
+    fn run(program: str, move _args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "hydraulics" {
+            std.sync.Shared.with(hyd_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 1, stdout: "", stderr: "must not spawn hydraulics", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/tmp/mac-run") }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn list_dir(path: str) -> Vec<str> {
+        if path == "/tmp/mac-run/hydraulics/sessions" {
+            return ["session-LIVE-101.json", "session-DEAD-202.json", "session-BAD-303.json", "session-ZERO-0.json", "LIVE.101.sock", "ignore.txt"]
+        }
+        Vec.new<str>()
+    }
+    fn read_file(path: str) -> Option<str> {
+        if path == "/tmp/mac-run/hydraulics/sessions/session-LIVE-101.json" {
+            return .Some(r#"{"serial":"LIVE","pid":101,"window_title":"live","transport":"usb","started_at_ms":10,"backend":"metal"}"#)
+        }
+        if path == "/tmp/mac-run/hydraulics/sessions/session-DEAD-202.json" {
+            return .Some(r#"{"serial":"DEAD","pid":202,"window_title":"dead","transport":"usb","started_at_ms":20,"backend":"metal"}"#)
+        }
+        if path == "/tmp/mac-run/hydraulics/sessions/session-BAD-303.json" {
+            return .Some("{not valid json")
+        }
+        if path == "/tmp/mac-run/hydraulics/sessions/session-ZERO-0.json" {
+            return .Some(r#"{"serial":"ZERO","pid":0,"window_title":"zero","transport":"usb","started_at_ms":30,"backend":"metal"}"#)
+        }
+        .None
+    }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(pid: u32) -> bool { pid == 101u32 }
+}
+
+test "list_hydraulics_sessions scans session files in-process without /proc or hydraulics subprocess" {
+    let calls = std.sync.Shared.new_atomic(0u64)
+    let calls_layer = std.sync.Shared.share(calls)
+    provide { FakeMacSessionsRunner(calls_layer) } {
+        let sessions = list_hydraulics_sessions()
+        assert sessions.len() == 1
+        assert sessions[0].serial == "LIVE"
+        assert sessions[0].pid == 101
+        let live = active_mirror_serials()
+        assert live.len() == 1
+        assert live[0] == "LIVE"
+    }
+    assert std.sync.Shared.with(calls, |a| a.load(.SeqCst)) == 0
+    std.sync.Shared.release_atomic(move calls)
+}
+
+test "Runner.Live pid_alive returns false for pid 0" {
+    provide { std.sys.Host, Runner.Live } {
+        assert !Runner.pid_alive(0u32)
+    }
+}
+
+layer FakePeerRouteRunner(
+    move fast_mac_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move full_mac_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move non_peer_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move other_peer_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "ssh" {
+            let peer = ""
+            let i: u64 = 0
+            while i + 1 < args.len() {
+                if args[i] == "--" {
+                    peer = args[i + 1].clone()
+                    break
+                }
+                i += 1
+            }
+            let script = if args.len() > 0 { args[args.len() - 1] } else { "" }
+            if peer == "other" || peer == "wifi" {
+                std.sync.Shared.with(other_peer_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "__CRADLE_ADB__\nList of devices attached\n__CRADLE_MDNS__\n__CRADLE_DEVICECTL__\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if peer == "mac" && script.contains("adb devices -l") && !script.contains("xcrun") && !script.contains("mdns") {
+                std.sync.Shared.with(fast_mac_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "List of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n192.168.1.77:5555 device model:Pixel_8 device:shiba transport_id:2\nSEROFF02 offline usb:1315 model:Pixel_7 device:panther transport_id:3\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if peer == "mac" && script.contains("wait \"$$p1\" \"$$p2\" \"$$p3\"") {
+                std.sync.Shared.with(full_mac_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n192.168.1.77:5555 device model:Pixel_8 device:shiba transport_id:2\nSEROFF02 offline usb:1315 model:Pixel_7 device:panther transport_id:3\n__CRADLE_MDNS__\nList of discovered mdns services\nadb-SEROFF02-00AA11\t_adb-tls-connect._tcp\t192.168.1.88:37777\n__CRADLE_DEVICECTL__\nName                  Hostname   Identifier                                    State                Model                              Reality  \n-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------\nDesk's iPad                      00008030-0000000000000001 (UDID)              available (paired)   iPad (9th generation) (iPad12,1)   physical \n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+        }
+        if program == "adb" || program == "emulator" || program == "xcrun" || program == "sw" {
+            std.sync.Shared.with(non_peer_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+}
+
+test "resolve_target_local_first targets peer adb fast-path on --route <peer> and falls back cleanly" {
+    let fast = std.sync.Shared.new_atomic(0u64)
+    let full = std.sync.Shared.new_atomic(0u64)
+    let non_peer = std.sync.Shared.new_atomic(0u64)
+    let other_peer = std.sync.Shared.new_atomic(0u64)
+    let fast_l = std.sync.Shared.share(fast)
+    let full_l = std.sync.Shared.share(full)
+    let non_peer_l = std.sync.Shared.share(non_peer)
+    let other_peer_l = std.sync.Shared.share(other_peer)
+    provide { FakePeerRouteRunner(fast_l, full_l, non_peer_l, other_peer_l) } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        cfg.peers.push("other")
+        cfg.aliases.insert("SERUSB02", "moto")
+        cfg.aliases.insert("00008030-0000000000000001", "ipad")
+
+        // 1. Alias hit on ready peer USB device: only fast adb SSH probe runs.
+        let moto_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "moto", "mac")? }
+        assert moto_opt.is_some()
+        if moto_opt is .Some(t) {
+            assert t.serial == "SERUSB02"
+            assert t.peer == "mac"
+        }
+        assert std.sync.Shared.with(fast, |a| a.load(.SeqCst)) == 1
+        assert std.sync.Shared.with(full, |a| a.load(.SeqCst)) == 0
+        assert std.sync.Shared.with(non_peer, |a| a.load(.SeqCst)) == 0
+        assert std.sync.Shared.with(other_peer, |a| a.load(.SeqCst)) == 0
+
+        // 2. Case-insensitive peer filter + exact serial hit.
+        let ser_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "SERUSB02", "MAC")? }
+        assert ser_opt.is_some()
+        if ser_opt is .Some(t) {
+            assert t.serial == "SERUSB02"
+            assert t.peer == "mac"
+        }
+        assert std.sync.Shared.with(fast, |a| a.load(.SeqCst)) == 2
+        assert std.sync.Shared.with(full, |a| a.load(.SeqCst)) == 0
+        assert std.sync.Shared.with(non_peer, |a| a.load(.SeqCst)) == 0
+        assert std.sync.Shared.with(other_peer, |a| a.load(.SeqCst)) == 0
+
+        // 3. Ready Wi-Fi Android target already in `adb devices -l` on peer.
+        let wifi_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "192.168.1.77:5555", "mac")? }
+        assert wifi_opt.is_some()
+        if wifi_opt is .Some(t) {
+            assert t.serial == "192.168.1.77:5555"
+            assert t.transport == "wifi"
+            assert t.peer == "mac"
+        }
+        assert std.sync.Shared.with(fast, |a| a.load(.SeqCst)) == 3
+        assert std.sync.Shared.with(full, |a| a.load(.SeqCst)) == 0
+        assert std.sync.Shared.with(non_peer, |a| a.load(.SeqCst)) == 0
+        assert std.sync.Shared.with(other_peer, |a| a.load(.SeqCst)) == 0
+
+        // 4. Offline USB target falls back to full discovery and selects reachable mDNS route.
+        let off_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "SEROFF02", "mac")? }
+        assert off_opt.is_some()
+        if off_opt is .Some(t) {
+            assert t.transport == "wifi-mdns"
+            assert t.serial == "192.168.1.88:37777"
+        }
+        assert std.sync.Shared.with(fast, |a| a.load(.SeqCst)) == 4
+        assert std.sync.Shared.with(full, |a| a.load(.SeqCst)) == 1
+        assert std.sync.Shared.with(other_peer, |a| a.load(.SeqCst)) == 1
+        assert std.sync.Shared.with(non_peer, |a| a.load(.SeqCst)) > 0
+
+        // 5. iOS device falls back to full discovery and resolves cleanly.
+        let ipad_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "ipad", "mac")? }
+        assert ipad_opt.is_some()
+        if ipad_opt is .Some(t) {
+            assert t.serial == "00008030-0000000000000001"
+            assert t.transport == "ios-usb"
+        }
+        assert std.sync.Shared.with(fast, |a| a.load(.SeqCst)) == 5
+        assert std.sync.Shared.with(full, |a| a.load(.SeqCst)) == 2
+
+        // 6. Unknown target falls back cleanly and returns NotFound.
+        let miss_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "missing-phone", "mac")? }
+        assert miss_opt.is_none()
+        assert std.sync.Shared.with(fast, |a| a.load(.SeqCst)) == 6
+        assert std.sync.Shared.with(full, |a| a.load(.SeqCst)) == 3
+
+        // 7. Non-exact prefix falls back to full discovery.
+        let pref_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "SERUSB", "mac")? }
+        assert pref_opt.is_none()
+        assert std.sync.Shared.with(fast, |a| a.load(.SeqCst)) == 7
+        assert std.sync.Shared.with(full, |a| a.load(.SeqCst)) == 4
+
+        // 8. Reserved route filter word ("wifi") must not trigger peer fast-path even if a peer shares that name.
+        cfg.peers.push("wifi")
+        let before_fast = std.sync.Shared.with(fast, |a| a.load(.SeqCst))
+        let before_other = std.sync.Shared.with(other_peer, |a| a.load(.SeqCst))
+        let res_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "moto", "wifi")? }
+        assert res_opt.is_none()
+        assert std.sync.Shared.with(fast, |a| a.load(.SeqCst)) == before_fast
+        // Full discovery ran `other` and `wifi` (2 calls), not a fast-path `wifi` call (which would be 3).
+        assert std.sync.Shared.with(other_peer, |a| a.load(.SeqCst)) == before_other + 2
+    }
+    std.sync.Shared.release_atomic(move fast)
+    std.sync.Shared.release_atomic(move full)
+    std.sync.Shared.release_atomic(move non_peer)
+    std.sync.Shared.release_atomic(move other_peer)
 }

@@ -88,6 +88,7 @@ layer FakeGuiRunner: cradle_providers.Runner {
     fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
 }
 
 test "cradle-gui deduplicates USB, mDNS TLS, and IP:port routes for the same phone into one device" {
@@ -447,6 +448,7 @@ layer TargetCheckRunner: cradle_providers.Runner {
     fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
 }
 
 layer PairedQrRunner: cradle_providers.Runner {
@@ -498,6 +500,7 @@ layer PairedQrRunner: cradle_providers.Runner {
     fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
 }
 
 priv fn only_device_batch(list: cradle_core.ListOutput, keep_id: str, live_serials: Vec<str>, is_final: bool, gen: u64) -> DiscoveryBatch {

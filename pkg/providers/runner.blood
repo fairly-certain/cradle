@@ -67,6 +67,55 @@ pub service Runner {
     fn write_file(path: str, content: str) fails { ProviderError }
     fn random_bytes(count: u64) -> Vec<u8>
     fn sleep_ms(ms: u64)
+    fn pid_alive(pid: u32) -> bool
+}
+
+priv fn is_linux_proc_stat_hydraulics_alive(stat: str) -> bool {
+    let lparen: Option<u64> = .None
+    let rparen: Option<u64> = .None
+    let i: u64 = 0
+    while i < stat.len() {
+        let b = stat.byte(i)
+        if b == 40u8 && lparen.is_none() { // '('
+            lparen = .Some(i)
+        }
+        if b == 41u8 { // ')'
+            rparen = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(lpos) = lparen else {
+        return false
+    }
+    let .Some(pos) = rparen else {
+        return false
+    }
+    if pos <= lpos || pos + 2 >= stat.len() {
+        return false
+    }
+    let comm = stat[lpos + 1..pos].clone()
+    if !comm.starts_with("hydraulics") {
+        return false
+    }
+    let state = stat.byte(pos + 2)
+    state != 90u8 && state != 88u8 // 'Z' (zombie) and 'X' (dead)
+}
+
+priv fn sys_pid_alive(pid: u32) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if pid == 0 {
+        return false
+    }
+    if std.os.target() is .Linux {
+        let stat_opt: Option<str> = try { std.sys.Fs.read_text("/proc/$pid/stat")? }
+        let .Some(stat) = stat_opt else {
+            return false
+        }
+        return is_linux_proc_stat_hydraulics_alive(stat)
+    }
+    match try std.sys.Process.kill(pid.to_u64(), 0) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
 }
 
 priv fn fs_list_dir(path: str) -> Vec<str> needs { std.sys.Fs } {
@@ -303,6 +352,10 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
     fn sleep_ms(ms: u64) {
         std.time.sleep(std.time.millis(ms.to_i64()))
     }
+
+    fn pid_alive(pid: u32) -> bool {
+        sys_pid_alive(pid)
+    }
 }
 
 /// Worker-safe Runner layer that does not require `std.sys.Env`, suitable inside `fork { ... }`.
@@ -475,5 +528,9 @@ pub layer Runner.Worker(android_home: str, home_dir: str, xdg_runtime_dir: str):
 
     fn sleep_ms(ms: u64) {
         std.time.sleep(std.time.millis(ms.to_i64()))
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        sys_pid_alive(pid)
     }
 }

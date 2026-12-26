@@ -178,6 +178,36 @@ priv fn push_ssh_base_args(mut args: Vec<str>, connect_timeout_s: str, ctl_dir: 
     }
 }
 
+priv fn probe_ssh_peer_adb(peer: str, timeout_ms: u64, mut targets: Vec<cradle_core.Target>, mut warnings: Vec<str>) needs { Runner } {
+    let script = "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; adb devices -l"
+    let ctl_dir = ssh_control_dir()
+    let args = Vec.new<str>()
+    push_ssh_base_args(mut args, "2", ctl_dir)
+    args.push("--")
+    args.push(peer.clone())
+    args.push(script)
+    let res = Runner.run("ssh", move args, timeout_ms)
+    if res.missing {
+        warnings.push("ssh not found on PATH; skipped peer '$peer'")
+        return ()
+    }
+    if res.timed_out {
+        warnings.push("peer '$peer' timed out after ${timeout_ms}ms")
+        return ()
+    }
+    if res.exit_code != 0 {
+        let msg = res.stderr.trim()
+        warnings.push("peer '$peer' unreachable: $msg")
+        return ()
+    }
+    let adb_targets = cradle_core.parse_adb_devices(res.stdout, "", peer)
+    let i: u64 = 0
+    while i < adb_targets.len() {
+        targets.push(adb_targets[i].clone())
+        i += 1
+    }
+}
+
 priv fn probe_ssh_peer(peer: str, timeout_ms: u64, mut targets: Vec<cradle_core.Target>, mut warnings: Vec<str>) needs { Runner } {
     let script = "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; tmp=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/cradle-probe.XXXXXX\")\" || exit 1; trap 'rm -rf \"$$tmp\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; adb devices -l >\"$$tmp/adb\" 2>/dev/null || true & p1=$$!; adb mdns services >\"$$tmp/mdns\" 2>/dev/null || true & p2=$$!; xcrun devicectl list devices >\"$$tmp/dev\" 2>/dev/null || true & p3=$$!; wait \"$$p1\" \"$$p2\" \"$$p3\" 2>/dev/null || true; printf '__CRADLE_ADB__\\n'; cat \"$$tmp/adb\" 2>/dev/null || true; printf '__CRADLE_MDNS__\\n'; cat \"$$tmp/mdns\" 2>/dev/null || true; printf '__CRADLE_DEVICECTL__\\n'; cat \"$$tmp/dev\" 2>/dev/null || true"
     let ctl_dir = ssh_control_dir()
@@ -455,61 +485,38 @@ priv fn is_linux_pid_alive(pid: u32) -> bool needs { Runner } {
     let .Some(stat) = Runner.read_file("/proc/$pid/stat") else {
         return false
     }
-    let lparen: Option<u64> = .None
-    let rparen: Option<u64> = .None
-    let i: u64 = 0
-    while i < stat.len() {
-        let b = stat.byte(i)
-        if b == 40u8 && lparen.is_none() { // '('
-            lparen = .Some(i)
-        }
-        if b == 41u8 { // ')'
-            rparen = .Some(i)
-        }
-        i += 1
-    }
-    let .Some(lpos) = lparen else {
-        return false
-    }
-    let .Some(pos) = rparen else {
-        return false
-    }
-    if pos <= lpos || pos + 2 >= stat.len() {
-        return false
-    }
-    let comm = stat[lpos + 1..pos].clone()
-    if !comm.starts_with("hydraulics") {
-        return false
-    }
-    let state = stat.byte(pos + 2)
-    state != 90u8 && state != 88u8 // 'Z' (zombie) and 'X' (dead)
+    is_linux_proc_stat_hydraulics_alive(stat)
 }
 
 pub fn list_hydraulics_sessions() -> Vec<cradle_core.HydraulicsSession> needs { Runner } {
-    if Runner.file_exists("/proc/self/stat") {
-        if resolve_hydraulics_sessions_dir() is .Some(dir) {
-            let out = Vec.new<cradle_core.HydraulicsSession>()
-            let names = Runner.list_dir(dir)
-            let i: u64 = 0
-            while i < names.len() {
-                let name = names[i]
-                if name.starts_with("session-")
-                    && name.ends_with(".json")
-                    && !name.contains("/")
-                    && !name.contains("\\")
-                {
-                    if Runner.read_file("$dir/$name") is .Some(raw) {
-                        if cradle_core.parse_hydraulics_session_json(raw) is .Some(sess) {
-                            if is_linux_pid_alive(sess.pid) {
-                                out.push(sess)
-                            }
+    if resolve_hydraulics_sessions_dir() is .Some(dir) {
+        let use_proc = Runner.file_exists("/proc/self/stat")
+        let out = Vec.new<cradle_core.HydraulicsSession>()
+        let names = Runner.list_dir(dir)
+        let i: u64 = 0
+        while i < names.len() {
+            let name = names[i]
+            if name.starts_with("session-")
+                && name.ends_with(".json")
+                && !name.contains("/")
+                && !name.contains("\\")
+            {
+                if Runner.read_file("$dir/$name") is .Some(raw) {
+                    if cradle_core.parse_hydraulics_session_json(raw) is .Some(sess) {
+                        let alive = if use_proc {
+                            is_linux_pid_alive(sess.pid)
+                        } else {
+                            Runner.pid_alive(sess.pid)
+                        }
+                        if alive {
+                            out.push(sess)
                         }
                     }
                 }
-                i += 1
             }
-            return out
+            i += 1
         }
+        return out
     }
     let args: Vec<str> = ["--list-sessions", "--json"]
     let res = Runner.run("hydraulics", move args, 1500)
@@ -550,7 +557,41 @@ pub fn discover_local_android(config: cradle_core.CradleConfig) -> cradle_core.L
     cradle_core.ListOutput { devices, targets, warnings }
 }
 
-priv fn is_exact_local_match(list: cradle_core.ListOutput, query: str, target: cradle_core.Target) -> bool {
+priv fn discover_peer_adb_fast(peer: str, config: cradle_core.CradleConfig) -> cradle_core.ListOutput needs { Runner } {
+    let targets = Vec.new<cradle_core.Target>()
+    let warnings = Vec.new<str>()
+    probe_ssh_peer_adb(peer, config.peer_timeout_ms, mut targets, mut warnings)
+    enrich_hardware_ids(mut targets)
+    cradle_core.apply_aliases(mut targets, config.aliases)
+    cradle_core.assign_unique_slugs(mut targets)
+    let devices = cradle_core.group_devices(targets.view_of(), config.aliases)
+    cradle_core.ListOutput { devices, targets, warnings }
+}
+
+priv fn is_reserved_route_filter(rf: str) -> bool {
+    rf == "local"
+        || rf == "usb"
+        || rf == "wifi"
+        || rf == "wi-fi"
+        || rf == "cloud"
+        || rf == "sw"
+        || rf == "somewhere"
+        || rf == "paired"
+}
+
+priv fn find_configured_peer(config: cradle_core.CradleConfig, rf: str) -> Option<str> {
+    let i: u64 = 0
+    while i < config.peers.len() {
+        let candidate = config.peers[i].trim()
+        if !candidate.is_empty() && lower_ascii(candidate) == rf {
+            return .Some(config.peers[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_exact_target_match(list: cradle_core.ListOutput, query: str, target: cradle_core.Target) -> bool {
     let q = query.trim()
     if target.serial == q || target.name == q {
         return true
@@ -582,10 +623,24 @@ pub fn resolve_target_local_first(config: cradle_core.CradleConfig, query: str, 
             cradle_core.resolve_target_with_route(local_list, query, route_filter)?
         }
         if local_hit is .Some(t) {
-            let is_exact = is_exact_local_match(local_list, query, t)
+            let is_exact = is_exact_target_match(local_list, query, t)
             let wins_route = t.state == "ready" && (t.transport == "usb" || t.transport == "emulator")
             if is_exact && wins_route {
                 return t
+            }
+        }
+    } else if !is_reserved_route_filter(rf) {
+        if find_configured_peer(config, rf) is .Some(peer) {
+            let peer_list = discover_peer_adb_fast(peer, config)
+            let peer_hit: Option<cradle_core.Target> = try {
+                cradle_core.resolve_target_with_route(peer_list, query, route_filter)?
+            }
+            if peer_hit is .Some(t) {
+                let is_exact = is_exact_target_match(peer_list, query, t)
+                let wins_route = t.state == "ready" && lower_ascii(t.peer) == rf
+                if is_exact && wins_route {
+                    return t
+                }
             }
         }
     }
