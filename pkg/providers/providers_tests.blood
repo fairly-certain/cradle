@@ -3153,6 +3153,22 @@ test "open_deeplink and send_debug_menu gate IPC fallback strictly on structured
         "{\"ok\":false,\"code\":\"control_disabled\",\"dispatched\":false,\"error\":\"control disabled\"}\n",
         "control disabled",
     )
+    // Duplicate top-level dispatch/code/ok keys must fail closed with zero daemon or ADB fallback (B3).
+    assert_ipc_mutation_fails_closed(
+        t,
+        "{\"ok\":false,\"code\":\"session_closing\",\"dispatched\":false,\"dispatched\":true}\n",
+        "unreadable hydraulics IPC reply",
+    )
+    assert_ipc_mutation_fails_closed(
+        t,
+        "{\"ok\":false,\"code\":\"session_closing\",\"code\":\"rpc_failed\",\"dispatched\":false}\n",
+        "unreadable hydraulics IPC reply",
+    )
+    assert_ipc_mutation_fails_closed(
+        t,
+        "{\"ok\":false,\"ok\":true,\"code\":\"session_closing\",\"dispatched\":false}\n",
+        "unreadable hydraulics IPC reply",
+    )
 
     let ipc = std.sync.Shared.new_atomic(0u64)
     let hyd = std.sync.Shared.new_atomic(0u64)
@@ -4172,4 +4188,87 @@ test "dump_ui_tree rejects uiautomator fallback output missing valid hierarchy t
             assert e.message.contains("could not get idle state")
         }
     }
+}
+
+priv layer FakeDupRpcErrorRunner(
+    rpc_stdout: str,
+    move hyd_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move adb_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner {
+    fn run(program: str, move _args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "hydraulics" {
+            std.sync.Shared.with(hyd_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult {
+                exit_code: 1,
+                stdout: rpc_stdout.clone(),
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" || program == "ssh" {
+            std.sync.Shared.with(adb_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 1, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+}
+
+priv fn assert_dup_rpc_error_fails_closed(t: cradle_core.Target, payload: str) {
+    let hyd = std.sync.Shared.new_atomic(0u64)
+    let adb = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move hyd)
+        std.sync.Shared.release_atomic(move adb)
+    }
+    provide { FakeDupRpcErrorRunner(payload.clone(), std.sync.Shared.share(hyd), std.sync.Shared.share(adb)) } {
+        let tap_res: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(input_tap(t, 100, 200, cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("t", message))
+            e => .Err(e)
+        }
+        assert tap_res.is_err()
+
+        let open_res: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(open_deeplink(t, "https://example.com", cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("t", message))
+            e => .Err(e)
+        }
+        assert open_res.is_err()
+    }
+    assert std.sync.Shared.with(hyd, |a| a.load(.SeqCst)) == 2
+    assert std.sync.Shared.with(adb, |a| a.load(.SeqCst)) == 0
+}
+
+test "daemon RPC mutations fail closed with zero ADB fallback on duplicate dispatch/code/ok keys (B3)" {
+    let t = make_agent_target("", "idle")
+    assert_dup_rpc_error_fails_closed(
+        t,
+        "{\"ok\":false,\"code\":\"daemon_unavailable\",\"dispatched\":false,\"dispatched\":true,\"error\":\"ambiguous\"}\n",
+    )
+    assert_dup_rpc_error_fails_closed(
+        t,
+        "{\"ok\":false,\"code\":\"daemon_unavailable\",\"code\":\"rpc_failed\",\"dispatched\":false,\"error\":\"ambiguous\"}\n",
+    )
+    assert_dup_rpc_error_fails_closed(
+        t,
+        "{\"ok\":false,\"ok\":true,\"code\":\"daemon_unavailable\",\"dispatched\":false,\"error\":\"ambiguous\"}\n",
+    )
 }

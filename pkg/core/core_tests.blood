@@ -763,6 +763,17 @@ test "parse_hydraulics_rpc_error and should_fallback_to_adb_on_rpc_error fail cl
     assert parse_hydraulics_rpc_error("{\"code\":\"daemon_unavailable\",\"dispatched\":false}\n").is_none()
     assert parse_hydraulics_rpc_error("plain text error\n").is_none()
     assert parse_hydraulics_rpc_error("{\"ok\":false,\"code\":\"daemon_unavailable\"} trailing\n").is_none()
+
+    // Duplicate top-level fields (including Unicode-escaped duplicates) must be rejected so
+    // conflicting dispatch/code/ok values can never trigger unsafe fallback replays (B3).
+    assert parse_hydraulics_action_reply("{\"ok\":false,\"code\":\"session_closing\",\"dispatched\":false,\"dispatched\":true}\n").is_none()
+    assert parse_hydraulics_action_reply("{\"ok\":false,\"code\":\"session_closing\",\"code\":\"rpc_failed\",\"dispatched\":false}\n").is_none()
+    assert parse_hydraulics_action_reply("{\"ok\":false,\"ok\":true,\"code\":\"session_closing\",\"dispatched\":false}\n").is_none()
+    assert parse_hydraulics_action_reply("{\"ok\":false,\"code\":\"session_closing\",\"dispatched\":false,\"dis\\u0070atched\":true}\n").is_none()
+    assert parse_hydraulics_rpc_error("{\"ok\":false,\"code\":\"daemon_unavailable\",\"dispatched\":false,\"dispatched\":true,\"error\":\"ambiguous\"}\n").is_none()
+    assert parse_hydraulics_rpc_error("{\"ok\":false,\"code\":\"daemon_unavailable\",\"code\":\"rpc_failed\",\"dispatched\":false,\"error\":\"ambiguous\"}\n").is_none()
+    assert parse_hydraulics_rpc_error("{\"ok\":false,\"ok\":true,\"code\":\"daemon_unavailable\",\"dispatched\":false,\"error\":\"ambiguous\"}\n").is_none()
+    assert parse_hydraulics_rpc_error("{\"ok\":false,\"code\":\"daemon_unavailable\",\"dispatched\":false,\"dis\\u0070atched\":true}\n").is_none()
 }
 
 test "parse_hydraulics_doctor parses pretty-printed and single-line v2 doctor JSON and rejects malformed input" {

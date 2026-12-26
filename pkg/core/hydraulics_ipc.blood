@@ -282,7 +282,27 @@ priv fn valid_single_json_object(line: str) -> bool {
             return false
         }
         c.skip_value()?
-        c.at_end()
+        if !c.at_end() {
+            return false
+        }
+        // Walk all top-level fields and reject duplicate keys (including escaped forms) so
+        // conflicting security/dispatch fields like `dispatched:false,dispatched:true` fail closed.
+        let iter = std.json.Cursor.new(line)
+        let seen: Vec<str> = []
+        loop {
+            let .Some(f) = iter.next_field()? else { break }
+            let key = f.key_str()?
+            let dup = loop (i: u64 = 0) {
+                if i >= seen.len() { break false }
+                if seen[i] == key { break true }
+                continue(i + 1)
+            }
+            if dup {
+                return false
+            }
+            seen.push(key)
+        }
+        true
     }
     ok_opt ?? false
 }
