@@ -474,7 +474,7 @@ pub fn execute_pending(mut state: GuiState) needs { cradle_providers.Runner } {
     }
     if op == .Refresh {
         let discovered = cradle_providers.discover_all_with(state.config)
-        let live = cradle_providers.active_scrcpy_serials()
+        let live = cradle_providers.active_mirror_serials()
         apply_discovery(mut state, move discovered, move live)
         state.action_note = "Refreshed"
         return ()
@@ -504,7 +504,7 @@ pub fn execute_pending(mut state: GuiState) needs { cradle_providers.Runner } {
                     state.pair_session = .None
                     state.pair_qr = .None
                     let discovered = cradle_providers.discover_all_with(state.config)
-                    let live = cradle_providers.active_scrcpy_serials()
+                    let live = cradle_providers.active_mirror_serials()
                     apply_discovery(mut state, move discovered, move live)
                     state.action_note = message
                     state.action_error = ""
@@ -526,7 +526,7 @@ pub fn execute_pending(mut state: GuiState) needs { cradle_providers.Runner } {
     match op {
         .Mirror => {
             try {
-                let res = cradle_providers.mirror_target(t, options)?
+                let res = cradle_providers.mirror_target_with(t, state.config, options)?
                 if !state.dry_run && !state.live_serials.contains(t.serial) {
                     state.live_serials.push(t.serial.clone())
                 }

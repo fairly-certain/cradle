@@ -300,7 +300,7 @@ pub fn run_doctor(config: cradle_core.CradleConfig) -> cradle_core.DoctorOutput 
     let cfg_exists = Runner.file_exists(cfg_path)
     let tools = Vec.new<cradle_core.ToolCheck>()
     tools.push(probe_tool(ToolSpec { label: "adb", bin: resolve_adb_bin(), check_arg: "version", role: "Android USB and wireless debugging" }))
-    tools.push(probe_tool(ToolSpec { label: "scrcpy", bin: "scrcpy", check_arg: "--version", role: "Android low-latency screen mirroring" }))
+    tools.push(probe_tool(ToolSpec { label: "hydraulics", bin: "hydraulics", check_arg: "--version", role: "Android low-latency screen mirroring" }))
     tools.push(probe_tool(ToolSpec { label: "emulator", bin: resolve_emulator_bin(), check_arg: "-version", role: "Android Virtual Devices" }))
     tools.push(probe_tool(ToolSpec { label: "xcrun", bin: "xcrun", check_arg: "--version", role: "macOS iOS devices and simulators" }))
     tools.push(probe_tool(ToolSpec { label: "sw", bin: "sw", check_arg: "--version", role: "Somewhere remote sandboxes" }))
@@ -367,13 +367,18 @@ priv fn enrich_hardware_ids(mut targets: Vec<cradle_core.Target>) needs { Runner
     }
 }
 
-pub fn active_scrcpy_serials() -> Vec<str> needs { Runner } {
-    let args: Vec<str> = ["-eo", "pid=,args="]
-    let res = Runner.run("ps", move args, 1500)
+pub fn list_hydraulics_sessions() -> Vec<cradle_core.HydraulicsSession> needs { Runner } {
+    let args: Vec<str> = ["--list-sessions", "--json"]
+    let res = Runner.run("hydraulics", move args, 1500)
     if res.missing || res.timed_out || res.exit_code != 0 {
-        return Vec.new<str>()
+        return Vec.new<cradle_core.HydraulicsSession>()
     }
-    cradle_core.find_all_scrcpy_serials_in_ps(res.stdout)
+    cradle_core.parse_hydraulics_sessions_json(res.stdout)
+}
+
+pub fn active_mirror_serials() -> Vec<str> needs { Runner } {
+    let sessions = list_hydraulics_sessions()
+    cradle_core.hydraulics_session_serials(sessions.view_of())
 }
 
 pub fn discover_all() -> cradle_core.ListOutput needs { Runner } {
@@ -446,46 +451,17 @@ pub fn describe_target(t: cradle_core.Target) -> cradle_core.DescribeOutput need
     cradle_core.DescribeOutput { target: t.clone(), routes, warnings }
 }
 
-priv fn is_ascii_digits(s: str) -> bool {
-    if s.is_empty() {
-        return false
-    }
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if b < 48 || b > 57 {
-            return false
-        }
-        i += 1
-    }
-    true
+priv fn focus_hydraulics_session(serial: str) -> bool needs { Runner } {
+    let args: Vec<str> = ["--focus-serial", serial.clone()]
+    let res = Runner.run("hydraulics", move args, 2000)
+    !res.missing && !res.timed_out && res.exit_code == 0
 }
 
-priv fn find_running_scrcpy_pid(serial: str) -> Option<str> needs { Runner } {
-    let args: Vec<str> = ["-eo", "pid=,args="]
-    let res = Runner.run("ps", move args, 1500)
-    if res.missing || res.timed_out || res.exit_code != 0 {
-        return .None
-    }
-    cradle_core.find_scrcpy_pid_in_ps(res.stdout, serial)
-}
-
-priv fn focus_pid_window(pid: str) needs { Runner } {
-    if !is_ascii_digits(pid) {
-        return ()
-    }
-    // macOS: raise window via System Events if osascript is present
-    let osa_args: Vec<str> = [
-        "-e",
-        "tell application \"System Events\" to set frontmost of first process whose unix id is $pid to true",
-    ]
-    let osa_res = Runner.run("osascript", move osa_args, 1500)
-    if !osa_res.missing && osa_res.exit_code == 0 {
-        return ()
-    }
-    // Linux X11 fallback if xdotool is present
-    let xdo_args: Vec<str> = ["search", "--pid", pid.clone(), "windowactivate"]
-    let _ = Runner.run("xdotool", move xdo_args, 1500)
+priv fn pick_ephemeral_tunnel_port() -> u64 needs { Runner } {
+    let bytes = Runner.random_bytes(2)
+    let b0: u64 = if bytes.len() > 0 { bytes[0].to_u64() } else { 0u64 }
+    let b1: u64 = if bytes.len() > 1 { bytes[1].to_u64() } else { 0u64 }
+    20000u64 + (((b0 << 8) | b1) % 40000u64)
 }
 
 pub fn connect_wireless(endpoint: str, peer: str, dry_run: bool) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError } {
@@ -730,7 +706,7 @@ pub fn boot_target(t: cradle_core.Target, dry_run: bool) -> cradle_core.ActionOu
     }
 }
 
-pub fn mirror_target(t: cradle_core.Target, options: cradle_core.ActionOptions) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+pub fn mirror_target_with(t: cradle_core.Target, config: cradle_core.CradleConfig, options: cradle_core.ActionOptions) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {
     if t.state == "stopped" && (t.transport == "avd" || t.transport == "ios-sim") {
         return boot_target(t, options.dry_run)?
     }
@@ -757,32 +733,55 @@ pub fn mirror_target(t: cradle_core.Target, options: cradle_core.ActionOptions) 
         let _ = connect_wireless(t.serial, t.peer, options.dry_run)?
     }
 
-    // Single-instance guard: never spawn a duplicate scrcpy window for the same device serial.
+    // Single-instance guard: query hydraulics sessions via JSON IPC and focus existing window.
     if !options.dry_run {
-        if find_running_scrcpy_pid(t.serial) is .Some(existing_pid) {
-            focus_pid_window(existing_pid)
-            return cradle_core.ActionOutput {
-                ok: true,
-                action: "mirror",
-                target: t.name.clone(),
-                command: Vec.new<str>(),
-                message: "scrcpy already running for ${t.name} (pid $existing_pid), focused existing window",
+        let sessions = list_hydraulics_sessions()
+        if cradle_core.find_hydraulics_session_for_serial(sessions.view_of(), t.serial) is .Some(sess) {
+            if focus_hydraulics_session(t.serial) {
+                return cradle_core.ActionOutput {
+                    ok: true,
+                    action: "mirror",
+                    target: t.name.clone(),
+                    command: Vec.new<str>(),
+                    message: "hydraulics already running for ${t.name} (pid ${sess.pid}), focused existing window",
+                }
             }
         }
     }
 
-    // Peer-hosted Android device -> auto-tunnel ADB over SSH and run local scrcpy
+    let title_suffix = if !t.peer.is_empty() { t.peer.clone() } else { t.transport.clone() }
+    let hyd_args = Vec.new<str>()
+    hyd_args.push("-s")
+    hyd_args.push(t.serial.clone())
+    hyd_args.push("--window-title")
+    hyd_args.push("cradle: ${t.name} ($title_suffix)")
+    let ai: u64 = 0
+    while ai < config.hydraulics_args.len() {
+        let extra_arg = config.hydraulics_args[ai]
+        if !extra_arg.is_empty() {
+            hyd_args.push(extra_arg.clone())
+        }
+        ai += 1
+    }
+    if options.new_display {
+        hyd_args.push("--new-display")
+    }
+
+    // Peer-hosted Android device -> auto-tunnel ADB over SSH and run local hydraulics
     if !t.peer.is_empty() {
-        let tunnel_script = "set -e; ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -N -L 15037:127.0.0.1:5037 \"$$1\" & pid=$$!; trap 'kill \"$$pid\" 2>/dev/null || true' EXIT; sleep 0.6; ADB_SERVER_SOCKET=tcp:127.0.0.1:15037 scrcpy -s \"$$2\" --stay-awake --window-title \"cradle: $$3 ($$1)\" $$4"
-        let extra = if options.new_display { "--new-display" } else { "" }
+        let port = pick_ephemeral_tunnel_port()
+        let tunnel_script = "set -e\npeer=\"$$1\"\nport=\"$$2\"\nshift 2\nctldir=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/cradle-adb.XXXXXX\")\"\nctl=\"$$ctldir/ctl\"\nhpid=\"\"\ncleanup() {\n  trap - EXIT INT TERM\n  if [ -n \"$$hpid\" ]; then\n    kill \"$$hpid\" 2>/dev/null || true\n    wait \"$$hpid\" 2>/dev/null || true\n  fi\n  ssh -S \"$$ctl\" -O exit -- \"$$peer\" >/dev/null 2>&1 || true\n  rm -rf \"$$ctldir\"\n}\ntrap cleanup EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\nssh -f -N -M -S \"$$ctl\" -o BatchMode=yes -o ConnectTimeout=3 -o ExitOnForwardFailure=yes -o ControlPersist=no -L \"127.0.0.1:$$port:127.0.0.1:5037\" -- \"$$peer\" </dev/null >/dev/null\nADB_SERVER_SOCKET=\"tcp:127.0.0.1:$$port\" hydraulics \"$$@\" &\nhpid=\"$$!\"\nrc=0\nwait \"$$hpid\" || rc=$$?\nhpid=\"\"\nexit \"$$rc\""
         let args = Vec.new<str>()
         args.push("-c")
         args.push(tunnel_script)
         args.push("_")
         args.push(t.peer.clone())
-        args.push(t.serial.clone())
-        args.push(t.name.clone())
-        args.push(extra)
+        args.push("$port")
+        let hi: u64 = 0
+        while hi < hyd_args.len() {
+            args.push(hyd_args[hi].clone())
+            hi += 1
+        }
         let preview = format_cmd("sh", args.view_of())
         if options.dry_run {
             return cradle_core.ActionOutput {
@@ -790,7 +789,7 @@ pub fn mirror_target(t: cradle_core.Target, options: cradle_core.ActionOptions) 
                 action: "mirror",
                 target: t.name.clone(),
                 command: preview,
-                message: "dry-run: would tunnel ADB from ${t.peer} and launch scrcpy for ${t.name}",
+                message: "dry-run: would tunnel ADB from ${t.peer} (127.0.0.1:$port) and launch hydraulics for ${t.name}",
             }
         }
         let pid = Runner.spawn_detached("sh", move args)?
@@ -799,37 +798,32 @@ pub fn mirror_target(t: cradle_core.Target, options: cradle_core.ActionOptions) 
             action: "mirror",
             target: t.name.clone(),
             command: preview,
-            message: "tunnelled ADB from ${t.peer} and launched scrcpy for ${t.name} (pid $pid)",
+            message: "tunnelled ADB from ${t.peer} (127.0.0.1:$port) and launched hydraulics for ${t.name} (pid $pid)",
         }
     }
 
-    let args = Vec.new<str>()
-    args.push("-s")
-    args.push(t.serial.clone())
-    args.push("--stay-awake")
-    args.push("--window-title")
-    args.push("cradle: ${t.name} (${t.transport})")
-    if options.new_display {
-        args.push("--new-display")
-    }
-    let cmd_preview = format_cmd("scrcpy", args.view_of())
+    let cmd_preview = format_cmd("hydraulics", hyd_args.view_of())
     if options.dry_run {
         return cradle_core.ActionOutput {
             ok: true,
             action: "mirror",
             target: t.name.clone(),
             command: cmd_preview,
-            message: "dry-run: would launch scrcpy for ${t.name}",
+            message: "dry-run: would launch hydraulics for ${t.name}",
         }
     }
-    let pid = Runner.spawn_detached("scrcpy", move args)?
+    let pid = Runner.spawn_detached("hydraulics", move hyd_args)?
     cradle_core.ActionOutput {
         ok: true,
         action: "mirror",
         target: t.name.clone(),
         command: cmd_preview,
-        message: "launched scrcpy for ${t.name} (pid $pid)",
+        message: "launched hydraulics for ${t.name} (pid $pid)",
     }
+}
+
+pub fn mirror_target(t: cradle_core.Target, options: cradle_core.ActionOptions) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    mirror_target_with(t, cradle_core.default_config(), options)?
 }
 
 pub fn open_deeplink(t: cradle_core.Target, url: str, options: cradle_core.ActionOptions) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {

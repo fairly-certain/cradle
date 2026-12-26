@@ -68,11 +68,30 @@ layer FakeRunner: Runner {
                 missing: false,
             }
         }
-        if program == "ps" {
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "--version" {
             return CmdResult {
                 exit_code: 0,
-                stdout: "  7777 /opt/homebrew/bin/scrcpy -s SERUSB01 --stay-awake\n",
+                stdout: "hydraulics 0.1.0\n",
                 stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "--list-sessions" && args[1] == "--json" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: r#"[{"serial":"SERUSB01","pid":7777,"window_title":"cradle: oneplus-12 (usb)","transport":"usb","started_at_ms":1000,"backend":"vulkan-wayland"}]"#,
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "--focus-serial" {
+            let ok = args[1] == "SERUSB01"
+            return CmdResult {
+                exit_code: if ok { 0 } else { 1 },
+                stdout: "",
+                stderr: if ok { "" } else { "session not found" },
                 timed_out: false,
                 missing: false,
             }
@@ -145,7 +164,15 @@ test "discover_all_with merges local android, avds, sw mobile, and mac ssh peer 
     }
 }
 
-test "mirror_target builds ssh tunnelled scrcpy for peer android and ios-pilot up for physical ipad" {
+test "active_mirror_serials uses hydraulics session JSON IPC" {
+    provide { FakeRunner } {
+        let live = active_mirror_serials()
+        assert live.len() == 1
+        assert live[0] == "SERUSB01"
+    }
+}
+
+test "mirror_target builds safe ssh tunnelled hydraulics for peer android and ios-pilot up for physical ipad" {
     provide { FakeRunner } {
         let cfg = cradle_core.default_config()
         cfg.peers.push("mac")
@@ -157,13 +184,73 @@ test "mirror_target builds ssh tunnelled scrcpy for peer android and ios-pilot u
         let m = mirror_target(moto, cradle_core.ActionOptions { dry_run: true })?
         assert m.ok
         assert m.command[0] == "sh"
-        assert m.message.contains("tunnel ADB from mac")
+        assert m.command[1] == "-c"
+        let script = m.command[2]
+        assert !script.contains("sleep 0.6")
+        assert !script.contains("15037")
+        assert !script.contains("mac")
+        assert !script.contains("SERUSB02")
+        assert !script.contains("moto")
+        assert !script.contains("30794")
+        assert script.contains("ssh -f -N")
+        assert script.contains("-o ControlPersist=no")
+        assert script.contains("-- \"$$peer\"")
+        assert script.contains("trap cleanup EXIT")
+        assert script.contains("trap 'exit 143' TERM")
+        assert script.contains("mktemp -d")
+        assert script.contains("ADB_SERVER_SOCKET=")
+        assert m.command[3] == "_"
+        assert m.command[4] == "mac"
+        assert m.command[5] == "30794"
+        assert m.command[6] == "-s"
+        assert m.command[7] == "SERUSB02"
+        assert m.command[8] == "--window-title"
+        assert m.command[9] == "cradle: moto (mac)"
+        assert m.command[10] == "--stay-awake"
+        assert m.message.contains("tunnel ADB from mac (127.0.0.1:30794)")
+        assert m.message.contains("hydraulics")
 
         let ipad = cradle_core.resolve_target(out.targets.view_of(), "ipad")?
         let b = boot_target(ipad, true)?
         assert b.ok
         assert b.command[0] == "ios-pilot"
         assert b.command.contains("--ssh")
+    }
+}
+
+test "mirror_target_with forwards custom hydraulics_args, handles empty args, and never interpolates metacharacters" {
+    provide { FakeRunner } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        cfg.aliases.insert("SERUSB02", "moto")
+        cfg.hydraulics_args = ["--max-size=1280", "--max-fps", "60", "$(echo nope)"]
+        let out = discover_all_with(cfg)
+
+        let local_phone = out.targets[0].clone()
+        let local_res = mirror_target_with(local_phone, cfg, cradle_core.ActionOptions { dry_run: true, new_display: true })?
+        assert local_res.ok
+        assert local_res.command[0] == "hydraulics"
+        assert local_res.command.contains("--max-size=1280")
+        assert local_res.command.contains("--max-fps")
+        assert local_res.command.contains("60")
+        assert local_res.command.contains("$(echo nope)")
+        assert local_res.command.contains("--new-display")
+
+        let empty_cfg = cradle_core.default_config()
+        empty_cfg.hydraulics_args = Vec.new<str>()
+        let empty_res = mirror_target_with(local_phone, empty_cfg, cradle_core.ActionOptions { dry_run: true })?
+        assert empty_res.ok
+        assert !empty_res.command.contains("--stay-awake")
+
+        let moto = cradle_core.resolve_target(out.targets.view_of(), "moto")?
+        let peer_res = mirror_target_with(moto, cfg, cradle_core.ActionOptions { dry_run: true })?
+        assert peer_res.ok
+        assert peer_res.command[0] == "sh"
+        assert !peer_res.command[2].contains("$(echo nope)")
+        assert peer_res.command.contains("--max-size=1280")
+        assert peer_res.command.contains("--max-fps")
+        assert peer_res.command.contains("60")
+        assert peer_res.command.contains("$(echo nope)")
     }
 }
 
@@ -191,15 +278,110 @@ test "read_logs filters by app string" {
     }
 }
 
-test "mirror_target refuses to open duplicate scrcpy when serial is already mirrored" {
+test "mirror_target refuses to open duplicate hydraulics when serial is already mirrored" {
     provide { FakeRunner } {
         let out = discover_all()
-        let phone = out.targets[0].clone() // serial SERUSB01 is already in FakeRunner ps output
+        let phone = out.targets[0].clone() // serial SERUSB01 is already in FakeRunner hydraulics session output
         let res = mirror_target(phone, cradle_core.ActionOptions {})?
         assert res.ok
         assert res.command.len() == 0
-        assert res.message.contains("already running")
-        assert res.message.contains("7777")
+        assert res.message.contains("hydraulics already running")
+        assert res.message.contains("(pid 7777), focused existing window")
+    }
+}
+
+/// FakeRunner where SERUSB09 IS listed in `--list-sessions --json` as a stale session,
+/// `--focus-serial SERUSB09` is actually invoked and fails (exit 1), and `spawn_detached`
+/// verifies focus was attempted first (returning pid 5151 instead of failing).
+layer FakeStaleFocusRunner(move focus_calls: std.sync.Atomic<u64>): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "--list-sessions" && args[1] == "--json" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: r#"[{"serial":"SERUSB09","pid":8888,"window_title":"cradle: stale (usb)","transport":"usb","started_at_ms":2000,"backend":"vulkan-wayland"}]"#,
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "--focus-serial" && args[1] == "SERUSB09" {
+            let _ = focus_calls.fetch_add(1u64, .SeqCst)
+            return CmdResult {
+                exit_code: 1,
+                stdout: "",
+                stderr: "stale session socket",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } {
+        if focus_calls.load(.SeqCst) != 1 {
+            fail err_exec_failed("hydraulics", "focus-serial was not invoked exactly once for stale session")
+        }
+        5151
+    }
+
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn sleep_ms(_ms: u64) { () }
+}
+
+layer FakeMissingHydraulicsRunner: Runner {
+    fn run(_program: str, move _args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } {
+        fail err_not_installed("hydraulics")
+    }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 127 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn sleep_ms(_ms: u64) { () }
+}
+
+test "mirror_target invokes focus-serial for stale session and falls back to spawning fresh hydraulics" {
+    let stale_target = cradle_core.Target {
+        name: "oneplus-12",
+        serial: "SERUSB09",
+        platform: "android",
+        location: "local",
+        transport: "usb",
+        state: "ready",
+        owner: "idle",
+        model: "OnePlus 12",
+        peer: "",
+        capabilities: ["mirror"],
+        limitations: Vec.new<str>(),
+    }
+    provide { FakeStaleFocusRunner(std.sync.Atomic.new(0u64)) } {
+        let res = mirror_target(stale_target, cradle_core.ActionOptions {})?
+        assert res.ok
+        assert res.command[0] == "hydraulics"
+        assert res.message.contains("launched hydraulics")
+        assert res.message.contains("(pid 5151)")
+    }
+}
+
+test "active_mirror_serials returns empty when hydraulics is missing" {
+    provide { FakeMissingHydraulicsRunner } {
+        let live = active_mirror_serials()
+        assert live.len() == 0
     }
 }
 
@@ -225,6 +407,11 @@ test "run_doctor reports installed host tools and peer reachability" {
         let doc = run_doctor(cfg)
         assert doc.ok
         assert doc.tools.len() == 7
+        assert doc.tools[0].name == "adb"
+        assert doc.tools[1].name == "hydraulics"
+        assert doc.tools[1].available
+        assert doc.tools[1].detail == "hydraulics 0.1.0"
+        assert doc.tools[3].name == "xcrun"
         assert doc.peers.len() == 1
         assert doc.peers[0].peer == "mac"
     }

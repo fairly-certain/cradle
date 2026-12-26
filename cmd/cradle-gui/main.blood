@@ -116,14 +116,14 @@ pub fn main() -> u8 {
 
         if has_flag(args.view_of(), "--headless-check") {
             let discovered = cradle_providers.discover_all_with(cfg)
-            let live = cradle_providers.active_scrcpy_serials()
+            let live = cradle_providers.active_mirror_serials()
             let state = new_gui_state(move cfg, move discovered, move live, dry_run)
             return run_headless_check(state)
         }
 
         if flag_value(args.view_of(), "--screenshot") is .Some(out_path) {
             let discovered = cradle_providers.discover_all_with(cfg)
-            let live = cradle_providers.active_scrcpy_serials()
+            let live = cradle_providers.active_mirror_serials()
             let state = new_gui_state(move cfg, move discovered, move live, dry_run)
             if has_flag(args.view_of(), "--pair") {
                 state.pending_op = .StartPairQr
@@ -145,7 +145,7 @@ pub fn main() -> u8 {
             let initial_job = fork {
                 provide { cradle_providers.Runner.Worker(android_home, home_dir) } {
                     let found = cradle_providers.discover_all_with(worker_cfg)
-                    let live = cradle_providers.active_scrcpy_serials()
+                    let live = cradle_providers.active_mirror_serials()
                     let _ = results.try_send(DiscoveryBatch { list: move found, live_serials: move live })
                 }
             }

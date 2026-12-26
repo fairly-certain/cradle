@@ -2,7 +2,7 @@
 
 ## Repository invariants
 
-- **Pure core (`pkg/core`, `cradle_core`):** `needs {}` only (zero filesystem, process, network, or clock calls). Owns target/device models, multi-transport hardware deduplication (`group_devices`, `resolve_target_with_route`), config parsing, QR v3-L encoding, `ps` scrcpy matching, and safety guards (`check_owner_guard`, `check_capability`, `find_route_conflict`).
+- **Pure core (`pkg/core`, `cradle_core`):** `needs {}` only (zero filesystem, process, network, or clock calls). Owns target/device models, multi-transport hardware deduplication (`group_devices`, `resolve_target_with_route`), config parsing (`hydraulics_args`, with `scrcpy_args` alias), QR v3-L encoding, `hydraulics` session JSON parsing/matching, and safety guards (`check_owner_guard`, `check_capability`, `find_route_conflict`).
 - **Effect-typed providers (`pkg/providers`, `cradle_providers`):** All host commands go through `service Runner`. Keep `Runner.Live` and worker-safe `Runner.Worker` (no `std.sys.Env`) in sync so background `fork` discovery works cleanly and tests swap in `FakeRunner` with zero real subprocesses.
 - **Clean-room licence boundary:** Cradle is Apache-2.0. Never link, embed, or vendor GPL tools (such as `pymobiledevice3` or `ios-pilot`). Invoke them strictly as optional external subprocesses on `PATH` when present.
 - **Subprocess safety:** Never shell-interpolate untrusted serials, URLs, or peer names into `sh -c` strings. Pass remote SSH arguments through `posix_single_quote` / `join_ssh_argv` and check every subprocess exit code explicitly.

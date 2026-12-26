@@ -117,12 +117,22 @@ pub struct ActionOptions {
     pub new_display: bool = false
 }
 
+@derive(Eq, Show, std.Json)
+pub struct HydraulicsSession {
+    pub serial: str
+    pub pid: u32
+    pub window_title: str = ""
+    pub transport: str = ""
+    pub started_at_ms: u64 = 0
+    pub backend: str = ""
+}
+
 pub struct CradleConfig {
     pub peers: Vec<str>
     pub wireless: Vec<str>
     pub peer_timeout_ms: u64
     pub default_ports: Vec<u64>
-    pub scrcpy_args: Vec<str>
+    pub hydraulics_args: Vec<str>
     pub aliases: Map<str, str>
     pub enable_sw: bool
     pub enable_ios_pilot: bool
@@ -130,13 +140,13 @@ pub struct CradleConfig {
 
 pub fn default_config() -> CradleConfig {
     let ports: Vec<u64> = [3000, 8081]
-    let scrcpy: Vec<str> = ["--stay-awake"]
+    let hydraulics: Vec<str> = ["--stay-awake"]
     CradleConfig {
         peers: Vec.new<str>(),
         wireless: Vec.new<str>(),
         peer_timeout_ms: 3000,
         default_ports: ports,
-        scrcpy_args: scrcpy,
+        hydraulics_args: hydraulics,
         aliases: Map.new<str, str>(),
         enable_sw: true,
         enable_ios_pilot: true,

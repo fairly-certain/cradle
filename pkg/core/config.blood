@@ -73,18 +73,22 @@ pub fn parse_config(text: str) -> CradleConfig fails { ConfigError } {
         }
     }
 
-    if doc.get_array("scrcpy_args") is .Some(arr) {
-        let sargs = Vec.new<str>()
+    let args_arr = doc.get_array("hydraulics_args")
+    if args_arr.is_none() {
+        args_arr = doc.get_array("scrcpy_args")
+    }
+    if args_arr is .Some(arr) {
+        let hargs = Vec.new<str>()
         let i: u64 = 0
         while i < arr.len() {
             if arr[i] is .Str { v } {
                 if !v.is_empty() {
-                    sargs.push(v.clone())
+                    hargs.push(v.clone())
                 }
             }
             i += 1
         }
-        cfg.scrcpy_args = sargs
+        cfg.hydraulics_args = hargs
     }
 
     if doc.get_table("aliases") is .Some(tbl) {
@@ -133,7 +137,8 @@ peers = []
 wireless = []
 peer_timeout_ms = 3000
 default_ports = [3000, 8081]
-scrcpy_args = ["--stay-awake"]
+# Legacy alias `scrcpy_args` is still accepted if `hydraulics_args` is unset.
+hydraulics_args = ["--stay-awake"]
 enable_sw = true
 enable_ios_pilot = true
 

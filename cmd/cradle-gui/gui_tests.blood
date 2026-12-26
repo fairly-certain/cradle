@@ -50,6 +50,22 @@ layer FakeGuiRunner: cradle_providers.Runner {
                 missing: false,
             }
         }
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "--version" {
+            return cradle_providers.CmdResult { exit_code: 0, stdout: "hydraulics 0.1.0\n", stderr: "", timed_out: false, missing: false }
+        }
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "--list-sessions" && args[1] == "--json" {
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: r#"[{"serial":"SERUSB01","pid":7777,"window_title":"cradle: oneplus-12 (usb)","transport":"usb","started_at_ms":1000,"backend":"vulkan-wayland"}]"#,
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "--focus-serial" {
+            let ok = args[1] == "SERUSB01"
+            return cradle_providers.CmdResult { exit_code: if ok { 0 } else { 1 }, stdout: "", stderr: if ok { "" } else { "session not found" }, timed_out: false, missing: false }
+        }
         if program == "adb" && args.len() >= 4 && args[2] == "reverse" && args[3] == "--list" {
             return cradle_providers.CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
         }
@@ -180,5 +196,29 @@ test "cradle-gui keyboard tape navigation, logs drawer, and Pair QR panel work c
         scene.invalidate()
         let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
         assert shell.quads > 200
+    }
+}
+
+test "cradle-gui refresh populates live hydraulics sessions and mirror focuses running session" {
+    provide { FakeGuiRunner } {
+        let cfg = cradle_core.default_config()
+        let discovered = cradle_providers.discover_all_with(cfg)
+        let state = new_gui_state(move cfg, move discovered, Vec.new<str>(), false)
+        assert state.live_serials.len() == 0
+
+        let cmds = ui.Cmds.new<GuiMsg>()
+        on_gui_msg(mut state, .TriggerRefresh, mut cmds)
+        assert state.pending_op == .Refresh
+        execute_pending(mut state)
+        assert state.live_serials.len() == 1
+        assert state.live_serials[0] == "SERUSB01"
+
+        // First visible device is SERUSB01 (already live), so triggering primary focuses it
+        on_gui_msg(mut state, .TriggerPrimary, mut cmds)
+        assert state.pending_op == .Mirror
+        execute_pending(mut state)
+        assert state.action_error == ""
+        assert state.action_note.contains("hydraulics already running")
+        assert state.action_note.contains("7777")
     }
 }

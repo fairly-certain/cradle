@@ -20,12 +20,12 @@
   <img src="docs/assets/cradle-mac-overview.png" alt="Cradle native macOS launcher showing physical USB and Wi-Fi phones, iPad, simulators, and AVDs" width="900">
 </p>
 
-Cradle replaces brittle `scrcpy`, `adb`, `emulator`, and `simctl` shell aliases with one keyboard-first desktop launcher (`cradle-gui` / `Cradle.app`) and a JSON-first CLI + TUI (`cradle`). It discovers local Android USB and Wi-Fi devices, Android Virtual Devices, macOS iOS devices and simulators, remote [Somewhere](https://github.com/fairly-certain/somewhere) sandboxes, and devices attached to companion machines over SSH, then collapses duplicate USB, Wi-Fi, and mDNS routes for the same physical phone into one row.
+Cradle replaces brittle `hydraulics`, `adb`, `emulator`, and `simctl` shell aliases with one keyboard-first desktop launcher (`cradle-gui` / `Cradle.app`) and a JSON-first CLI + TUI (`cradle`). It discovers local Android USB and Wi-Fi devices, Android Virtual Devices, macOS iOS devices and simulators, remote [Somewhere](https://github.com/fairly-certain/somewhere) sandboxes, and devices attached to companion machines over SSH, then collapses duplicate USB, Wi-Fi, and mDNS routes for the same physical phone into one row.
 
 ## Highlights
 
 - **One phone, one row.** Deduplicates USB, wireless mDNS (`_adb-tls-connect._tcp`), TCP/IP (`ip:port`), and SSH-peer routes for the same physical hardware via canonical serial extraction and `ro.serialno` verification. Switch transports in the inspector or with `--route usb|wifi|local|<peer>`.
-- **Single-instance mirroring.** Launching `scrcpy` on a device that is already mirrored raises the existing window instead of opening duplicates. Peer-hosted Android devices automatically tunnel ADB over SSH.
+- **Single-instance mirroring.** Launching `hydraulics` on a device that is already mirrored queries its session JSON IPC and raises the existing window instead of opening duplicates. Peer-hosted Android devices automatically tunnel ADB over SSH on an ephemeral localhost port.
 - **Built-in QR wireless pairing.** Zero-dependency ISO/IEC 18004 QR generator (`cradle pair` in the terminal or **Pair phone** in `cradle-gui`). Scan from Android **Developer options -> Wireless debugging -> Pair device with QR code** to pair and auto-connect.
 - **Agent-friendly CLI.** Every command supports `--json`, `--dry-run`, structured JSON errors (`NotFound`, `Ambiguous`, `BusyOwner`, `RouteConflict`, `Unsupported`), explicit `capabilities` / `limitations`, busy-owner and port-conflict guards, and `cradle doctor --json`.
 - **Native GPU desktop app.** Monochrome dark UI built on Blood `pkg/ui` (Metal + AppKit on macOS, Wayland/X11 + `wgpu-native` Vulkan on Linux) with GPU vector icons, spring selection highlight, morphing device portrait, inline deep-link opener, bottom logs drawer, and background discovery on startup.
@@ -95,7 +95,7 @@ cradle doctor [--peer mac] [--json]
 ### Requirements
 
 - [Blood](https://github.com/anomalyco/blood) `0.0.23` (`~/.blood/bin/blood`)
-- Standard platform tools as needed: `adb`, `scrcpy`, Android `emulator`, Xcode `xcrun` (macOS)
+- Standard platform tools as needed: `adb`, `hydraulics`, Android `emulator`, Xcode `xcrun` (macOS)
 - Linux desktop GUI builds also need `libfreetype-dev`, `libharfbuzz-dev`, `libfontconfig-dev`, `libxcb1-dev`, `libxcb-randr0-dev`, `libwayland-dev`, `libxkbcommon-dev`, and `wgpu-native` v29 in `/usr/local`. macOS links only against built-in Apple frameworks.
 
 ### Build and install
@@ -119,7 +119,7 @@ peers = ["mac"]
 wireless = []
 peer_timeout_ms = 3000
 default_ports = [3000, 8081]
-scrcpy_args = ["--stay-awake"]
+hydraulics_args = ["--stay-awake"] # legacy alias: scrcpy_args
 enable_sw = true
 enable_ios_pilot = true
 
@@ -133,7 +133,7 @@ enable_ios_pilot = true
 | Package | Role |
 | :--- | :--- |
 | `pkg/core` (`cradle_core`) | Pure (`needs {}`) target and device models, multi-transport deduplication, TOML config, fuzzy matching, ISO/IEC 18004 QR v3-L encoder, safety guards |
-| `pkg/providers` (`cradle_providers`) | Effect-typed adapters (`Runner`, `Runner.Live`, `Runner.Worker`) for `adb`, `scrcpy`, `emulator`, `xcrun`, `sw`, SSH peers, `doctor`, and optional external CLIs |
+| `pkg/providers` (`cradle_providers`) | Effect-typed adapters (`Runner`, `Runner.Live`, `Runner.Worker`) for `adb`, `hydraulics`, `emulator`, `xcrun`, `sw`, SSH peers, `doctor`, and optional external CLIs |
 | `cmd/cradle` | JSON-first CLI and `pkg/tui` interactive picker |
 | `cmd/cradle-gui` | Native GPU desktop launcher built on Blood `pkg/ui` |
 

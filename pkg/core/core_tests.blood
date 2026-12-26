@@ -162,15 +162,89 @@ adb-SERUSB01-pair	_adb-tls-pairing._tcp	198.51.100.42:41234
     assert found[0].location == "lan:mdns"
 }
 
-test "find_scrcpy_pid_in_ps matches exact serial token without substring false positives" {
-    let ps = """
-  1234 /opt/homebrew/bin/scrcpy -s SERUSB02 --stay-awake
-  5678 /opt/homebrew/bin/scrcpy -s SERUSB022 --stay-awake
-  9999 /usr/bin/python3 scrcpy_helper.py -s SERUSB02
-"""
-    assert (find_scrcpy_pid_in_ps(ps, "SERUSB02") ?? "") == "1234"
-    assert (find_scrcpy_pid_in_ps(ps, "SERUSB022") ?? "") == "5678"
-    assert find_scrcpy_pid_in_ps(ps, "SERU").is_none()
+test "parse_hydraulics_sessions_json matches exact serials, deduplicates, and picks newest session" {
+    let raw = r#"[
+        {"serial":"SERUSB02","pid":100,"window_title":"Phone A","transport":"usb","started_at_ms":1000,"backend":"scrcpy"},
+        {"serial":"SERUSB02","pid":200,"window_title":"Phone A","transport":"usb","started_at_ms":2000,"backend":"hydraulics"},
+        {"serial":"SERUSB02","pid":250,"window_title":"Phone A","transport":"usb","started_at_ms":2000,"backend":"hydraulics"},
+        {"serial":"SERUSB022","pid":300,"window_title":"Phone B","transport":"usb","started_at_ms":3000,"backend":"hydraulics"},
+        {"serial":"SERZERO","pid":0,"window_title":"Dead","transport":"usb","started_at_ms":9000,"backend":"hydraulics"},
+        {"serial":"","pid":400,"window_title":"No Serial","transport":"usb","started_at_ms":9000,"backend":"hydraulics"}
+    ]"#
+    let sessions = parse_hydraulics_sessions_json(raw)
+    assert sessions.len() == 4
+
+    let serials = hydraulics_session_serials(sessions.view_of())
+    assert serials.len() == 2
+    assert serials[0] == "SERUSB02"
+    assert serials[1] == "SERUSB022"
+
+    let s2 = find_hydraulics_session_for_serial(sessions.view_of(), "SERUSB02")
+    assert s2.is_some()
+    if s2 is .Some(s) {
+        assert s.pid == 250
+        assert s.started_at_ms == 2000
+    }
+
+    let s22 = find_hydraulics_session_for_serial(sessions.view_of(), "SERUSB022")
+    assert s22.is_some()
+    if s22 is .Some(s) {
+        assert s.pid == 300
+    }
+
+    assert find_hydraulics_session_for_serial(sessions.view_of(), "SERU").is_none()
+    assert find_hydraulics_session_for_serial(sessions.view_of(), "SERZERO").is_none()
+    assert find_hydraulics_session_for_serial(sessions.view_of(), "").is_none()
+
+    assert parse_hydraulics_sessions_json("").len() == 0
+    assert parse_hydraulics_sessions_json("   \n\t ").len() == 0
+    assert parse_hydraulics_sessions_json("{not valid json").len() == 0
+    assert parse_hydraulics_sessions_json(r#"{"serial":"SERUSB02","pid":123}"#).len() == 0
+}
+
+test "parse_hydraulics_session_json validates single record" {
+    let valid = r#"{"serial":"SERUSB02","pid":4242,"window_title":"Pixel","transport":"usb","started_at_ms":1700000000000,"backend":"wayland"}"#
+    let parsed = parse_hydraulics_session_json(valid)
+    assert parsed.is_some()
+    if parsed is .Some(s) {
+        assert s.serial == "SERUSB02"
+        assert s.pid == 4242
+        assert s.window_title == "Pixel"
+        assert s.transport == "usb"
+        assert s.started_at_ms == 1700000000000
+        assert s.backend == "wayland"
+    }
+
+    assert parse_hydraulics_session_json("").is_none()
+    assert parse_hydraulics_session_json("not json").is_none()
+    assert parse_hydraulics_session_json(r#"{"serial":"SERUSB02","pid":0}"#).is_none()
+    assert parse_hydraulics_session_json(r#"{"serial":"","pid":123}"#).is_none()
+}
+
+test "parse_config handles hydraulics_args default, explicit, legacy alias, and override" {
+    let def_cfg = parse_config("")?
+    assert def_cfg.hydraulics_args.len() == 1
+    assert def_cfg.hydraulics_args[0] == "--stay-awake"
+
+    let explicit_cfg = parse_config("hydraulics_args = [\"--max-fps=60\", \"\", \"--turn-screen-off\"]\n")?
+    assert explicit_cfg.hydraulics_args.len() == 2
+    assert explicit_cfg.hydraulics_args[0] == "--max-fps=60"
+    assert explicit_cfg.hydraulics_args[1] == "--turn-screen-off"
+
+    let legacy_cfg = parse_config("scrcpy_args = [\"--no-audio\", \"\"]\n")?
+    assert legacy_cfg.hydraulics_args.len() == 1
+    assert legacy_cfg.hydraulics_args[0] == "--no-audio"
+
+    let both_cfg = parse_config("scrcpy_args = [\"--legacy\"]\nhydraulics_args = [\"--modern\"]\n")?
+    assert both_cfg.hydraulics_args.len() == 1
+    assert both_cfg.hydraulics_args[0] == "--modern"
+
+    let empty_override = parse_config("scrcpy_args = [\"--legacy\"]\nhydraulics_args = []\n")?
+    assert empty_override.hydraulics_args.len() == 0
+
+    let sample_cfg = parse_config(sample_config_toml())?
+    assert sample_cfg.hydraulics_args.len() == 1
+    assert sample_cfg.hydraulics_args[0] == "--stay-awake"
 }
 
 test "encode_qr_v3_l matches ISO format bits, finder patterns, and pairing payload" {

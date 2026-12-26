@@ -551,69 +551,75 @@ pub fn extract_host_prefix(endpoint: str) -> str {
     }
 }
 
-pub fn find_all_scrcpy_serials_in_ps(ps_output: str) -> Vec<str> {
-    let out = Vec.new<str>()
-    let lines = ps_output.lines()
+pub fn parse_hydraulics_sessions_json(raw: str) -> Vec<HydraulicsSession> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Vec.new<HydraulicsSession>()
+    }
+    let parsed: Option<Vec<HydraulicsSession>> = try {
+        std.json.decode<Vec<HydraulicsSession>>(trimmed)?
+    }
+    let .Some(sessions) = parsed else { return Vec.new<HydraulicsSession>() }
+    let valid = Vec.new<HydraulicsSession>()
     let i: u64 = 0
-    while i < lines.len() {
-        let tokens = split_ws(lines[i].trim())
-        if tokens.len() >= 4 {
-            let is_scrcpy = false
-            let found_serial = ""
-            let k: u64 = 1
-            while k < tokens.len() {
-                let tok = tokens[k]
-                if tok == "scrcpy" || tok.ends_with("/scrcpy") {
-                    is_scrcpy = true
-                }
-                if (tok == "-s" || tok == "--serial") && k + 1 < tokens.len() {
-                    found_serial = tokens[k + 1].clone()
-                }
-                if tok.starts_with("--serial=") && tok.len() > 9 {
-                    found_serial = tok[9..tok.len()].clone()
-                }
-                k += 1
-            }
-            if is_scrcpy && !found_serial.is_empty() && !out.contains(found_serial) {
-                out.push(found_serial)
-            }
+    while i < sessions.len() {
+        let s = sessions[i]
+        if !s.serial.is_empty() && s.pid > 0 {
+            valid.push(s.clone())
+        }
+        i += 1
+    }
+    valid
+}
+
+pub fn parse_hydraulics_session_json(raw: str) -> Option<HydraulicsSession> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed: Option<HydraulicsSession> = try {
+        std.json.decode<HydraulicsSession>(trimmed)?
+    }
+    let .Some(session) = parsed else { return .None }
+    if session.serial.is_empty() || session.pid == 0 {
+        return .None
+    }
+    .Some(session)
+}
+
+pub fn hydraulics_session_serials(sessions: [HydraulicsSession]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < sessions.len() {
+        let s = sessions[i]
+        if !s.serial.is_empty() && s.pid > 0 && !out.contains(s.serial) {
+            out.push(s.serial.clone())
         }
         i += 1
     }
     out
 }
 
-pub fn find_scrcpy_pid_in_ps(ps_output: str, serial: str) -> Option<str> {
+pub fn find_hydraulics_session_for_serial(sessions: [HydraulicsSession], serial: str) -> Option<HydraulicsSession> {
     if serial.is_empty() {
         return .None
     }
-    let lines = ps_output.lines()
+    let best: Option<HydraulicsSession> = .None
     let i: u64 = 0
-    while i < lines.len() {
-        let tokens = split_ws(lines[i].trim())
-        if tokens.len() >= 4 {
-            let pid = tokens[0]
-            let is_scrcpy = false
-            let has_serial = false
-            let k: u64 = 1
-            while k < tokens.len() {
-                let tok = tokens[k]
-                if tok == "scrcpy" || tok.ends_with("/scrcpy") {
-                    is_scrcpy = true
+    while i < sessions.len() {
+        let s = sessions[i]
+        if s.serial == serial && s.pid > 0 {
+            if best is .Some(cur) {
+                if s.started_at_ms > cur.started_at_ms
+                    || (s.started_at_ms == cur.started_at_ms && s.pid > cur.pid)
+                {
+                    best = .Some(s.clone())
                 }
-                if (tok == "-s" || tok == "--serial") && k + 1 < tokens.len() && tokens[k + 1] == serial {
-                    has_serial = true
-                }
-                if tok == "--serial=$serial" {
-                    has_serial = true
-                }
-                k += 1
-            }
-            if is_scrcpy && has_serial {
-                return .Some(pid.clone())
+            } else {
+                best = .Some(s.clone())
             }
         }
         i += 1
     }
-    .None
+    best
 }

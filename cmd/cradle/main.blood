@@ -101,7 +101,7 @@ USAGE:
   cradle connect <host:port> [--dry-run] [--json]
                                               Connect to a wireless Android device over TCP/IP
   cradle mirror <target> [--route R] [--peer HOST] [--new-display] [--dry-run] [--json]
-                                              Mirror screen (dedupes scrcpy, auto-tunnels SSH peers, Simulator, QuickTime)
+                                              Mirror screen (hydraulics with single-instance focus, auto-tunnels SSH peers, Simulator, QuickTime)
   cradle boot <target> [--route R] [--peer HOST] [--dry-run] [--json]
                                               Boot AVD, iOS Simulator, or start ios-pilot session
   cradle open <target> <url> [--route R] [--peer HOST] [--force] [--dry-run] [--json]
@@ -389,7 +389,7 @@ priv fn cmd_mirror(cfg: cradle_core.CradleConfig, target_q: str, route_filter: s
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
     try {
-        let out = cradle_providers.mirror_target(t, opts)?
+        let out = cradle_providers.mirror_target_with(t, cfg, opts)?
         emit_action(out, as_json)
         0
     } catch {
