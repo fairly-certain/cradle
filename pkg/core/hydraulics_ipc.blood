@@ -183,6 +183,28 @@ pub struct HydraulicsRpcError {
     pub error: str = ""
 }
 
+@derive(Eq, Show, std.Json)
+pub struct HydraulicsDoctorServerJar {
+    pub found: bool = false
+    pub path: str = ""
+    pub error: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HydraulicsDoctorDirectUsb {
+    pub ok: bool = false
+    pub libusb: bool = false
+    pub adb_devices: i64 = 0
+    pub error: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HydraulicsDoctor {
+    pub ok: bool = false
+    pub server_jar: HydraulicsDoctorServerJar = HydraulicsDoctorServerJar {}
+    pub direct_usb: HydraulicsDoctorDirectUsb = HydraulicsDoctorDirectUsb {}
+}
+
 @derive(Eq, Show)
 pub enum HydraulicsSubEvent {
     Subscribed
@@ -489,6 +511,56 @@ pub fn parse_hydraulics_rpc_error(raw: str) -> Option<HydraulicsRpcError> {
 /// never dispatched because the daemon was unavailable. Every other case must fail closed.
 pub fn should_fallback_to_adb_on_rpc_error(err: HydraulicsRpcError) -> bool {
     !err.dispatched && err.code == "daemon_unavailable"
+}
+
+/// Parses JSON output from `hydraulics doctor --json` (single-line or pretty-printed).
+/// Extracts `ok`, `server_jar.{found,path,error}`, and `direct_usb.{ok,libusb,adb_devices,error}`.
+/// Returns `.None` on invalid JSON, missing `ok`, non-object subfields, or trailing garbage.
+pub fn parse_hydraulics_doctor(raw: str) -> Option<HydraulicsDoctor> {
+    let trimmed = raw.trim()
+    if !valid_single_json_object(trimmed) {
+        return .None
+    }
+    let parsed: Option<Option<HydraulicsDoctor>> = try {
+        let c = std.json.Cursor.new(trimmed)
+        let .Some(ok) = c.opt_bool("ok")? else { return .None }
+        let server_jar = match c.opt_field("server_jar")? {
+            .Some(sj) => {
+                if sj.kind()? == .Null {
+                    HydraulicsDoctorServerJar {}
+                } else if sj.kind()? == .Object {
+                    let found = sj.opt_bool("found")? ?? false
+                    let path = sj.opt_str("path")? ?? ""
+                    let error = sj.opt_str("error")? ?? ""
+                    HydraulicsDoctorServerJar { found, path, error }
+                } else {
+                    return .None
+                }
+            }
+            .None => HydraulicsDoctorServerJar {}
+        }
+        let direct_usb = match c.opt_field("direct_usb")? {
+            .Some(du) => {
+                if du.kind()? == .Null {
+                    HydraulicsDoctorDirectUsb {}
+                } else if du.kind()? == .Object {
+                    let du_ok = du.opt_bool("ok")? ?? false
+                    let libusb = du.opt_bool("libusb")? ?? false
+                    let adb_devices = du.opt_i64("adb_devices")? ?? 0i64
+                    let error = du.opt_str("error")? ?? ""
+                    HydraulicsDoctorDirectUsb { ok: du_ok, libusb, adb_devices, error }
+                } else {
+                    return .None
+                }
+            }
+            .None => HydraulicsDoctorDirectUsb {}
+        }
+        .Some(HydraulicsDoctor { ok, server_jar, direct_usb })
+    }
+    match parsed {
+        .Some(inner) => inner
+        .None => .None
+    }
 }
 
 /// Parses one JSON-lines push message from a `{"op":"subscribe"}` stream.

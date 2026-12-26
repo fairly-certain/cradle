@@ -122,7 +122,7 @@ USAGE:
   cradle connect <host:port> [--dry-run] [--json]
                                               Connect to a wireless Android device over TCP/IP
   cradle mirror <target> [--route R] [--peer HOST] [--new-display] [--dry-run] [--json]
-                                              Mirror screen (hydraulics with single-instance focus, auto-tunnels SSH peers, Simulator, QuickTime)
+                                              Mirror screen (hydraulics mirror with single-instance focus, native --peer, Simulator, QuickTime)
   cradle boot <target> [--route R] [--peer HOST] [--dry-run] [--json]
                                               Boot AVD, iOS Simulator, or start ios-pilot session
   cradle open <target> <url> [--route R] [--peer HOST] [--force] [--dry-run] [--json]
@@ -346,12 +346,17 @@ priv fn cmd_doctor(cfg: cradle_core.CradleConfig, as_json: bool) -> u8 needs { c
         let cfg_st = if doc.config_exists { "found" } else { "not created (run 'cradle init')" }
         write_line("config: ${doc.config_path} ($cfg_st)")
         write_line("")
-        write_line("${pad_col("TOOL", 16)} ${pad_col("STATUS", 10)} ROLE")
+        write_line("${pad_col("TOOL", 20)} ${pad_col("STATUS", 10)} ROLE")
         let i: u64 = 0
         while i < doc.tools.len() {
             let t = doc.tools[i]
             let st = if t.available { "ok" } else { "missing" }
-            write_line("${pad_col(t.name, 16)} ${pad_col(st, 10)} ${t.role}")
+            let role_col = if t.name == "direct-usb" || (t.name == "hydraulics-server" && !t.available) {
+                if !t.detail.is_empty() { "${t.role} (${t.detail})" } else { t.role.clone() }
+            } else {
+                t.role.clone()
+            }
+            write_line("${pad_col(t.name, 20)} ${pad_col(st, 10)} $role_col")
             i += 1
         }
         if doc.peers.len() > 0 {

@@ -685,3 +685,72 @@ test "parse_hydraulics_rpc_error and should_fallback_to_adb_on_rpc_error fail cl
     assert parse_hydraulics_rpc_error("plain text error\n").is_none()
     assert parse_hydraulics_rpc_error("{\"ok\":false,\"code\":\"daemon_unavailable\"} trailing\n").is_none()
 }
+
+test "parse_hydraulics_doctor parses pretty-printed and single-line v2 doctor JSON and rejects malformed input" {
+    let pretty = """
+{
+  "ok": true,
+  "version": "hydraulics 0.2.0 (HYD1 protocol v1)",
+  "platform": "linux",
+  "server_jar": {
+    "found": true,
+    "path": "/usr/local/share/hydraulics/hydraulics-server.jar",
+    "sha256": "abc123",
+    "abis": ["arm64-v8a", "x86_64"]
+  },
+  "adb_endpoint": "127.0.0.1:5037",
+  "adb_reachable": true,
+  "direct_usb": {
+    "ok": true,
+    "libusb": true,
+    "adb_devices": 2,
+    "error": ""
+  },
+  "sessions_dir": "/run/user/1000/hydraulics/sessions"
+}
+"""
+    let parsed = parse_hydraulics_doctor(pretty)
+    assert parsed.is_some()
+    if parsed is .Some(doc) {
+        assert doc.ok
+        assert doc.server_jar.found
+        assert doc.server_jar.path == "/usr/local/share/hydraulics/hydraulics-server.jar"
+        assert doc.server_jar.error == ""
+        assert doc.direct_usb.ok
+        assert doc.direct_usb.libusb
+        assert doc.direct_usb.adb_devices == 2
+        assert doc.direct_usb.error == ""
+    }
+
+    let missing_jar = "{\"ok\":false,\"server_jar\":{\"found\":false,\"path\":\"\"},\"direct_usb\":{\"ok\":false,\"libusb\":false,\"adb_devices\":0,\"error\":\"libusb missing\"}}"
+    let parsed_missing = parse_hydraulics_doctor(missing_jar)
+    assert parsed_missing.is_some()
+    if parsed_missing is .Some(doc) {
+        assert !doc.ok
+        assert !doc.server_jar.found
+        assert doc.server_jar.path == ""
+        assert doc.server_jar.error == ""
+        assert !doc.direct_usb.ok
+        assert !doc.direct_usb.libusb
+        assert doc.direct_usb.adb_devices == 0
+        assert doc.direct_usb.error == "libusb missing"
+    }
+
+    let bad_jar = "{\"ok\":false,\"server_jar\":{\"found\":false,\"path\":\"/bad/jar\",\"sha256\":\"\",\"abis\":[],\"error\":\"incompatible legacy hydraulics-server.jar (missing v2 marker)\"},\"direct_usb\":{\"ok\":true,\"libusb\":true,\"adb_devices\":1,\"error\":\"\"}}"
+    let parsed_bad = parse_hydraulics_doctor(bad_jar)
+    assert parsed_bad.is_some()
+    if parsed_bad is .Some(doc) {
+        assert !doc.ok
+        assert !doc.server_jar.found
+        assert doc.server_jar.path == "/bad/jar"
+        assert doc.server_jar.error == "incompatible legacy hydraulics-server.jar (missing v2 marker)"
+        assert doc.direct_usb.ok
+    }
+
+    assert parse_hydraulics_doctor("").is_none()
+    assert parse_hydraulics_doctor("not json").is_none()
+    assert parse_hydraulics_doctor("{}").is_none()
+    assert parse_hydraulics_doctor("{\"ok\":true,\"server_jar\":\"bad\"}").is_none()
+    assert parse_hydraulics_doctor("{\"ok\":true,\"direct_usb\":[]}").is_none()
+    assert parse_hydraulics_doctor("{\"ok\":true} trailing").is_none()
+}

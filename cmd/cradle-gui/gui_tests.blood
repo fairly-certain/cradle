@@ -51,9 +51,9 @@ layer FakeGuiRunner: cradle_providers.Runner {
             }
         }
         if program == "hydraulics" && args.len() >= 1 && args[0] == "--version" {
-            return cradle_providers.CmdResult { exit_code: 0, stdout: "hydraulics 0.1.0\n", stderr: "", timed_out: false, missing: false }
+            return cradle_providers.CmdResult { exit_code: 0, stdout: "hydraulics 0.2.0\n", stderr: "", timed_out: false, missing: false }
         }
-        if program == "hydraulics" && args.len() >= 2 && args[0] == "--list-sessions" && args[1] == "--json" {
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "sessions" && args[1] == "--json" {
             return cradle_providers.CmdResult {
                 exit_code: 0,
                 stdout: r#"[{"serial":"SERUSB01","pid":7777,"window_title":"cradle: oneplus-12 (usb)","transport":"usb","started_at_ms":1000,"backend":"vulkan-wayland"}]"#,
@@ -62,7 +62,7 @@ layer FakeGuiRunner: cradle_providers.Runner {
                 missing: false,
             }
         }
-        if program == "hydraulics" && args.len() >= 2 && args[0] == "--focus-serial" {
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "focus" {
             let ok = args[1] == "SERUSB01"
             return cradle_providers.CmdResult { exit_code: if ok { 0 } else { 1 }, stdout: "", stderr: if ok { "" } else { "session not found" }, timed_out: false, missing: false }
         }
@@ -486,7 +486,7 @@ layer PairedQrRunner: cradle_providers.Runner {
                 missing: false,
             }
         }
-        if program == "hydraulics" && args.len() >= 2 && args[0] == "--list-sessions" {
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "sessions" && args[1] == "--json" {
             return cradle_providers.CmdResult { exit_code: 0, stdout: "[]", stderr: "", timed_out: false, missing: false }
         }
         cradle_providers.CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }

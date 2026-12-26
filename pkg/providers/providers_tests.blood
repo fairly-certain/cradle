@@ -71,22 +71,22 @@ layer FakeRunner: Runner {
         if program == "hydraulics" && args.len() >= 1 && args[0] == "--version" {
             return CmdResult {
                 exit_code: 0,
-                stdout: "hydraulics 0.1.0\n",
+                stdout: "hydraulics 0.2.0\n",
                 stderr: "",
                 timed_out: false,
                 missing: false,
             }
         }
-        if program == "hydraulics" && args.len() >= 1 && args[0] == "--probe-usb" {
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "doctor" && args[1] == "--json" {
             return CmdResult {
                 exit_code: 0,
-                stdout: "{\"ok\":true,\"libusb\":true,\"adb_usb_devices\":1,\"detail\":\"libusb ready (1 USB ADB device(s) detected)\"}\n",
+                stdout: "{\"ok\":true,\"version\":\"hydraulics 0.2.0 (HYD1 protocol v1)\",\"platform\":\"linux\",\"server_jar\":{\"found\":true,\"path\":\"/usr/local/share/hydraulics/hydraulics-server.jar\",\"sha256\":\"deadbeef\",\"abis\":[\"arm64-v8a\",\"x86_64\"]},\"adb_endpoint\":\"127.0.0.1:5037\",\"adb_reachable\":true,\"direct_usb\":{\"ok\":true,\"libusb\":true,\"adb_devices\":1,\"error\":\"\"},\"sessions_dir\":\"/run/user/1000/hydraulics/sessions\"}\n",
                 stderr: "",
                 timed_out: false,
                 missing: false,
             }
         }
-        if program == "hydraulics" && args.len() >= 2 && args[0] == "--list-sessions" && args[1] == "--json" {
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "sessions" && args[1] == "--json" {
             return CmdResult {
                 exit_code: 0,
                 stdout: r#"[{"serial":"SERUSB01","pid":7777,"window_title":"cradle: oneplus-12 (usb)","transport":"usb","started_at_ms":1000,"backend":"vulkan-wayland"}]"#,
@@ -95,7 +95,7 @@ layer FakeRunner: Runner {
                 missing: false,
             }
         }
-        if program == "hydraulics" && args.len() >= 2 && args[0] == "--focus-serial" {
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "focus" {
             let ok = args[1] == "SERUSB01"
             return CmdResult {
                 exit_code: if ok { 0 } else { 1 },
@@ -197,13 +197,14 @@ test "mirror_target builds native hydraulics --peer for peer android and ios-pil
         let m = mirror_target(moto, cradle_core.ActionOptions { dry_run: true })?
         assert m.ok
         assert m.command[0] == "hydraulics"
-        assert m.command[1] == "--peer"
-        assert m.command[2] == "mac"
-        assert m.command[3] == "-s"
-        assert m.command[4] == "SERUSB02"
-        assert m.command[5] == "--window-title"
-        assert m.command[6] == "cradle: moto (mac)"
-        assert m.command[7] == "--stay-awake"
+        assert m.command[1] == "mirror"
+        assert m.command[2] == "-s"
+        assert m.command[3] == "SERUSB02"
+        assert m.command[4] == "--peer"
+        assert m.command[5] == "mac"
+        assert m.command[6] == "--window-title"
+        assert m.command[7] == "cradle: moto (mac)"
+        assert m.command[8] == "--stay-awake"
         assert !m.command.contains("sh")
         assert !m.command.contains("-c")
         assert m.message.contains("native --peer mac")
@@ -228,6 +229,7 @@ test "mirror_target_with forwards custom hydraulics_args, handles empty args, an
         let local_res = mirror_target_with(local_phone, cfg, cradle_core.ActionOptions { dry_run: true, new_display: true })?
         assert local_res.ok
         assert local_res.command[0] == "hydraulics"
+        assert local_res.command[1] == "mirror"
         assert local_res.command.contains("--max-size=1280")
         assert local_res.command.contains("--max-fps")
         assert local_res.command.contains("60")
@@ -244,8 +246,11 @@ test "mirror_target_with forwards custom hydraulics_args, handles empty args, an
         let peer_res = mirror_target_with(moto, cfg, cradle_core.ActionOptions { dry_run: true })?
         assert peer_res.ok
         assert peer_res.command[0] == "hydraulics"
-        assert peer_res.command[1] == "--peer"
-        assert peer_res.command[2] == "mac"
+        assert peer_res.command[1] == "mirror"
+        assert peer_res.command[2] == "-s"
+        assert peer_res.command[3] == "SERUSB02"
+        assert peer_res.command[4] == "--peer"
+        assert peer_res.command[5] == "mac"
         assert !peer_res.command.contains("sh")
         assert !peer_res.command.contains("-c")
         assert peer_res.command.contains("--max-size=1280")
@@ -291,12 +296,12 @@ test "mirror_target refuses to open duplicate hydraulics when serial is already 
     }
 }
 
-/// FakeRunner where SERUSB09 IS listed in `--list-sessions --json` as a stale session,
-/// `--focus-serial SERUSB09` is actually invoked and fails (exit 1), and `spawn_detached`
+/// FakeRunner where SERUSB09 IS listed in `sessions --json` as a stale session,
+/// `focus SERUSB09` is actually invoked and fails (exit 1), and `spawn_detached`
 /// verifies focus was attempted first (returning pid 5151 instead of failing).
 layer FakeStaleFocusRunner(move focus_calls: std.sync.Atomic<u64>): Runner {
     fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
-        if program == "hydraulics" && args.len() >= 2 && args[0] == "--list-sessions" && args[1] == "--json" {
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "sessions" && args[1] == "--json" {
             return CmdResult {
                 exit_code: 0,
                 stdout: r#"[{"serial":"SERUSB09","pid":8888,"window_title":"cradle: stale (usb)","transport":"usb","started_at_ms":2000,"backend":"vulkan-wayland"}]"#,
@@ -305,7 +310,7 @@ layer FakeStaleFocusRunner(move focus_calls: std.sync.Atomic<u64>): Runner {
                 missing: false,
             }
         }
-        if program == "hydraulics" && args.len() >= 2 && args[0] == "--focus-serial" && args[1] == "SERUSB09" {
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "focus" && args[1] == "SERUSB09" {
             let _ = focus_calls.fetch_add(1u64, .SeqCst)
             return CmdResult {
                 exit_code: 1,
@@ -364,7 +369,7 @@ layer FakeMissingHydraulicsRunner: Runner {
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
 }
 
-test "mirror_target invokes focus-serial for stale session and falls back to spawning fresh hydraulics" {
+test "mirror_target invokes focus for stale session and falls back to spawning fresh hydraulics" {
     let stale_target = cradle_core.Target {
         name: "oneplus-12",
         serial: "SERUSB09",
@@ -382,6 +387,7 @@ test "mirror_target invokes focus-serial for stale session and falls back to spa
         let res = mirror_target(stale_target, cradle_core.ActionOptions {})?
         assert res.ok
         assert res.command[0] == "hydraulics"
+        assert res.command[1] == "mirror"
         assert res.message.contains("launched hydraulics")
         assert res.message.contains("(pid 5151)")
     }
@@ -415,17 +421,20 @@ test "run_doctor reports installed host tools and peer reachability" {
         cfg.peers.push("mac")
         let doc = run_doctor(cfg)
         assert doc.ok
-        assert doc.tools.len() == 8
+        assert doc.tools.len() == 9
         assert doc.tools[0].name == "adb"
         assert doc.tools[1].name == "hydraulics"
         assert doc.tools[1].available
-        assert doc.tools[1].detail == "hydraulics 0.1.0"
+        assert doc.tools[1].detail == "hydraulics 0.2.0"
         assert doc.tools[3].name == "xcrun"
         assert doc.tools[7].name == "direct-usb"
         assert doc.tools[7].available
         assert doc.tools[7].detail.contains("libusb installed (1 USB ADB device(s) enumerated; interface ownership not probed")
         assert doc.tools[7].detail.contains("host ADB server")
         assert doc.tools[7].detail.contains("adb kill-server")
+        assert doc.tools[8].name == "hydraulics-server"
+        assert doc.tools[8].available
+        assert doc.tools[8].detail == "/usr/local/share/hydraulics/hydraulics-server.jar"
         assert doc.peers.len() == 1
         assert doc.peers[0].peer == "mac"
     }
@@ -491,16 +500,16 @@ layer FakeNoLibusbRunner: Runner {
         if program == "hydraulics" && args.len() >= 1 && args[0] == "--version" {
             return CmdResult {
                 exit_code: 0,
-                stdout: "hydraulics 0.1.0\n",
+                stdout: "hydraulics 0.2.0\n",
                 stderr: "",
                 timed_out: false,
                 missing: false,
             }
         }
-        if program == "hydraulics" && args.len() >= 1 && args[0] == "--probe-usb" {
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "doctor" && args[1] == "--json" {
             return CmdResult {
                 exit_code: 1,
-                stdout: "{\"ok\":false,\"libusb\":false,\"adb_usb_devices\":0,\"detail\":\"libusb-1.0.so unavailable\"}\n",
+                stdout: "{\"ok\":false,\"version\":\"hydraulics 0.2.0\",\"platform\":\"linux\",\"server_jar\":{\"found\":true,\"path\":\"/opt/hydraulics/hydraulics-server.jar\"},\"direct_usb\":{\"ok\":false,\"libusb\":false,\"adb_devices\":0,\"error\":\"libusb-1.0.so unavailable\"}}\n",
                 stderr: "",
                 timed_out: false,
                 missing: false,
@@ -530,16 +539,16 @@ layer FakeLibusbNoAdbRunner: Runner {
         if program == "hydraulics" && args.len() >= 1 && args[0] == "--version" {
             return CmdResult {
                 exit_code: 0,
-                stdout: "hydraulics 0.1.0\n",
+                stdout: "hydraulics 0.2.0\n",
                 stderr: "",
                 timed_out: false,
                 missing: false,
             }
         }
-        if program == "hydraulics" && args.len() >= 1 && args[0] == "--probe-usb" {
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "doctor" && args[1] == "--json" {
             return CmdResult {
                 exit_code: 0,
-                stdout: "{\"ok\":true,\"libusb\":true,\"adb_usb_devices\":0,\"detail\":\"libusb ready (0 USB ADB device(s) detected)\"}\n",
+                stdout: "{\"ok\":true,\"version\":\"hydraulics 0.2.0\",\"platform\":\"linux\",\"server_jar\":{\"found\":true,\"path\":\"/opt/hydraulics/hydraulics-server.jar\"},\"direct_usb\":{\"ok\":true,\"libusb\":true,\"adb_devices\":0,\"error\":\"\"}}\n",
                 stderr: "",
                 timed_out: false,
                 missing: false,
@@ -564,16 +573,144 @@ layer FakeLibusbNoAdbRunner: Runner {
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
 }
 
-test "run_doctor reports direct-usb unavailable when --probe-usb reports libusb false" {
+layer FakeMissingServerJarRunner: Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 1 && args[0] == "version" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "Android Debug Bridge version 1.0.41\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "--version" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "hydraulics 0.2.0\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "doctor" && args[1] == "--json" {
+            return CmdResult {
+                exit_code: 1,
+                stdout: "{\"ok\":false,\"version\":\"hydraulics 0.2.0\",\"platform\":\"linux\",\"server_jar\":{\"found\":false,\"path\":\"\"},\"direct_usb\":{\"ok\":true,\"libusb\":true,\"adb_devices\":1,\"error\":\"\"}}\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 127 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+}
+
+test "run_doctor reports direct-usb unavailable when doctor --json reports libusb false" {
     provide { FakeNoLibusbRunner } {
         let cfg = cradle_core.default_config()
         let doc = run_doctor(cfg)
         assert doc.ok
+        assert doc.tools.len() == 9
         assert doc.tools[1].name == "hydraulics"
         assert doc.tools[1].available
         assert doc.tools[7].name == "direct-usb"
         assert !doc.tools[7].available
         assert doc.tools[7].detail == "libusb-1.0.so unavailable"
+        assert doc.tools[8].name == "hydraulics-server"
+        assert doc.tools[8].available
+    }
+}
+
+layer FakeIncompatibleServerJarRunner: Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 1 && args[0] == "version" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "Android Debug Bridge version 1.0.41\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "--version" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "hydraulics 0.2.0\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "doctor" && args[1] == "--json" {
+            return CmdResult {
+                exit_code: 1,
+                stdout: "{\"ok\":false,\"version\":\"hydraulics 0.2.0\",\"platform\":\"linux\",\"server_jar\":{\"found\":false,\"path\":\"/bad/jar\",\"sha256\":\"\",\"abis\":[],\"error\":\"incompatible legacy hydraulics-server.jar (missing v2 marker)\"},\"direct_usb\":{\"ok\":true,\"libusb\":true,\"adb_devices\":1,\"error\":\"\"}}\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 127 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+}
+
+test "run_doctor reports hydraulics-server missing while preserving honest direct-usb readiness" {
+    provide { FakeMissingServerJarRunner } {
+        let cfg = cradle_core.default_config()
+        let doc = run_doctor(cfg)
+        assert doc.ok
+        assert doc.tools.len() == 9
+        assert doc.tools[7].name == "direct-usb"
+        assert doc.tools[7].available
+        assert doc.tools[7].detail.contains("libusb installed (1 USB ADB device(s) enumerated; interface ownership not probed")
+        assert doc.tools[8].name == "hydraulics-server"
+        assert !doc.tools[8].available
+        assert doc.tools[8].detail.contains("hydraulics-server.jar not found")
+    }
+}
+
+test "run_doctor surfaces server_jar.error for incompatible or unreadable hydraulics-server.jar" {
+    provide { FakeIncompatibleServerJarRunner } {
+        let cfg = cradle_core.default_config()
+        let doc = run_doctor(cfg)
+        assert doc.ok
+        assert doc.tools.len() == 9
+        assert doc.tools[7].name == "direct-usb"
+        assert doc.tools[7].available
+        assert doc.tools[8].name == "hydraulics-server"
+        assert !doc.tools[8].available
+        assert doc.tools[8].detail == "incompatible legacy hydraulics-server.jar (missing v2 marker)"
     }
 }
 
@@ -586,6 +723,8 @@ test "run_doctor reports direct-usb ready without host ADB warning when adb is a
         assert doc.tools[7].name == "direct-usb"
         assert doc.tools[7].available
         assert doc.tools[7].detail == "libusb installed (0 USB ADB device(s) enumerated; interface ownership not probed)"
+        assert doc.tools[8].name == "hydraulics-server"
+        assert doc.tools[8].available
     }
 }
 
@@ -828,10 +967,11 @@ test "ssh_control_dir enables ControlMaster multiplexing in peer discovery and m
             if m_opt is .Some(m) {
                 assert m.ok
                 assert m.command[0] == "hydraulics"
-                assert m.command[1] == "--peer"
-                assert m.command[2] == "mac"
-                assert m.command[3] == "-s"
-                assert m.command[4] == "SERUSB02"
+                assert m.command[1] == "mirror"
+                assert m.command[2] == "-s"
+                assert m.command[3] == "SERUSB02"
+                assert m.command[4] == "--peer"
+                assert m.command[5] == "mac"
                 assert !m.command.contains("sh")
                 assert !m.command.contains("-c")
                 assert m.message.contains("native --peer mac")
@@ -1352,7 +1492,7 @@ layer FakeDirectFocusRunner(
     move direct_ok: std.sync.Shared<std.sync.Atomic<u64>>,
 ): Runner {
     fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
-        if program == "hydraulics" && args.len() >= 2 && args[0] == "--focus-serial" {
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "focus" {
             std.sync.Shared.with(hyd_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
             return CmdResult {
                 exit_code: if focus_cli_ok { 0 } else { 1 },
@@ -1500,7 +1640,7 @@ test "mirror_target uses direct Unix IPC for ok/ok_fallback/err, forwards activa
     assert std.sync.Shared.with(s3, |a| a.load(.SeqCst)) == 0
     assert std.sync.Shared.with(d3, |a| a.load(.SeqCst)) == 1
 
-    // 4. Direct socket connect failure (.None) falls back cleanly to hydraulics --focus-serial.
+    // 4. Direct socket connect failure (.None) falls back cleanly to hydraulics focus.
     let h4 = std.sync.Shared.new_atomic(0u64)
     let s4 = std.sync.Shared.new_atomic(0u64)
     let d4 = std.sync.Shared.new_atomic(0u64)
@@ -2239,8 +2379,11 @@ test "mirror_target isolates local vs peer emulator-5554 sessions" {
         let res = mirror_target(mac_emu, cradle_core.ActionOptions {})?
         assert res.ok
         assert res.command[0] == "hydraulics"
-        assert res.command[1] == "--peer"
-        assert res.command[2] == "mac"
+        assert res.command[1] == "mirror"
+        assert res.command[2] == "-s"
+        assert res.command[3] == "emulator-5554"
+        assert res.command[4] == "--peer"
+        assert res.command[5] == "mac"
         assert !res.command.contains("sh")
         assert res.message.contains("native --peer mac")
     }
@@ -2390,7 +2533,7 @@ layer FakePeerDirectUnavailableRunner(
     move spawn_calls: std.sync.Shared<std.sync.Atomic<u64>>,
 ): Runner {
     fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
-        if program == "hydraulics" && args.len() >= 2 && args[0] == "--focus-serial" {
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "focus" {
             std.sync.Shared.with(focus_cli_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
             return CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
         }
@@ -2437,7 +2580,7 @@ layer FakePeerDirectUnavailableRunner(
     }
 }
 
-test "mirror_target never calls hydraulics --focus-serial when peer direct IPC is unavailable" {
+test "mirror_target never calls hydraulics focus when peer direct IPC is unavailable" {
     let mac_emu = cradle_core.Target {
         name: "mac-emu",
         serial: "emulator-5554",
@@ -2463,8 +2606,11 @@ test "mirror_target never calls hydraulics --focus-serial when peer direct IPC i
         let res = mirror_target(mac_emu, cradle_core.ActionOptions {})?
         assert res.ok
         assert res.command[0] == "hydraulics"
-        assert res.command[1] == "--peer"
-        assert res.command[2] == "mac"
+        assert res.command[1] == "mirror"
+        assert res.command[2] == "-s"
+        assert res.command[3] == "emulator-5554"
+        assert res.command[4] == "--peer"
+        assert res.command[5] == "mac"
         assert !res.command.contains("sh")
         assert res.message.contains("native --peer mac")
     }
@@ -2510,7 +2656,7 @@ layer FakeCliFocusExitRunner(
     move spawn_calls: std.sync.Shared<std.sync.Atomic<u64>>,
 ): Runner {
     fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
-        if program == "hydraulics" && args.len() >= 2 && args[0] == "--focus-serial" {
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "focus" {
             std.sync.Shared.with(focus_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
             return CmdResult { exit_code, stdout: "", stderr: "focus status", timed_out: false, missing: false }
         }
@@ -2552,7 +2698,7 @@ layer FakeCliFocusExitRunner(
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
 }
 
-test "mirror_target preserves all four focus states across CLI --focus-serial fallback" {
+test "mirror_target preserves all four focus states across CLI focus fallback" {
     // exit 0 -> Focused
     let f0 = std.sync.Shared.new_atomic(0u64)
     let s0 = std.sync.Shared.new_atomic(0u64)

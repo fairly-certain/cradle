@@ -25,7 +25,7 @@ Cradle replaces brittle `hydraulics`, `adb`, `emulator`, and `simctl` shell alia
 ## Highlights
 
 - **One phone, one row.** Deduplicates USB, wireless mDNS (`_adb-tls-connect._tcp`), TCP/IP (`ip:port`), and SSH-peer routes for the same physical hardware via canonical serial extraction and `ro.serialno` verification. Switch transports in the inspector or with `--route usb|wifi|local|<peer>`.
-- **Single-instance mirroring.** Launching `hydraulics` on a device that is already mirrored queries its session JSON IPC and raises the existing window instead of opening duplicates. Peer-hosted Android devices automatically tunnel ADB over SSH on an ephemeral localhost port.
+- **Single-instance mirroring.** Launching `hydraulics mirror` on a device that is already mirrored queries its session JSON IPC and raises the existing window instead of opening duplicates. Peer-hosted Android devices route directly through `hydraulics --peer`.
 - **Built-in QR wireless pairing.** Zero-dependency ISO/IEC 18004 QR generator (`cradle pair` in the terminal or **Pair phone** in `cradle-gui`). Scan from Android **Developer options -> Wireless debugging -> Pair device with QR code** to pair and auto-connect.
 - **Agent-friendly CLI.** Every command supports `--json`, `--dry-run`, structured JSON errors (`NotFound`, `Ambiguous`, `BusyOwner`, `RouteConflict`, `Unsupported`), explicit `capabilities` / `limitations`, busy-owner and port-conflict guards, and `cradle doctor --json`.
 - **Native GPU desktop app.** Monochrome dark UI built on Blood `pkg/ui` (Metal + AppKit on macOS, Wayland/X11 + `wgpu-native` Vulkan on Linux) with GPU vector icons, spring selection highlight, morphing device portrait, inline deep-link opener, bottom logs drawer, and background discovery on startup.

@@ -411,88 +411,109 @@ priv fn probe_tool(spec: ToolSpec) -> cradle_core.ToolCheck needs { Runner } {
     cradle_core.ToolCheck { name: spec.label.clone(), available: true, role: spec.role.clone(), detail }
 }
 
-@derive(std.Json)
-priv struct UsbProbeDoc {
-    ok: bool = false
-    libusb: bool = false
-    adb_usb_devices: i64 = 0
-    detail: str = ""
-}
-
-priv fn check_direct_usb_readiness(adb_ok: bool, hydraulics_ok: bool) -> cradle_core.ToolCheck needs { Runner } {
-    let role = "optional exclusive USB ADB library support (--direct-usb, non-destructive probe)"
+priv fn check_hydraulics_doctor(adb_ok: bool, hydraulics_ok: bool) -> (cradle_core.ToolCheck, Option<cradle_core.ToolCheck>) needs { Runner } {
+    let usb_role = "optional exclusive USB ADB library support (--direct-usb, non-destructive probe)"
+    let jar_role = "Android server jar for hydraulics mirroring and daemon RPCs"
     if !hydraulics_ok {
-        return cradle_core.ToolCheck {
-            name: "direct-usb",
-            available: false,
-            role,
-            detail: "hydraulics not found on PATH; --direct-usb unavailable",
-        }
-    }
-    let args: Vec<str> = ["--probe-usb"]
-    let res = Runner.run("hydraulics", move args, 1500)
-    if res.missing {
-        return cradle_core.ToolCheck {
-            name: "direct-usb",
-            available: false,
-            role,
-            detail: "hydraulics not found on PATH; --direct-usb unavailable",
-        }
-    }
-    if res.timed_out {
-        return cradle_core.ToolCheck {
-            name: "direct-usb",
-            available: false,
-            role,
-            detail: "hydraulics --probe-usb timed out",
-        }
-    }
-    let trimmed = res.stdout.trim()
-    let parsed: Option<UsbProbeDoc> = if !trimmed.is_empty() {
-        try { std.json.decode<UsbProbeDoc>(trimmed)? }
-    } else {
-        .None
-    }
-    if res.exit_code == 0 {
-        if parsed is .Some(doc) {
-            if doc.ok && doc.libusb {
-                let detail = if adb_ok {
-                    "libusb installed (${doc.adb_usb_devices} USB ADB device(s) enumerated; interface ownership not probed, stop host ADB server with 'adb kill-server' if busy)"
-                } else {
-                    "libusb installed (${doc.adb_usb_devices} USB ADB device(s) enumerated; interface ownership not probed)"
-                }
-                return cradle_core.ToolCheck {
-                    name: "direct-usb",
-                    available: true,
-                    role,
-                    detail,
-                }
-            }
-            if !doc.detail.is_empty() {
-                return cradle_core.ToolCheck {
-                    name: "direct-usb",
-                    available: false,
-                    role,
-                    detail: doc.detail.clone(),
-                }
-            }
-        }
-        return cradle_core.ToolCheck {
-            name: "direct-usb",
-            available: false,
-            role,
-            detail: "libusb unavailable",
-        }
-    }
-    if parsed is .Some(doc) {
-        if !doc.detail.is_empty() {
-            return cradle_core.ToolCheck {
+        return (
+            cradle_core.ToolCheck {
                 name: "direct-usb",
                 available: false,
-                role,
-                detail: doc.detail.clone(),
+                role: usb_role,
+                detail: "hydraulics not found on PATH; --direct-usb unavailable",
+            },
+            .None,
+        )
+    }
+    let args: Vec<str> = ["doctor", "--json"]
+    let res = Runner.run("hydraulics", move args, 1500)
+    if res.missing {
+        return (
+            cradle_core.ToolCheck {
+                name: "direct-usb",
+                available: false,
+                role: usb_role,
+                detail: "hydraulics not found on PATH; --direct-usb unavailable",
+            },
+            .None,
+        )
+    }
+    if res.timed_out {
+        return (
+            cradle_core.ToolCheck {
+                name: "direct-usb",
+                available: false,
+                role: usb_role,
+                detail: "hydraulics doctor --json timed out",
+            },
+            .None,
+        )
+    }
+    let trimmed = res.stdout.trim()
+    let parsed = cradle_core.parse_hydraulics_doctor(trimmed)
+    if parsed is .Some(doc) {
+        let server_check = if doc.server_jar.found {
+            let jar_detail = if !doc.server_jar.path.is_empty() {
+                doc.server_jar.path.clone()
+            } else {
+                "found"
+            }
+            cradle_core.ToolCheck {
+                name: "hydraulics-server",
+                available: true,
+                role: jar_role,
+                detail: jar_detail,
+            }
+        } else {
+            let jar_detail = if !doc.server_jar.error.is_empty() {
+                doc.server_jar.error.clone()
+            } else {
+                "hydraulics-server.jar not found by 'hydraulics doctor --json'"
+            }
+            cradle_core.ToolCheck {
+                name: "hydraulics-server",
+                available: false,
+                role: jar_role,
+                detail: jar_detail,
             }
         }
+        let usb_check = if doc.direct_usb.ok && doc.direct_usb.libusb {
+            let detail = if adb_ok {
+                "libusb installed (${doc.direct_usb.adb_devices} USB ADB device(s) enumerated; interface ownership not probed, stop host ADB server with 'adb kill-server' if busy)"
+            } else {
+                "libusb installed (${doc.direct_usb.adb_devices} USB ADB device(s) enumerated; interface ownership not probed)"
+            }
+            cradle_core.ToolCheck {
+                name: "direct-usb",
+                available: true,
+                role: usb_role,
+                detail,
+            }
+        } else {
+            let detail = if !doc.direct_usb.error.is_empty() {
+                doc.direct_usb.error.clone()
+            } else {
+                "libusb unavailable"
+            }
+            cradle_core.ToolCheck {
+                name: "direct-usb",
+                available: false,
+                role: usb_role,
+                detail,
+            }
+        }
+        return (usb_check, .Some(server_check))
+    }
+    if res.exit_code == 0 {
+        return (
+            cradle_core.ToolCheck {
+                name: "direct-usb",
+                available: false,
+                role: usb_role,
+                detail: "libusb unavailable (unreadable hydraulics doctor --json output)",
+            },
+            .None,
+        )
     }
     let err_detail = res.stderr.trim()
     let detail = if !err_detail.is_empty() {
@@ -500,14 +521,17 @@ priv fn check_direct_usb_readiness(adb_ok: bool, hydraulics_ok: bool) -> cradle_
     } else if !trimmed.is_empty() {
         trimmed
     } else {
-        "libusb unavailable (hydraulics --probe-usb exited ${res.exit_code})"
+        "libusb unavailable (hydraulics doctor --json exited ${res.exit_code})"
     }
-    cradle_core.ToolCheck {
-        name: "direct-usb",
-        available: false,
-        role,
-        detail,
-    }
+    (
+        cradle_core.ToolCheck {
+            name: "direct-usb",
+            available: false,
+            role: usb_role,
+            detail,
+        },
+        .None,
+    )
 }
 
 pub fn run_doctor(config: cradle_core.CradleConfig) -> cradle_core.DoctorOutput needs { Runner } {
@@ -524,7 +548,11 @@ pub fn run_doctor(config: cradle_core.CradleConfig) -> cradle_core.DoctorOutput 
     let adb_ok = tools[0].available
     let hyd_ok = tools[1].available
     let xc_ok = tools[3].available
-    tools.push(check_direct_usb_readiness(adb_ok, hyd_ok))
+    let (usb_check, server_check) = check_hydraulics_doctor(adb_ok, hyd_ok)
+    tools.push(usb_check)
+    if server_check is .Some(sc) {
+        tools.push(sc)
+    }
 
     let peers = Vec.new<cradle_core.PeerCheck>()
     let ctl_dir = ssh_control_dir()
@@ -921,7 +949,7 @@ pub fn list_hydraulics_sessions() -> Vec<cradle_core.HydraulicsSession> needs { 
     if resolve_hydraulics_sessions_dir() is .Some(dir) {
         return list_hydraulics_sessions_in_dir(dir)
     }
-    let args: Vec<str> = ["--list-sessions", "--json"]
+    let args: Vec<str> = ["sessions", "--json"]
     let res = Runner.run("hydraulics", move args, 1500)
     if res.missing || res.timed_out || res.exit_code != 0 {
         return Vec.new<cradle_core.HydraulicsSession>()
@@ -1266,8 +1294,12 @@ priv fn focus_hydraulics_session_direct(dir: str, serial: str, pid: u32) -> Dire
     .Unavailable
 }
 
-priv fn focus_hydraulics_session(serial: str) -> DirectFocusResult needs { Runner } {
-    let args: Vec<str> = ["--focus-serial", serial.clone()]
+priv fn focus_hydraulics_session(serial: str, peer: str) -> DirectFocusResult needs { Runner } {
+    let args: Vec<str> = ["focus", serial.clone()]
+    if !peer.is_empty() {
+        args.push("--peer")
+        args.push(peer.clone())
+    }
     let res = Runner.run("hydraulics", move args, 2000)
     if res.missing || res.timed_out {
         return .Unavailable
@@ -1558,7 +1590,7 @@ pub fn mirror_target_with(t: cradle_core.Target, config: cradle_core.CradleConfi
     }
 
     // Single-instance guard: focus an existing hydraulics session directly via its Unix IPC socket,
-    // falling back to `hydraulics --focus-serial` only for local sessions (never peer-hosted targets,
+    // falling back to `hydraulics focus <serial>` only for local sessions (never peer-hosted targets,
     // so a peer lookup cannot activate a local mirror sharing the same serial).
     if !options.dry_run && !options.new_display {
         let sessions = list_hydraulics_sessions()
@@ -1571,7 +1603,7 @@ pub fn mirror_target_with(t: cradle_core.Target, config: cradle_core.CradleConfi
             let outcome = match direct {
                 .Unavailable => {
                     if t.peer.is_empty() {
-                        focus_hydraulics_session(t.serial)
+                        focus_hydraulics_session(t.serial, t.peer)
                     } else {
                         DirectFocusResult.Unavailable
                     }
@@ -1607,12 +1639,13 @@ pub fn mirror_target_with(t: cradle_core.Target, config: cradle_core.CradleConfi
 
     let title_suffix = if !t.peer.is_empty() { t.peer.clone() } else { t.transport.clone() }
     let hyd_args = Vec.new<str>()
+    hyd_args.push("mirror")
+    hyd_args.push("-s")
+    hyd_args.push(t.serial.clone())
     if !t.peer.is_empty() {
         hyd_args.push("--peer")
         hyd_args.push(t.peer.clone())
     }
-    hyd_args.push("-s")
-    hyd_args.push(t.serial.clone())
     hyd_args.push("--window-title")
     hyd_args.push("cradle: ${t.name} ($title_suffix)")
     let ai: u64 = 0
