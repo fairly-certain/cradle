@@ -138,6 +138,7 @@ layer FakeRunner: Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
 }
 
 test "discover_all_with merges local android, avds, sw mobile, and mac ssh peer targets" {
@@ -341,6 +342,7 @@ layer FakeStaleFocusRunner(move focus_calls: std.sync.Atomic<u64>): Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
 }
 
 layer FakeMissingHydraulicsRunner: Runner {
@@ -363,6 +365,7 @@ layer FakeMissingHydraulicsRunner: Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
 }
 
 test "mirror_target invokes focus-serial for stale session and falls back to spawning fresh hydraulics" {
@@ -482,6 +485,7 @@ layer FakeLinuxProcRunner(move hyd_calls: std.sync.Shared<std.sync.Atomic<u64>>)
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
 }
 
 test "list_hydraulics_sessions reads session files in-process on Linux /proc without spawning hydraulics" {
@@ -541,6 +545,7 @@ layer FakeFastPathRunner(move ssh_calls: std.sync.Shared<std.sync.Atomic<u64>>, 
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
 }
 
 test "resolve_target_local_first skips slow peer and sw discovery for exact local ready usb/emulator targets" {
@@ -640,6 +645,7 @@ layer FakeMuxRunner(move saw_mux_probe: std.sync.Shared<std.sync.Atomic<u64>>, m
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
 }
 
 test "ssh_control_dir enables ControlMaster multiplexing and -O forward/-O cancel in peer tunnel" {
@@ -722,6 +728,7 @@ layer FakeRouteFallbackRunner(move adb_devices_calls: std.sync.Shared<std.sync.A
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
 }
 
 test "resolve_target_local_first falls back on --route local offline usb and does not double-run adb on --route wifi" {
@@ -776,6 +783,7 @@ layer FakeXdgDirRunner(xdg_dir: str): Runner {
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
 }
 
 test "ssh_control_dir rejects paths of length 46..=55, whitespace, and percent" {
@@ -899,6 +907,7 @@ layer FakeMacSessionsRunner(move hyd_calls: std.sync.Shared<std.sync.Atomic<u64>
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(pid: u32) -> bool { pid == 101u32 }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
 }
 
 test "list_hydraulics_sessions scans session files in-process without /proc or hydraulics subprocess" {
@@ -992,6 +1001,7 @@ layer FakePeerRouteRunner(
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
 }
 
 test "resolve_target_local_first targets peer adb fast-path on --route <peer> and falls back cleanly" {
@@ -1095,4 +1105,264 @@ test "resolve_target_local_first targets peer adb fast-path on --route <peer> an
     std.sync.Shared.release_atomic(move full)
     std.sync.Shared.release_atomic(move non_peer)
     std.sync.Shared.release_atomic(move other_peer)
+}
+
+layer FakeDirectFocusRunner(
+    reply: Option<str>,
+    xdg_token: Option<str>,
+    startup_id: Option<str>,
+    focus_cli_ok: bool,
+    want_sock: str,
+    want_payload: str,
+    move hyd_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move spawn_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move direct_ok: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "--focus-serial" {
+            std.sync.Shared.with(hyd_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult {
+                exit_code: if focus_cli_ok { 0 } else { 1 },
+                stdout: "",
+                stderr: if focus_cli_ok { "" } else { "cli focus failed" },
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } {
+        std.sync.Shared.with(spawn_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        6161
+    }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/run/user/1000") }
+        if key == "XDG_ACTIVATION_TOKEN" { return xdg_token.clone() }
+        if key == "DESKTOP_STARTUP_ID" { return startup_id.clone() }
+        .None
+    }
+    fn file_exists(path: str) -> bool { path == "/proc/self/stat" }
+    fn list_dir(path: str) -> Vec<str> {
+        if path == "/run/user/1000/hydraulics/sessions" {
+            return ["session-SERLIVE-777.json"]
+        }
+        Vec.new<str>()
+    }
+    fn read_file(path: str) -> Option<str> {
+        if path == "/run/user/1000/hydraulics/sessions/session-SERLIVE-777.json" {
+            return .Some(r#"{"serial":"SERLIVE","pid":777,"window_title":"live","transport":"usb","started_at_ms":100,"backend":"vulkan"}"#)
+        }
+        if path == "/proc/777/stat" {
+            return .Some("777 (hydraulics) S 1 1 1 0 -1 0 0 0 0 0")
+        }
+        .None
+    }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(socket_path: str, payload: str, _timeout_ms: u64) -> Option<str> {
+        if socket_path == want_sock && payload == want_payload {
+            std.sync.Shared.with(direct_ok, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        }
+        reply.clone()
+    }
+}
+
+priv fn make_live_target(serial: str) -> cradle_core.Target {
+    cradle_core.Target {
+        name: "pixel-9",
+        serial: serial.clone(),
+        platform: "android",
+        location: "local",
+        transport: "usb",
+        state: "ready",
+        owner: "idle",
+        model: "Pixel 9",
+        peer: "",
+        capabilities: ["mirror"],
+        limitations: Vec.new<str>(),
+    }
+}
+
+priv fn recv_str_opt(ch: std.sync.Channel<str>) -> Option<str> {
+    match ch.try_recv() {
+        .Ok { value } => .Some(value)
+        .Err { .. } => .None
+    }
+}
+
+test "mirror_target uses direct Unix IPC for ok/ok_fallback/err, forwards activation tokens, and falls back on connect failure" {
+    let want_sock = "/run/user/1000/hydraulics/sessions/SERLIVE.777.sock"
+
+    // 1. Direct "ok" reply forwards XDG_ACTIVATION_TOKEN and makes 0 subprocess calls.
+    let h1 = std.sync.Shared.new_atomic(0u64)
+    let s1 = std.sync.Shared.new_atomic(0u64)
+    let d1 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move h1)
+        std.sync.Shared.release_atomic(move s1)
+        std.sync.Shared.release_atomic(move d1)
+    }
+    provide { FakeDirectFocusRunner(.Some("ok\n"), .Some("xdg-tok-1"), .Some("desk-tok-2"), false, want_sock, "focus xdg-tok-1\n", std.sync.Shared.share(h1), std.sync.Shared.share(s1), std.sync.Shared.share(d1)) } {
+        let res = mirror_target(make_live_target("SERLIVE"), cradle_core.ActionOptions {})?
+        assert res.ok
+        assert res.command.len() == 0
+        assert res.message.contains("pid 777")
+        assert res.message.contains("focused existing window")
+    }
+    assert std.sync.Shared.with(h1, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(s1, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(d1, |a| a.load(.SeqCst)) == 1
+
+    // 2. Direct "ok_fallback" falls back cleanly to DESKTOP_STARTUP_ID when XDG token is invalid, reports honestly, 0 subprocess calls.
+    let h2 = std.sync.Shared.new_atomic(0u64)
+    let s2 = std.sync.Shared.new_atomic(0u64)
+    let d2 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move h2)
+        std.sync.Shared.release_atomic(move s2)
+        std.sync.Shared.release_atomic(move d2)
+    }
+    provide { FakeDirectFocusRunner(.Some("ok_fallback\n"), .Some("bad token"), .Some("desk-tok-2"), false, want_sock, "focus desk-tok-2\n", std.sync.Shared.share(h2), std.sync.Shared.share(s2), std.sync.Shared.share(d2)) } {
+        let res = mirror_target(make_live_target("SERLIVE"), cradle_core.ActionOptions {})?
+        assert res.ok
+        assert res.command.len() == 0
+        assert res.message.contains("compositor did not activate focus")
+        assert !res.message.contains("focused existing window")
+    }
+    assert std.sync.Shared.with(h2, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(s2, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(d2, |a| a.load(.SeqCst)) == 1
+
+    // 3. Direct "err" fails honestly without spawning a duplicate hydraulics instance.
+    let h3 = std.sync.Shared.new_atomic(0u64)
+    let s3 = std.sync.Shared.new_atomic(0u64)
+    let d3 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move h3)
+        std.sync.Shared.release_atomic(move s3)
+        std.sync.Shared.release_atomic(move d3)
+    }
+    provide { FakeDirectFocusRunner(.Some("err\n"), .None, .None, false, want_sock, "focus\n", std.sync.Shared.share(h3), std.sync.Shared.share(s3), std.sync.Shared.share(d3)) } {
+        let saw_cmd_failed = false
+        try {
+            let _ = mirror_target(make_live_target("SERLIVE"), cradle_core.ActionOptions {})?
+        } catch {
+            ProviderError { kind, .. } => {
+                saw_cmd_failed = kind == .CommandFailed
+            }
+            cradle_core.TargetError { .. } => {
+                assert false
+            }
+        }
+        assert saw_cmd_failed
+    }
+    assert std.sync.Shared.with(h3, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(s3, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(d3, |a| a.load(.SeqCst)) == 1
+
+    // 4. Direct socket connect failure (.None) falls back cleanly to hydraulics --focus-serial.
+    let h4 = std.sync.Shared.new_atomic(0u64)
+    let s4 = std.sync.Shared.new_atomic(0u64)
+    let d4 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move h4)
+        std.sync.Shared.release_atomic(move s4)
+        std.sync.Shared.release_atomic(move d4)
+    }
+    provide { FakeDirectFocusRunner(.None, .None, .None, true, want_sock, "focus\n", std.sync.Shared.share(h4), std.sync.Shared.share(s4), std.sync.Shared.share(d4)) } {
+        let res = mirror_target(make_live_target("SERLIVE"), cradle_core.ActionOptions {})?
+        assert res.ok
+        assert res.message.contains("focused existing window")
+    }
+    assert std.sync.Shared.with(h4, |a| a.load(.SeqCst)) == 1
+    assert std.sync.Shared.with(s4, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(d4, |a| a.load(.SeqCst)) == 1
+}
+
+test "Runner.Live unix_roundtrip completes loopback exchange and enforces bounded timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Runner.Live } {
+        let pid = std.os.current_pid()
+        let sock_ok = "/tmp/cradle-ipc-ok-$pid.sock"
+        let sock_hang = "/tmp/cradle-ipc-hang-$pid.sock"
+        let _ = try { std.sys.Fs.remove(sock_ok)? }
+        let _ = try { std.sys.Fs.remove(sock_hang)? }
+        defer {
+            let _ = try { std.sys.Fs.remove(sock_ok)? }
+            let _ = try { std.sys.Fs.remove(sock_hang)? }
+        }
+
+        // 1. Live loopback exchange: listener reads payload and replies "ok\n".
+        let ready_ok = std.sync.Channel.new<bool>(1)
+        let got_req = std.sync.Channel.new<str>(2)
+        defer std.sync.Channel.release(move ready_ok)
+        defer std.sync.Channel.release(move got_req)
+        let reply_opt: Option<str> = .None
+        scope {
+            let srv = fork {
+                let l_ok_opt: Option<std.os.Fd> = try { std.sys.Unix.listen(sock_ok, 2)? }
+                if move l_ok_opt is .Some(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    let _ = ready_ok.try_send(true)
+                    if (try std.sys.Unix.accept(lfd)) is .Ok(cfd) {
+                        defer std.sys.Net.close_quiet(move cfd)
+                        let buf = std.bytes.Bytes.with_capacity(64)
+                        let _ = try { std.sys.Net.recv_upto(cfd, mut buf, 64)? }
+                        let req_txt = std.text.from_utf8_slice(buf.view_of()) catch {
+                            std.Malformed { .. } => "<invalid-utf8>"
+                        }
+                        let _ = got_req.try_send(req_txt)
+                        let _ = try { std.sys.Net.send(cfd, b"ok\n")? }
+                    }
+                } else {
+                    let _ = ready_ok.try_send(false)
+                }
+            }
+            let started = (try ready_ok.recv()).unwrap_or(false)
+            assert started
+            reply_opt = Runner.unix_roundtrip(sock_ok, "focus tok-loop\n", 500u64)
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert reply_opt == .Some("ok\n")
+        assert recv_str_opt(got_req) == .Some("focus tok-loop\n")
+
+        // 2. Unresponsive listener: client times out within bounded deadline.
+        let ready_hang = std.sync.Channel.new<bool>(1)
+        let release_hang = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move ready_hang)
+        defer std.sync.Channel.release(move release_hang)
+        let hang_reply: Option<str> = .Some("unexpected")
+        let elapsed_ms: u64 = 0
+        scope {
+            let srv = fork {
+                let l_hang_opt: Option<std.os.Fd> = try { std.sys.Unix.listen(sock_hang, 2)? }
+                if move l_hang_opt is .Some(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    let _ = ready_hang.try_send(true)
+                    if (try std.sys.Unix.accept(lfd)) is .Ok(cfd) {
+                        defer std.sys.Net.close_quiet(move cfd)
+                        let _ = try release_hang.recv()
+                    }
+                } else {
+                    let _ = ready_hang.try_send(false)
+                }
+            }
+            let started = (try ready_hang.recv()).unwrap_or(false)
+            assert started
+            let t0 = std.sys.Clock.now()
+            hang_reply = Runner.unix_roundtrip(sock_hang, "focus\n", 100u64)
+            let t1 = std.sys.Clock.now()
+            let _ = release_hang.try_send(true)
+            elapsed_ms = (if t1 > t0 { t1 - t0 } else { 0 }) / 1_000_000u64
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert hang_reply.is_none()
+        assert elapsed_ms >= 80 && elapsed_ms < 1000
+    }
 }

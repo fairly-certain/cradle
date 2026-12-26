@@ -28,10 +28,10 @@ test: test-vm test-release
 check: typecheck lint test-release
 
 build:
-	$(BLOOD) build --release cradle.main -o cradle
+	$(BLOOD) build --release --opt 3 --lto thin cradle.main -o cradle
 
 build-gui:
-	$(GUI_ENV) $(BLOOD) build --release cradle_gui.main -o cradle-gui
+	$(GUI_ENV) $(BLOOD) build --release --opt 3 --lto thin cradle_gui.main -o cradle-gui
 
 build-all: build build-gui
 

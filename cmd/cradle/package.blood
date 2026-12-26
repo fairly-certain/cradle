@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "cradle_core", source: .Path { path: "../../pkg/core" }, caps: [] }
-        Dep { name: "cradle_providers", source: .Path { path: "../../pkg/providers" }, caps: [.Process, .Env, .Fs, .Clock, .Scheduler, .Random] }
+        Dep { name: "cradle_providers", source: .Path { path: "../../pkg/providers" }, caps: [.Process, .Env, .Fs, .Clock, .Scheduler, .Random, .Net] }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
     ]
 }

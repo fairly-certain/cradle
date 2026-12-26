@@ -68,6 +68,119 @@ pub service Runner {
     fn random_bytes(count: u64) -> Vec<u8>
     fn sleep_ms(ms: u64)
     fn pid_alive(pid: u32) -> bool
+    fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str>
+}
+
+const UNIX_IPC_POLL_TOKEN: u64 = 1
+const UNIX_IPC_MAX_REPLY_BYTES: u64 = 64
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if deadline_ns > now_ns { deadline_ns - now_ns } else { 0 }
+}
+
+priv fn sys_unix_roundtrip(
+    socket_path: str,
+    payload: str,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if socket_path.is_empty() {
+        return .None
+    }
+    let fd = std.sys.Unix.connect(socket_path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        return .None
+    }
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let write_interest = std.sys.Interest.of(.Writable)
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: UNIX_IPC_POLL_TOKEN }, write_interest)) is .Err(_) {
+        return .None
+    }
+
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let req = std.bytes.Bytes.from_vec(std.bytes.of_str(payload))
+    let sent: u64 = 0
+    while sent < req.len() {
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, req, sent)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => return .None
+            .Ok(n) => sent += n
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    let now_ns = std.sys.Clock.now()
+                    if now_ns >= deadline_ns {
+                        return .None
+                    }
+                    events.clear()
+                    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns))) catch {
+                        std.sys.IoError { .. } => return .None,
+                    }
+                } else {
+                    return .None
+                }
+            }
+        }
+    }
+
+    let read_interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: UNIX_IPC_POLL_TOKEN }, read_interest)) is .Err(_) {
+        return .None
+    }
+
+    let reply = std.bytes.Bytes.with_capacity(UNIX_IPC_MAX_REPLY_BYTES)
+    loop {
+        if reply.len() >= UNIX_IPC_MAX_REPLY_BYTES {
+            break
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut reply, UNIX_IPC_MAX_REPLY_BYTES - reply.len())?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => break
+            .Ok(_) => {
+                let raw = reply.view_of()
+                let done = loop (i: u64 = 0) {
+                    if i >= raw.len() { break false }
+                    if raw[i] == '\n' { break true }
+                    continue(i + 1)
+                }
+                if done { break }
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    let now_ns = std.sys.Clock.now()
+                    if now_ns >= deadline_ns {
+                        return .None
+                    }
+                    events.clear()
+                    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns))) catch {
+                        std.sys.IoError { .. } => return .None,
+                    }
+                } else {
+                    return .None
+                }
+            }
+        }
+    }
+    match try std.text.from_utf8_slice(reply.view_of()) {
+        .Ok(text) => .Some(text)
+        .Err(_) => .None
+    }
 }
 
 priv fn is_linux_proc_stat_hydraulics_alive(stat: str) -> bool {
@@ -191,7 +304,7 @@ priv fn new_cmd(program: str, move args: Vec<str>, timeout_ms: u64) -> std.sys.C
     cmd
 }
 
-pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult {
         let cmd = new_cmd(program, move args, timeout_ms)
         try {
@@ -356,10 +469,14 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
     fn pid_alive(pid: u32) -> bool {
         sys_pid_alive(pid)
     }
+
+    fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str> {
+        sys_unix_roundtrip(socket_path, payload, timeout_ms)
+    }
 }
 
 /// Worker-safe Runner layer that does not require `std.sys.Env`, suitable inside `fork { ... }`.
-pub layer Runner.Worker(android_home: str, home_dir: str, xdg_runtime_dir: str): Runner needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+pub layer Runner.Worker(android_home: str, home_dir: str, xdg_runtime_dir: str): Runner needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult {
         let cmd = new_cmd(program, move args, timeout_ms)
         try {
@@ -532,5 +649,9 @@ pub layer Runner.Worker(android_home: str, home_dir: str, xdg_runtime_dir: str):
 
     fn pid_alive(pid: u32) -> bool {
         sys_pid_alive(pid)
+    }
+
+    fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str> {
+        sys_unix_roundtrip(socket_path, payload, timeout_ms)
     }
 }

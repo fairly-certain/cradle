@@ -716,6 +716,42 @@ pub fn describe_target(t: cradle_core.Target) -> cradle_core.DescribeOutput need
     cradle_core.DescribeOutput { target: t.clone(), routes, warnings }
 }
 
+const HYDRAULICS_FOCUS_TIMEOUT_MS: u64 = 500
+
+@derive(Copy, Eq)
+priv enum DirectFocusResult {
+    Focused
+    Fallback
+    Rejected
+    Unavailable
+}
+
+priv fn focus_hydraulics_session_direct(dir: str, serial: str, pid: u32) -> DirectFocusResult needs { Runner } {
+    if dir.is_empty() || pid == 0 {
+        return .Unavailable
+    }
+    let .Some(sock_path) = cradle_core.hydraulics_session_socket_path(dir, serial, pid) else {
+        return .Unavailable
+    }
+    let xdg_tok = Runner.env_var("XDG_ACTIVATION_TOKEN")
+    let startup_id = Runner.env_var("DESKTOP_STARTUP_ID")
+    let req = cradle_core.format_hydraulics_focus_request(xdg_tok, startup_id)
+    let .Some(raw_reply) = Runner.unix_roundtrip(sock_path, req, HYDRAULICS_FOCUS_TIMEOUT_MS) else {
+        return .Unavailable
+    }
+    let reply = cradle_core.parse_hydraulics_focus_reply(raw_reply)
+    if reply == "ok" {
+        return .Focused
+    }
+    if reply == "ok_fallback" {
+        return .Fallback
+    }
+    if reply == "err" {
+        return .Rejected
+    }
+    .Unavailable
+}
+
 priv fn focus_hydraulics_session(serial: str) -> bool needs { Runner } {
     let args: Vec<str> = ["--focus-serial", serial.clone()]
     let res = Runner.run("hydraulics", move args, 2000)
@@ -1002,17 +1038,48 @@ pub fn mirror_target_with(t: cradle_core.Target, config: cradle_core.CradleConfi
         let _ = connect_wireless(t.serial, t.peer, options.dry_run)?
     }
 
-    // Single-instance guard: query hydraulics sessions via JSON IPC and focus existing window.
+    // Single-instance guard: focus an existing hydraulics session directly via its Unix IPC socket,
+    // falling back to `hydraulics --focus-serial` if the socket path or connect fails.
     if !options.dry_run {
         let sessions = list_hydraulics_sessions()
         if cradle_core.find_hydraulics_session_for_serial(sessions.view_of(), t.serial) is .Some(sess) {
-            if focus_hydraulics_session(t.serial) {
-                return cradle_core.ActionOutput {
-                    ok: true,
-                    action: "mirror",
-                    target: t.name.clone(),
-                    command: Vec.new<str>(),
-                    message: "hydraulics already running for ${t.name} (pid ${sess.pid}), focused existing window",
+            let direct = if resolve_hydraulics_sessions_dir() is .Some(dir) {
+                focus_hydraulics_session_direct(dir, sess.serial, sess.pid)
+            } else {
+                DirectFocusResult.Unavailable
+            }
+            match direct {
+                .Focused => {
+                    return cradle_core.ActionOutput {
+                        ok: true,
+                        action: "mirror",
+                        target: t.name.clone(),
+                        command: Vec.new<str>(),
+                        message: "hydraulics already running for ${t.name} (pid ${sess.pid}), focused existing window",
+                    }
+                }
+                .Fallback => {
+                    return cradle_core.ActionOutput {
+                        ok: true,
+                        action: "mirror",
+                        target: t.name.clone(),
+                        command: Vec.new<str>(),
+                        message: "hydraulics already running for ${t.name} (pid ${sess.pid}), but compositor did not activate focus",
+                    }
+                }
+                .Rejected => {
+                    fail err_command_failed("hydraulics", 1, "session already running for ${t.name} (pid ${sess.pid}), focus request rejected")
+                }
+                .Unavailable => {
+                    if focus_hydraulics_session(t.serial) {
+                        return cradle_core.ActionOutput {
+                            ok: true,
+                            action: "mirror",
+                            target: t.name.clone(),
+                            command: Vec.new<str>(),
+                            message: "hydraulics already running for ${t.name} (pid ${sess.pid}), focused existing window",
+                        }
+                    }
                 }
             }
         }

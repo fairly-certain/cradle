@@ -1,0 +1,140 @@
+namespace cradle_core
+
+const MAX_ACTIVATION_TOKEN_BYTES: u64 = 256
+
+priv fn is_unreserved_filename_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+priv fn hex_upper_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+priv fn hex_lower_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+priv fn fnv1a_64_hex(s: str) -> str {
+    let raw: [u8] = s
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let prime: u64 = 0x0000_0100_0000_01b3
+    for i in 0..raw.len() {
+        h = (h ^ raw[i].to_u64()).wrapping_mul(prime)
+    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    for k in 0..16 {
+        let shift = (15 - k) * 4
+        let nib = ((h >> shift) & 0x0f).to_u8()
+        out.push_byte(hex_lower_nibble(nib))
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_valid_session_serial(serial: str) -> bool {
+    if serial.is_empty() || serial == "." || serial == ".." {
+        return false
+    }
+    let raw: [u8] = serial
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 0x20 || b == 0x7F {
+            return false
+        }
+    }
+    true
+}
+
+priv fn encode_serial_for_filename(serial: str) -> str {
+    let raw: [u8] = serial
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if is_unreserved_filename_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper_nibble((b >> 4) & 0x0f))
+            out.push_byte(hex_upper_nibble(b & 0x0f))
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Computes the deterministic local Unix socket path `<dir>/<encoded_serial>.<pid>.sock`
+/// matching `hydraulics.client.session_socket_path` byte-for-byte. Falls back to
+/// `s_<fnv1a64_hex>.<pid>.sock` when the full path exceeds 100 bytes.
+pub fn hydraulics_session_socket_path(dir: str, serial: str, pid: u32) -> Option<str> {
+    if !is_valid_session_serial(serial) {
+        return .None
+    }
+    let encoded = encode_serial_for_filename(serial)
+    let full = std.path.join(dir, "${encoded}.${pid}.sock")
+    if full.len() > 100 {
+        let digest = fnv1a_64_hex(serial)
+        .Some(std.path.join(dir, "s_${digest}.${pid}.sock"))
+    } else {
+        .Some(full)
+    }
+}
+
+/// Validates a compositor activation token (`XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID`):
+/// non-empty, at most 256 bytes, printable non-whitespace ASCII (`0x21..=0x7e`).
+pub fn is_valid_activation_token(tok: str) -> bool {
+    let n = tok.len()
+    if n == 0 || n > MAX_ACTIVATION_TOKEN_BYTES {
+        return false
+    }
+    for i in 0..n {
+        let b = tok.byte(i)
+        if b < 0x21 || b > 0x7e {
+            return false
+        }
+    }
+    true
+}
+
+/// Formats a `hydraulics` session IPC focus command, preferring a valid
+/// `XDG_ACTIVATION_TOKEN`, falling back to `DESKTOP_STARTUP_ID`, else `"focus\n"`.
+pub fn format_hydraulics_focus_request(
+    xdg_token: Option<str>,
+    desktop_startup_id: Option<str>,
+) -> str {
+    if xdg_token is .Some(tok) {
+        if is_valid_activation_token(tok) {
+            return "focus $tok\n"
+        }
+    }
+    if desktop_startup_id is .Some(tok) {
+        if is_valid_activation_token(tok) {
+            return "focus $tok\n"
+        }
+    }
+    "focus\n"
+}
+
+/// Parses a raw reply from the `hydraulics` session IPC socket into
+/// `"ok"`, `"ok_fallback"`, `"err"`, or `"invalid"`.
+pub fn parse_hydraulics_focus_reply(raw: str) -> str {
+    let end = loop (i: u64 = 0) {
+        if i >= raw.len() || raw.byte(i) == '\n' || raw.byte(i) == '\r' {
+            break i
+        }
+        continue(i + 1)
+    }
+    let line: view str = raw[0..end]
+    if line == "ok" {
+        return "ok"
+    }
+    if line == "ok_fallback" {
+        return "ok_fallback"
+    }
+    if line == "err" {
+        return "err"
+    }
+    "invalid"
+}

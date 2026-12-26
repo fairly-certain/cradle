@@ -308,3 +308,72 @@ adb-SERUSB01-00S9VW._adb-tls-connect._tcp device model:OnePlus_13 device:OP13 tr
     let wifi_t = resolve_target_with_route(list, "oneplus", "wifi")?
     assert wifi_t.transport == "wifi"
 }
+
+test "hydraulics_session_socket_path matches hydraulics encoding, validation, and FNV-1a fallback" {
+    let dir = "/run/hydraulics"
+    assert hydraulics_session_socket_path(dir, "emulator-5554", 1234) == .Some("/run/hydraulics/emulator-5554.1234.sock")
+    assert hydraulics_session_socket_path(dir, "192.168.1.10:5555", 303) == .Some("/run/hydraulics/192.168.1.10%3A5555.303.sock")
+    assert hydraulics_session_socket_path(dir, "adb-0123 (2)._adb-tls-connect._tcp", 404) == .Some("/run/hydraulics/adb-0123%20%282%29._adb-tls-connect._tcp.404.sock")
+    assert hydraulics_session_socket_path(dir, "../escape", 99) == .Some("/run/hydraulics/..%2Fescape.99.sock")
+
+    assert hydraulics_session_socket_path(dir, "", 99).is_none()
+    assert hydraulics_session_socket_path(dir, ".", 99).is_none()
+    assert hydraulics_session_socket_path(dir, "..", 99).is_none()
+    assert hydraulics_session_socket_path(dir, "abc\0def", 99).is_none()
+    assert hydraulics_session_socket_path(dir, "abc\ndef", 99).is_none()
+    assert hydraulics_session_socket_path(dir, "abc\x7fdef", 99).is_none()
+
+    let long_serial_a = "adb-very-long-mdns-service-instance-name-with-lots-of-characters-0123456789 (2)._adb-tls-connect._tcp"
+    let long_serial_b = "adb-very-long-mdns-service-instance-name-with-lots-of-characters-0123456789 (3)._adb-tls-connect._tcp"
+    let sock_a1 = hydraulics_session_socket_path(dir, long_serial_a, 4242)
+    let sock_a2 = hydraulics_session_socket_path(dir, long_serial_a, 4242)
+    let sock_b = hydraulics_session_socket_path(dir, long_serial_b, 4242)
+    assert sock_a1 == .Some("/run/hydraulics/s_6794ef8912d1f7c4.4242.sock")
+    assert sock_a1 == sock_a2
+    assert sock_b == .Some("/run/hydraulics/s_70aec56935cf4da9.4242.sock")
+    if sock_a1 is .Some(s) {
+        assert s.len() <= 100
+    }
+
+    // Exact 100-byte path stays literal; 101-byte path falls back to FNV-1a digest.
+    let s74 = ""
+    for _ in 0..74 {
+        s74.push("x")
+    }
+    assert hydraulics_session_socket_path(dir, s74, 1234) == .Some("/run/hydraulics/${s74}.1234.sock")
+    s74.push("x")
+    assert hydraulics_session_socket_path(dir, s74, 1234) == .Some("/run/hydraulics/s_db0b39d37415702f.1234.sock")
+}
+
+test "is_valid_activation_token, format_hydraulics_focus_request, and parse_hydraulics_focus_reply match hydraulics IPC" {
+    assert is_valid_activation_token("tok-123_abc:XYZ/+=.")
+    assert !is_valid_activation_token("")
+    assert !is_valid_activation_token("has space")
+    assert !is_valid_activation_token("has\ttab")
+    assert !is_valid_activation_token("has\nnewline")
+    assert !is_valid_activation_token("has\x7fdel")
+    assert !is_valid_activation_token("has\x1fctrl")
+    let exact_256 = ""
+    for _ in 0..256 {
+        exact_256.push("a")
+    }
+    assert is_valid_activation_token(exact_256)
+    exact_256.push("b")
+    assert !is_valid_activation_token(exact_256)
+
+    assert format_hydraulics_focus_request(.None, .None) == "focus\n"
+    assert format_hydraulics_focus_request(.Some("xdg-1"), .Some("desk-2")) == "focus xdg-1\n"
+    assert format_hydraulics_focus_request(.Some("bad token"), .Some("desk-2")) == "focus desk-2\n"
+    assert format_hydraulics_focus_request(.Some(""), .Some("desk-2")) == "focus desk-2\n"
+    assert format_hydraulics_focus_request(.Some("bad\ntok"), .Some("also bad")) == "focus\n"
+
+    assert parse_hydraulics_focus_reply("ok\n") == "ok"
+    assert parse_hydraulics_focus_reply("ok\r\n") == "ok"
+    assert parse_hydraulics_focus_reply("ok") == "ok"
+    assert parse_hydraulics_focus_reply("ok_fallback\n") == "ok_fallback"
+    assert parse_hydraulics_focus_reply("err\n") == "err"
+    assert parse_hydraulics_focus_reply("") == "invalid"
+    assert parse_hydraulics_focus_reply("unknown\n") == "invalid"
+    assert parse_hydraulics_focus_reply(" ok\n") == "invalid"
+    assert parse_hydraulics_focus_reply("ok extra\n") == "invalid"
+}
