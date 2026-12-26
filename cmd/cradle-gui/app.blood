@@ -409,6 +409,8 @@ pub fn on_gui_msg(mut state: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMs
             if !state.link_url.trim().is_empty() {
                 state.action_error = ""
                 state.pending_op = .OpenLink
+            } else {
+                state.action_error = "Enter a URL (e.g. https://example.com or myapp://...)"
             }
         }
         .ToggleLogs => {
@@ -962,7 +964,7 @@ priv fn draw_inspector(mut v: ui.View<GuiMsg>, d: cradle_core.Device, t: cradle_
     // Capability-filtered actions
     v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
         if has_cap(t, "open") {
-            draw_action_row(mut v, "act-link", .Link, "Open link", chord_label("L"), c, .ToggleLinkInput)
+            draw_action_row(mut v, "act-link", .Link, "Open URL on device", chord_label("L"), c, .ToggleLinkInput)
             if state.link_open {
                 v.row(
                     "link-box",
@@ -971,8 +973,14 @@ priv fn draw_inspector(mut v: ui.View<GuiMsg>, d: cradle_core.Device, t: cradle_
                         h: .Fixed { pt: 36.0 },
                         gap: 6.0,
                         align: .Center,
-                        pad: ui.Insets.xy(8.0, 0.0),
-                        style: v.style(ui.Style.plain().with_bg(c.bg).with_radius(8.0).with_corners(.Squircle)),
+                        pad: ui.Insets { left: 8.0, right: 4.0, top: 0.0, bottom: 0.0 },
+                        style: v.style(
+                            ui.Style.plain()
+                                .with_bg(c.bg)
+                                .with_border(1.0, c.line)
+                                .with_radius(8.0)
+                                .with_corners(.Squircle)
+                        ),
                     },
                     |mut v| {
                         v.field(
@@ -981,7 +989,7 @@ priv fn draw_inspector(mut v: ui.View<GuiMsg>, d: cradle_core.Device, t: cradle_
                             state.link_url,
                             ui.FieldSpec {
                                 w: .Fill,
-                                h: .Fixed { pt: 32.0 },
+                                h: .Fixed { pt: 30.0 },
                                 style: v.style(
                                     ui.Style.plain()
                                         .with_bg(ui.Color.clear())
@@ -994,6 +1002,25 @@ priv fn draw_inspector(mut v: ui.View<GuiMsg>, d: cradle_core.Device, t: cradle_
                         )
                         v.on_key(.Enter, ui.Mods {}, .SubmitLink)
                         v.on_key(.Escape, ui.Mods {}, .EscapePressed)
+                        v.row(
+                            "link-go",
+                            ui.Box {
+                                w: .Hug,
+                                h: .Fixed { pt: 26.0 },
+                                align: .Center,
+                                justify: .Center,
+                                pad: ui.Insets.xy(10.0, 0.0),
+                                style: v.style(
+                                    ui.Style.plain()
+                                        .with_bg(c.select)
+                                        .with_hover_bg(c.line)
+                                        .with_radius(6.0)
+                                        .with_corners(.Squircle)
+                                ),
+                            },
+                            |mut v| say(mut v, "t", "Open", 11.5, ui.FACE_MEDIUM, c.text),
+                        )
+                        v.on_click(.SubmitLink)
                     },
                 )
             }
