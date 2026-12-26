@@ -432,3 +432,23 @@ test "resolve_target_with_route enforces route_filter during prefix fallback" {
     assert mac_hit.serial == "SERMAC01"
     assert mac_hit.peer == "mac"
 }
+
+test "resolve_target_with_route gives exact serial strict precedence over generated slugs (B3)" {
+    let all = parse_adb_devices("List of devices attached\nSERLOC01 device usb:1-1 model:Pixel_9 device:tokay transport_id:1\n", "", "")
+    let peer = parse_adb_devices("List of devices attached\nSERA1 device usb:2-1 model:Pixel_9 device:tokay transport_id:1\npixel-9-2 device usb:2-2 model:Pixel_9 device:tokay transport_id:2\n", "", "mac")
+    all.push(peer[0].clone())
+    all.push(peer[1].clone())
+    assign_unique_slugs(mut all)
+    let devices = group_devices(all.view_of(), Map.new<str, str>())
+    let list = ListOutput { devices, targets: all, warnings: [] }
+
+    // SERA1 gets generated slug "pixel-9-2", while the third phone's actual serial is "pixel-9-2".
+    // Exact serial must win over generated slug in both filtered and unfiltered resolution.
+    let hit_mac = resolve_target_with_route(list, "pixel-9-2", "mac")?
+    assert hit_mac.serial == "pixel-9-2"
+    assert hit_mac.peer == "mac"
+
+    let hit_any = resolve_target_with_route(list, "pixel-9-2", "")?
+    assert hit_any.serial == "pixel-9-2"
+    assert hit_any.peer == "mac"
+}

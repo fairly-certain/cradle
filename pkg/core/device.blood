@@ -305,30 +305,67 @@ pub fn resolve_target_with_route(list: ListOutput, query: str, route_filter: str
         fail TargetError { kind: .NotFound, message: "empty target query" }
     }
     let q_slug = slugify(q)
+    let rf = route_filter.trim()
     let matched_idx: Option<u64> = .None
-    let i: u64 = 0
-    while i < list.devices.len() {
-        let d = list.devices[i]
-        if d.id == q || slugify(d.title) == q_slug {
-            matched_idx = .Some(i)
-            break
+    // Pass 0: Exact hardware serial has strict precedence over generated slugs (`d.id` / `t.name`)
+    // so full discovery and peer-targeted fast paths always resolve identical devices even when
+    // a serial string matches another device's generated slug (e.g. "pixel-9-2").
+    let si: u64 = 0
+    while si < list.devices.len() {
+        let d = list.devices[si]
+        let sr: u64 = 0
+        while sr < d.routes.len() {
+            let rt = d.routes[sr]
+            let t = list.targets[rt.target]
+            if t.serial == q && (rf.is_empty() || route_matches_filter(rt, rf)) {
+                matched_idx = .Some(si)
+                break
+            }
+            sr += 1
         }
-        let r: u64 = 0
-        while r < d.routes.len() {
-            let t = list.targets[d.routes[r].target]
-            if t.name == q || t.serial == q {
+        if matched_idx.is_some() { break }
+        si += 1
+    }
+    if matched_idx.is_none() && !rf.is_empty() {
+        let si2: u64 = 0
+        while si2 < list.devices.len() {
+            let d = list.devices[si2]
+            let sr2: u64 = 0
+            while sr2 < d.routes.len() {
+                if list.targets[d.routes[sr2].target].serial == q {
+                    matched_idx = .Some(si2)
+                    break
+                }
+                sr2 += 1
+            }
+            if matched_idx.is_some() { break }
+            si2 += 1
+        }
+    }
+    if matched_idx.is_none() {
+        let i: u64 = 0
+        while i < list.devices.len() {
+            let d = list.devices[i]
+            if d.id == q || slugify(d.title) == q_slug {
                 matched_idx = .Some(i)
                 break
             }
-            r += 1
+            let r: u64 = 0
+            while r < d.routes.len() {
+                let t = list.targets[d.routes[r].target]
+                if t.name == q {
+                    matched_idx = .Some(i)
+                    break
+                }
+                r += 1
+            }
+            if matched_idx.is_some() { break }
+            i += 1
         }
-        if matched_idx.is_some() { break }
-        i += 1
     }
 
     if matched_idx is .Some(di) {
         let d = list.devices[di]
-        let rf = route_filter.trim()
         let r: u64 = 0
         while r < d.routes.len() {
             if route_matches_filter(d.routes[r], rf) {
@@ -342,7 +379,6 @@ pub fn resolve_target_with_route(list: ListOutput, query: str, route_filter: str
         }
     }
 
-    let rf = route_filter.trim()
     if rf.is_empty() {
         return resolve_target(list.targets.view_of(), q)?
     }
