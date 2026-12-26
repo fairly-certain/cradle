@@ -5,7 +5,7 @@
 <h1 align="center">Cradle</h1>
 
 <p align="center">
-  <strong>Native mobile device launcher and agent-friendly CLI for Android, iOS, and emulators.</strong><br>
+  <strong>Native mobile device launcher, agent-friendly CLI, and MCP server for Android, iOS, and emulators.</strong><br>
   Written in <a href="https://github.com/anomalyco/blood">Blood</a> · Part of the <a href="https://fairlycertain.dev">Fairly Certain</a> suite.
 </p>
 
@@ -20,14 +20,15 @@
   <img src="docs/assets/cradle-mac-overview.png" alt="Cradle native macOS launcher showing physical USB and Wi-Fi phones, iPad, simulators, and AVDs" width="900">
 </p>
 
-Cradle replaces brittle `hydraulics`, `adb`, `emulator`, and `simctl` shell aliases with one keyboard-first desktop launcher (`cradle-gui` / `Cradle.app`) and a JSON-first CLI + TUI (`cradle`). It discovers local Android USB and Wi-Fi devices, Android Virtual Devices, macOS iOS devices and simulators, remote [Somewhere](https://github.com/fairly-certain/somewhere) sandboxes, and devices attached to companion machines over SSH, then collapses duplicate USB, Wi-Fi, and mDNS routes for the same physical phone into one row.
+Cradle replaces brittle `adb`, `emulator`, and `simctl` shell aliases with one keyboard-first desktop launcher (`cradle-gui` / `Cradle.app`), a JSON-first CLI + TUI (`cradle`), and a native stdio MCP server (`cradle mcp`). It discovers local Android USB and Wi-Fi devices, Android Virtual Devices, macOS iOS devices and simulators, remote [Somewhere](https://github.com/fairly-certain/somewhere) sandboxes, and devices attached to companion machines over SSH, then collapses duplicate USB, Wi-Fi, and mDNS routes for the same physical phone into one row. Android mirroring and device RPCs run natively through [Hydraulics](https://github.com/fairly-certain/hydraulics).
 
 ## Highlights
 
 - **One phone, one row.** Deduplicates USB, wireless mDNS (`_adb-tls-connect._tcp`), TCP/IP (`ip:port`), and SSH-peer routes for the same physical hardware via canonical serial extraction and `ro.serialno` verification. Switch transports in the inspector or with `--route usb|wifi|local|<peer>`.
-- **Single-instance mirroring.** Launching `hydraulics mirror` on a device that is already mirrored queries its session JSON IPC and raises the existing window instead of opening duplicates. Peer-hosted Android devices route directly through `hydraulics --peer`.
+- **Single-instance Hydraulics mirroring.** Launching `cradle mirror` on a device that is already mirrored queries [Hydraulics](https://github.com/fairly-certain/hydraulics) session IPC v2 and raises the existing window instead of opening duplicates. Peer-hosted Android devices route directly through `hydraulics --peer`, and `cradle-gui` receives push-driven live session telemetry.
+- **Native MCP server (`cradle mcp`).** Zero-dependency JSON-RPC 2.0 / MCP stdio server exposing 10 typed, owner-guard-enforced tools (`list_devices`, `device_info`, `ui_tree`, `screenshot`, `tap`, `swipe`, `type_text`, `press_key`, `open_url`, `launch_app`). Runs read-only by default (opt into mutations with `--allow-control`) and connects through `hydraulics-mux` for millisecond local and SSH-peer responses.
+- **Fast agent CLI and device RPCs.** Inspect UI accessibility hierarchies (`cradle ui`), capture PNG/JPEG/WebP or cropped/resized screenshots (`cradle shot`), inject taps, swipes, text, and keys (`tap`, `swipe`, `type`, `key`), open URLs, and launch apps (`launch`). Every command supports `--json`, `--dry-run`, structured JSON errors (`NotFound`, `Ambiguous`, `BusyOwner`, `RouteConflict`, `Unsupported`), busy-owner and port-conflict guards, and `cradle doctor --json` (including Hydraulics daemon and mux health).
 - **Built-in QR wireless pairing.** Zero-dependency ISO/IEC 18004 QR generator (`cradle pair` in the terminal or **Pair phone** in `cradle-gui`). Scan from Android **Developer options -> Wireless debugging -> Pair device with QR code** to pair and auto-connect.
-- **Agent-friendly CLI.** Every command supports `--json`, `--dry-run`, structured JSON errors (`NotFound`, `Ambiguous`, `BusyOwner`, `RouteConflict`, `Unsupported`), explicit `capabilities` / `limitations`, busy-owner and port-conflict guards, and `cradle doctor --json`.
 - **Native GPU desktop app.** Monochrome dark UI built on Blood `pkg/ui` (Metal + AppKit on macOS, Wayland/X11 + `wgpu-native` Vulkan on Linux) with GPU vector icons, spring selection highlight, morphing device portrait, inline deep-link opener, bottom logs drawer, and background discovery on startup.
 
 ## Wireless QR pairing
@@ -38,19 +39,26 @@ Press `⌘P` (`Ctrl+P` on Linux) or run `cradle pair` in a terminal to pair an A
   <img src="docs/assets/cradle-mac-qr.png" alt="Cradle QR wireless debugging pairing panel on macOS" width="900">
 </p>
 
-## Agent-friendly CLI
+## Agent-friendly CLI & MCP server
 
-Coding agents can discover deduplicated devices, inspect host tool health, and run guarded actions with deterministic JSON outputs and structured errors:
+Coding agents can connect over stdio MCP or invoke the JSON CLI with deterministic outputs, dry-run previews, and owner-guard protection:
 
 ```bash
-# Check installed tools and SSH peer reachability
+# Run the native MCP stdio server (read-only by default; add --allow-control for input/app mutations)
+cradle mcp --peer mac
+
+# Check installed tools, Hydraulics daemon/mux health, and SSH peer reachability
 cradle doctor --json
 
 # List deduplicated physical devices and their available transports
 cradle list --peer mac --json
 
-# Target a specific transport route with dry-run preview
-cradle mirror oneplus --route wifi --dry-run --json
+# Capture a hardware-scaled WebP or cropped JPEG screenshot
+cradle shot pixel --format webp --max-size 1024 --out screen.webp --json
+
+# Dump UI hierarchy and preview a guarded tap before executing
+cradle ui pixel --json
+cradle tap pixel 540 1200 --dry-run --json
 ```
 
 When any `--json` command fails, Cradle exits non-zero and writes a structured error envelope to stdout:
@@ -63,20 +71,28 @@ When any `--json` command fails, Cradle exits non-zero and writes a structured e
 
 ```bash
 cradle                                  # Interactive TUI picker
-cradle list [--peer mac] [--json]       # Deduplicated devices (add --raw for raw targets)
+cradle init [--force] [--json]          # Create ~/.config/cradle/config.toml
+cradle doctor [--peer mac] [--json]     # Check tools, Hydraulics mux/daemon, and SSH peers
+cradle list [--peer mac] [--raw] [--json]
 cradle describe <device> [--route wifi] [--json]
-cradle mirror <device> [--route usb] [--dry-run] [--json]
+cradle mirror <device> [--route usb] [--new-display] [--dry-run] [--json]
 cradle boot <device> [--dry-run] [--json]
 cradle pair                             # Terminal QR code for Android Wireless Debugging
 cradle pair <host:port> <code>          # Manual 6-digit pairing code
 cradle connect <host:port>              # Connect wireless ADB endpoint
-cradle open <device> <url> [--force] [--json]
+cradle open <device> <url> [--force] [--dry-run] [--json]
 cradle routes <device> [--json]
-cradle forward <device> [port ...] [--force] [--json]
-cradle debug <device> [--force] [--json]
+cradle forward <device> [port ...] [--force] [--dry-run] [--json]
+cradle debug <device> [--force] [--dry-run] [--json]
 cradle logs <device> [--lines 100] [--app FILTER] [--follow]
-cradle shot <device> [--out PATH] [--to-shelf] [--json]
-cradle doctor [--peer mac] [--json]
+cradle shot <device> [--out PATH] [--format png|jpeg|webp] [--max-size N] [--crop X,Y,W,H] [--to-shelf] [--json]
+cradle mcp [--peer HOST ...] [--allow-control] [--no-mux] [--shot-dir DIR]
+cradle ui <device> [--route R] [--peer HOST] [--json]
+cradle tap <device> <x> <y> [--force] [--dry-run] [--json]
+cradle swipe <device> <x1> <y1> <x2> <y2> [duration_ms] [--force] [--dry-run] [--json]
+cradle type <device> <text> [--force] [--dry-run] [--json]
+cradle key <device> <key> [--force] [--dry-run] [--json]
+cradle launch <device> <package> [--force-stop] [--force] [--dry-run] [--json]
 ```
 
 ## Desktop shortcuts (`cradle-gui`)
@@ -95,7 +111,7 @@ cradle doctor [--peer mac] [--json]
 ### Requirements
 
 - [Blood](https://github.com/anomalyco/blood) `0.0.23` (`~/.blood/bin/blood`)
-- Standard platform tools as needed: `adb`, `hydraulics`, Android `emulator`, Xcode `xcrun` (macOS)
+- Standard platform tools as needed: `adb`, [`hydraulics`](https://github.com/fairly-certain/hydraulics), Android `emulator`, Xcode `xcrun` (macOS)
 - Linux desktop GUI builds also need `libfreetype-dev`, `libharfbuzz-dev`, `libfontconfig-dev`, `libxcb1-dev`, `libxcb-randr0-dev`, `libwayland-dev`, `libxkbcommon-dev`, and `wgpu-native` v29 in `/usr/local`. macOS links only against built-in Apple frameworks.
 
 ### Build and install
@@ -107,7 +123,7 @@ blood pkg fetch
 make check    # blood check --all-errors, blood lint, blood test --release
 make install  # installs ~/.local/bin/cradle and ~/.local/bin/cradle-gui
 cradle init   # creates ~/.config/cradle/config.toml
-cradle doctor # verifies installed tools and SSH peers
+cradle doctor # verifies installed tools, Hydraulics, and SSH peers
 ```
 
 ## Configuration
@@ -132,9 +148,9 @@ enable_ios_pilot = true
 
 | Package | Role |
 | :--- | :--- |
-| `pkg/core` (`cradle_core`) | Pure (`needs {}`) target and device models, multi-transport deduplication, TOML config, fuzzy matching, ISO/IEC 18004 QR v3-L encoder, safety guards |
-| `pkg/providers` (`cradle_providers`) | Effect-typed adapters (`Runner`, `Runner.Live`, `Runner.Worker`) for `adb`, `hydraulics`, `emulator`, `xcrun`, `sw`, SSH peers, `doctor`, and optional external CLIs |
-| `cmd/cradle` | JSON-first CLI and `pkg/tui` interactive picker |
+| `pkg/core` (`cradle_core`) | Pure (`needs {}`) target and device models, multi-transport deduplication, TOML config, fuzzy matching, ISO/IEC 18004 QR v3-L encoder, MCP JSON-RPC protocol parsing, and safety guards |
+| `pkg/providers` (`cradle_providers`) | Effect-typed adapters (`Runner`, `Runner.Live`, `Runner.Worker`) for `adb`, `hydraulics`, `emulator`, `xcrun`, `sw`, SSH peers, `doctor`, MCP server dispatch, and optional external CLIs |
+| `cmd/cradle` | JSON-first CLI, `cradle mcp` stdio server, and `pkg/tui` interactive picker |
 | `cmd/cradle-gui` | Native GPU desktop launcher built on Blood `pkg/ui` |
 
 ## Contributing
