@@ -125,6 +125,10 @@ pub fn main() -> u8 {
             let discovered = cradle_providers.discover_all_with(cfg)
             let live = cradle_providers.active_scrcpy_serials()
             let state = new_gui_state(move cfg, move discovered, move live, dry_run)
+            if has_flag(args.view_of(), "--pair") {
+                state.pending_op = .StartPairQr
+                execute_pending(mut state)
+            }
             return render_offscreen_png(mut state, out_path)
         }
 

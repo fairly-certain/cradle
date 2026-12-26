@@ -1080,8 +1080,12 @@ pub fn draw_gui(state: GuiState, mut v: ui.View<GuiMsg>) {
     v.row("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style.plain().with_bg(c.bg)) }, |mut v| {
         // Left column: search bar + scrollable device list + optional logs drawer
         v.col("main", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-            // Top bar (h = 60)
-            v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }, |mut v| {
+            // macOS uses fullSizeContentView with a transparent titlebar; keep the search bar clear of traffic lights.
+            if std.os.macos() {
+                v.spacer("mac-titlebar", .Fill, .Fixed { pt: 28.0 })
+            }
+            let bar_h: f32 = if std.os.macos() { 52.0 } else { 60.0 }
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: bar_h }, gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }, |mut v| {
                 v.row(
                     "find",
                     ui.Box {
@@ -1260,13 +1264,14 @@ pub fn draw_gui(state: GuiState, mut v: ui.View<GuiMsg>) {
         v.rect("rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style.plain().with_bg(c.line)) })
 
         // Right column: fixed 320 pt inspector
+        let side_top: f32 = if std.os.macos() { 32.0 } else { 20.0 }
         v.col(
             "side",
             ui.Box {
                 w: .Fixed { pt: 320.0 },
                 h: .Fill,
                 gap: 16.0,
-                pad: ui.Insets.all(20.0),
+                pad: ui.Insets { left: 20.0, right: 20.0, top: side_top, bottom: 20.0 },
                 style: v.style(ui.Style.plain().with_bg(c.panel)),
             },
             |mut v| {
