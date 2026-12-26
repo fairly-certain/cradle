@@ -1694,13 +1694,14 @@ pub fn mirror_target(t: cradle_core.Target, options: cradle_core.ActionOptions) 
     mirror_target_with(t, cradle_core.default_config(), options)?
 }
 
-priv fn is_recoverable_ipc_open_error(reason: str) -> bool {
-    reason.contains("session closing")
-        || reason.contains("worker queue")
-        || reason.contains("control socket closed")
-        || reason.contains("unknown command")
-        || reason.contains("missing cmd")
-        || reason.contains("missing op")
+priv fn ipc_action_error_message(reply: cradle_core.HydraulicsActionReply) -> str {
+    if !reply.error.is_empty() {
+        reply.error.clone()
+    } else if !reply.code.is_empty() {
+        reply.code.clone()
+    } else {
+        "hydraulics IPC action failed"
+    }
 }
 
 priv fn adb_am_start_failure_in_text(text: str) -> Option<str> {
@@ -1764,22 +1765,27 @@ pub fn open_deeplink(t: cradle_core.Target, url: str, options: cradle_core.Actio
 
     let sub: Vec<str> = ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", url.clone()]
     let cmd_preview = format_cmd("adb", sub.view_of())
-    if options.dry_run {
-        return cradle_core.ActionOutput {
-            ok: true,
-            action: "open",
-            target: t.name.clone(),
-            command: cmd_preview,
-            message: "dry-run: would open $url on ${t.name}",
-        }
-    }
     if is_android_target(t) {
-        if find_live_hydraulics_socket(t.serial, t.peer) is .Some((_, sock_path)) {
+        let live_sock = find_live_hydraulics_socket(t.serial, t.peer)
+        let ipc_cmd: Vec<str> = ["hydraulics-ipc", "open_url", url.clone()]
+        let prefix: Vec<str> = ["open"]
+        let trailing: Vec<str> = [url.clone()]
+        let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args_with_trailing(t, prefix.view_of(), trailing.view_of()).view_of())
+        if options.dry_run {
+            let planned_cmd = if live_sock.is_some() { ipc_cmd } else { daemon_preview }
+            return cradle_core.ActionOutput {
+                ok: true,
+                action: "open",
+                target: t.name.clone(),
+                command: planned_cmd,
+                message: "dry-run: would open $url on ${t.name}",
+            }
+        }
+        if live_sock is .Some((_, sock_path)) {
             let req = cradle_core.format_hydraulics_open_url_request(url)
             if Runner.unix_roundtrip(sock_path, req, HYDRAULICS_OPEN_URL_TIMEOUT_MS) is .Some(raw) {
                 if cradle_core.parse_hydraulics_action_reply(raw) is .Some(reply) {
                     if reply.ok {
-                        let ipc_cmd: Vec<str> = ["hydraulics-ipc", "open_url", url.clone()]
                         return cradle_core.ActionOutput {
                             ok: true,
                             action: "open",
@@ -1788,8 +1794,8 @@ pub fn open_deeplink(t: cradle_core.Target, url: str, options: cradle_core.Actio
                             message: "opened $url on ${t.name} (via hydraulics IPC)",
                         }
                     }
-                    if !is_recoverable_ipc_open_error(reply.error) {
-                        fail err_command_failed("hydraulics-ipc", 1, reply.error)
+                    if !cradle_core.should_fallback_after_ipc_mutation_error(reply) {
+                        fail err_command_failed("hydraulics-ipc", 1, ipc_action_error_message(reply))
                     }
                 } else {
                     fail err_command_failed("hydraulics-ipc", 1, "unreadable hydraulics IPC reply for open_url")
@@ -1800,9 +1806,6 @@ pub fn open_deeplink(t: cradle_core.Target, url: str, options: cradle_core.Actio
                 fail err_timed_out("hydraulics-ipc")
             }
         }
-        let prefix: Vec<str> = ["open"]
-        let trailing: Vec<str> = [url.clone()]
-        let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args_with_trailing(t, prefix.view_of(), trailing.view_of()).view_of())
         let hres = run_hydraulics_rpc_with_trailing(t, move prefix, move trailing, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS)
         if !hydraulics_rpc_should_fallback(hres, true)? {
             require_mutating_rpc_ok(hres)?
@@ -1813,6 +1816,14 @@ pub fn open_deeplink(t: cradle_core.Target, url: str, options: cradle_core.Actio
                 command: daemon_preview,
                 message: "opened $url on ${t.name} (via hydraulics daemon)",
             }
+        }
+    } else if options.dry_run {
+        return cradle_core.ActionOutput {
+            ok: true,
+            action: "open",
+            target: t.name.clone(),
+            command: cmd_preview,
+            message: "dry-run: would open $url on ${t.name}",
         }
     }
     let res = run_adb_for(t, sub.view_of(), 5000)
@@ -1910,8 +1921,8 @@ pub fn send_debug_menu(t: cradle_core.Target, options: cradle_core.ActionOptions
                             message: "sent debug menu keyevent to ${t.name} (via hydraulics IPC)",
                         }
                     }
-                    if !is_recoverable_ipc_open_error(reply.error) {
-                        fail err_command_failed("hydraulics-ipc", 1, reply.error)
+                    if !cradle_core.should_fallback_after_ipc_mutation_error(reply) {
+                        fail err_command_failed("hydraulics-ipc", 1, ipc_action_error_message(reply))
                     }
                 } else {
                     fail err_command_failed("hydraulics-ipc", 1, "unreadable hydraulics IPC reply for debug key")

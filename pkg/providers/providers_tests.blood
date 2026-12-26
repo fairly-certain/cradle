@@ -2953,7 +2953,7 @@ test "capture_screenshot, send_debug_menu, open_deeplink, and active_mirror_stat
 test "capture_screenshot, send_debug_menu, and open_deeplink fall back to adb on IPC error or missing file" {
     let t = make_ipc_target()
     let snap_ok = "{\"ok\":true,\"path\":\"/tmp/fast.png\",\"width\":1080,\"height\":2340,\"bytes\":12345,\"elapsed_ms\":6}\n"
-    let act_err = "{\"ok\":false,\"error\":\"session closing\"}\n"
+    let act_err = "{\"ok\":false,\"code\":\"session_closing\",\"dispatched\":false,\"error\":\"session closing\"}\n"
 
     // 1. Live session present, but snapshot file missing and input/open rejected -> fall back to adb.
     let ipc1 = std.sync.Shared.new_atomic(0u64)
@@ -3041,6 +3041,136 @@ test "open_deeplink and send_debug_menu fail closed on live IPC control disabled
     }
     assert std.sync.Shared.with(ipc, |a| a.load(.SeqCst)) == 2
     assert std.sync.Shared.with(adb, |a| a.load(.SeqCst)) == 0
+}
+
+priv layer FakeIpcMutationPolicyRunner(
+    reply: str,
+    move ipc_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move hyd_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move adb_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner {
+    fn run(program: str, move _args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "hydraulics" {
+            std.sync.Shared.with(hyd_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+        }
+        if program == "adb" {
+            std.sync.Shared.with(adb_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/run/user/1000") }
+        .None
+    }
+    fn file_exists(path: str) -> bool { path == "/proc/self/stat" }
+    fn list_dir(path: str) -> Vec<str> {
+        if path == "/run/user/1000/hydraulics/sessions" {
+            return ["session-SERIPC-555.json"]
+        }
+        Vec.new<str>()
+    }
+    fn read_file(path: str) -> Option<str> {
+        if path == "/run/user/1000/hydraulics/sessions/session-SERIPC-555.json" {
+            return .Some(r#"{"serial":"SERIPC","pid":555,"window_title":"live","transport":"usb","started_at_ms":100,"backend":"vulkan","peer":""}"#)
+        }
+        if path == "/proc/555/stat" {
+            return .Some("555 (hydraulics) S 1 1 1 0 -1 0 0 0 0 0")
+        }
+        .None
+    }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> {
+        if socket_path != "/run/user/1000/hydraulics/sessions/SERIPC.555.sock" {
+            return .None
+        }
+        std.sync.Shared.with(ipc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        .Some(reply.clone())
+    }
+}
+
+priv fn assert_ipc_mutation_fails_closed(t: cradle_core.Target, reply: str, want_substr: str) {
+    let ipc = std.sync.Shared.new_atomic(0u64)
+    let hyd = std.sync.Shared.new_atomic(0u64)
+    let adb = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc)
+        std.sync.Shared.release_atomic(move hyd)
+        std.sync.Shared.release_atomic(move adb)
+    }
+    provide { FakeIpcMutationPolicyRunner(reply, std.sync.Shared.share(ipc), std.sync.Shared.share(hyd), std.sync.Shared.share(adb)) } {
+        let open_res: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(open_deeplink(t, "https://example.com/q=\"1\"", cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("target", message))
+            e => .Err(e)
+        }
+        assert open_res.is_err()
+        if open_res is .Err(e) {
+            assert e.message.contains(want_substr)
+        }
+
+        let dbg_res: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(send_debug_menu(t, cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("target", message))
+            e => .Err(e)
+        }
+        assert dbg_res.is_err()
+        if dbg_res is .Err(e) {
+            assert e.message.contains(want_substr)
+        }
+    }
+    assert std.sync.Shared.with(ipc, |a| a.load(.SeqCst)) == 2
+    assert std.sync.Shared.with(hyd, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(adb, |a| a.load(.SeqCst)) == 0
+}
+
+test "open_deeplink and send_debug_menu gate IPC fallback strictly on structured dispatched=false and code (B3)" {
+    let t = make_ipc_target()
+    assert_ipc_mutation_fails_closed(
+        t,
+        "{\"ok\":false,\"code\":\"rpc_failed\",\"dispatched\":true,\"error\":\"session closing: Android activity crashed\"}\n",
+        "Android activity crashed",
+    )
+    assert_ipc_mutation_fails_closed(
+        t,
+        "{\"ok\":false,\"code\":\"session_closing\",\"error\":\"missing dispatched field\"}\n",
+        "missing dispatched field",
+    )
+    assert_ipc_mutation_fails_closed(
+        t,
+        "{\"ok\":false,\"code\":\"control_disabled\",\"dispatched\":false,\"error\":\"control disabled\"}\n",
+        "control disabled",
+    )
+
+    let ipc = std.sync.Shared.new_atomic(0u64)
+    let hyd = std.sync.Shared.new_atomic(0u64)
+    let adb = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc)
+        std.sync.Shared.release_atomic(move hyd)
+        std.sync.Shared.release_atomic(move adb)
+    }
+    provide { FakeIpcMutationPolicyRunner("{\"ok\":false,\"code\":\"session_closing\",\"dispatched\":false,\"error\":\"session closing\"}\n", std.sync.Shared.share(ipc), std.sync.Shared.share(hyd), std.sync.Shared.share(adb)) } {
+        let opened = open_deeplink(t, "https://example.com/q=\"1\"", cradle_core.ActionOptions {})?
+        assert opened.command[0] == "adb"
+        let dbg = send_debug_menu(t, cradle_core.ActionOptions {})?
+        assert dbg.command[0] == "adb"
+    }
+    assert std.sync.Shared.with(ipc, |a| a.load(.SeqCst)) == 2
+    assert std.sync.Shared.with(hyd, |a| a.load(.SeqCst)) == 1
+    assert std.sync.Shared.with(adb, |a| a.load(.SeqCst)) == 2
 }
 
 priv layer FakeAdbAmStartRunner(
@@ -3518,6 +3648,76 @@ test "agent mutating RPCs enforce owner guard unless forced and honor dry-run wi
     assert std.sync.Shared.with(ipc, |a| a.load(.SeqCst)) == 0
     assert std.sync.Shared.with(hyd, |a| a.load(.SeqCst)) == 1 // only read-only ui dump
     assert std.sync.Shared.with(adb, |a| a.load(.SeqCst)) == 0
+}
+
+test "open_deeplink dry-run previews live IPC or hydraulics daemon argv with zero calls (M6)" {
+    let local_t = make_agent_target("", "idle")
+    let mac_t = make_agent_target("mac", "idle")
+    let url = "https://example.com/open?a=1"
+    let dry = cradle_core.ActionOptions { dry_run: true }
+
+    // 1. Live mirror session present -> previews hydraulics-ipc open_url with zero calls.
+    let ipc1 = std.sync.Shared.new_atomic(0u64)
+    let hyd1 = std.sync.Shared.new_atomic(0u64)
+    let adb1 = std.sync.Shared.new_atomic(0u64)
+    let shelf1 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc1)
+        std.sync.Shared.release_atomic(move hyd1)
+        std.sync.Shared.release_atomic(move adb1)
+        std.sync.Shared.release_atomic(move shelf1)
+    }
+    provide { FakeAgentRpcRunner(true, "", "", "ok", "ok", true, std.sync.Shared.share(ipc1), std.sync.Shared.share(hyd1), std.sync.Shared.share(adb1), std.sync.Shared.share(shelf1)) } {
+        let out = open_deeplink(local_t, url, dry)?
+        assert out.ok
+        assert out.action == "open"
+        assert out.command == ["hydraulics-ipc", "open_url", url.clone()]
+    }
+    assert std.sync.Shared.with(ipc1, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(hyd1, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(adb1, |a| a.load(.SeqCst)) == 0
+
+    // 2. No live mirror session (local) -> previews hydraulics open -s <serial> --json -- <url> with zero calls.
+    let ipc2 = std.sync.Shared.new_atomic(0u64)
+    let hyd2 = std.sync.Shared.new_atomic(0u64)
+    let adb2 = std.sync.Shared.new_atomic(0u64)
+    let shelf2 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc2)
+        std.sync.Shared.release_atomic(move hyd2)
+        std.sync.Shared.release_atomic(move adb2)
+        std.sync.Shared.release_atomic(move shelf2)
+    }
+    provide { FakeAgentRpcRunner(false, "", "", "ok", "ok", true, std.sync.Shared.share(ipc2), std.sync.Shared.share(hyd2), std.sync.Shared.share(adb2), std.sync.Shared.share(shelf2)) } {
+        let out = open_deeplink(local_t, url, dry)?
+        assert out.ok
+        assert out.action == "open"
+        assert out.command == ["hydraulics", "open", "-s", "SERAG", "--json", "--", url.clone()]
+    }
+    assert std.sync.Shared.with(ipc2, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(hyd2, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(adb2, |a| a.load(.SeqCst)) == 0
+
+    // 3. No live mirror session (--peer mac) -> previews hydraulics open -s <serial> --peer mac --json -- <url> with zero calls.
+    let ipc3 = std.sync.Shared.new_atomic(0u64)
+    let hyd3 = std.sync.Shared.new_atomic(0u64)
+    let adb3 = std.sync.Shared.new_atomic(0u64)
+    let shelf3 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc3)
+        std.sync.Shared.release_atomic(move hyd3)
+        std.sync.Shared.release_atomic(move adb3)
+        std.sync.Shared.release_atomic(move shelf3)
+    }
+    provide { FakeAgentRpcRunner(false, "", "mac", "ok", "ok", true, std.sync.Shared.share(ipc3), std.sync.Shared.share(hyd3), std.sync.Shared.share(adb3), std.sync.Shared.share(shelf3)) } {
+        let out = open_deeplink(mac_t, url, dry)?
+        assert out.ok
+        assert out.action == "open"
+        assert out.command == ["hydraulics", "open", "-s", "SERAG", "--peer", "mac", "--json", "--", url.clone()]
+    }
+    assert std.sync.Shared.with(ipc3, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(hyd3, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(adb3, |a| a.load(.SeqCst)) == 0
 }
 
 test "agent RPCs validate inputs before dry-run or execution" {

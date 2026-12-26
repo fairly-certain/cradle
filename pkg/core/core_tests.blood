@@ -526,16 +526,95 @@ test "hydraulics IPC v2 reply parsers handle success, error, edge, and malformed
     if act_ok is .Some(a) {
         assert a.ok
         assert a.status == "ok"
+        assert a.code == ""
+        assert a.dispatched.is_none()
         assert a.error == ""
+        assert !should_fallback_after_ipc_mutation_error(a)
     }
     let act_err = parse_hydraulics_action_reply("{\"ok\":false,\"error\":\"control disabled\"}\n")
     assert act_err.is_some()
     if act_err is .Some(a) {
         assert !a.ok
+        assert a.code == ""
+        assert a.dispatched.is_none()
         assert a.error == "control disabled"
+        assert !should_fallback_after_ipc_mutation_error(a)
     }
     assert parse_hydraulics_action_reply("{\"status\":\"ok\"}\n").is_none()
     assert parse_hydraulics_action_reply("{bad").is_none()
+    assert parse_hydraulics_action_reply("{\"ok\":false,\"code\":123,\"dispatched\":false}\n").is_none()
+    assert parse_hydraulics_action_reply("{\"ok\":false,\"code\":\"session_closing\",\"dispatched\":\"false\"}\n").is_none()
+}
+
+test "should_fallback_after_ipc_mutation_error fails closed unless structured pre-dispatch code" {
+    // Dispatched true must fail closed even when free-text error mentions "session closing".
+    let .Some(dispatched_true) = parse_hydraulics_action_reply("{\"ok\":false,\"code\":\"rpc_failed\",\"dispatched\":true,\"error\":\"session closing: Android activity crashed\"}\n") else {
+        assert false
+        return
+    }
+    assert dispatched_true.code == "rpc_failed"
+    assert dispatched_true.dispatched == .Some(true)
+    assert !should_fallback_after_ipc_mutation_error(dispatched_true)
+
+    // Missing dispatched field must fail closed even with a recoverable code.
+    let .Some(missing_dispatched) = parse_hydraulics_action_reply("{\"ok\":false,\"code\":\"session_closing\",\"error\":\"missing dispatched field\"}\n") else {
+        assert false
+        return
+    }
+    assert missing_dispatched.dispatched.is_none()
+    assert !should_fallback_after_ipc_mutation_error(missing_dispatched)
+
+    // Dispatched true with recoverable code must fail closed.
+    let .Some(closing_dispatched) = parse_hydraulics_action_reply("{\"ok\":false,\"code\":\"session_closing\",\"dispatched\":true,\"error\":\"session closing\"}\n") else {
+        assert false
+        return
+    }
+    assert !should_fallback_after_ipc_mutation_error(closing_dispatched)
+
+    // control_disabled, rpc_failed, and unknown codes with dispatched: false must fail closed.
+    let .Some(ctrl_disabled) = parse_hydraulics_action_reply("{\"ok\":false,\"code\":\"control_disabled\",\"dispatched\":false,\"error\":\"control disabled\"}\n") else {
+        assert false
+        return
+    }
+    assert !should_fallback_after_ipc_mutation_error(ctrl_disabled)
+
+    let .Some(rpc_failed_false) = parse_hydraulics_action_reply("{\"ok\":false,\"code\":\"rpc_failed\",\"dispatched\":false,\"error\":\"failed\"}\n") else {
+        assert false
+        return
+    }
+    assert !should_fallback_after_ipc_mutation_error(rpc_failed_false)
+
+    let .Some(unknown_code) = parse_hydraulics_action_reply("{\"ok\":false,\"code\":\"unexpected\",\"dispatched\":false,\"error\":\"session closing\"}\n") else {
+        assert false
+        return
+    }
+    assert !should_fallback_after_ipc_mutation_error(unknown_code)
+
+    // ok: true must never trigger fallback.
+    let .Some(ok_reply) = parse_hydraulics_action_reply("{\"ok\":true,\"code\":\"session_closing\",\"dispatched\":false}\n") else {
+        assert false
+        return
+    }
+    assert !should_fallback_after_ipc_mutation_error(ok_reply)
+
+    // Only the three pre-dispatch recoverable codes with dispatched: false return true.
+    let .Some(r_closing) = parse_hydraulics_action_reply("{\"ok\":false,\"code\":\"session_closing\",\"dispatched\":false,\"error\":\"session closing\"}\n") else {
+        assert false
+        return
+    }
+    assert should_fallback_after_ipc_mutation_error(r_closing)
+
+    let .Some(r_queue) = parse_hydraulics_action_reply("{\"ok\":false,\"code\":\"worker_queue_full\",\"dispatched\":false,\"error\":\"queue full\"}\n") else {
+        assert false
+        return
+    }
+    assert should_fallback_after_ipc_mutation_error(r_queue)
+
+    let .Some(r_unsup) = parse_hydraulics_action_reply("{\"ok\":false,\"code\":\"unsupported_op\",\"dispatched\":false,\"error\":\"unsupported\"}\n") else {
+        assert false
+        return
+    }
+    assert should_fallback_after_ipc_mutation_error(r_unsup)
 }
 
 test "parse_hydraulics_sub_event decodes subscribed, stats, closing, and unknown events" {

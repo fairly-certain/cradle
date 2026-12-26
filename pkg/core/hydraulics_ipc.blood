@@ -173,6 +173,8 @@ pub struct HydraulicsSnapshotReply {
 pub struct HydraulicsActionReply {
     pub ok: bool = false
     pub status: str = ""
+    pub code: str = ""
+    pub dispatched: Option<bool> = .None
     pub error: str = ""
 }
 
@@ -470,6 +472,7 @@ pub fn parse_hydraulics_daemon_shot_reply(raw: str) -> Option<HydraulicsSnapshot
 }
 
 /// Parses a JSON-lines reply to `{"op":"open_url",...}` or `{"op":"input",...}`.
+/// Rejects replies where optional `"code"` or `"dispatched"` has the wrong JSON type.
 pub fn parse_hydraulics_action_reply(raw: str) -> Option<HydraulicsActionReply> {
     let line = first_json_line(raw)
     if !valid_single_json_object(line) {
@@ -479,9 +482,22 @@ pub fn parse_hydraulics_action_reply(raw: str) -> Option<HydraulicsActionReply> 
         let c = std.json.Cursor.new(line)
         let .Some(ok) = c.opt_bool("ok")? else { return .None }
         let status = c.opt_str("status")? ?? ""
+        let code = c.opt_str("code")? ?? ""
+        let dispatched = c.opt_bool("dispatched")?
         let error = c.opt_str("error")? ?? ""
-        HydraulicsActionReply { ok, status, error }
+        HydraulicsActionReply { ok, status, code, dispatched, error }
     }
+}
+
+/// Returns `true` only when a live Hydraulics IPC error reply explicitly proves a mutating
+/// operation was rejected before dispatch with a recoverable pre-dispatch code.
+/// Any `dispatched: true`, missing `dispatched`, or non-recoverable/unknown code fails closed.
+pub fn should_fallback_after_ipc_mutation_error(reply: HydraulicsActionReply) -> bool {
+    !reply.ok
+        && reply.dispatched == .Some(false)
+        && (reply.code == "session_closing"
+            || reply.code == "worker_queue_full"
+            || reply.code == "unsupported_op")
 }
 
 /// Parses a structured error envelope emitted by `hydraulics <shot|ui|input|open|launch> --json`:
