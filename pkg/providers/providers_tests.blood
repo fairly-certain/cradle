@@ -748,7 +748,7 @@ test "resolve_target_local_first falls back on --route local offline usb and doe
             assert t.serial == "192.168.1.42:37777"
             assert t.state == "available"
         }
-        assert std.sync.Shared.with(calls, |a| a.load(.SeqCst)) == 2
+        assert std.sync.Shared.with(calls, |a| a.load(.SeqCst)) == 1
 
         // --route wifi must skip discover_local_android and run `adb devices -l` exactly once.
         let wifi_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "oneplus-12", "wifi")? }
@@ -757,7 +757,7 @@ test "resolve_target_local_first falls back on --route local offline usb and doe
             assert t.transport == "wifi-mdns"
             assert t.serial == "192.168.1.42:37777"
         }
-        assert std.sync.Shared.with(calls, |a| a.load(.SeqCst)) == 3
+        assert std.sync.Shared.with(calls, |a| a.load(.SeqCst)) == 2
     }
     std.sync.Shared.release_atomic(move calls)
 }
@@ -1365,4 +1365,349 @@ test "Runner.Live unix_roundtrip completes loopback exchange and enforces bounde
         assert hang_reply.is_none()
         assert elapsed_ms >= 80 && elapsed_ms < 1000
     }
+}
+
+layer FakeZeroAdbMirrorRunner(
+    reply: Option<str>,
+    want_sock: str,
+    want_payload: str,
+    move run_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move spawn_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move ipc_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move ipc_matched: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner {
+    fn run(_program: str, move _args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        std.sync.Shared.with(run_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        CmdResult { exit_code: 1, stdout: "", stderr: "must not spawn subprocess", timed_out: false, missing: false }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } {
+        std.sync.Shared.with(spawn_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        9999
+    }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 1, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/run/user/1000") }
+        .None
+    }
+    fn file_exists(path: str) -> bool { path == "/proc/self/stat" }
+    fn list_dir(path: str) -> Vec<str> {
+        if path == "/run/user/1000/hydraulics/sessions" {
+            return ["session-SERA-777.json", "session-SERB-888.json"]
+        }
+        Vec.new<str>()
+    }
+    fn read_file(path: str) -> Option<str> {
+        if path == "/run/user/1000/hydraulics/sessions/session-SERA-777.json" {
+            return .Some(r#"{"serial":"SERA","pid":777,"window_title":"alpha","transport":"usb","started_at_ms":100,"backend":"vulkan"}"#)
+        }
+        if path == "/run/user/1000/hydraulics/sessions/session-SERB-888.json" {
+            return .Some(r#"{"serial":"SERB","pid":888,"window_title":"beta","transport":"usb","started_at_ms":200,"backend":"vulkan"}"#)
+        }
+        if path == "/proc/777/stat" {
+            return .Some("777 (hydraulics) S 1 1 1 0 -1 0 0 0 0 0")
+        }
+        if path == "/proc/888/stat" {
+            return .Some("888 (hydraulics) S 1 1 1 0 -1 0 0 0 0 0")
+        }
+        .None
+    }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(socket_path: str, payload: str, _timeout_ms: u64) -> Option<str> {
+        std.sync.Shared.with(ipc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        if socket_path == want_sock && payload == want_payload {
+            std.sync.Shared.with(ipc_matched, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        }
+        reply.clone()
+    }
+}
+
+test "try_focus_running_mirror matches exact serial and unique alias with zero subprocesses" {
+    let want_sock = "/run/user/1000/hydraulics/sessions/SERA.777.sock"
+
+    // 1. Exact serial match -> Focused, label = serial, 0 Runner.run and 0 spawn_detached.
+    let r1 = std.sync.Shared.new_atomic(0u64)
+    let s1 = std.sync.Shared.new_atomic(0u64)
+    let i1 = std.sync.Shared.new_atomic(0u64)
+    let m1 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move r1)
+        std.sync.Shared.release_atomic(move s1)
+        std.sync.Shared.release_atomic(move i1)
+        std.sync.Shared.release_atomic(move m1)
+    }
+    provide { FakeZeroAdbMirrorRunner(.Some("ok\n"), want_sock, "focus\n", std.sync.Shared.share(r1), std.sync.Shared.share(s1), std.sync.Shared.share(i1), std.sync.Shared.share(m1)) } {
+        let cfg = cradle_core.default_config()
+        let out_opt = try_focus_running_mirror(cfg, "  SERA  ", "", cradle_core.ActionOptions {})?
+        assert out_opt.is_some()
+        if out_opt is .Some(out) {
+            assert out.ok
+            assert out.action == "mirror"
+            assert out.target == "SERA"
+            assert out.command.len() == 0
+            assert out.message == "hydraulics already running for SERA (pid 777), focused existing window"
+        }
+    }
+    assert std.sync.Shared.with(r1, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(s1, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(i1, |a| a.load(.SeqCst)) == 1
+    assert std.sync.Shared.with(m1, |a| a.load(.SeqCst)) == 1
+
+    // 2. Unique alias match -> Focused, label = config.aliases display name, 0 subprocesses.
+    let r2 = std.sync.Shared.new_atomic(0u64)
+    let s2 = std.sync.Shared.new_atomic(0u64)
+    let i2 = std.sync.Shared.new_atomic(0u64)
+    let m2 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move r2)
+        std.sync.Shared.release_atomic(move s2)
+        std.sync.Shared.release_atomic(move i2)
+        std.sync.Shared.release_atomic(move m2)
+    }
+    provide { FakeZeroAdbMirrorRunner(.Some("ok\n"), want_sock, "focus\n", std.sync.Shared.share(r2), std.sync.Shared.share(s2), std.sync.Shared.share(i2), std.sync.Shared.share(m2)) } {
+        let cfg = cradle_core.default_config()
+        cfg.aliases.insert("SERA", "Pixel 9")
+        let out_opt = try_focus_running_mirror(cfg, "pixel-9", "", cradle_core.ActionOptions {})?
+        assert out_opt.is_some()
+        if out_opt is .Some(out) {
+            assert out.ok
+            assert out.target == "Pixel 9"
+            assert out.command.len() == 0
+            assert out.message == "hydraulics already running for Pixel 9 (pid 777), focused existing window"
+        }
+    }
+    assert std.sync.Shared.with(r2, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(s2, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(i2, |a| a.load(.SeqCst)) == 1
+    assert std.sync.Shared.with(m2, |a| a.load(.SeqCst)) == 1
+
+    // 3. Fallback reply -> reports honestly without spawning.
+    let r3 = std.sync.Shared.new_atomic(0u64)
+    let s3 = std.sync.Shared.new_atomic(0u64)
+    let i3 = std.sync.Shared.new_atomic(0u64)
+    let m3 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move r3)
+        std.sync.Shared.release_atomic(move s3)
+        std.sync.Shared.release_atomic(move i3)
+        std.sync.Shared.release_atomic(move m3)
+    }
+    provide { FakeZeroAdbMirrorRunner(.Some("ok_fallback\n"), want_sock, "focus\n", std.sync.Shared.share(r3), std.sync.Shared.share(s3), std.sync.Shared.share(i3), std.sync.Shared.share(m3)) } {
+        let cfg = cradle_core.default_config()
+        cfg.aliases.insert("SERA", "Pixel 9")
+        let out_opt = try_focus_running_mirror(cfg, "Pixel 9", "", cradle_core.ActionOptions {})?
+        assert out_opt.is_some()
+        if out_opt is .Some(out) {
+            assert out.ok
+            assert out.target == "Pixel 9"
+            assert out.message == "hydraulics already running for Pixel 9 (pid 777), but compositor did not activate focus"
+        }
+    }
+    assert std.sync.Shared.with(r3, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(s3, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(i3, |a| a.load(.SeqCst)) == 1
+    assert std.sync.Shared.with(m3, |a| a.load(.SeqCst)) == 1
+}
+
+test "try_focus_running_mirror returns None for bypassed options, unknown query, and ambiguous alias" {
+    let want_sock = "/run/user/1000/hydraulics/sessions/SERA.777.sock"
+    let r = std.sync.Shared.new_atomic(0u64)
+    let s = std.sync.Shared.new_atomic(0u64)
+    let i = std.sync.Shared.new_atomic(0u64)
+    let m = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move r)
+        std.sync.Shared.release_atomic(move s)
+        std.sync.Shared.release_atomic(move i)
+        std.sync.Shared.release_atomic(move m)
+    }
+    provide { FakeZeroAdbMirrorRunner(.Some("ok\n"), want_sock, "focus\n", std.sync.Shared.share(r), std.sync.Shared.share(s), std.sync.Shared.share(i), std.sync.Shared.share(m)) } {
+        let cfg = cradle_core.default_config()
+        cfg.aliases.insert("SERA", "Pixel 9")
+        cfg.aliases.insert("SERB", "pixel-9")
+
+        assert (try_focus_running_mirror(cfg, "SERA", "", cradle_core.ActionOptions { dry_run: true })?).is_none()
+        assert (try_focus_running_mirror(cfg, "SERA", "", cradle_core.ActionOptions { new_display: true })?).is_none()
+        assert (try_focus_running_mirror(cfg, "SERA", "wifi", cradle_core.ActionOptions {})?).is_none()
+        assert (try_focus_running_mirror(cfg, "   ", "", cradle_core.ActionOptions {})?).is_none()
+        assert (try_focus_running_mirror(cfg, "unknown-device", "", cradle_core.ActionOptions {})?).is_none()
+        assert (try_focus_running_mirror(cfg, "pixel-9", "", cradle_core.ActionOptions {})?).is_none()
+    }
+    assert std.sync.Shared.with(r, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(s, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(i, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(m, |a| a.load(.SeqCst)) == 0
+}
+
+test "try_focus_running_mirror propagates ProviderError on err reply and returns None on unavailable socket" {
+    let want_sock = "/run/user/1000/hydraulics/sessions/SERA.777.sock"
+
+    // 1. "err" reply fails with CommandFailed and never spawns.
+    let r1 = std.sync.Shared.new_atomic(0u64)
+    let s1 = std.sync.Shared.new_atomic(0u64)
+    let i1 = std.sync.Shared.new_atomic(0u64)
+    let m1 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move r1)
+        std.sync.Shared.release_atomic(move s1)
+        std.sync.Shared.release_atomic(move i1)
+        std.sync.Shared.release_atomic(move m1)
+    }
+    provide { FakeZeroAdbMirrorRunner(.Some("err\n"), want_sock, "focus\n", std.sync.Shared.share(r1), std.sync.Shared.share(s1), std.sync.Shared.share(i1), std.sync.Shared.share(m1)) } {
+        let saw_err = false
+        try {
+            let _ = try_focus_running_mirror(cradle_core.default_config(), "SERA", "", cradle_core.ActionOptions {})?
+        } catch {
+            ProviderError { kind, .. } => {
+                saw_err = kind == .CommandFailed
+            }
+        }
+        assert saw_err
+    }
+    assert std.sync.Shared.with(r1, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(s1, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(i1, |a| a.load(.SeqCst)) == 1
+    assert std.sync.Shared.with(m1, |a| a.load(.SeqCst)) == 1
+
+    // 2. Unavailable socket (.None) returns .None so caller falls through cleanly.
+    let r2 = std.sync.Shared.new_atomic(0u64)
+    let s2 = std.sync.Shared.new_atomic(0u64)
+    let i2 = std.sync.Shared.new_atomic(0u64)
+    let m2 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move r2)
+        std.sync.Shared.release_atomic(move s2)
+        std.sync.Shared.release_atomic(move i2)
+        std.sync.Shared.release_atomic(move m2)
+    }
+    provide { FakeZeroAdbMirrorRunner(.None, want_sock, "focus\n", std.sync.Shared.share(r2), std.sync.Shared.share(s2), std.sync.Shared.share(i2), std.sync.Shared.share(m2)) } {
+        assert (try_focus_running_mirror(cradle_core.default_config(), "SERA", "", cradle_core.ActionOptions {})?).is_none()
+    }
+    assert std.sync.Shared.with(r2, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(s2, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(i2, |a| a.load(.SeqCst)) == 1
+    assert std.sync.Shared.with(m2, |a| a.load(.SeqCst)) == 1
+}
+
+layer FakeSingleAdbFallbackRunner(
+    adb_missing: bool,
+    move adb_devices_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move adb_mdns_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move ssh_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move sw_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 2 && args[0] == "devices" {
+            std.sync.Shared.with(adb_devices_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            if adb_missing {
+                return CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+            }
+            return CmdResult {
+                exit_code: 0,
+                stdout: "List of devices attached\nSEROFF01 offline usb:1-2 model:OnePlus_12 device:OP12 transport_id:1\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" && args.len() >= 2 && args[0] == "mdns" {
+            std.sync.Shared.with(adb_mdns_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult {
+                exit_code: 0,
+                stdout: "List of discovered mdns services\nadb-SEROFF01-00S9VW\t_adb-tls-connect._tcp\t192.168.1.42:37777\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "sw" {
+            std.sync.Shared.with(sw_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 0, stdout: r#"{"sessions":[]}"#, stderr: "", timed_out: false, missing: false }
+        }
+        if program == "ssh" {
+            std.sync.Shared.with(ssh_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult {
+                exit_code: 0,
+                stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n__CRADLE_MDNS__\n__CRADLE_DEVICECTL__\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+}
+
+test "resolve_target_local_first fallback calls adb devices -l once while still running mdns, peers, and sw" {
+    let dev = std.sync.Shared.new_atomic(0u64)
+    let mdns = std.sync.Shared.new_atomic(0u64)
+    let ssh = std.sync.Shared.new_atomic(0u64)
+    let sw = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move dev)
+        std.sync.Shared.release_atomic(move mdns)
+        std.sync.Shared.release_atomic(move ssh)
+        std.sync.Shared.release_atomic(move sw)
+    }
+    provide { FakeSingleAdbFallbackRunner(false, std.sync.Shared.share(dev), std.sync.Shared.share(mdns), std.sync.Shared.share(ssh), std.sync.Shared.share(sw)) } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        cfg.aliases.insert("SERUSB02", "moto")
+        let moto_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "moto", "")? }
+        assert moto_opt.is_some()
+        if moto_opt is .Some(moto) {
+            assert moto.serial == "SERUSB02"
+            assert moto.peer == "mac"
+        }
+    }
+    assert std.sync.Shared.with(dev, |a| a.load(.SeqCst)) == 1
+    assert std.sync.Shared.with(mdns, |a| a.load(.SeqCst)) == 1
+    assert std.sync.Shared.with(ssh, |a| a.load(.SeqCst)) == 1
+    assert std.sync.Shared.with(sw, |a| a.load(.SeqCst)) == 1
+
+    // When local adb is missing, fallback still calls adb devices -l only once and skips mdns.
+    let dev2 = std.sync.Shared.new_atomic(0u64)
+    let mdns2 = std.sync.Shared.new_atomic(0u64)
+    let ssh2 = std.sync.Shared.new_atomic(0u64)
+    let sw2 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move dev2)
+        std.sync.Shared.release_atomic(move mdns2)
+        std.sync.Shared.release_atomic(move ssh2)
+        std.sync.Shared.release_atomic(move sw2)
+    }
+    provide { FakeSingleAdbFallbackRunner(true, std.sync.Shared.share(dev2), std.sync.Shared.share(mdns2), std.sync.Shared.share(ssh2), std.sync.Shared.share(sw2)) } {
+        let cfg = cradle_core.default_config()
+        cfg.peers.push("mac")
+        cfg.aliases.insert("SERUSB02", "moto")
+        let moto_opt: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "moto", "")? }
+        assert moto_opt.is_some()
+        let full = discover_all_with(cfg)
+        assert full.warnings.contains("adb not found on PATH; skipped local Android discovery")
+    }
+    assert std.sync.Shared.with(dev2, |a| a.load(.SeqCst)) == 2
+    assert std.sync.Shared.with(mdns2, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(ssh2, |a| a.load(.SeqCst)) == 2
+    assert std.sync.Shared.with(sw2, |a| a.load(.SeqCst)) == 2
 }

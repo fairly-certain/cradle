@@ -382,6 +382,14 @@ priv fn cmd_describe(cfg: cradle_core.CradleConfig, target_q: str, route_filter:
 }
 
 priv fn cmd_mirror(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let fast_out = match try { cradle_providers.try_focus_running_mirror(cfg, target_q, route_filter, opts)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    if fast_out is .Some(out) {
+        emit_action(out, as_json)
+        return 0
+    }
     let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }

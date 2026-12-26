@@ -253,25 +253,47 @@ priv fn probe_ssh_peer(peer: str, timeout_ms: u64, mut targets: Vec<cradle_core.
     }
 }
 
-pub fn discover_all_with(config: cradle_core.CradleConfig) -> cradle_core.ListOutput needs { Runner } {
-    let targets = Vec.new<cradle_core.Target>()
-    let warnings = Vec.new<str>()
+priv struct PrefetchedLocalAdb {
+    targets: Option<Vec<cradle_core.Target>>
+    warnings: Vec<str>
+}
 
-    // 1. Local Android USB + wireless ADB + running emulators
-    let adb_args = Vec.new<str>()
-    adb_args.push("devices")
-    adb_args.push("-l")
-    let adb_bin = resolve_adb_bin()
-    let adb_res = Runner.run(adb_bin, move adb_args, 2500)
+priv fn scan_local_adb_raw() -> (Option<Vec<cradle_core.Target>>, Vec<str>) needs { Runner } {
+    let warnings = Vec.new<str>()
+    let adb_args: Vec<str> = ["devices", "-l"]
+    let adb_res = Runner.run(resolve_adb_bin(), move adb_args, 2500)
     if adb_res.missing {
         warnings.push("adb not found on PATH; skipped local Android discovery")
-    } else if adb_res.timed_out {
+        return (.None, warnings)
+    }
+    if adb_res.timed_out {
         warnings.push("adb devices timed out after 2.5s")
-    } else if adb_res.exit_code != 0 {
+        return (.None, warnings)
+    }
+    if adb_res.exit_code != 0 {
         let msg = adb_res.stderr.trim()
         warnings.push("adb devices failed (exit ${adb_res.exit_code}): $msg")
-    } else {
-        let parsed = cradle_core.parse_adb_devices(adb_res.stdout, "", "")
+        return (.None, warnings)
+    }
+    (.Some(cradle_core.parse_adb_devices(adb_res.stdout, "", "")), warnings)
+}
+
+priv fn discover_all_with_prefetched_local_adb(config: cradle_core.CradleConfig, prefetched: Option<PrefetchedLocalAdb>) -> cradle_core.ListOutput needs { Runner } {
+    let targets = Vec.new<cradle_core.Target>()
+    let warnings = Vec.new<str>()
+    let adb_bin = resolve_adb_bin()
+
+    // 1. Local Android USB + wireless ADB + running emulators (reuse prefetched scan when available)
+    let (raw_adb_opt, adb_warnings) = match prefetched {
+        .Some(p) => (p.targets, p.warnings)
+        .None => scan_local_adb_raw()
+    }
+    let aw: u64 = 0
+    while aw < adb_warnings.len() {
+        warnings.push(adb_warnings[aw].clone())
+        aw += 1
+    }
+    if raw_adb_opt is .Some(parsed) {
         let i: u64 = 0
         while i < parsed.len() {
             targets.push(parsed[i].clone())
@@ -361,6 +383,10 @@ pub fn discover_all_with(config: cradle_core.CradleConfig) -> cradle_core.ListOu
     cradle_core.assign_unique_slugs(mut targets)
     let devices = cradle_core.group_devices(targets.view_of(), config.aliases)
     cradle_core.ListOutput { devices, targets, warnings }
+}
+
+pub fn discover_all_with(config: cradle_core.CradleConfig) -> cradle_core.ListOutput needs { Runner } {
+    discover_all_with_prefetched_local_adb(config, .None)
 }
 
 priv struct ToolSpec {
@@ -488,35 +514,39 @@ priv fn is_linux_pid_alive(pid: u32) -> bool needs { Runner } {
     is_linux_proc_stat_hydraulics_alive(stat)
 }
 
-pub fn list_hydraulics_sessions() -> Vec<cradle_core.HydraulicsSession> needs { Runner } {
-    if resolve_hydraulics_sessions_dir() is .Some(dir) {
-        let use_proc = Runner.file_exists("/proc/self/stat")
-        let out = Vec.new<cradle_core.HydraulicsSession>()
-        let names = Runner.list_dir(dir)
-        let i: u64 = 0
-        while i < names.len() {
-            let name = names[i]
-            if name.starts_with("session-")
-                && name.ends_with(".json")
-                && !name.contains("/")
-                && !name.contains("\\")
-            {
-                if Runner.read_file("$dir/$name") is .Some(raw) {
-                    if cradle_core.parse_hydraulics_session_json(raw) is .Some(sess) {
-                        let alive = if use_proc {
-                            is_linux_pid_alive(sess.pid)
-                        } else {
-                            Runner.pid_alive(sess.pid)
-                        }
-                        if alive {
-                            out.push(sess)
-                        }
+priv fn list_hydraulics_sessions_in_dir(dir: str) -> Vec<cradle_core.HydraulicsSession> needs { Runner } {
+    let use_proc = Runner.file_exists("/proc/self/stat")
+    let out = Vec.new<cradle_core.HydraulicsSession>()
+    let names = Runner.list_dir(dir)
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names[i]
+        if name.starts_with("session-")
+            && name.ends_with(".json")
+            && !name.contains("/")
+            && !name.contains("\\")
+        {
+            if Runner.read_file("$dir/$name") is .Some(raw) {
+                if cradle_core.parse_hydraulics_session_json(raw) is .Some(sess) {
+                    let alive = if use_proc {
+                        is_linux_pid_alive(sess.pid)
+                    } else {
+                        Runner.pid_alive(sess.pid)
+                    }
+                    if alive {
+                        out.push(sess)
                     }
                 }
             }
-            i += 1
         }
-        return out
+        i += 1
+    }
+    out
+}
+
+pub fn list_hydraulics_sessions() -> Vec<cradle_core.HydraulicsSession> needs { Runner } {
+    if resolve_hydraulics_sessions_dir() is .Some(dir) {
+        return list_hydraulics_sessions_in_dir(dir)
     }
     let args: Vec<str> = ["--list-sessions", "--json"]
     let res = Runner.run("hydraulics", move args, 1500)
@@ -531,30 +561,100 @@ pub fn active_mirror_serials() -> Vec<str> needs { Runner } {
     cradle_core.hydraulics_session_serials(sessions.view_of())
 }
 
-pub fn discover_local_android(config: cradle_core.CradleConfig) -> cradle_core.ListOutput needs { Runner } {
-    let targets = Vec.new<cradle_core.Target>()
-    let warnings = Vec.new<str>()
-    let adb_args: Vec<str> = ["devices", "-l"]
-    let adb_res = Runner.run(resolve_adb_bin(), move adb_args, 2500)
-    if adb_res.missing {
-        warnings.push("adb not found on PATH; skipped local Android discovery")
-    } else if adb_res.timed_out {
-        warnings.push("adb devices timed out after 2.5s")
-    } else if adb_res.exit_code != 0 {
-        let msg = adb_res.stderr.trim()
-        warnings.push("adb devices failed (exit ${adb_res.exit_code}): $msg")
+pub fn try_focus_running_mirror(config: cradle_core.CradleConfig, query: str, route_filter: str, options: cradle_core.ActionOptions) -> Option<cradle_core.ActionOutput> needs { Runner } fails { ProviderError } {
+    if options.dry_run || options.new_display || !route_filter.trim().is_empty() {
+        return .None
+    }
+    let q = query.trim()
+    if q.is_empty() {
+        return .None
+    }
+    let .Some(dir) = resolve_hydraulics_sessions_dir() else {
+        return .None
+    }
+    let sessions = list_hydraulics_sessions_in_dir(dir)
+    if sessions.is_empty() {
+        return .None
+    }
+    let matched: Option<cradle_core.HydraulicsSession> = .None
+    let label = ""
+    if cradle_core.find_hydraulics_session_for_serial(sessions.view_of(), q) is .Some(sess) {
+        matched = .Some(sess.clone())
+        label = sess.serial.clone()
     } else {
-        let parsed = cradle_core.parse_adb_devices(adb_res.stdout, "", "")
+        let q_slug = cradle_core.slugify(q)
+        if !q_slug.is_empty() {
+            let alias_matches: u64 = 0
+            let matched_serial = ""
+            let matched_name = ""
+            config.aliases.for_each(|alias_serial, alias_name| {
+                if cradle_core.slugify(alias_name) == q_slug {
+                    alias_matches += 1
+                    matched_serial = alias_serial.clone()
+                    matched_name = alias_name.clone()
+                }
+            })
+            if alias_matches == 1 {
+                if cradle_core.find_hydraulics_session_for_serial(sessions.view_of(), matched_serial) is .Some(sess) {
+                    matched = .Some(sess.clone())
+                    label = matched_name
+                }
+            }
+        }
+    }
+    let .Some(sess) = matched else {
+        return .None
+    }
+    match focus_hydraulics_session_direct(dir, sess.serial, sess.pid) {
+        .Focused => .Some(cradle_core.ActionOutput {
+            ok: true,
+            action: "mirror",
+            target: label,
+            command: Vec.new<str>(),
+            message: "hydraulics already running for $label (pid ${sess.pid}), focused existing window",
+        })
+        .Fallback => .Some(cradle_core.ActionOutput {
+            ok: true,
+            action: "mirror",
+            target: label,
+            command: Vec.new<str>(),
+            message: "hydraulics already running for $label (pid ${sess.pid}), but compositor did not activate focus",
+        })
+        .Rejected => {
+            fail err_command_failed("hydraulics", 1, "session already running for $label (pid ${sess.pid}), focus request rejected")
+        }
+        .Unavailable => .None
+    }
+}
+
+priv fn discover_local_android_raw(config: cradle_core.CradleConfig) -> (cradle_core.ListOutput, PrefetchedLocalAdb) needs { Runner } {
+    let (raw_opt, adb_warnings) = scan_local_adb_raw()
+    let targets = Vec.new<cradle_core.Target>()
+    if raw_opt is .Some(raw) {
         let i: u64 = 0
-        while i < parsed.len() {
-            targets.push(parsed[i].clone())
+        while i < raw.len() {
+            targets.push(raw[i].clone())
             i += 1
         }
+    }
+    let list_warnings = Vec.new<str>()
+    let w: u64 = 0
+    while w < adb_warnings.len() {
+        list_warnings.push(adb_warnings[w].clone())
+        w += 1
     }
     cradle_core.apply_aliases(mut targets, config.aliases)
     cradle_core.assign_unique_slugs(mut targets)
     let devices = cradle_core.group_devices(targets.view_of(), config.aliases)
-    cradle_core.ListOutput { devices, targets, warnings }
+    (
+        cradle_core.ListOutput { devices, targets, warnings: list_warnings },
+        PrefetchedLocalAdb { targets: raw_opt, warnings: adb_warnings },
+    )
+}
+
+pub fn discover_local_android(config: cradle_core.CradleConfig) -> cradle_core.ListOutput needs { Runner } {
+    let (list, _) = discover_local_android_raw(config)
+    list
 }
 
 priv fn discover_peer_adb_fast(peer: str, config: cradle_core.CradleConfig) -> cradle_core.ListOutput needs { Runner } {
@@ -617,8 +717,9 @@ priv fn is_exact_target_match(list: cradle_core.ListOutput, query: str, target: 
 
 pub fn resolve_target_local_first(config: cradle_core.CradleConfig, query: str, route_filter: str) -> cradle_core.Target needs { Runner } fails { cradle_core.TargetError } {
     let rf = lower_ascii(route_filter.trim())
+    let prefetched: Option<PrefetchedLocalAdb> = .None
     if rf.is_empty() || rf == "local" || rf == "usb" {
-        let local_list = discover_local_android(config)
+        let (local_list, local_raw) = discover_local_android_raw(config)
         let local_hit: Option<cradle_core.Target> = try {
             cradle_core.resolve_target_with_route(local_list, query, route_filter)?
         }
@@ -629,6 +730,7 @@ pub fn resolve_target_local_first(config: cradle_core.CradleConfig, query: str, 
                 return t
             }
         }
+        prefetched = .Some(local_raw)
     } else if !is_reserved_route_filter(rf) {
         if find_configured_peer(config, rf) is .Some(peer) {
             let peer_list = discover_peer_adb_fast(peer, config)
@@ -644,7 +746,7 @@ pub fn resolve_target_local_first(config: cradle_core.CradleConfig, query: str, 
             }
         }
     }
-    let full = discover_all_with(config)
+    let full = discover_all_with_prefetched_local_adb(config, prefetched)
     cradle_core.resolve_target_with_route(full, query, route_filter)?
 }
 
