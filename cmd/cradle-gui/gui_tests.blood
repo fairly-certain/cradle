@@ -429,6 +429,9 @@ test "cradle-gui progressive discovery shows local devices early, preserves sele
 layer TargetCheckRunner: cradle_providers.Runner {
     fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
         let joined = std.text.join(args, " ")
+        if program == "hydraulics" {
+            return cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "not installed", timed_out: false, missing: true }
+        }
         if program == "ssh" || program == "adb" {
             return cradle_providers.CmdResult { exit_code: 1, stdout: "", stderr: "CMD:$program:$joined", timed_out: false, missing: false }
         }

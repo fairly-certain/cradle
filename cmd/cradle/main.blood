@@ -23,6 +23,9 @@ priv fn emit_error(kind: str, message: str, as_json: bool) needs { std.sys.Stdio
 fn has_flag(args: [str], flag: str) -> bool {
     let i: u64 = 0
     while i < args.len() {
+        if args[i] == "--" {
+            return false
+        }
         if args[i] == flag {
             return true
         }
@@ -33,8 +36,11 @@ fn has_flag(args: [str], flag: str) -> bool {
 
 fn flag_value(args: [str], flag: str) -> Option<str> {
     let i: u64 = 0
-    while i + 1 < args.len() {
-        if args[i] == flag {
+    while i < args.len() {
+        if args[i] == "--" {
+            return .None
+        }
+        if args[i] == flag && i + 1 < args.len() {
             return .Some(args[i + 1].clone())
         }
         i += 1
@@ -45,8 +51,11 @@ fn flag_value(args: [str], flag: str) -> Option<str> {
 priv fn flag_values(args: [str], flag: str) -> Vec<str> {
     let out = Vec.new<str>()
     let i: u64 = 0
-    while i + 1 < args.len() {
-        if args[i] == flag {
+    while i < args.len() {
+        if args[i] == "--" {
+            break
+        }
+        if args[i] == flag && i + 1 < args.len() {
             out.push(args[i + 1].clone())
             i += 2
         } else {
@@ -58,10 +67,22 @@ priv fn flag_values(args: [str], flag: str) -> Vec<str> {
 
 fn positional_args(args: [str], skip_flags_with_value: [str]) -> Vec<str> {
     let out = Vec.new<str>()
+    let end_of_opts = false
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
-        if a.starts_with("-") {
+        if end_of_opts {
+            out.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" {
+            end_of_opts = true
+            i += 1
+            continue
+        }
+        let is_neg_num = a.len() >= 2 && a.byte(0) == '-' && a.byte(1) >= '0' && a.byte(1) <= '9'
+        if a.starts_with("-") && !is_neg_num {
             let takes_val = false
             let j: u64 = 0
             while j < skip_flags_with_value.len() {
@@ -117,6 +138,18 @@ USAGE:
                                               Read bounded log slice or follow live logcat
   cradle shot <target> [--route R] [--peer HOST] [--out PATH] [--to-shelf] [--json]
                                               Capture PNG screenshot (and optionally push to shelf)
+  cradle ui <target> [--route R] [--peer HOST] [--json]
+                                              Dump visible UI accessibility hierarchy (daemon JSON or uiautomator XML)
+  cradle tap <target> <x> <y> [--route R] [--peer HOST] [--force] [--dry-run] [--json]
+                                              Tap screen coordinates (refuses agent-owned targets without --force)
+  cradle swipe <target> <x1> <y1> <x2> <y2> [duration_ms] [--route R] [--peer HOST] [--force] [--dry-run] [--json]
+                                              Swipe between coordinates (default 300ms)
+  cradle type <target> <text> [--route R] [--peer HOST] [--force] [--dry-run] [--json]
+                                              Type text on target
+  cradle key <target> <key> [--route R] [--peer HOST] [--force] [--dry-run] [--json]
+                                              Send Android key name or numeric keycode
+  cradle launch <target> <package> [--force-stop] [--route R] [--peer HOST] [--force] [--dry-run] [--json]
+                                              Launch Android app package
 """)
 }
 
@@ -603,6 +636,164 @@ priv fn cmd_shot(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str
     }
 }
 
+@derive(std.Json)
+priv struct UiXmlOutput {
+    pub ok: bool = true
+    pub source: str
+    pub target: str
+    pub format: str = "xml"
+    pub xml: str
+}
+
+priv fn parse_nonneg_i32_arg(raw: str) -> Option<i32> {
+    let parsed: Option<u64> = try { std.num.parse_u64(raw)? }
+    let .Some(v) = parsed else { return .None }
+    if v > std.i32.MAX.to_u64() {
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+priv fn cmd_ui(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let (payload, source) = cradle_providers.dump_ui_tree(t)?
+        if as_json {
+            if source == "hydraulics-daemon" && payload.starts_with("{") {
+                write_line(payload)
+            } else {
+                write_line(std.json.encode(UiXmlOutput { source, target: t.name.clone(), xml: payload }))
+            }
+        } else {
+            write_line(payload)
+        }
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_tap(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let .Some(x) = parse_nonneg_i32_arg(pos[1]) else {
+        emit_error("InvalidArgs", "invalid x coordinate '${pos[1]}'", as_json)
+        return 2
+    }
+    let .Some(y) = parse_nonneg_i32_arg(pos[2]) else {
+        emit_error("InvalidArgs", "invalid y coordinate '${pos[2]}'", as_json)
+        return 2
+    }
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let out = cradle_providers.input_tap(t, x, y, opts)?
+        emit_action(out, as_json)
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_swipe(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let .Some(x1) = parse_nonneg_i32_arg(pos[1]) else {
+        emit_error("InvalidArgs", "invalid x1 coordinate '${pos[1]}'", as_json)
+        return 2
+    }
+    let .Some(y1) = parse_nonneg_i32_arg(pos[2]) else {
+        emit_error("InvalidArgs", "invalid y1 coordinate '${pos[2]}'", as_json)
+        return 2
+    }
+    let .Some(x2) = parse_nonneg_i32_arg(pos[3]) else {
+        emit_error("InvalidArgs", "invalid x2 coordinate '${pos[3]}'", as_json)
+        return 2
+    }
+    let .Some(y2) = parse_nonneg_i32_arg(pos[4]) else {
+        emit_error("InvalidArgs", "invalid y2 coordinate '${pos[4]}'", as_json)
+        return 2
+    }
+    let duration_ms: u32 = if pos.len() >= 6 {
+        let parsed: Option<u64> = try { std.num.parse_u64(pos[5])? }
+        match parsed {
+            .Some(v) => {
+                if v < 1 || v > 5000 {
+                    emit_error("InvalidArgs", "duration_ms must be in 1..=5000 (got $v)", as_json)
+                    return 2
+                }
+                v.to_u32()
+            }
+            .None => {
+                emit_error("InvalidArgs", "invalid duration_ms '${pos[5]}'", as_json)
+                return 2
+            }
+        }
+    } else {
+        300u32
+    }
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let out = cradle_providers.input_swipe(t, x1, y1, x2, y2, duration_ms, opts)?
+        emit_action(out, as_json)
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_type(cfg: cradle_core.CradleConfig, target_q: str, text: str, route_filter: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let out = cradle_providers.input_text(t, text, opts)?
+        emit_action(out, as_json)
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_key(cfg: cradle_core.CradleConfig, target_q: str, key_spec: str, route_filter: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let out = cradle_providers.input_key(t, key_spec, opts)?
+        emit_action(out, as_json)
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_launch(cfg: cradle_core.CradleConfig, target_q: str, package_name: str, force_stop: bool, route_filter: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let out = cradle_providers.launch_app(t, package_name, force_stop, opts)?
+        emit_action(out, as_json)
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
 priv fn run_interactive(cfg: cradle_core.CradleConfig) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     loop (keep_going: bool = true) {
         if !keep_going {
@@ -766,9 +957,57 @@ pub fn main() -> u8 {
             let out_path = flag_value(args.view_of(), "--out").unwrap_or("")
             return cmd_shot(cfg, pos[0], route_filter, out_path, has_flag(args.view_of(), "--to-shelf"), as_json)
         }
+        if sub == "ui" {
+            let pos = positional_args(args.view_of(), common_skip.view_of())
+            if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle ui <target> [--route R] [--peer HOST] [--json]", as_json); return 2 }
+            return cmd_ui(cfg, pos[0], route_filter, as_json)
+        }
+        if sub == "tap" {
+            let pos = positional_args(args.view_of(), common_skip.view_of())
+            if pos.len() < 3 { emit_error("InvalidArgs", "usage: cradle tap <target> <x> <y> [--route R] [--peer HOST] [--force] [--dry-run] [--json]", as_json); return 2 }
+            return cmd_tap(cfg, pos.view_of(), route_filter, opts, as_json)
+        }
+        if sub == "swipe" {
+            let pos = positional_args(args.view_of(), common_skip.view_of())
+            if pos.len() < 5 { emit_error("InvalidArgs", "usage: cradle swipe <target> <x1> <y1> <x2> <y2> [duration_ms] [--route R] [--peer HOST] [--force] [--dry-run] [--json]", as_json); return 2 }
+            return cmd_swipe(cfg, pos.view_of(), route_filter, opts, as_json)
+        }
+        if sub == "type" {
+            let pos = positional_args(args.view_of(), common_skip.view_of())
+            if pos.len() < 2 { emit_error("InvalidArgs", "usage: cradle type <target> <text> [--route R] [--peer HOST] [--force] [--dry-run] [--json]", as_json); return 2 }
+            return cmd_type(cfg, pos[0], pos[1], route_filter, opts, as_json)
+        }
+        if sub == "key" {
+            let pos = positional_args(args.view_of(), common_skip.view_of())
+            if pos.len() < 2 { emit_error("InvalidArgs", "usage: cradle key <target> <key> [--route R] [--peer HOST] [--force] [--dry-run] [--json]", as_json); return 2 }
+            return cmd_key(cfg, pos[0], pos[1], route_filter, opts, as_json)
+        }
+        if sub == "launch" {
+            let pos = positional_args(args.view_of(), common_skip.view_of())
+            if pos.len() < 2 { emit_error("InvalidArgs", "usage: cradle launch <target> <package> [--force-stop] [--route R] [--peer HOST] [--force] [--dry-run] [--json]", as_json); return 2 }
+            return cmd_launch(cfg, pos[0], pos[1], has_flag(args.view_of(), "--force-stop"), route_filter, opts, as_json)
+        }
 
         emit_error("InvalidArgs", "unknown command '$sub' (run 'cradle --help')", as_json)
         2
         }
     }
+}
+
+test "cradle CLI flag scanners stop at -- end-of-options sentinel (N1)" {
+    let argv: Vec<str> = ["type", "pixel-9", "--json", "--", "--force", "--peer", "evil", "--dry-run"]
+    assert has_flag(argv.view_of(), "--json")
+    assert !has_flag(argv.view_of(), "--force")
+    assert !has_flag(argv.view_of(), "--dry-run")
+    assert flag_value(argv.view_of(), "--peer").is_none()
+    assert flag_values(argv.view_of(), "--peer").is_empty()
+
+    let skip: Vec<str> = ["--peer", "--route"]
+    let pos = positional_args(argv.view_of(), skip.view_of())
+    assert pos.len() == 5
+    assert pos[0] == "pixel-9"
+    assert pos[1] == "--force"
+    assert pos[2] == "--peer"
+    assert pos[3] == "evil"
+    assert pos[4] == "--dry-run"
 }

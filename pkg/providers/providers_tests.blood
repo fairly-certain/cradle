@@ -2807,7 +2807,7 @@ test "capture_screenshot, send_debug_menu, open_deeplink, and active_mirror_stat
 test "capture_screenshot, send_debug_menu, and open_deeplink fall back to adb on IPC error or missing file" {
     let t = make_ipc_target()
     let snap_ok = "{\"ok\":true,\"path\":\"/tmp/fast.png\",\"width\":1080,\"height\":2340,\"bytes\":12345,\"elapsed_ms\":6}\n"
-    let act_err = "{\"ok\":false,\"error\":\"control disabled\"}\n"
+    let act_err = "{\"ok\":false,\"error\":\"session closing\"}\n"
 
     // 1. Live session present, but snapshot file missing and input/open rejected -> fall back to adb.
     let ipc1 = std.sync.Shared.new_atomic(0u64)
@@ -2859,6 +2859,44 @@ test "capture_screenshot, send_debug_menu, and open_deeplink fall back to adb on
     assert std.sync.Shared.with(adb2, |a| a.load(.SeqCst)) == 3
 }
 
+test "open_deeplink and send_debug_menu fail closed on live IPC control disabled (--no-control) without adb bypass (B4)" {
+    let t = make_ipc_target()
+    let ctrl_err = "{\"ok\":false,\"error\":\"control disabled (--no-control)\"}\n"
+    let ipc = std.sync.Shared.new_atomic(0u64)
+    let adb = std.sync.Shared.new_atomic(0u64)
+    let shelf = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc)
+        std.sync.Shared.release_atomic(move adb)
+        std.sync.Shared.release_atomic(move shelf)
+    }
+    provide { FakeIpcV2Runner(true, "", false, ctrl_err, ctrl_err, "", std.sync.Shared.share(ipc), std.sync.Shared.share(adb), std.sync.Shared.share(shelf)) } {
+        let open_res: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(open_deeplink(t, "https://example.com/q=\"1\"", cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("target", message))
+            e => .Err(e)
+        }
+        assert open_res.is_err()
+        if open_res is .Err(e) {
+            assert e.message.contains("control disabled")
+        }
+
+        let dbg_res: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(send_debug_menu(t, cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("target", message))
+            e => .Err(e)
+        }
+        assert dbg_res.is_err()
+        if dbg_res is .Err(e) {
+            assert e.message.contains("control disabled")
+        }
+    }
+    assert std.sync.Shared.with(ipc, |a| a.load(.SeqCst)) == 2
+    assert std.sync.Shared.with(adb, |a| a.load(.SeqCst)) == 0
+}
+
 priv layer FakeAdbAmStartRunner(
     am_stdout: str,
     am_stderr: str,
@@ -2867,6 +2905,9 @@ priv layer FakeAdbAmStartRunner(
     adb_calls: std.sync.Shared<std.sync.Atomic<u64>>,
 ): Runner {
     fn run(program: str, move _args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "hydraulics" {
+            return CmdResult { exit_code: 127, stdout: "", stderr: "", timed_out: false, missing: true }
+        }
         if program == "adb" || program.ends_with("/adb") {
             std.sync.Shared.with(adb_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
             return CmdResult { exit_code: 0, stdout: am_stdout.clone(), stderr: am_stderr.clone(), timed_out: false, missing: false }
@@ -2974,4 +3015,815 @@ test "open_deeplink propagates definitive Android IPC failure without adb retry 
         assert res.is_err()
     }
     assert std.sync.Shared.with(adb4, |a| a.load(.SeqCst)) == 1
+}
+
+priv fn make_agent_target(peer: str, owner: str) -> cradle_core.Target {
+    cradle_core.Target {
+        name: if peer.is_empty() { "agent-phone" } else { "mac-agent-phone" },
+        serial: "SERAG",
+        platform: "android",
+        location: if peer.is_empty() { "local" } else { "${peer}:usb" },
+        transport: "usb",
+        state: "ready",
+        owner: owner.clone(),
+        model: "Pixel 9",
+        peer: peer.clone(),
+        capabilities: ["mirror", "shot", "debug", "open", "ui", "tap", "swipe", "type", "key", "launch"],
+        limitations: Vec.new<str>(),
+    }
+}
+
+priv fn has_peer_flag(args: [str], want_peer: str) -> bool {
+    if want_peer.is_empty() {
+        let j: u64 = 0
+        while j < args.len() {
+            if args[j] == "--peer" {
+                return false
+            }
+            j += 1
+        }
+        return true
+    }
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == "--peer" && args[i + 1] == want_peer {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_serial_flag(args: [str], want_serial: str) -> bool {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == "-s" && args[i + 1] == want_serial {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv layer FakeAgentRpcRunner(
+    has_session: bool,
+    session_peer: str,
+    want_peer: str,
+    ipc_mode: str,
+    daemon_mode: str,
+    daemon_file_exists: bool,
+    move ipc_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move hyd_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move adb_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move shelf_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "shelf" {
+            std.sync.Shared.with(shelf_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 0, stdout: "stored\n", stderr: "", timed_out: false, missing: false }
+        }
+        if program == "hydraulics" {
+            if !has_serial_flag(args.view_of(), "SERAG") || !has_peer_flag(args.view_of(), want_peer) || !args.contains("--json") {
+                return CmdResult { exit_code: 99, stdout: "", stderr: "missing -s/--peer/--json contract flags", timed_out: false, missing: false }
+            }
+            std.sync.Shared.with(hyd_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            if daemon_mode == "missing" {
+                return CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+            }
+            if daemon_mode == "timed_out" {
+                return CmdResult { exit_code: 124, stdout: "", stderr: "timed out", timed_out: true, missing: false }
+            }
+            if daemon_mode == "unavailable" {
+                return CmdResult {
+                    exit_code: 1,
+                    stdout: "{\"ok\":false,\"code\":\"daemon_unavailable\",\"dispatched\":false,\"error\":\"daemon socket not found\"}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if daemon_mode == "rpc_failed" {
+                return CmdResult {
+                    exit_code: 1,
+                    stdout: "{\"ok\":false,\"code\":\"rpc_failed\",\"dispatched\":true,\"error\":\"daemon RPC failed (opcode=13, status=7): startActivity failed for com.example.app (rc=-1)\"}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if daemon_mode == "rpc_timeout" {
+                return CmdResult {
+                    exit_code: 1,
+                    stdout: "{\"ok\":false,\"code\":\"timeout\",\"dispatched\":true,\"error\":\"timed out\"}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if daemon_mode == "rpc_control_disabled" {
+                return CmdResult {
+                    exit_code: 1,
+                    stdout: "{\"ok\":false,\"code\":\"control_disabled\",\"dispatched\":false,\"error\":\"control disabled (--no-control)\"}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if daemon_mode == "legacy_daemon_rpc_failed" {
+                return CmdResult {
+                    exit_code: 1,
+                    stdout: "",
+                    stderr: "daemon RPC failed (opcode=13, status=7): startActivity failed for com.example.app (rc=-1)",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if daemon_mode == "unreadable_ok" {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "not-json\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if daemon_mode == "unknown_err" {
+                return CmdResult {
+                    exit_code: 1,
+                    stdout: "",
+                    stderr: "unexpected unrecognised error",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if daemon_mode == "missing_dispatched" {
+                return CmdResult {
+                    exit_code: 1,
+                    stdout: "{\"ok\":false,\"code\":\"daemon_unavailable\",\"error\":\"missing dispatched bool\"}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if daemon_mode == "open_definitive" && args.len() >= 1 && args[0] == "open" {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "Error: START_INTENT_NOT_RESOLVED", timed_out: false, missing: false }
+            }
+            if daemon_mode == "launch_not_found" && args.len() >= 1 && args[0] == "launch" {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "package com.missing.app not found", timed_out: false, missing: false }
+            }
+            if daemon_mode == "launch_not_launchable" && args.len() >= 1 && args[0] == "launch" {
+                return CmdResult { exit_code: 1, stdout: "{\"ok\":false,\"code\":\"rpc_failed\",\"dispatched\":true,\"error\":\"activity not launchable\"}", stderr: "", timed_out: false, missing: false }
+            }
+            if daemon_mode == "ok" {
+                if args.len() >= 1 && args[0] == "shot" {
+                    return CmdResult {
+                        exit_code: 0,
+                        stdout: "{\"ok\":true,\"path\":\"/tmp/agent.png\",\"width\":1080,\"height\":2400,\"format\":\"png\",\"bytes\":9876,\"elapsed_ms\":31,\"warm\":true}\n",
+                        stderr: "",
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                if args.len() >= 1 && args[0] == "ui" {
+                    return CmdResult {
+                        exit_code: 0,
+                        stdout: "{\"display_id\":0,\"width\":1080,\"height\":2400,\"node_count\":1,\"truncated\":false,\"roots\":[{\"class\":\"android.widget.FrameLayout\"}]}\n",
+                        stderr: "",
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                if args.len() >= 2 && args[0] == "launch" && args.contains("--force-stop") {
+                    return CmdResult { exit_code: 0, stdout: "{\"ok\":true,\"status\":\"launched\"}\n", stderr: "", timed_out: false, missing: false }
+                }
+                if args.len() >= 1 && (args[0] == "open" || args[0] == "input" || args[0] == "launch") {
+                    return CmdResult { exit_code: 0, stdout: "{\"ok\":true,\"status\":\"ok\"}\n", stderr: "", timed_out: false, missing: false }
+                }
+            }
+            return CmdResult { exit_code: 1, stdout: "", stderr: "unexpected hydraulics args", timed_out: false, missing: false }
+        }
+        if program == "adb" {
+            std.sync.Shared.with(adb_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            if args.len() >= 5 && args[2] == "exec-out" && args[3] == "uiautomator" && args[4] == "dump" {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "<?xml version='1.0'?><hierarchy rotation=\"0\"><node text=\"OK\"/></hierarchy>UI hierchary dumped to: /dev/tty\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if args.len() >= 6 && args[2] == "shell" && args[3] == "input" && args[4] == "text" {
+                if args[5] != "'it'\\''s%s$(id)'" {
+                    return CmdResult { exit_code: 98, stdout: "", stderr: "bad text escaping: ${args[5]}", timed_out: false, missing: false }
+                }
+                return CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+            }
+            if args.len() >= 6 && args[2] == "shell" && args[3] == "input" && args[4] == "keyevent" {
+                if args[5] != "24" && args[5] != "KEYCODE_CUSTOM" {
+                    return CmdResult { exit_code: 97, stdout: "", stderr: "unexpected keyevent: ${args[5]}", timed_out: false, missing: false }
+                }
+                return CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+            }
+            return CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+        }
+        if program == "ssh" {
+            std.sync.Shared.with(adb_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 0, stdout: "<?xml version='1.0'?><hierarchy><node/></hierarchy>", stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" || program == "ssh" {
+            std.sync.Shared.with(adb_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/run/user/1000") }
+        .None
+    }
+    fn file_exists(path: str) -> bool {
+        if path == "/proc/self/stat" { return true }
+        if path == "/tmp/agent.png" { return daemon_file_exists }
+        false
+    }
+    fn list_dir(path: str) -> Vec<str> {
+        if has_session && path == "/run/user/1000/hydraulics/sessions" {
+            return ["session-SERAG-666.json"]
+        }
+        Vec.new<str>()
+    }
+    fn read_file(path: str) -> Option<str> {
+        if has_session && path == "/run/user/1000/hydraulics/sessions/session-SERAG-666.json" {
+            return .Some("{\"serial\":\"SERAG\",\"pid\":666,\"window_title\":\"live\",\"transport\":\"usb\",\"started_at_ms\":100,\"backend\":\"vulkan\",\"peer\":\"$session_peer\"}")
+        }
+        if has_session && path == "/proc/666/stat" {
+            return .Some("666 (hydraulics) S 1 1 1 0 -1 0 0 0 0 0")
+        }
+        .None
+    }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(socket_path: str, payload: str, _timeout_ms: u64) -> Option<str> {
+        if socket_path != "/run/user/1000/hydraulics/sessions/SERAG.666.sock" {
+            return .None
+        }
+        std.sync.Shared.with(ipc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        if ipc_mode == "ok" {
+            if payload == cradle_core.format_hydraulics_input_tap_request(120, 340)
+                || payload == cradle_core.format_hydraulics_input_text_request("hello world")
+                || payload == cradle_core.format_hydraulics_input_key_request(4)
+            {
+                return .Some("{\"ok\":true,\"status\":\"ok\"}\n")
+            }
+        }
+        if ipc_mode == "err" {
+            return .Some("{\"ok\":false,\"error\":\"control disabled\"}\n")
+        }
+        .None
+    }
+}
+
+test "agent mutating RPCs enforce owner guard unless forced and honor dry-run with zero calls" {
+    let busy = make_agent_target("mac", "agent")
+    let ipc = std.sync.Shared.new_atomic(0u64)
+    let hyd = std.sync.Shared.new_atomic(0u64)
+    let adb = std.sync.Shared.new_atomic(0u64)
+    let shelf = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc)
+        std.sync.Shared.release_atomic(move hyd)
+        std.sync.Shared.release_atomic(move adb)
+        std.sync.Shared.release_atomic(move shelf)
+    }
+
+    provide { FakeAgentRpcRunner(true, "mac", "mac", "ok", "ok", true, std.sync.Shared.share(ipc), std.sync.Shared.share(hyd), std.sync.Shared.share(adb), std.sync.Shared.share(shelf)) } {
+        // Owner guard blocks all 5 mutating RPCs without --force.
+        let r_tap: Result<cradle_core.ActionOutput, cradle_core.TargetError> = try {
+            .Ok(input_tap(busy, 10, 20, cradle_core.ActionOptions {})?)
+        } catch {
+            ProviderError { message, .. } => .Err(cradle_core.TargetError { kind: .Unsupported, message })
+            e => .Err(e)
+        }
+        assert r_tap.is_err()
+        if r_tap is .Err(e) { assert e.kind == .BusyOwner }
+
+        let r_swipe: Result<cradle_core.ActionOutput, cradle_core.TargetError> = try {
+            .Ok(input_swipe(busy, 10, 20, 30, 40, 250, cradle_core.ActionOptions {})?)
+        } catch {
+            ProviderError { message, .. } => .Err(cradle_core.TargetError { kind: .Unsupported, message })
+            e => .Err(e)
+        }
+        assert r_swipe.is_err()
+        if r_swipe is .Err(e) { assert e.kind == .BusyOwner }
+
+        let r_type: Result<cradle_core.ActionOutput, cradle_core.TargetError> = try {
+            .Ok(input_text(busy, "hi", cradle_core.ActionOptions {})?)
+        } catch {
+            ProviderError { message, .. } => .Err(cradle_core.TargetError { kind: .Unsupported, message })
+            e => .Err(e)
+        }
+        assert r_type.is_err()
+        if r_type is .Err(e) { assert e.kind == .BusyOwner }
+
+        let r_key: Result<cradle_core.ActionOutput, cradle_core.TargetError> = try {
+            .Ok(input_key(busy, "back", cradle_core.ActionOptions {})?)
+        } catch {
+            ProviderError { message, .. } => .Err(cradle_core.TargetError { kind: .Unsupported, message })
+            e => .Err(e)
+        }
+        assert r_key.is_err()
+        if r_key is .Err(e) { assert e.kind == .BusyOwner }
+
+        let r_launch: Result<cradle_core.ActionOutput, cradle_core.TargetError> = try {
+            .Ok(launch_app(busy, "com.example.app", true, cradle_core.ActionOptions {})?)
+        } catch {
+            ProviderError { message, .. } => .Err(cradle_core.TargetError { kind: .Unsupported, message })
+            e => .Err(e)
+        }
+        assert r_launch.is_err()
+        if r_launch is .Err(e) { assert e.kind == .BusyOwner }
+
+        // Dry-run with --force previews exact --peer mac argv and runs zero commands.
+        let dry = cradle_core.ActionOptions { force: true, dry_run: true }
+        let dtap = input_tap(busy, 10, 20, dry)?
+        assert dtap.ok && dtap.command[0] == "hydraulics" && has_peer_flag(dtap.command.view_of(), "mac")
+        let dsw = input_swipe(busy, 10, 20, 30, 40, 250, dry)?
+        assert dsw.ok && dsw.command[0] == "hydraulics" && has_peer_flag(dsw.command.view_of(), "mac")
+        let dty = input_text(busy, "hi", dry)?
+        assert dty.ok && dty.command[0] == "hydraulics" && has_peer_flag(dty.command.view_of(), "mac")
+        let dkey = input_key(busy, "back", dry)?
+        assert dkey.ok && dkey.command[0] == "hydraulics" && has_peer_flag(dkey.command.view_of(), "mac")
+        let dl = launch_app(busy, "com.example.app", true, dry)?
+        assert dl.ok && dl.command[0] == "hydraulics" && dl.command.contains("--force-stop") && has_peer_flag(dl.command.view_of(), "mac")
+
+        // Read-only ui dump succeeds without --force even when owner == "agent".
+        let (ui_json, ui_src) = dump_ui_tree(busy)?
+        assert ui_src == "hydraulics-daemon"
+        assert ui_json.contains("\"node_count\":1")
+    }
+    assert std.sync.Shared.with(ipc, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(hyd, |a| a.load(.SeqCst)) == 1 // only read-only ui dump
+    assert std.sync.Shared.with(adb, |a| a.load(.SeqCst)) == 0
+}
+
+test "agent RPCs validate inputs before dry-run or execution" {
+    let t = make_agent_target("", "idle")
+    let ipc = std.sync.Shared.new_atomic(0u64)
+    let hyd = std.sync.Shared.new_atomic(0u64)
+    let adb = std.sync.Shared.new_atomic(0u64)
+    let shelf = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc)
+        std.sync.Shared.release_atomic(move hyd)
+        std.sync.Shared.release_atomic(move adb)
+        std.sync.Shared.release_atomic(move shelf)
+    }
+    provide { FakeAgentRpcRunner(true, "", "", "ok", "ok", true, std.sync.Shared.share(ipc), std.sync.Shared.share(hyd), std.sync.Shared.share(adb), std.sync.Shared.share(shelf)) } {
+        let dry = cradle_core.ActionOptions { dry_run: true }
+        let bad_tap: Option<cradle_core.ActionOutput> = try { input_tap(t, -1, 5, dry)? }
+        assert bad_tap.is_none()
+        let bad_sw1: Option<cradle_core.ActionOutput> = try { input_swipe(t, 0, 0, 10, 10, 0, dry)? }
+        assert bad_sw1.is_none()
+        let bad_sw2: Option<cradle_core.ActionOutput> = try { input_swipe(t, 0, 0, 10, 10, 5001, dry)? }
+        assert bad_sw2.is_none()
+        let bad_text1: Option<cradle_core.ActionOutput> = try { input_text(t, "", dry)? }
+        assert bad_text1.is_none()
+        let bad_text2: Option<cradle_core.ActionOutput> = try { input_text(t, "a\0b", dry)? }
+        assert bad_text2.is_none()
+        let bad_key: Option<cradle_core.ActionOutput> = try { input_key(t, "back;id", dry)? }
+        assert bad_key.is_none()
+        let bad_pkg1: Option<cradle_core.ActionOutput> = try { launch_app(t, "com.example;id", false, dry)? }
+        assert bad_pkg1.is_none()
+        let bad_pkg2: Option<cradle_core.ActionOutput> = try { launch_app(t, ".com.example", false, dry)? }
+        assert bad_pkg2.is_none()
+    }
+    assert std.sync.Shared.with(ipc, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(hyd, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(adb, |a| a.load(.SeqCst)) == 0
+}
+
+test "agent RPCs follow priority order: live IPC -> hydraulics daemon (--peer) -> adb fallback" {
+    let mac_t = make_agent_target("mac", "idle")
+    let local_t = make_agent_target("", "idle")
+
+    // 1. Live session present: input_tap, input_text, and input_key route straight to synchronous
+    // hydraulics input Binder RPC (M5), bypassing fire-and-forget live mirror IPC.
+    let ipc1 = std.sync.Shared.new_atomic(0u64)
+    let hyd1 = std.sync.Shared.new_atomic(0u64)
+    let adb1 = std.sync.Shared.new_atomic(0u64)
+    let shelf1 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc1)
+        std.sync.Shared.release_atomic(move hyd1)
+        std.sync.Shared.release_atomic(move adb1)
+        std.sync.Shared.release_atomic(move shelf1)
+    }
+    provide { FakeAgentRpcRunner(true, "mac", "mac", "ok", "ok", true, std.sync.Shared.share(ipc1), std.sync.Shared.share(hyd1), std.sync.Shared.share(adb1), std.sync.Shared.share(shelf1)) } {
+        let tap = input_tap(mac_t, 120, 340, cradle_core.ActionOptions {})?
+        assert tap.command[0] == "hydraulics" && tap.message.contains("via hydraulics daemon")
+        let ty = input_text(mac_t, "hello world", cradle_core.ActionOptions {})?
+        assert ty.command[0] == "hydraulics" && ty.message.contains("via hydraulics daemon")
+        let k = input_key(mac_t, "back", cradle_core.ActionOptions {})?
+        assert k.command[0] == "hydraulics" && k.message.contains("via hydraulics daemon")
+    }
+    assert std.sync.Shared.with(ipc1, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(hyd1, |a| a.load(.SeqCst)) == 3
+    assert std.sync.Shared.with(adb1, |a| a.load(.SeqCst)) == 0
+
+    // 2. No live session -> hydraulics daemon RPC with --peer mac for all 8 ops (shot + shelf, ui, open, tap, swipe, text, key, launch).
+    let ipc2 = std.sync.Shared.new_atomic(0u64)
+    let hyd2 = std.sync.Shared.new_atomic(0u64)
+    let adb2 = std.sync.Shared.new_atomic(0u64)
+    let shelf2 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc2)
+        std.sync.Shared.release_atomic(move hyd2)
+        std.sync.Shared.release_atomic(move adb2)
+        std.sync.Shared.release_atomic(move shelf2)
+    }
+    provide { FakeAgentRpcRunner(false, "", "mac", "err", "ok", true, std.sync.Shared.share(ipc2), std.sync.Shared.share(hyd2), std.sync.Shared.share(adb2), std.sync.Shared.share(shelf2)) } {
+        let shot = capture_screenshot(mac_t, "/tmp/agent.png", true)?
+        assert shot.command[0] == "hydraulics" && has_peer_flag(shot.command.view_of(), "mac")
+        assert shot.message.contains("via hydraulics daemon in 31ms") && shot.message.contains("added to shelf")
+
+        let (ui_payload, ui_src) = dump_ui_tree(mac_t)?
+        assert ui_src == "hydraulics-daemon" && ui_payload.contains("FrameLayout")
+
+        let op = open_deeplink(mac_t, "https://example.com", cradle_core.ActionOptions {})?
+        assert op.command[0] == "hydraulics" && op.message.contains("via hydraulics daemon")
+
+        let tap = input_tap(mac_t, 120, 340, cradle_core.ActionOptions {})?
+        assert tap.command[0] == "hydraulics" && tap.message.contains("via hydraulics daemon")
+
+        let sw = input_swipe(mac_t, 10, 20, 30, 40, 200, cradle_core.ActionOptions {})?
+        assert sw.command[0] == "hydraulics" && sw.message.contains("via hydraulics daemon")
+
+        let ty = input_text(mac_t, "hello world", cradle_core.ActionOptions {})?
+        assert ty.command[0] == "hydraulics" && ty.message.contains("via hydraulics daemon")
+
+        let k = input_key(mac_t, "back", cradle_core.ActionOptions {})?
+        assert k.command[0] == "hydraulics" && k.message.contains("via hydraulics daemon")
+
+        let la = launch_app(mac_t, "com.example.app", true, cradle_core.ActionOptions {})?
+        assert la.command[0] == "hydraulics" && la.command.contains("--force-stop") && la.message.contains("via hydraulics daemon")
+    }
+    assert std.sync.Shared.with(ipc2, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(hyd2, |a| a.load(.SeqCst)) == 8
+    assert std.sync.Shared.with(adb2, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(shelf2, |a| a.load(.SeqCst)) == 1
+
+    // 3. Daemon unavailable -> clean adb fallback (including uiautomator XML cleanup, escaped text, numeric keycode).
+    let ipc3 = std.sync.Shared.new_atomic(0u64)
+    let hyd3 = std.sync.Shared.new_atomic(0u64)
+    let adb3 = std.sync.Shared.new_atomic(0u64)
+    let shelf3 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc3)
+        std.sync.Shared.release_atomic(move hyd3)
+        std.sync.Shared.release_atomic(move adb3)
+        std.sync.Shared.release_atomic(move shelf3)
+    }
+    provide { FakeAgentRpcRunner(false, "", "", "err", "unavailable", true, std.sync.Shared.share(ipc3), std.sync.Shared.share(hyd3), std.sync.Shared.share(adb3), std.sync.Shared.share(shelf3)) } {
+        let shot = capture_screenshot(local_t, "/tmp/agent.png", false)?
+        assert shot.command[0] == "adb"
+        let (xml, src) = dump_ui_tree(local_t)?
+        assert src == "adb-uiautomator" && xml.ends_with("</hierarchy>") && !xml.contains("hierchary")
+        let op = open_deeplink(local_t, "https://example.com", cradle_core.ActionOptions {})?
+        assert op.command[0] == "adb"
+        let tap = input_tap(local_t, 12, 34, cradle_core.ActionOptions {})?
+        assert tap.command[0] == "adb"
+        let sw = input_swipe(local_t, 1, 2, 3, 4, 300, cradle_core.ActionOptions {})?
+        assert sw.command[0] == "adb"
+        let ty = input_text(local_t, "it's $(id)", cradle_core.ActionOptions {})?
+        assert ty.command[0] == "adb"
+        let k1 = input_key(local_t, "vol_up", cradle_core.ActionOptions {})?
+        assert k1.command[0] == "adb" && k1.command[4] == "24"
+        let k2 = input_key(local_t, "KEYCODE_CUSTOM", cradle_core.ActionOptions {})?
+        assert k2.command[0] == "adb" && k2.command[4] == "KEYCODE_CUSTOM"
+        let la = launch_app(local_t, "com.example.app", true, cradle_core.ActionOptions {})?
+        assert la.command[0] == "adb"
+    }
+    assert std.sync.Shared.with(hyd3, |a| a.load(.SeqCst)) == 9
+    assert std.sync.Shared.with(adb3, |a| a.load(.SeqCst)) == 10 // force-stop + monkey for launch = 2
+
+    // 4. Definitive daemon errors propagate without retrying via adb for open and launch.
+    let ipc4 = std.sync.Shared.new_atomic(0u64)
+    let hyd4 = std.sync.Shared.new_atomic(0u64)
+    let adb4 = std.sync.Shared.new_atomic(0u64)
+    let shelf4 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc4)
+        std.sync.Shared.release_atomic(move hyd4)
+        std.sync.Shared.release_atomic(move adb4)
+        std.sync.Shared.release_atomic(move shelf4)
+    }
+    provide { FakeAgentRpcRunner(false, "", "", "err", "open_definitive", true, std.sync.Shared.share(ipc4), std.sync.Shared.share(hyd4), std.sync.Shared.share(adb4), std.sync.Shared.share(shelf4)) } {
+        let res: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(open_deeplink(local_t, "bad://x", cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("t", message))
+            e => .Err(e)
+        }
+        assert res.is_err()
+        if res is .Err(e) { assert e.message.contains("START_INTENT_NOT_RESOLVED") }
+    }
+    assert std.sync.Shared.with(hyd4, |a| a.load(.SeqCst)) == 1
+    assert std.sync.Shared.with(adb4, |a| a.load(.SeqCst)) == 0
+
+    let ipc5 = std.sync.Shared.new_atomic(0u64)
+    let hyd5 = std.sync.Shared.new_atomic(0u64)
+    let adb5 = std.sync.Shared.new_atomic(0u64)
+    let shelf5 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc5)
+        std.sync.Shared.release_atomic(move hyd5)
+        std.sync.Shared.release_atomic(move adb5)
+        std.sync.Shared.release_atomic(move shelf5)
+    }
+    provide { FakeAgentRpcRunner(false, "", "", "err", "launch_not_found", true, std.sync.Shared.share(ipc5), std.sync.Shared.share(hyd5), std.sync.Shared.share(adb5), std.sync.Shared.share(shelf5)) } {
+        let res: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(launch_app(local_t, "com.missing.app", false, cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("t", message))
+            e => .Err(e)
+        }
+        assert res.is_err()
+        if res is .Err(e) { assert e.message.contains("not found") }
+    }
+    assert std.sync.Shared.with(hyd5, |a| a.load(.SeqCst)) == 1
+    assert std.sync.Shared.with(adb5, |a| a.load(.SeqCst)) == 0
+
+    let ipc6 = std.sync.Shared.new_atomic(0u64)
+    let hyd6 = std.sync.Shared.new_atomic(0u64)
+    let adb6 = std.sync.Shared.new_atomic(0u64)
+    let shelf6 = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc6)
+        std.sync.Shared.release_atomic(move hyd6)
+        std.sync.Shared.release_atomic(move adb6)
+        std.sync.Shared.release_atomic(move shelf6)
+    }
+    provide { FakeAgentRpcRunner(false, "", "", "err", "launch_not_launchable", true, std.sync.Shared.share(ipc6), std.sync.Shared.share(hyd6), std.sync.Shared.share(adb6), std.sync.Shared.share(shelf6)) } {
+        let res: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(launch_app(local_t, "com.nolaunch.app", false, cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("t", message))
+            e => .Err(e)
+        }
+        assert res.is_err()
+        if res is .Err(e) { assert e.message.contains("not launchable") }
+    }
+    assert std.sync.Shared.with(hyd6, |a| a.load(.SeqCst)) == 1
+    assert std.sync.Shared.with(adb6, |a| a.load(.SeqCst)) == 0
+}
+
+priv fn assert_all_mutating_rpcs_fail_closed(t: cradle_core.Target, daemon_mode: str, want_substr: str) {
+    let ipc = std.sync.Shared.new_atomic(0u64)
+    let hyd = std.sync.Shared.new_atomic(0u64)
+    let adb = std.sync.Shared.new_atomic(0u64)
+    let shelf = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc)
+        std.sync.Shared.release_atomic(move hyd)
+        std.sync.Shared.release_atomic(move adb)
+        std.sync.Shared.release_atomic(move shelf)
+    }
+    provide { FakeAgentRpcRunner(false, "", "", "err", daemon_mode, true, std.sync.Shared.share(ipc), std.sync.Shared.share(hyd), std.sync.Shared.share(adb), std.sync.Shared.share(shelf)) } {
+        let r_open: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(open_deeplink(t, "https://example.com", cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("t", message))
+            e => .Err(e)
+        }
+        assert r_open.is_err()
+        if r_open is .Err(e) { assert e.message.contains(want_substr) }
+
+        let r_launch: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(launch_app(t, "com.example.app", false, cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("t", message))
+            e => .Err(e)
+        }
+        assert r_launch.is_err()
+        if r_launch is .Err(e) { assert e.message.contains(want_substr) }
+
+        let r_tap: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(input_tap(t, 10, 20, cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("t", message))
+            e => .Err(e)
+        }
+        assert r_tap.is_err()
+        if r_tap is .Err(e) { assert e.message.contains(want_substr) }
+
+        let r_swipe: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(input_swipe(t, 1, 2, 3, 4, 200, cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("t", message))
+            e => .Err(e)
+        }
+        assert r_swipe.is_err()
+        if r_swipe is .Err(e) { assert e.message.contains(want_substr) }
+
+        let r_text: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(input_text(t, "hello", cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("t", message))
+            e => .Err(e)
+        }
+        assert r_text.is_err()
+        if r_text is .Err(e) { assert e.message.contains(want_substr) }
+
+        let r_key: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(input_key(t, "back", cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("t", message))
+            e => .Err(e)
+        }
+        assert r_key.is_err()
+        if r_key is .Err(e) { assert e.message.contains(want_substr) }
+    }
+    assert std.sync.Shared.with(hyd, |a| a.load(.SeqCst)) == 6
+    assert std.sync.Shared.with(adb, |a| a.load(.SeqCst)) == 0
+}
+
+test "mutating RPCs fail closed on structured errors, timeouts, and legacy daemon RPC failures (B2)" {
+    let local_t = make_agent_target("", "idle")
+    assert_all_mutating_rpcs_fail_closed(local_t, "rpc_failed", "startActivity failed")
+    assert_all_mutating_rpcs_fail_closed(local_t, "rpc_timeout", "timed out")
+    assert_all_mutating_rpcs_fail_closed(local_t, "rpc_control_disabled", "control disabled")
+    assert_all_mutating_rpcs_fail_closed(local_t, "timed_out", "timed out")
+    assert_all_mutating_rpcs_fail_closed(local_t, "legacy_daemon_rpc_failed", "startActivity failed")
+    assert_all_mutating_rpcs_fail_closed(local_t, "unreadable_ok", "unreadable hydraulics RPC reply")
+    assert_all_mutating_rpcs_fail_closed(local_t, "unknown_err", "unexpected unrecognised error")
+    assert_all_mutating_rpcs_fail_closed(local_t, "missing_dispatched", "missing dispatched bool")
+
+    // Live IPC timeout on open_deeplink while session PID is still alive must fail closed (no replay).
+    let ipc_to = std.sync.Shared.new_atomic(0u64)
+    let hyd_to = std.sync.Shared.new_atomic(0u64)
+    let adb_to = std.sync.Shared.new_atomic(0u64)
+    let shelf_to = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc_to)
+        std.sync.Shared.release_atomic(move hyd_to)
+        std.sync.Shared.release_atomic(move adb_to)
+        std.sync.Shared.release_atomic(move shelf_to)
+    }
+    provide { FakeAgentRpcRunner(true, "", "", "timeout_none", "ok", true, std.sync.Shared.share(ipc_to), std.sync.Shared.share(hyd_to), std.sync.Shared.share(adb_to), std.sync.Shared.share(shelf_to)) } {
+        let res: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(open_deeplink(local_t, "https://example.com", cradle_core.ActionOptions {})?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("t", message))
+            e => .Err(e)
+        }
+        assert res.is_err()
+        if res is .Err(e) {
+            assert e.kind == .TimedOut
+        }
+    }
+    assert std.sync.Shared.with(ipc_to, |a| a.load(.SeqCst)) == 1
+    assert std.sync.Shared.with(hyd_to, |a| a.load(.SeqCst)) == 0
+    assert std.sync.Shared.with(adb_to, |a| a.load(.SeqCst)) == 0
+
+    // Missing hydraulics binary falls back cleanly to adb for all mutating and read-only RPCs.
+    let ipc_m = std.sync.Shared.new_atomic(0u64)
+    let hyd_m = std.sync.Shared.new_atomic(0u64)
+    let adb_m = std.sync.Shared.new_atomic(0u64)
+    let shelf_m = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc_m)
+        std.sync.Shared.release_atomic(move hyd_m)
+        std.sync.Shared.release_atomic(move adb_m)
+        std.sync.Shared.release_atomic(move shelf_m)
+    }
+    provide { FakeAgentRpcRunner(false, "", "", "err", "missing", true, std.sync.Shared.share(ipc_m), std.sync.Shared.share(hyd_m), std.sync.Shared.share(adb_m), std.sync.Shared.share(shelf_m)) } {
+        assert (open_deeplink(local_t, "https://example.com", cradle_core.ActionOptions {})?).command[0] == "adb"
+        assert (launch_app(local_t, "com.example.app", false, cradle_core.ActionOptions {})?).command[0] == "adb"
+        assert (input_tap(local_t, 1, 2, cradle_core.ActionOptions {})?).command[0] == "adb"
+        assert (input_swipe(local_t, 1, 2, 3, 4, 200, cradle_core.ActionOptions {})?).command[0] == "adb"
+        assert (input_text(local_t, "it's $(id)", cradle_core.ActionOptions {})?).command[0] == "adb"
+        assert (input_key(local_t, "vol_up", cradle_core.ActionOptions {})?).command[0] == "adb"
+        assert (capture_screenshot(local_t, "/tmp/agent.png", false)?).command[0] == "adb"
+        let (_, ui_src) = dump_ui_tree(local_t)?
+        assert ui_src == "adb-uiautomator"
+    }
+    assert std.sync.Shared.with(hyd_m, |a| a.load(.SeqCst)) == 8
+    assert std.sync.Shared.with(adb_m, |a| a.load(.SeqCst)) == 8
+
+    // Read-only shot/ui may still fall back on timeout, while failing closed on rpc_failed / control_disabled.
+    let ipc_rt = std.sync.Shared.new_atomic(0u64)
+    let hyd_rt = std.sync.Shared.new_atomic(0u64)
+    let adb_rt = std.sync.Shared.new_atomic(0u64)
+    let shelf_rt = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc_rt)
+        std.sync.Shared.release_atomic(move hyd_rt)
+        std.sync.Shared.release_atomic(move adb_rt)
+        std.sync.Shared.release_atomic(move shelf_rt)
+    }
+    provide { FakeAgentRpcRunner(false, "", "", "err", "timed_out", true, std.sync.Shared.share(ipc_rt), std.sync.Shared.share(hyd_rt), std.sync.Shared.share(adb_rt), std.sync.Shared.share(shelf_rt)) } {
+        assert (capture_screenshot(local_t, "/tmp/agent.png", false)?).command[0] == "adb"
+        let (_, ui_src) = dump_ui_tree(local_t)?
+        assert ui_src == "adb-uiautomator"
+    }
+    assert std.sync.Shared.with(adb_rt, |a| a.load(.SeqCst)) == 2
+
+    let ipc_rf = std.sync.Shared.new_atomic(0u64)
+    let hyd_rf = std.sync.Shared.new_atomic(0u64)
+    let adb_rf = std.sync.Shared.new_atomic(0u64)
+    let shelf_rf = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move ipc_rf)
+        std.sync.Shared.release_atomic(move hyd_rf)
+        std.sync.Shared.release_atomic(move adb_rf)
+        std.sync.Shared.release_atomic(move shelf_rf)
+    }
+    provide { FakeAgentRpcRunner(false, "", "", "err", "rpc_failed", true, std.sync.Shared.share(ipc_rf), std.sync.Shared.share(hyd_rf), std.sync.Shared.share(adb_rf), std.sync.Shared.share(shelf_rf)) } {
+        let shot_err: Result<cradle_core.ActionOutput, ProviderError> = try {
+            .Ok(capture_screenshot(local_t, "/tmp/agent.png", false)?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("t", message))
+            e => .Err(e)
+        }
+        assert shot_err.is_err()
+        let ui_err: Result<(str, str), ProviderError> = try {
+            .Ok(dump_ui_tree(local_t)?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("t", message))
+            e => .Err(e)
+        }
+        assert ui_err.is_err()
+    }
+    assert std.sync.Shared.with(adb_rf, |a| a.load(.SeqCst)) == 0
+}
+
+priv layer FakeBadUiDumpRunner(dump_stdout: str): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "hydraulics" {
+            return CmdResult {
+                exit_code: 1,
+                stdout: "{\"ok\":false,\"code\":\"daemon_unavailable\",\"dispatched\":false,\"error\":\"daemon unavailable\"}\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" && args.len() >= 5 && args[2] == "exec-out" && args[3] == "uiautomator" {
+            return CmdResult { exit_code: 0, stdout: dump_stdout.clone(), stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 1, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+}
+
+test "dump_ui_tree rejects uiautomator fallback output missing valid hierarchy tags (M4)" {
+    assert clean_uiautomator_xml("ERROR: could not get idle state.\n").is_none()
+    assert clean_uiautomator_xml("</hierarchy><hierarchy>").is_none()
+    assert clean_uiautomator_xml("<hierarchy rotation=\"0\"><node/>").is_none()
+    assert clean_uiautomator_xml("<hierarchyBogus><node/></hierarchy>").is_none()
+    assert clean_uiautomator_xml("<hierarchy></hierarchy></hierarchy>").is_none()
+    assert clean_uiautomator_xml("<?xmlBogus?><hierarchy><node/></hierarchy>").is_none()
+    assert clean_uiautomator_xml("<?xml?><hierarchy><node/></hierarchy>").is_none()
+    assert clean_uiautomator_xml("<?xml version='1.0'?><?extra?><hierarchy><node/></hierarchy>").is_none()
+    assert clean_uiautomator_xml("WARNING: leading text <hierarchy rotation=\"0\"><node/></hierarchy>").is_none()
+    assert clean_uiautomator_xml("<hierarchy rotation=\"0\"><node/></hierarchy>extra garbage").is_none()
+    assert clean_uiautomator_xml("<hierarchy><node/></hierarchy>") == .Some("<hierarchy><node/></hierarchy>")
+    assert clean_uiautomator_xml("<?xml version='1.0'?><hierarchy rotation=\"0\"><node/></hierarchy>UI hierchary dumped to: /dev/tty\n") == .Some("<?xml version='1.0'?><hierarchy rotation=\"0\"><node/></hierarchy>")
+
+    let local_t = make_agent_target("", "idle")
+    provide { FakeBadUiDumpRunner("ERROR: could not get idle state.\n") } {
+        let res: Result<(str, str), ProviderError> = try {
+            .Ok(dump_ui_tree(local_t)?)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(err_exec_failed("t", message))
+            e => .Err(e)
+        }
+        assert res.is_err()
+        if res is .Err(e) {
+            assert e.kind == .CommandFailed
+            assert e.message.contains("could not get idle state")
+        }
+    }
 }

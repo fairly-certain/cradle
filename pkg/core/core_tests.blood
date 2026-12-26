@@ -27,6 +27,12 @@ SERUSB02               unauthorized usb:1-4 transport_id:4
     assert list[2].location == "local-emu"
     assert list[3].state == "unauthorized"
     assert list[3].capabilities.len() == 0
+    assert list[0].capabilities.contains("ui")
+    assert list[0].capabilities.contains("tap")
+    assert list[0].capabilities.contains("swipe")
+    assert list[0].capabilities.contains("type")
+    assert list[0].capabilities.contains("key")
+    assert list[0].capabilities.contains("launch")
 
     assign_unique_slugs(mut list)
     assert list[0].name == "oneplus-12"
@@ -562,4 +568,120 @@ test "parse_hydraulics_sub_event decodes subscribed, stats, closing, and unknown
     assert parse_hydraulics_sub_event("{\"event\":\"stats\",\"serial\":\"SER1\",\"pid\":0}\n") == .Unknown
     assert parse_hydraulics_sub_event("{\"event\":\"other\"}\n") == .Unknown
     assert parse_hydraulics_sub_event("not json\n") == .Unknown
+}
+
+test "hydraulics wave 3C IPC request formatters, keycode lookup, and daemon shot parser" {
+    assert format_hydraulics_input_tap_request(120, 480) == "{\"op\":\"input\",\"kind\":\"tap\",\"x\":120,\"y\":480}\n"
+    assert format_hydraulics_input_text_request("hi \"a\"\\b\nc") == "{\"op\":\"input\",\"kind\":\"text\",\"text\":\"hi \\\"a\\\"\\\\b\\nc\"}\n"
+
+    assert resolve_android_keycode_for_ipc("0") == .Some(0)
+    assert resolve_android_keycode_for_ipc("82") == .Some(82)
+    assert resolve_android_keycode_for_ipc(" 2147483647 ") == .Some(2147483647)
+    assert resolve_android_keycode_for_ipc("2147483648").is_none()
+    assert resolve_android_keycode_for_ipc("-1").is_none()
+    assert resolve_android_keycode_for_ipc("").is_none()
+    assert resolve_android_keycode_for_ipc("home") == .Some(3)
+    assert resolve_android_keycode_for_ipc("BACK") == .Some(4)
+    assert resolve_android_keycode_for_ipc("up") == .Some(19)
+    assert resolve_android_keycode_for_ipc("down") == .Some(20)
+    assert resolve_android_keycode_for_ipc("left") == .Some(21)
+    assert resolve_android_keycode_for_ipc("right") == .Some(22)
+    assert resolve_android_keycode_for_ipc("vol_up") == .Some(24)
+    assert resolve_android_keycode_for_ipc("vol_down") == .Some(25)
+    assert resolve_android_keycode_for_ipc("power") == .Some(26)
+    assert resolve_android_keycode_for_ipc("tab") == .Some(61)
+    assert resolve_android_keycode_for_ipc("space") == .Some(62)
+    assert resolve_android_keycode_for_ipc("enter") == .Some(66)
+    assert resolve_android_keycode_for_ipc("del") == .Some(67)
+    assert resolve_android_keycode_for_ipc("menu") == .Some(82)
+    assert resolve_android_keycode_for_ipc("esc") == .Some(111)
+    assert resolve_android_keycode_for_ipc("recent") == .Some(187)
+    assert resolve_android_keycode_for_ipc("sleep") == .Some(223)
+    assert resolve_android_keycode_for_ipc("wakeup") == .Some(224)
+    assert resolve_android_keycode_for_ipc("KEYCODE_UNKNOWN_NAME").is_none()
+
+    let shot_raw = "{\"ok\":true,\"path\":\"/tmp/daemon.png\",\"width\":1080,\"height\":2400,\"format\":\"png\",\"bytes\":54321,\"elapsed_ms\":38,\"warm\":true}\n"
+    let parsed = parse_hydraulics_daemon_shot_reply(shot_raw)
+    assert parsed.is_some()
+    if parsed is .Some(sn) {
+        assert sn.ok
+        assert sn.path == "/tmp/daemon.png"
+        assert sn.width == 1080
+        assert sn.height == 2400
+        assert sn.bytes == 54321
+        assert sn.elapsed_ms == 38
+        assert sn.error == ""
+    }
+    let shot_err = parse_hydraulics_daemon_shot_reply("{\"ok\":false,\"error\":\"daemon stopped\"}\n")
+    assert shot_err.is_some()
+    if shot_err is .Some(sn) {
+        assert !sn.ok
+        assert sn.error == "daemon stopped"
+    }
+    assert parse_hydraulics_daemon_shot_reply("not json\n").is_none()
+}
+
+test "parse_hydraulics_rpc_error and should_fallback_to_adb_on_rpc_error fail closed (B2)" {
+    let unavail = parse_hydraulics_rpc_error("{\"ok\":false,\"code\":\"daemon_unavailable\",\"dispatched\":false,\"error\":\"daemon socket not found\"}\n")
+    assert unavail.is_some()
+    if unavail is .Some(err) {
+        assert err.code == "daemon_unavailable"
+        assert !err.dispatched
+        assert err.error == "daemon socket not found"
+        assert should_fallback_to_adb_on_rpc_error(err)
+    }
+
+    let unavail_dispatched = parse_hydraulics_rpc_error("{\"ok\":false,\"code\":\"daemon_unavailable\",\"dispatched\":true,\"error\":\"daemon vanished\"}\n")
+    assert unavail_dispatched.is_some()
+    if unavail_dispatched is .Some(err) {
+        assert !should_fallback_to_adb_on_rpc_error(err)
+    }
+
+    let rpc_failed = parse_hydraulics_rpc_error("{\"ok\":false,\"code\":\"rpc_failed\",\"dispatched\":true,\"error\":\"daemon RPC failed (opcode=13, status=7): startActivity failed for foo (rc=-1)\"}\n")
+    assert rpc_failed.is_some()
+    if rpc_failed is .Some(err) {
+        assert err.code == "rpc_failed"
+        assert err.dispatched
+        assert err.error.contains("startActivity failed")
+        assert !should_fallback_to_adb_on_rpc_error(err)
+    }
+
+    let ctrl_disabled = parse_hydraulics_rpc_error("{\"ok\":false,\"code\":\"control_disabled\",\"dispatched\":false,\"error\":\"control disabled (--no-control)\"}\n")
+    assert ctrl_disabled.is_some()
+    if ctrl_disabled is .Some(err) {
+        assert !should_fallback_to_adb_on_rpc_error(err)
+    }
+
+    let timed_out = parse_hydraulics_rpc_error("{\"ok\":false,\"code\":\"timeout\",\"dispatched\":true,\"error\":\"timed out\"}\n")
+    assert timed_out.is_some()
+    if timed_out is .Some(err) {
+        assert !should_fallback_to_adb_on_rpc_error(err)
+    }
+
+    let invalid_cfg = parse_hydraulics_rpc_error("{\"ok\":false,\"code\":\"invalid_config\",\"dispatched\":false,\"error\":\"bad config\"}\n")
+    assert invalid_cfg.is_some()
+    if invalid_cfg is .Some(err) {
+        assert !should_fallback_to_adb_on_rpc_error(err)
+    }
+
+    let io_err = parse_hydraulics_rpc_error("{\"ok\":false,\"code\":\"io_error\",\"dispatched\":false,\"error\":\"broken pipe\"}\n")
+    assert io_err.is_some()
+    if io_err is .Some(err) {
+        assert !should_fallback_to_adb_on_rpc_error(err)
+    }
+
+    let unknown_code = parse_hydraulics_rpc_error("{\"ok\":false,\"code\":\"something_new\",\"dispatched\":false,\"error\":\"mystery\"}\n")
+    assert unknown_code.is_some()
+    if unknown_code is .Some(err) {
+        assert !should_fallback_to_adb_on_rpc_error(err)
+    }
+
+    // Missing explicit "dispatched" field must be rejected (returns .None -> caller fails closed).
+    assert parse_hydraulics_rpc_error("{\"ok\":false,\"error\":\"legacy failure\"}\n").is_none()
+    assert parse_hydraulics_rpc_error("{\"ok\":false,\"code\":\"daemon_unavailable\",\"error\":\"no dispatched\"}\n").is_none()
+
+    assert parse_hydraulics_rpc_error("{\"ok\":true,\"status\":\"ok\"}\n").is_none()
+    assert parse_hydraulics_rpc_error("{\"code\":\"daemon_unavailable\",\"dispatched\":false}\n").is_none()
+    assert parse_hydraulics_rpc_error("plain text error\n").is_none()
+    assert parse_hydraulics_rpc_error("{\"ok\":false,\"code\":\"daemon_unavailable\"} trailing\n").is_none()
 }

@@ -176,6 +176,13 @@ pub struct HydraulicsActionReply {
     pub error: str = ""
 }
 
+@derive(Eq, Show, std.Json)
+pub struct HydraulicsRpcError {
+    pub code: str = ""
+    pub dispatched: bool = false
+    pub error: str = ""
+}
+
 @derive(Eq, Show)
 pub enum HydraulicsSubEvent {
     Subscribed
@@ -301,6 +308,94 @@ pub fn format_hydraulics_input_key_request(keycode: i32) -> str {
     w.finish()
 }
 
+/// Formats `{"op":"input","kind":"tap","x":<x>,"y":<y>}\n`.
+pub fn format_hydraulics_input_tap_request(x: i32, y: i32) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("op", "input")
+        w.field_str("kind", "tap")
+        w.field_i64("x", x.to_i64())
+        w.field_i64("y", y.to_i64())
+    }
+    w.newline()
+    w.finish()
+}
+
+/// Formats `{"op":"input","kind":"text","text":"..."}\n`.
+pub fn format_hydraulics_input_text_request(text: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("op", "input")
+        w.field_str("kind", "text")
+        w.field_str("text", text)
+    }
+    w.newline()
+    w.finish()
+}
+
+priv fn lower_ascii_ipc(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+        i += 1
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Resolves a numeric Android keycode (`>= 0`) or common key name for live session IPC.
+pub fn resolve_android_keycode_for_ipc(spec: str) -> Option<i32> {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if is_ascii_digits(trimmed) {
+        let parsed: Option<u64> = try { std.num.parse_u64(trimmed)? }
+        if parsed is .Some(v) {
+            if v <= std.i32.MAX.to_u64() {
+                return .Some(v.to_i32())
+            }
+        }
+        return .None
+    }
+    let key = lower_ascii_ipc(trimmed)
+    if key == "home" { return .Some(3) }
+    if key == "back" { return .Some(4) }
+    if key == "up" { return .Some(19) }
+    if key == "down" { return .Some(20) }
+    if key == "left" { return .Some(21) }
+    if key == "right" { return .Some(22) }
+    if key == "vol_up" { return .Some(24) }
+    if key == "vol_down" { return .Some(25) }
+    if key == "power" { return .Some(26) }
+    if key == "tab" { return .Some(61) }
+    if key == "space" { return .Some(62) }
+    if key == "enter" { return .Some(66) }
+    if key == "del" { return .Some(67) }
+    if key == "menu" { return .Some(82) }
+    if key == "esc" { return .Some(111) }
+    if key == "recent" { return .Some(187) }
+    if key == "sleep" { return .Some(223) }
+    if key == "wakeup" { return .Some(224) }
+    .None
+}
+
 /// Formats `{"op":"subscribe"}\n`.
 pub fn format_hydraulics_subscribe_request() -> str {
     let w = std.json.Writer.new()
@@ -347,6 +442,11 @@ pub fn parse_hydraulics_snapshot_reply(raw: str) -> Option<HydraulicsSnapshotRep
     }
 }
 
+/// Parses a JSON-lines reply from `hydraulics shot --json` (same schema as snapshot replies).
+pub fn parse_hydraulics_daemon_shot_reply(raw: str) -> Option<HydraulicsSnapshotReply> {
+    parse_hydraulics_snapshot_reply(raw)
+}
+
 /// Parses a JSON-lines reply to `{"op":"open_url",...}` or `{"op":"input",...}`.
 pub fn parse_hydraulics_action_reply(raw: str) -> Option<HydraulicsActionReply> {
     let line = first_json_line(raw)
@@ -360,6 +460,35 @@ pub fn parse_hydraulics_action_reply(raw: str) -> Option<HydraulicsActionReply> 
         let error = c.opt_str("error")? ?? ""
         HydraulicsActionReply { ok, status, error }
     }
+}
+
+/// Parses a structured error envelope emitted by `hydraulics <shot|ui|input|open|launch> --json`:
+/// `{"ok":false,"code":"...","dispatched":true|false,"error":"..."}`.
+/// Requires an explicit `"dispatched"` boolean so legacy or truncated payloads can never
+/// silently default to `dispatched = false` and trigger unsafe mutation replays.
+pub fn parse_hydraulics_rpc_error(raw: str) -> Option<HydraulicsRpcError> {
+    let line = first_json_line(raw)
+    if !valid_single_json_object(line) {
+        return .None
+    }
+    let parsed: Option<Option<HydraulicsRpcError>> = try {
+        let c = std.json.Cursor.new(line)
+        let .Some(false) = c.opt_bool("ok")? else { return .None }
+        let .Some(dispatched) = c.opt_bool("dispatched")? else { return .None }
+        let code = c.opt_str("code")? ?? ""
+        let error = c.opt_str("error")? ?? ""
+        .Some(HydraulicsRpcError { code, dispatched, error })
+    }
+    match parsed {
+        .Some(inner) => inner
+        .None => .None
+    }
+}
+
+/// Returns `true` only when a structured Hydraulics RPC error proves the request was
+/// never dispatched because the daemon was unavailable. Every other case must fail closed.
+pub fn should_fallback_to_adb_on_rpc_error(err: HydraulicsRpcError) -> bool {
+    !err.dispatched && err.code == "daemon_unavailable"
 }
 
 /// Parses one JSON-lines push message from a `{"op":"subscribe"}` stream.
