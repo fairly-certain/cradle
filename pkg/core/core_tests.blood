@@ -2192,3 +2192,341 @@ test "M9 canonicalize_ui_signature preserves whitespace inside strings and fleet
     ]
     assert compute_visual_diff_summary_json(dry_shots.view_of()).is_empty()
 }
+
+test "managed session socket path validation rejects unsafe paths" {
+    assert is_valid_managed_session_socket("/run/user/1000/sw-mobile.sock")
+    assert is_valid_managed_session_socket("/tmp/sw.sock")
+    // Exact sun_path boundary: 103 bytes accepted, 104 bytes rejected.
+    let prefix = "/tmp/"
+    let pad_98 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert prefix.len() + pad_98.len() == 103u64
+    let path_103 = "${prefix}${pad_98}"
+    let path_104 = "${path_103}a"
+    assert path_103.len() == 103u64
+    assert path_104.len() == 104u64
+    assert is_valid_managed_session_socket(path_103)
+    assert !is_valid_managed_session_socket(path_104)
+    assert !is_valid_managed_session_socket("")
+    assert !is_valid_managed_session_socket("/")
+    assert !is_valid_managed_session_socket("relative/sw.sock")
+    assert !is_valid_managed_session_socket("./sw.sock")
+    assert !is_valid_managed_session_socket("/tmp/../sw.sock")
+    assert !is_valid_managed_session_socket("/tmp/./sw.sock")
+    assert !is_valid_managed_session_socket("/tmp/sw.sock/")
+    assert !is_valid_managed_session_socket("/tmp/sw\n.sock")
+    assert !is_valid_managed_session_socket("/tmp/sw\r.sock")
+    assert !is_valid_managed_session_socket("/tmp/sw\x00.sock")
+}
+
+test "parse_managed_session_info strictly validates fields and revocation" {
+    let valid = r#"{"ok":true,"device_id":"emu-5554","serial":"emulator-5554","name":"Managed Android 15","platform":"android","boot_id":"boot-uuid-1234","fence":7,"capabilities":["observe","control","app_lifecycle","open_action"],"allowed_packages":["com.example.app"],"allowed_open_prefixes":["https://staging.example.test/"]}"#
+    let info = parse_managed_session_info(valid)
+    assert info.is_ok()
+    if info is .Ok(s) {
+        assert s.device_id == "emu-5554"
+        assert s.serial == "emulator-5554"
+        assert s.name == "Managed Android 15"
+        assert s.platform == "android"
+        assert s.boot_id == "boot-uuid-1234"
+        assert s.fence == 7u64
+        assert s.capabilities.len() == 4u64
+        assert s.allowed_packages.len() == 1u64
+        assert s.allowed_open_prefixes.len() == 1u64
+        let list = managed_session_to_list_output(s)
+        assert list.targets.len() == 1u64
+        assert list.devices.len() == 1u64
+        assert list.devices[0].id == "emu-5554"
+        assert list.devices[0].search_blob.contains("emu-5554")
+        assert list.devices[0].search_blob.contains("emulator-5554")
+        assert list.devices[0].search_blob.contains("Managed Android 15")
+        assert managed_session_matches_target(s, list.devices[0].id)
+        assert list.targets[0].serial == "emulator-5554"
+        assert list.targets[0].owner == "agent"
+        assert list.targets[0].transport == "sw-bridge"
+        assert list.devices[0].title == "Managed Android 15"
+    }
+
+    // Minimal valid payload defaults device_id/name/platform and empty capability/allowlists.
+    let minimal = r#"{"ok":true,"serial":"emulator-5556","boot_id":"b-2","fence":1}"#
+    if parse_managed_session_info(minimal) is .Ok(m) {
+        assert m.device_id == "emulator-5556"
+        assert m.name == "emulator-5556"
+        assert m.platform == "android"
+        assert m.capabilities.is_empty()
+        assert m.allowed_packages.is_empty()
+        assert m.allowed_open_prefixes.is_empty()
+    } else {
+        assert false
+    }
+
+    // Rejection cases.
+    assert parse_managed_session_info("not json") is .Err(("SessionUnavailable", _))
+    assert parse_managed_session_info(r#"{"ok":true,"ok":true,"serial":"s","boot_id":"b","fence":1}"#) is .Err(("SessionUnavailable", _))
+    assert parse_managed_session_info(r#"{"serial":"s","boot_id":"b","fence":1}"#) is .Err(("SessionUnavailable", _))
+    assert parse_managed_session_info(r#"{"ok":false}"#) is .Err(("SessionRevoked", _))
+    assert parse_managed_session_info(r#"{"ok":false,"error_kind":"SessionExpired","message":"lease gone"}"#) is .Err(("SessionExpired", "lease gone"))
+    assert parse_managed_session_info(r#"{"ok":true,"serial":"","boot_id":"b","fence":1}"#) is .Err(("SessionUnavailable", _))
+    assert parse_managed_session_info(r#"{"ok":true,"serial":"s","boot_id":"","fence":1}"#) is .Err(("SessionUnavailable", _))
+    assert parse_managed_session_info(r#"{"ok":true,"serial":"s","boot_id":"b","fence":0}"#) is .Err(("SessionRevoked", _))
+    assert parse_managed_session_info(r#"{"ok":true,"serial":"s","boot_id":"b","fence":-3}"#) is .Err(("SessionUnavailable", _))
+    assert parse_managed_session_info(r#"{"ok":true,"serial":"s","boot_id":"b","fence":1.5}"#) is .Err(("SessionUnavailable", _))
+    assert parse_managed_session_info(r#"{"ok":true,"serial":"s","boot_id":"b","fence":"7"}"#) is .Err(("SessionUnavailable", _))
+    assert parse_managed_session_info(r#"{"ok":true,"serial":"s","boot_id":"b","fence":1,"capabilities":["observe",""]}"#) is .Err(("SessionUnavailable", _))
+    assert parse_managed_session_info(r#"{"ok":true,"serial":"s","boot_id":"b","fence":1,"allowed_open_prefixes":"bad"}"#) is .Err(("SessionUnavailable", _))
+}
+
+test "check_managed_mcp_policy enforces target scope, broker caps, and allowlists" {
+    let info = ManagedSessionInfo {
+        device_id: "emu-5554",
+        serial: "emulator-5554",
+        name: "Managed Android 15",
+        platform: "android",
+        boot_id: "boot-uuid-1234",
+        fence: 7u64,
+        capabilities: ["observe", "app_lifecycle", "open_action"],
+        allowed_packages: ["com.example.app"],
+        allowed_open_prefixes: ["https://staging.example.test/"],
+    }
+
+    // Target scoping.
+    assert check_managed_mcp_policy(info, .DeviceInfo { target: "emu-5554", route: "" }, false).is_ok()
+    assert check_managed_mcp_policy(info, .DeviceInfo { target: "emulator-5554", route: "" }, false).is_ok()
+    assert check_managed_mcp_policy(info, .DeviceInfo { target: "Managed Android 15", route: "" }, false).is_ok()
+    assert check_managed_mcp_policy(info, .DeviceInfo { target: "", route: "" }, false).is_ok()
+    assert check_managed_mcp_policy(info, .DeviceInfo { target: "pixel-personal", route: "" }, true) is .Err(("TargetNotAuthorized", _))
+
+    // Fleet always blocked.
+    assert check_managed_mcp_policy(info, .FleetRun {
+        op: "device-info", targets: [], select_all: true, concurrency: 2u32, compact: false,
+        package_name: "", out_dir: "", flow_file: "", flow_json: "", logcat: LogcatOptions {},
+        capture_on_error: false, no_fallback_coords: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("PolicyBlocked", _))
+
+    // Control missing -> PolicyBlocked even when allow_control or dry_run is true.
+    assert check_managed_mcp_policy(info, .Tap { target: "emu-5554", route: "", x: 1, y: 2, force: false, dry_run: false }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(info, .Tap { target: "emu-5554", route: "", x: 1, y: 2, force: false, dry_run: true }, false) is .Err(("PolicyBlocked", _))
+
+    // ReplayFlow with flow_file blocked; inline read-only allowed with observe; parsed via parse_mcp_request.
+    assert check_managed_mcp_policy(info, .ReplayFlow {
+        target: "emu-5554", route: "", flow_file: "/tmp/f.json", flow_json: "", has_mutations: false,
+        capture_on_error: false, bundle_on_error: "", no_fallback_coords: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("PolicyBlocked", _))
+    let ro_flow_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"replay_flow\",\"arguments\":{\"target\":\"emu-5554\",\"flow_json\":{\"version\":1,\"steps\":[{\"op\":\"wait_idle\"}]}}}}"
+    match parse_mcp_request(ro_flow_req) {
+        .ToolsCall { call, .. } => assert check_managed_mcp_policy(info, call, false).is_ok()
+        _ => assert false
+    }
+    let mut_flow_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"replay_flow\",\"arguments\":{\"target\":\"emu-5554\",\"flow_json\":{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Continue\"}}]}}}}"
+    match parse_mcp_request(mut_flow_req) {
+        .ToolsCall { call, .. } => assert check_managed_mcp_policy(info, call, true) is .Err(("PolicyBlocked", _))
+        _ => assert false
+    }
+    // Forged has_mutations: false is ignored when flow_json actually mutates.
+    assert check_managed_mcp_policy(info, .ReplayFlow {
+        target: "emu-5554", route: "", flow_file: "",
+        flow_json: "{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Continue\"}}]}",
+        has_mutations: false, capture_on_error: false, bundle_on_error: "",
+        no_fallback_coords: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("PolicyBlocked", _))
+    // Nested launch/open allowlists inside ReplayFlow.
+    assert check_managed_mcp_policy(info, .ReplayFlow {
+        target: "emu-5554", route: "", flow_file: "",
+        flow_json: "{\"version\":1,\"steps\":[{\"op\":\"launch\",\"package\":\"com.example.app\"},{\"op\":\"open\",\"url\":\"https://staging.example.test/ok\"}]}",
+        has_mutations: false, capture_on_error: false, bundle_on_error: "",
+        no_fallback_coords: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true).is_ok()
+    assert check_managed_mcp_policy(info, .ReplayFlow {
+        target: "emu-5554", route: "", flow_file: "",
+        flow_json: "{\"version\":1,\"steps\":[{\"op\":\"launch\",\"package\":\"com.evil.app\"}]}",
+        has_mutations: false, capture_on_error: false, bundle_on_error: "",
+        no_fallback_coords: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(info, .ReplayFlow {
+        target: "emu-5554", route: "", flow_file: "",
+        flow_json: "{\"version\":1,\"steps\":[{\"op\":\"open\",\"url\":\"https://evil.test/\"}]}",
+        has_mutations: false, capture_on_error: false, bundle_on_error: "",
+        no_fallback_coords: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("PolicyBlocked", _))
+    // Malformed flow_json fails closed.
+    assert check_managed_mcp_policy(info, .ReplayFlow {
+        target: "emu-5554", route: "", flow_file: "",
+        flow_json: "{not-json",
+        has_mutations: false, capture_on_error: false, bundle_on_error: "",
+        no_fallback_coords: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("PolicyBlocked", _))
+
+    // Nested RunBatch gating: read-only ok with observe, launch/open gated on cap + allowlist, tap gated on control.
+    assert check_managed_mcp_policy(info, .RunBatch {
+        target: "emu-5554", route: "", steps_json: "[{\"op\":\"ui\"},{\"op\":\"shot\"},{\"op\":\"wait\"}]",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, false).is_ok()
+    assert check_managed_mcp_policy(info, .RunBatch {
+        target: "emu-5554", route: "", steps_json: "[{\"op\":\"launch\",\"package\":\"com.example.app\"},{\"op\":\"open\",\"url\":\"https://staging.example.test/x\"}]",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true).is_ok()
+    assert check_managed_mcp_policy(info, .RunBatch {
+        target: "emu-5554", route: "", steps_json: "[{\"op\":\"launch\",\"package\":\"com.example.app\"}]",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, false) is .Err(("ControlDisabled", _))
+    assert check_managed_mcp_policy(info, .RunBatch {
+        target: "emu-5554", route: "", steps_json: "[{\"op\":\"launch\",\"package\":\"com.other.app\"}]",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: true,
+    }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(info, .RunBatch {
+        target: "emu-5554", route: "", steps_json: "[{\"op\":\"launch\"}]",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: true,
+    }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(info, .RunBatch {
+        target: "emu-5554", route: "", steps_json: "[{\"op\":\"open\",\"url\":\"https://evil.test/\"}]",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: true,
+    }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(info, .RunBatch {
+        target: "emu-5554", route: "", steps_json: "[{\"op\":\"tap\",\"x\":1,\"y\":2}]",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: true,
+    }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(info, .RunBatch {
+        target: "emu-5554", route: "", steps_json: "[{\"op\":\"bogus\"}]",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: true,
+    }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(info, .RunBatch {
+        target: "emu-5554", route: "", steps_json: "not-json",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: true,
+    }, true) is .Err(("PolicyBlocked", _))
+    // Observe-only missing observe blocks read-only batch/replay and capture_on_error.
+    let no_obs_info = ManagedSessionInfo {
+        device_id: "emu-5554",
+        serial: "emulator-5554",
+        name: "Managed Android 15",
+        platform: "android",
+        boot_id: "boot-uuid-1234",
+        fence: 7u64,
+        capabilities: ["control"],
+        allowed_packages: ["com.example.app"],
+        allowed_open_prefixes: ["https://staging.example.test/"],
+    }
+    assert check_managed_mcp_policy(no_obs_info, .RunBatch {
+        target: "emu-5554", route: "", steps_json: "[{\"op\":\"launch\",\"package\":\"com.example.app\"}]",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(no_obs_info, .RunBatch {
+        target: "emu-5554", route: "", steps_json: "[{\"op\":\"open\",\"url\":\"https://staging.example.test/a\"}]",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(no_obs_info, .RunBatch {
+        target: "emu-5554", route: "", steps_json: "[{\"op\":\"ui\"}]",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(no_obs_info, .RunBatch {
+        target: "emu-5554", route: "", steps_json: "[{\"op\":\"tap\"}]",
+        capture_on_error: true, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(no_obs_info, .ReplayFlow {
+        target: "emu-5554", route: "", flow_file: "",
+        flow_json: "{\"version\":1,\"steps\":[{\"op\":\"launch\",\"package\":\"com.example.app\"}]}",
+        has_mutations: false, capture_on_error: false, bundle_on_error: "",
+        no_fallback_coords: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(no_obs_info, .ReplayFlow {
+        target: "emu-5554", route: "", flow_file: "",
+        flow_json: "{\"version\":1,\"steps\":[{\"op\":\"open\",\"url\":\"https://staging.example.test/a\"}]}",
+        has_mutations: false, capture_on_error: false, bundle_on_error: "",
+        no_fallback_coords: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(no_obs_info, .ReplayFlow {
+        target: "emu-5554", route: "", flow_file: "",
+        flow_json: "{\"version\":1,\"steps\":[{\"op\":\"wait_idle\"}]}",
+        has_mutations: false, capture_on_error: false, bundle_on_error: "",
+        no_fallback_coords: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(no_obs_info, .ReplayFlow {
+        target: "emu-5554", route: "", flow_file: "",
+        flow_json: "{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"OK\"}}]}",
+        has_mutations: false, capture_on_error: false, bundle_on_error: "/tmp/bundle",
+        no_fallback_coords: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("PolicyBlocked", _))
+    // Control-only allowed for tap without observe/capture_on_error.
+    assert check_managed_mcp_policy(no_obs_info, .RunBatch {
+        target: "emu-5554", route: "", steps_json: "[{\"op\":\"tap\"}]",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true).is_ok()
+    assert check_managed_mcp_policy(no_obs_info, .ReplayFlow {
+        target: "emu-5554", route: "", flow_file: "",
+        flow_json: "{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"OK\"}}]}",
+        has_mutations: false, capture_on_error: false, bundle_on_error: "",
+        no_fallback_coords: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true).is_ok()
+
+    // LaunchApp strict package allowlist + allow_control/dry_run.
+    assert check_managed_mcp_policy(info, .LaunchApp { target: "emu-5554", route: "", package_name: "com.example.app", force_stop: false, force: false, dry_run: false }, true).is_ok()
+    assert check_managed_mcp_policy(info, .LaunchApp { target: "emu-5554", route: "", package_name: "com.example.app", force_stop: false, force: false, dry_run: false }, false) is .Err(("ControlDisabled", _))
+    assert check_managed_mcp_policy(info, .LaunchApp { target: "emu-5554", route: "", package_name: "com.example.app", force_stop: false, force: false, dry_run: true }, false).is_ok()
+    assert check_managed_mcp_policy(info, .LaunchApp { target: "emu-5554", route: "", package_name: "com.example.app.evil", force_stop: false, force: false, dry_run: true }, true) is .Err(("PolicyBlocked", _))
+
+    // OpenUrl strict prefix allowlist (rejects lookalike host).
+    assert check_managed_mcp_policy(info, .OpenUrl { target: "emu-5554", route: "", url: "https://staging.example.test/login", force: false, dry_run: false }, true).is_ok()
+    assert check_managed_mcp_policy(info, .OpenUrl { target: "emu-5554", route: "", url: "https://staging.example.test.evil.com/", force: false, dry_run: true }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(info, .OpenUrl { target: "emu-5554", route: "", url: "https://evil.test/", force: false, dry_run: true }, true) is .Err(("PolicyBlocked", _))
+
+    // Empty allowed_open_prefixes and empty allowed_packages both fail closed.
+    let no_prefixes = ManagedSessionInfo {
+        device_id: "emu-5554",
+        serial: "emulator-5554",
+        name: "Managed Android 15",
+        platform: "android",
+        boot_id: "boot-uuid-1234",
+        fence: 7u64,
+        capabilities: ["open_action", "app_lifecycle", "control"],
+        allowed_packages: [],
+        allowed_open_prefixes: [],
+    }
+    assert check_managed_mcp_policy(no_prefixes, .OpenUrl { target: "emu-5554", route: "", url: "https://staging.example.test/a", force: false, dry_run: false }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(no_prefixes, .LaunchApp { target: "emu-5554", route: "", package_name: "com.example.app", force_stop: false, force: false, dry_run: false }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(no_prefixes, .RunBatch { target: "emu-5554", route: "", steps_json: "[{\"op\":\"launch\",\"package\":\"com.example.app\"}]", capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: false }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(no_prefixes, .ReplayFlow { target: "emu-5554", route: "", flow_file: "", flow_json: "{\"version\":1,\"steps\":[{\"op\":\"launch\",\"package\":\"com.example.app\"}]}", has_mutations: true, capture_on_error: false, bundle_on_error: "", no_fallback_coords: false, timeout_ms: 5000u32, force: false, dry_run: false }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(no_prefixes, .DeviceInfo { target: "emu-5554", route: "" }, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(no_prefixes, .Tap { target: "emu-5554", route: "", x: 1, y: 2, force: false, dry_run: false }, true).is_ok()
+    assert check_managed_mcp_policy(no_prefixes, .Tap { target: "emu-5554", route: "", x: 1, y: 2, force: false, dry_run: false }, false) is .Err(("ControlDisabled", _))
+    assert check_managed_mcp_policy(no_prefixes, .Tap { target: "emu-5554", route: "", x: 1, y: 2, force: false, dry_run: true }, false).is_ok()
+
+    // Request serialization & reply parsing.
+    let req = format_managed_tool_call_request(no_prefixes, .Tap { target: "emu-5554", route: "", x: 12, y: 34, force: false, dry_run: false })
+    assert req.ends_with("\n")
+    assert req.contains("\"op\":\"tool_call\"")
+    assert req.contains("\"tool\":\"tap\"")
+    assert req.contains("\"device_id\":\"emu-5554\"")
+    assert req.contains("\"serial\":\"emulator-5554\"")
+    assert req.contains("\"boot_id\":\"boot-uuid-1234\"")
+    assert req.contains("\"fence\":7")
+    assert req.contains("\"x\":12")
+    assert req.contains("\"y\":34")
+
+    assert parse_managed_tool_reply("{\"ok\":true,\"dispatched\":true}\n") is .OkJson("{\"ok\":true,\"dispatched\":true}")
+    let structured = "{\"ok\":false,\"error_kind\":\"StepFailed\",\"message\":\"boom\",\"dispatched\":true,\"code\":42,\"step_index\":2}"
+    assert parse_managed_tool_reply(structured) == .StructuredErrorJson(structured)
+    assert parse_managed_tool_reply("{\"ok\":false,\"message\":\"fence stale\"}") is .Error { error_kind: "SessionDenied", message: "fence stale" }
+    assert parse_managed_tool_reply("{\"ok\":false,\"error_kind\":\"SessionRevoked\"}") is .Error { error_kind: "SessionRevoked", message: "managed session denied tool call" }
+    assert parse_managed_tool_reply("{\"ok\":false,\"error_kind\":\"Bad\\nKind\",\"message\":\"x\"}") is .Error { error_kind: "SessionDenied", message: "x" }
+    assert parse_managed_tool_reply("{\"ok\":false,\"error_kind\":\"StepFailed\",\"message\":\"bad\\nmsg\"}") is .Error { error_kind: "StepFailed", message: "managed session denied tool call" }
+    assert parse_managed_session_info("{\"ok\":false,\"error_kind\":\"SessionRevoked\",\"message\":\"bad\\u0007msg\"}") is .Err(("SessionRevoked", "managed session is unavailable or revoked"))
+    assert parse_managed_tool_reply("garbage") is .Error { error_kind: "SessionUnavailable", .. }
+}
+
+test "managed_tool_timeout_ms derives per-tool deadlines with floor and ceiling" {
+    assert managed_tool_timeout_ms(.DeviceInfo { target: "emu-5554", route: "" }) == 15000u64
+    assert managed_tool_timeout_ms(.WaitFor {
+        target: "emu-5554", route: "", options: WaitOptions { mode: "for", timeout_ms: 20000u32, activity: "Main" },
+    }) == 25000u64
+    assert managed_tool_timeout_ms(.RunBatch {
+        target: "emu-5554", route: "", steps_json: "[{\"op\":\"ui\"}]",
+        capture_on_error: false, timeout_ms: 30000u32, force: false, dry_run: false,
+    }) == 35000u64
+    assert managed_tool_timeout_ms(.RunBatch {
+        target: "emu-5554", route: "", steps_json: "[{\"op\":\"ui\"}]",
+        capture_on_error: false, timeout_ms: 60000u32, force: false, dry_run: false,
+    }) == 65000u64
+    assert managed_tool_timeout_ms(.ReplayFlow {
+        target: "emu-5554", route: "", flow_file: "", flow_json: "", has_mutations: false,
+        capture_on_error: false, bundle_on_error: "", no_fallback_coords: false,
+        timeout_ms: 150000u32, force: false, dry_run: false,
+    }) == 120000u64
+}

@@ -2691,3 +2691,901 @@ pub fn format_mcp_tool_error(id: JsonRpcId, error_kind: str, message: str) -> st
     let err_json = std.json.encode(ErrorOutput { ok: false, error_kind: error_kind.clone(), message: message.clone() })
     format_mcp_tool_error_raw(id, err_json)
 }
+
+// ============================================================================
+// Managed session mode (Phase 1b: --sw-session-socket / SW_MOBILE_SESSION_SOCKET)
+// Pure parsing, policy gating, and JSON-lines wire formatting (needs {}).
+// ============================================================================
+
+pub const MANAGED_SESSION_INFO_REQ: str = "{\"op\":\"session_info\"}\n"
+pub const MANAGED_SESSION_INFO_TIMEOUT_MS: u64 = 3000u64
+pub const MANAGED_SESSION_TOOL_TIMEOUT_MS: u64 = 15000u64
+pub const MANAGED_SESSION_TOOL_OVERHEAD_MS: u64 = 5000u64
+pub const MANAGED_SESSION_TOOL_MAX_TIMEOUT_MS: u64 = 120000u64
+pub const MANAGED_SESSION_MAX_REPLY_BYTES: u64 = 2_097_152u64
+pub const MANAGED_SESSION_SOCKET_MAX_BYTES: u64 = 103u64
+
+@derive(Eq, Show)
+pub enum ManagedToolReply {
+    OkJson(str)
+    StructuredErrorJson(str)
+    Error { error_kind: str, message: str }
+}
+
+@derive(Eq, Show)
+pub struct ManagedSessionInfo {
+    pub device_id: str
+    pub serial: str
+    pub name: str
+    pub platform: str
+    pub boot_id: str
+    pub fence: u64
+    pub capabilities: Vec<str>
+    pub allowed_packages: Vec<str>
+    pub allowed_open_prefixes: Vec<str>
+}
+
+pub fn is_valid_managed_session_socket(path: str) -> bool {
+    path.len() <= MANAGED_SESSION_SOCKET_MAX_BYTES && split_abs_path(path).is_some()
+}
+
+pub fn managed_tool_timeout_ms(call: McpToolCall) -> u64 {
+    let tool_ms: u64 = match call {
+        .WaitFor { options, .. } => options.timeout_ms.to_u64()
+        .WaitIdle { timeout_ms, .. } => timeout_ms.to_u64()
+        .WaitChange { timeout_ms, .. } => timeout_ms.to_u64()
+        .RunBatch { timeout_ms, .. } => timeout_ms.to_u64()
+        .GetLogs { options, .. } => options.timeout_ms.to_u64()
+        .AppState { options, .. } => options.timeout_ms.to_u64()
+        .ReplayFlow { timeout_ms, .. } => timeout_ms.to_u64()
+        _ => 0u64
+    }
+    let derived = tool_ms.saturating_add(MANAGED_SESSION_TOOL_OVERHEAD_MS)
+    let floored = if derived > MANAGED_SESSION_TOOL_TIMEOUT_MS { derived } else { MANAGED_SESSION_TOOL_TIMEOUT_MS }
+    if floored > MANAGED_SESSION_TOOL_MAX_TIMEOUT_MS { MANAGED_SESSION_TOOL_MAX_TIMEOUT_MS } else { floored }
+}
+
+priv fn cursor_strict_u64(c: std.json.Cursor) -> Option<u64> {
+    let k_opt: Option<std.json.Kind> = try { c.kind()? }
+    let .Some(.Number) = k_opt else { return .None }
+    let raw_opt: Option<[u8]> = try { c.raw()? }
+    let .Some(raw) = raw_opt else { return .None }
+    if raw.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        i += 1u64
+    }
+    let s_opt: Option<str> = try { std.text.from_utf8_slice(raw)? }
+    let .Some(s) = s_opt else { return .None }
+    try { std.num.parse_u64(s)? }
+}
+
+priv fn opt_exact_str_array_field(obj: std.json.Cursor, key: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = Vec.new<str>()
+    let f_opt: Option<std.json.Cursor> = try { obj.get_field(key)? } catch {
+        _ => return .Err("session_info invalid '$key' field"),
+    }
+    let .Some(fc) = f_opt else { return .Ok(out) }
+    let k_opt: Option<std.json.Kind> = try { fc.kind()? }
+    if k_opt != .Some(.Array) {
+        return .Err("session_info '$key' must be an array of strings")
+    }
+    let iter = fc
+    loop {
+        let elem_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+            .Ok(iter.next_elem()?)
+        } catch {
+            _ => return .Err("session_info malformed '$key' array"),
+        }
+        let .Ok(elem_opt) = elem_res else { return .Err("session_info malformed '$key' array") }
+        let .Some(elem) = elem_opt else { break }
+        let .Some(s) = cursor_strict_str(elem) else {
+            return .Err("session_info '$key' entries must be strings")
+        }
+        if s.is_empty() || has_ascii_ctl_byte(s) {
+            return .Err("session_info '$key' entries must be non-empty without control characters")
+        }
+        out.push(s)
+    }
+    .Ok(out)
+}
+
+priv fn opt_clean_str_field(obj: std.json.Cursor, key: str, fallback: str) -> Result<str, str> {
+    let f_opt: Option<std.json.Cursor> = try { obj.get_field(key)? } catch {
+        _ => return .Err("session_info invalid '$key' field"),
+    }
+    let .Some(fc) = f_opt else { return .Ok(fallback.clone()) }
+    let .Some(s) = cursor_strict_str(fc) else {
+        return .Err("session_info '$key' must be a string")
+    }
+    if has_ascii_ctl_byte(s) {
+        return .Err("session_info '$key' must not contain control characters")
+    }
+    if s.is_empty() {
+        return .Ok(fallback.clone())
+    }
+    .Ok(s)
+}
+
+priv fn read_reply_error_fields(obj: std.json.Cursor, default_kind: str, default_msg: str) -> (str, str) {
+    let k_opt: Option<std.json.Cursor> = match try obj.get_field("error_kind") {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+    let err_kind = match k_opt {
+        .Some(kc) => match cursor_strict_str(kc) {
+            .Some(s) => if !s.is_empty() && !has_ascii_ctl_byte(s) { s } else { default_kind.clone() }
+            .None => default_kind.clone()
+        }
+        .None => default_kind.clone()
+    }
+    let m_opt: Option<std.json.Cursor> = match try obj.get_field("message") {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+    let message = match m_opt {
+        .Some(mc) => match cursor_strict_str(mc) {
+            .Some(s) => if !s.is_empty() && !has_ascii_ctl_byte(s) { s } else { default_msg.clone() }
+            .None => default_msg.clone()
+        }
+        .None => default_msg.clone()
+    }
+    (err_kind, message)
+}
+
+pub fn parse_managed_session_info(raw: str) -> Result<ManagedSessionInfo, (str, str)> {
+    let trimmed = raw.trim()
+    if !is_valid_json_object(trimmed) {
+        return .Err(("SessionUnavailable", "managed session returned malformed session_info JSON"))
+    }
+    let root = std.json.Cursor.new(trimmed)
+    let ok_opt: Option<std.json.Cursor> = try { root.get_field("ok")? } catch {
+        _ => return .Err(("SessionUnavailable", "session_info invalid 'ok' field")),
+    }
+    let .Some(ok_c) = ok_opt else {
+        return .Err(("SessionUnavailable", "session_info missing boolean 'ok' field"))
+    }
+    let .Some(ok_val) = cursor_strict_bool(ok_c) else {
+        return .Err(("SessionUnavailable", "session_info 'ok' field must be a boolean"))
+    }
+    if !ok_val {
+        return .Err(read_reply_error_fields(root, "SessionRevoked", "managed session is unavailable or revoked"))
+    }
+
+    let serial_opt: Option<std.json.Cursor> = try { root.get_field("serial")? } catch {
+        _ => return .Err(("SessionUnavailable", "session_info invalid 'serial' field")),
+    }
+    let .Some(serial_c) = serial_opt else {
+        return .Err(("SessionUnavailable", "session_info missing required 'serial'"))
+    }
+    let .Some(serial) = cursor_strict_str(serial_c) else {
+        return .Err(("SessionUnavailable", "session_info 'serial' must be a string"))
+    }
+    if serial.is_empty() || has_ascii_ctl_byte(serial) {
+        return .Err(("SessionUnavailable", "session_info 'serial' must be non-empty without control characters"))
+    }
+
+    let boot_opt: Option<std.json.Cursor> = try { root.get_field("boot_id")? } catch {
+        _ => return .Err(("SessionUnavailable", "session_info invalid 'boot_id' field")),
+    }
+    let .Some(boot_c) = boot_opt else {
+        return .Err(("SessionUnavailable", "session_info missing required 'boot_id'"))
+    }
+    let .Some(boot_id) = cursor_strict_str(boot_c) else {
+        return .Err(("SessionUnavailable", "session_info 'boot_id' must be a string"))
+    }
+    if boot_id.is_empty() || has_ascii_ctl_byte(boot_id) {
+        return .Err(("SessionUnavailable", "session_info 'boot_id' must be non-empty without control characters"))
+    }
+
+    let fence_opt: Option<std.json.Cursor> = try { root.get_field("fence")? } catch {
+        _ => return .Err(("SessionUnavailable", "session_info invalid 'fence' field")),
+    }
+    let .Some(fence_c) = fence_opt else {
+        return .Err(("SessionUnavailable", "session_info missing required 'fence'"))
+    }
+    let .Some(fence) = cursor_strict_u64(fence_c) else {
+        return .Err(("SessionUnavailable", "session_info 'fence' must be a positive integer"))
+    }
+    if fence == 0u64 {
+        return .Err(("SessionRevoked", "session_info has invalid zero fence"))
+    }
+
+    let device_id = match opt_clean_str_field(root, "device_id", serial) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(("SessionUnavailable", msg))
+    }
+    let name = match opt_clean_str_field(root, "name", device_id) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(("SessionUnavailable", msg))
+    }
+    let platform = match opt_clean_str_field(root, "platform", "android") {
+        .Ok(v) => v
+        .Err(msg) => return .Err(("SessionUnavailable", msg))
+    }
+    let capabilities = match opt_exact_str_array_field(root, "capabilities") {
+        .Ok(v) => v
+        .Err(msg) => return .Err(("SessionUnavailable", msg))
+    }
+    let allowed_packages = match opt_exact_str_array_field(root, "allowed_packages") {
+        .Ok(v) => v
+        .Err(msg) => return .Err(("SessionUnavailable", msg))
+    }
+    let allowed_open_prefixes = match opt_exact_str_array_field(root, "allowed_open_prefixes") {
+        .Ok(v) => v
+        .Err(msg) => return .Err(("SessionUnavailable", msg))
+    }
+
+    .Ok(ManagedSessionInfo {
+        device_id,
+        serial,
+        name,
+        platform,
+        boot_id,
+        fence,
+        capabilities,
+        allowed_packages,
+        allowed_open_prefixes,
+    })
+}
+
+pub fn managed_session_to_list_output(info: ManagedSessionInfo) -> ListOutput {
+    let caps: Vec<str> = Vec.with_capacity(info.capabilities.len())
+    let i: u64 = 0u64
+    while i < info.capabilities.len() {
+        caps.push(info.capabilities[i].clone())
+        i += 1u64
+    }
+    let lims: Vec<str> = ["managed session (fence ${info.fence})"]
+    let t = Target {
+        name: info.name.clone(),
+        serial: info.serial.clone(),
+        platform: info.platform.clone(),
+        location: "sw-managed",
+        transport: "sw-bridge",
+        state: "ready",
+        owner: "agent",
+        model: info.name.clone(),
+        peer: "sw-managed",
+        hardware_id: info.device_id.clone(),
+        capabilities: caps,
+        limitations: lims,
+    }
+    let targets: Vec<Target> = [t]
+    let aliases = Map.new<str, str>()
+    let devices = group_devices(targets.view_of(), aliases)
+    if !devices.is_empty() {
+        devices[0].id = info.device_id.clone()
+        devices[0].search_blob = "${devices[0].search_blob} ${info.device_id}"
+    }
+    ListOutput { devices, targets, warnings: Vec.new<str>() }
+}
+
+pub fn managed_session_has_cap(info: ManagedSessionInfo, cap: str) -> bool {
+    let i: u64 = 0u64
+    while i < info.capabilities.len() {
+        if info.capabilities[i] == cap {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn managed_session_matches_target(info: ManagedSessionInfo, target: str) -> bool {
+    let t = target.trim()
+    if t.is_empty() {
+        return true
+    }
+    t == info.device_id || t == info.serial || t == info.name
+}
+
+pub fn managed_session_allows_package(info: ManagedSessionInfo, package_name: str) -> bool {
+    if info.allowed_packages.is_empty() || package_name.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < info.allowed_packages.len() {
+        if info.allowed_packages[i] == package_name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn managed_session_allows_open_url(info: ManagedSessionInfo, url: str) -> bool {
+    if info.allowed_open_prefixes.is_empty() || url.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < info.allowed_open_prefixes.len() {
+        let prefix = info.allowed_open_prefixes[i]
+        if !prefix.is_empty() && url.starts_with(prefix) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn mcp_tool_target(call: McpToolCall) -> str {
+    match call {
+        .ListDevices { .. } => ""
+        .DeviceInfo { target, .. } => target.clone()
+        .UiTree { target, .. } => target.clone()
+        .Screenshot { target, .. } => target.clone()
+        .Tap { target, .. } => target.clone()
+        .Swipe { target, .. } => target.clone()
+        .TypeText { target, .. } => target.clone()
+        .PressKey { target, .. } => target.clone()
+        .OpenUrl { target, .. } => target.clone()
+        .LaunchApp { target, .. } => target.clone()
+        .Act { target, .. } => target.clone()
+        .WaitFor { target, .. } => target.clone()
+        .WaitIdle { target, .. } => target.clone()
+        .WaitChange { target, .. } => target.clone()
+        .RunBatch { target, .. } => target.clone()
+        .GetLogs { target, .. } => target.clone()
+        .AppState { target, .. } => target.clone()
+        .BundleFailure { target, .. } => target.clone()
+        .ReplayFlow { target, .. } => target.clone()
+        .FleetRun { .. } => ""
+    }
+}
+
+/// Enforces per-step managed-session capabilities and allowlists for `run_batch`.
+/// Capability mapping mirrors top-level tools: `launch` -> `app_lifecycle` + `allowed_packages`,
+/// `open` -> `open_action` + `allowed_open_prefixes`, UI input ops -> `control`, observe ops ->
+/// `observe`. Any mutating op additionally requires `--allow-control` or `dry_run: true`.
+priv fn check_managed_batch_steps_policy(
+    info: ManagedSessionInfo,
+    steps_json: str,
+    capture_on_error: bool,
+    allow_control: bool,
+    dry_run: bool,
+) -> Result<(), (str, str)> {
+    if validate_batch_steps_json(steps_json) is .Err(msg) {
+        return .Err(("PolicyBlocked", msg))
+    }
+    let trimmed = steps_json.trim()
+    let iter = std.json.Cursor.new(trimmed)
+    let needs_control_flag = false
+    let step_idx: u64 = 0u64
+    loop {
+        let elem_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+            .Ok(iter.next_elem()?)
+        } catch {
+            _ => return .Err(("PolicyBlocked", "malformed batch steps array")),
+        }
+        let .Ok(elem_opt) = elem_res else {
+            return .Err(("PolicyBlocked", "malformed batch steps array"))
+        }
+        let .Some(elem) = elem_opt else { break }
+        let op_opt: Option<std.json.Cursor> = try { elem.get_field("op")? } catch {
+            _ => return .Err(("PolicyBlocked", "invalid 'op' field in batch step $step_idx")),
+        }
+        let .Some(op_c) = op_opt else {
+            return .Err(("PolicyBlocked", "missing 'op' field in batch step $step_idx"))
+        }
+        let .Some(op) = cursor_strict_str(op_c) else {
+            return .Err(("PolicyBlocked", "'op' in batch step $step_idx must be a string"))
+        }
+        if op == "launch" {
+            if !managed_session_has_cap(info, "app_lifecycle") {
+                return .Err(("PolicyBlocked", "batch step $step_idx (launch) requires 'app_lifecycle' capability in managed session"))
+            }
+            let pkg_opt: Option<std.json.Cursor> = try { elem.get_field("package")? } catch {
+                _ => return .Err(("PolicyBlocked", "batch step $step_idx (launch) has invalid 'package' field")),
+            }
+            let .Some(pkg_c) = pkg_opt else {
+                return .Err(("PolicyBlocked", "batch step $step_idx (launch) missing required 'package' field"))
+            }
+            let .Some(pkg) = cursor_strict_str(pkg_c) else {
+                return .Err(("PolicyBlocked", "batch step $step_idx (launch) 'package' must be a string"))
+            }
+            if pkg.is_empty() || has_ascii_ctl_byte(pkg) {
+                return .Err(("PolicyBlocked", "batch step $step_idx (launch) 'package' must be non-empty without control characters"))
+            }
+            if !managed_session_allows_package(info, pkg) {
+                return .Err(("PolicyBlocked", "batch step $step_idx package '$pkg' is not in managed session allowed_packages"))
+            }
+            needs_control_flag = true
+        } else if op == "open" {
+            if !managed_session_has_cap(info, "open_action") {
+                return .Err(("PolicyBlocked", "batch step $step_idx (open) requires 'open_action' capability in managed session"))
+            }
+            let url_opt: Option<std.json.Cursor> = try { elem.get_field("url")? } catch {
+                _ => return .Err(("PolicyBlocked", "batch step $step_idx (open) has invalid 'url' field")),
+            }
+            let .Some(url_c) = url_opt else {
+                return .Err(("PolicyBlocked", "batch step $step_idx (open) missing required 'url' field"))
+            }
+            let .Some(url) = cursor_strict_str(url_c) else {
+                return .Err(("PolicyBlocked", "batch step $step_idx (open) 'url' must be a string"))
+            }
+            if url.is_empty() {
+                return .Err(("PolicyBlocked", "batch step $step_idx (open) 'url' must be non-empty"))
+            }
+            if !managed_session_allows_open_url(info, url) {
+                return .Err(("PolicyBlocked", "batch step $step_idx url '$url' does not match managed session allowed_open_prefixes"))
+            }
+            needs_control_flag = true
+        } else if op == "tap" || op == "swipe" || op == "key" || op == "text" || op == "semantic" {
+            if !managed_session_has_cap(info, "control") {
+                return .Err(("PolicyBlocked", "batch step $step_idx ($op) requires 'control' capability in managed session"))
+            }
+            needs_control_flag = true
+        } else if op == "ui" || op == "shot" || op == "wait" {
+            if !managed_session_has_cap(info, "observe") {
+                return .Err(("PolicyBlocked", "batch step $step_idx ($op) requires 'observe' capability in managed session"))
+            }
+        } else {
+            return .Err(("PolicyBlocked", "batch step $step_idx has unsupported op '$op' in managed session"))
+        }
+        step_idx += 1u64
+    }
+    if capture_on_error && !managed_session_has_cap(info, "observe") {
+        return .Err(("PolicyBlocked", "run_batch with capture_on_error requires 'observe' capability in managed session"))
+    }
+    if needs_control_flag && !allow_control && !dry_run {
+        return .Err(("ControlDisabled", "mutating tool 'run_batch' requires --allow-control (or pass dry_run: true)"))
+    }
+    .Ok(())
+}
+
+/// Enforces per-step managed-session capabilities and allowlists for `replay_flow`.
+/// Capability mapping mirrors top-level tools (`launch` -> `app_lifecycle`, `open` -> `open_action`,
+/// UI input -> `control`, waits/assertions -> `observe`), ignoring precomputed `has_mutations`.
+priv fn check_managed_replay_flow_policy(
+    info: ManagedSessionInfo,
+    flow_json: str,
+    capture_on_error: bool,
+    bundle_on_error: str,
+    allow_control: bool,
+    dry_run: bool,
+) -> Result<(), (str, str)> {
+    if validate_replay_flow_json(flow_json) is .Err(msg) {
+        return .Err(("PolicyBlocked", msg))
+    }
+    let trimmed = flow_json.trim()
+    let root = std.json.Cursor.new(trimmed)
+    let steps_opt: Option<std.json.Cursor> = try { root.get_field("steps")? } catch {
+        _ => return .Err(("PolicyBlocked", "replay flow contains invalid 'steps' field")),
+    }
+    let .Some(sc) = steps_opt else {
+        return .Err(("PolicyBlocked", "replay flow missing required 'steps' array"))
+    }
+    let iter = sc
+    let needs_control_flag = false
+    let step_idx: u64 = 0u64
+    loop {
+        let elem_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+            .Ok(iter.next_elem()?)
+        } catch {
+            _ => return .Err(("PolicyBlocked", "malformed replay flow 'steps' array")),
+        }
+        let .Ok(elem_opt) = elem_res else {
+            return .Err(("PolicyBlocked", "malformed replay flow 'steps' array"))
+        }
+        let .Some(elem) = elem_opt else { break }
+        let op_opt: Option<std.json.Cursor> = try { elem.get_field("op")? } catch {
+            _ => return .Err(("PolicyBlocked", "invalid 'op' field in replay flow step $step_idx")),
+        }
+        let .Some(op_c) = op_opt else {
+            return .Err(("PolicyBlocked", "missing 'op' field in replay flow step $step_idx"))
+        }
+        let .Some(op) = cursor_strict_str(op_c) else {
+            return .Err(("PolicyBlocked", "'op' in replay flow step $step_idx must be a string"))
+        }
+        if op == "launch" {
+            if !managed_session_has_cap(info, "app_lifecycle") {
+                return .Err(("PolicyBlocked", "flow step $step_idx (launch) requires 'app_lifecycle' capability in managed session"))
+            }
+            let pkg_opt: Option<std.json.Cursor> = try { elem.get_field("package")? } catch {
+                _ => return .Err(("PolicyBlocked", "flow step $step_idx (launch) has invalid 'package' field")),
+            }
+            let .Some(pkg_c) = pkg_opt else {
+                return .Err(("PolicyBlocked", "flow step $step_idx (launch) missing required 'package' field"))
+            }
+            let .Some(pkg) = cursor_strict_str(pkg_c) else {
+                return .Err(("PolicyBlocked", "flow step $step_idx (launch) 'package' must be a string"))
+            }
+            if pkg.is_empty() || has_ascii_ctl_byte(pkg) {
+                return .Err(("PolicyBlocked", "flow step $step_idx (launch) 'package' must be non-empty without control characters"))
+            }
+            if !managed_session_allows_package(info, pkg) {
+                return .Err(("PolicyBlocked", "flow step $step_idx package '$pkg' is not in managed session allowed_packages"))
+            }
+            needs_control_flag = true
+        } else if op == "open" {
+            if !managed_session_has_cap(info, "open_action") {
+                return .Err(("PolicyBlocked", "flow step $step_idx (open) requires 'open_action' capability in managed session"))
+            }
+            let url_opt: Option<std.json.Cursor> = try { elem.get_field("url")? } catch {
+                _ => return .Err(("PolicyBlocked", "flow step $step_idx (open) has invalid 'url' field")),
+            }
+            let .Some(url_c) = url_opt else {
+                return .Err(("PolicyBlocked", "flow step $step_idx (open) missing required 'url' field"))
+            }
+            let .Some(url) = cursor_strict_str(url_c) else {
+                return .Err(("PolicyBlocked", "flow step $step_idx (open) 'url' must be a string"))
+            }
+            if url.is_empty() {
+                return .Err(("PolicyBlocked", "flow step $step_idx (open) 'url' must be non-empty"))
+            }
+            if !managed_session_allows_open_url(info, url) {
+                return .Err(("PolicyBlocked", "flow step $step_idx url '$url' does not match managed session allowed_open_prefixes"))
+            }
+            needs_control_flag = true
+        } else if op == "tap" || op == "long_press" || op == "fill" || op == "scroll_to" || op == "key" {
+            if !managed_session_has_cap(info, "control") {
+                return .Err(("PolicyBlocked", "flow step $step_idx ($op) requires 'control' capability in managed session"))
+            }
+            needs_control_flag = true
+        } else if op == "wait_for" || op == "wait_idle" || op == "wait_change" || op == "assert_present" || op == "assert_gone" {
+            if !managed_session_has_cap(info, "observe") {
+                return .Err(("PolicyBlocked", "flow step $step_idx ($op) requires 'observe' capability in managed session"))
+            }
+        } else {
+            return .Err(("PolicyBlocked", "flow step $step_idx has unsupported op '$op' in managed session"))
+        }
+        step_idx += 1u64
+    }
+    if (capture_on_error || !bundle_on_error.is_empty()) && !managed_session_has_cap(info, "observe") {
+        return .Err(("PolicyBlocked", "replay_flow with capture_on_error/bundle_on_error requires 'observe' capability in managed session"))
+    }
+    if needs_control_flag && !allow_control && !dry_run {
+        return .Err(("ControlDisabled", "mutating tool 'replay_flow' requires --allow-control (or pass dry_run: true)"))
+    }
+    .Ok(())
+}
+
+pub fn check_managed_mcp_policy(
+    info: ManagedSessionInfo,
+    call: McpToolCall,
+    allow_control: bool,
+) -> Result<(), (str, str)> {
+    let tool = mcp_tool_name(call)
+    match call {
+        .FleetRun { .. } => {
+            return .Err((
+                "PolicyBlocked",
+                "fleet_run is disabled in managed session mode; operate only on the single leased device",
+            ))
+        }
+        .ListDevices { .. } => return .Ok(())
+        _ => ()
+    }
+    let target = mcp_tool_target(call)
+    if !managed_session_matches_target(info, target) {
+        return .Err((
+            "TargetNotAuthorized",
+            "target '$target' is not authorized by managed session (leased device: '${info.device_id}')",
+        ))
+    }
+    match call {
+        .DeviceInfo { .. }
+        | .UiTree { .. }
+        | .Screenshot { .. }
+        | .WaitFor { .. }
+        | .WaitIdle { .. }
+        | .WaitChange { .. }
+        | .GetLogs { .. }
+        | .AppState { .. }
+        | .BundleFailure { .. } => {
+            if !managed_session_has_cap(info, "observe") {
+                return .Err(("PolicyBlocked", "tool '$tool' requires 'observe' capability in managed session"))
+            }
+            .Ok(())
+        }
+        .Tap { dry_run, .. }
+        | .Swipe { dry_run, .. }
+        | .TypeText { dry_run, .. }
+        | .PressKey { dry_run, .. } => {
+            if !managed_session_has_cap(info, "control") {
+                return .Err(("PolicyBlocked", "tool '$tool' requires 'control' capability in managed session"))
+            }
+            if !allow_control && !dry_run {
+                return .Err(("ControlDisabled", "mutating tool '$tool' requires --allow-control (or pass dry_run: true)"))
+            }
+            .Ok(())
+        }
+        .RunBatch { steps_json, capture_on_error, dry_run, .. } => {
+            check_managed_batch_steps_policy(info, steps_json, capture_on_error, allow_control, dry_run)
+        }
+        .Act { options, .. } => {
+            if !managed_session_has_cap(info, "control") {
+                return .Err(("PolicyBlocked", "tool '$tool' requires 'control' capability in managed session"))
+            }
+            if !allow_control && !options.dry_run {
+                return .Err(("ControlDisabled", "mutating tool '$tool' requires --allow-control (or pass dry_run: true)"))
+            }
+            .Ok(())
+        }
+        .ReplayFlow { flow_file, flow_json, capture_on_error, bundle_on_error, dry_run, .. } => {
+            if !flow_file.is_empty() {
+                return .Err(("PolicyBlocked", "flow_file is disabled in managed session mode; pass inline flow_json"))
+            }
+            check_managed_replay_flow_policy(info, flow_json, capture_on_error, bundle_on_error, allow_control, dry_run)
+        }
+        .LaunchApp { package_name, dry_run, .. } => {
+            if !managed_session_has_cap(info, "app_lifecycle") {
+                return .Err(("PolicyBlocked", "tool 'launch_app' requires 'app_lifecycle' capability in managed session"))
+            }
+            if !managed_session_allows_package(info, package_name) {
+                return .Err(("PolicyBlocked", "package '$package_name' is not in managed session allowed_packages"))
+            }
+            if !allow_control && !dry_run {
+                return .Err(("ControlDisabled", "mutating tool 'launch_app' requires --allow-control (or pass dry_run: true)"))
+            }
+            .Ok(())
+        }
+        .OpenUrl { url, dry_run, .. } => {
+            if !managed_session_has_cap(info, "open_action") {
+                return .Err(("PolicyBlocked", "tool 'open_url' requires 'open_action' capability in managed session"))
+            }
+            if !managed_session_allows_open_url(info, url) {
+                return .Err(("PolicyBlocked", "url '$url' does not match managed session allowed_open_prefixes"))
+            }
+            if !allow_control && !dry_run {
+                return .Err(("ControlDisabled", "mutating tool 'open_url' requires --allow-control (or pass dry_run: true)"))
+            }
+            .Ok(())
+        }
+        .ListDevices { .. } | .FleetRun { .. } => .Ok(())
+    }
+}
+
+priv fn write_selector_fields(mut w: std.json.Writer, sel: SemanticSelector) {
+    if !sel.ref_id.is_empty() { w.field_str("ref", sel.ref_id) }
+    if !sel.snapshot_id.is_empty() { w.field_str("snapshot_id", sel.snapshot_id) }
+    if !sel.text.is_empty() { w.field_str("text", sel.text) }
+    if !sel.text_contains.is_empty() { w.field_str("text_contains", sel.text_contains) }
+    if !sel.resource_id.is_empty() { w.field_str("id", sel.resource_id) }
+    if !sel.content_desc.is_empty() { w.field_str("desc", sel.content_desc) }
+    if !sel.class_name.is_empty() { w.field_str("class", sel.class_name) }
+    if sel.has_index { w.field_i64("index", sel.index.to_i64()) }
+    if sel.clickable { w.field_bool("clickable", true) }
+    if sel.enabled { w.field_bool("enabled", true) }
+}
+
+priv fn write_managed_tool_request_body(mut w: std.json.Writer, call: McpToolCall) {
+    match call {
+        .ListDevices { raw } => {
+            w.field_bool("raw", raw)
+        }
+        .DeviceInfo { target, route } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+        }
+        .UiTree { target, route, compact, diff_against } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            w.field_bool("compact", compact)
+            if !diff_against.is_empty() { w.field_str("diff_against", diff_against) }
+        }
+        .Screenshot { target, route, out_path, options } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            if !out_path.is_empty() { w.field_str("out_path", out_path) }
+            w.field_str("format", options.format)
+            if options.max_size > 0u16 { w.field_i64("max_size", options.max_size.to_i64()) }
+            if !options.crop.is_empty() { w.field_str("crop", options.crop) }
+            if options.annotate { w.field_bool("annotate", true) }
+            if !options.node.is_empty() { w.field_str("node", options.node) }
+            if !options.diff_against.is_empty() { w.field_str("diff_against", options.diff_against) }
+            if options.has_diff_threshold { w.field_f64("diff_threshold", options.diff_threshold) }
+        }
+        .Tap { target, route, x, y, force, dry_run } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            w.field_i64("x", x.to_i64())
+            w.field_i64("y", y.to_i64())
+            w.field_bool("force", force)
+            w.field_bool("dry_run", dry_run)
+        }
+        .Swipe { target, route, x1, y1, x2, y2, duration_ms, force, dry_run } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            w.field_i64("x1", x1.to_i64())
+            w.field_i64("y1", y1.to_i64())
+            w.field_i64("x2", x2.to_i64())
+            w.field_i64("y2", y2.to_i64())
+            w.field_i64("duration_ms", duration_ms.to_i64())
+            w.field_bool("force", force)
+            w.field_bool("dry_run", dry_run)
+        }
+        .TypeText { target, route, text, force, dry_run } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            w.field_str("text", text)
+            w.field_bool("force", force)
+            w.field_bool("dry_run", dry_run)
+        }
+        .PressKey { target, route, key, force, dry_run } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            w.field_str("key", key)
+            w.field_bool("force", force)
+            w.field_bool("dry_run", dry_run)
+        }
+        .OpenUrl { target, route, url, force, dry_run } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            w.field_str("url", url)
+            w.field_bool("force", force)
+            w.field_bool("dry_run", dry_run)
+        }
+        .LaunchApp { target, route, package_name, force_stop, force, dry_run } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            w.field_str("package", package_name)
+            w.field_bool("force_stop", force_stop)
+            w.field_bool("force", force)
+            w.field_bool("dry_run", dry_run)
+        }
+        .Act { target, route, options } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            w.field_str("action", options.action)
+            write_selector_fields(mut w, options.selector)
+            if options.value is .Some(v) { w.field_str("value", v) }
+            if options.no_clear { w.field_bool("no_clear", true) }
+            if options.has_max_scrolls { w.field_i64("max_scrolls", options.max_scrolls.to_i64()) }
+            if options.has_direction { w.field_str("direction", options.direction) }
+            if options.has_duration_ms { w.field_i64("duration_ms", options.duration_ms.to_i64()) }
+            w.field_bool("force", options.force)
+            w.field_bool("dry_run", options.dry_run)
+        }
+        .WaitFor { target, route, options } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            w.field_i64("timeout_ms", options.timeout_ms.to_i64())
+            w.field_str("condition", options.condition)
+            if !options.activity.is_empty() { w.field_str("activity", options.activity) }
+            write_selector_fields(mut w, options.selector)
+        }
+        .WaitIdle { target, route, timeout_ms, quiet_ms } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            w.field_i64("timeout_ms", timeout_ms.to_i64())
+            w.field_i64("quiet_ms", quiet_ms.to_i64())
+        }
+        .WaitChange { target, route, timeout_ms } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            w.field_i64("timeout_ms", timeout_ms.to_i64())
+        }
+        .RunBatch { target, route, steps_json, capture_on_error, timeout_ms, force, dry_run } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            w.field_str("steps_json", steps_json)
+            w.field_bool("capture_on_error", capture_on_error)
+            w.field_i64("timeout_ms", timeout_ms.to_i64())
+            w.field_bool("force", force)
+            w.field_bool("dry_run", dry_run)
+        }
+        .GetLogs { target, route, options } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            if !options.package_name.is_empty() { w.field_str("package", options.package_name) }
+            if options.has_pid { w.field_i64("pid", options.pid.to_i64()) }
+            if !options.tag.is_empty() { w.field_str("tag", options.tag) }
+            if !options.level.is_empty() { w.field_str("level", options.level) }
+            w.field_str("buffer", options.buffer)
+            w.field_i64("lines", options.lines.to_i64())
+            w.field_i64("max_bytes", options.max_bytes.to_i64())
+            if options.has_since_ms { w.field_u64("since_ms", options.since_ms) }
+            w.field_i64("timeout_ms", options.timeout_ms.to_i64())
+        }
+        .AppState { target, route, options } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            if !options.package_name.is_empty() { w.field_str("package", options.package_name) }
+            w.field_bool("include_gfxinfo", !options.no_gfxinfo)
+            w.field_bool("include_notifications", !options.no_notifications)
+            w.field_i64("timeout_ms", options.timeout_ms.to_i64())
+        }
+        .BundleFailure { target, route, out_dir, package_name } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            if !out_dir.is_empty() { w.field_str("out_dir", out_dir) }
+            if !package_name.is_empty() { w.field_str("package", package_name) }
+        }
+        .ReplayFlow { target, route, flow_json, capture_on_error, bundle_on_error, no_fallback_coords, timeout_ms, force, dry_run, .. } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            w.field_str("flow_json", flow_json)
+            w.field_bool("capture_on_error", capture_on_error)
+            if !bundle_on_error.is_empty() { w.field_str("bundle_on_error", bundle_on_error) }
+            w.field_bool("no_fallback_coords", no_fallback_coords)
+            w.field_i64("timeout_ms", timeout_ms.to_i64())
+            w.field_bool("force", force)
+            w.field_bool("dry_run", dry_run)
+        }
+        .FleetRun { .. } => ()
+    }
+}
+
+pub fn format_managed_tool_call_request(info: ManagedSessionInfo, call: McpToolCall) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("op", "tool_call")
+        w.field_str("tool", mcp_tool_name(call))
+        w.field_str("device_id", info.device_id)
+        w.field_str("serial", info.serial)
+        w.field_str("boot_id", info.boot_id)
+        w.field_u64("fence", info.fence)
+        w.field_object("request") { mut w =>
+            write_managed_tool_request_body(mut w, call)
+        }
+    }
+    "${w.finish()}\n"
+}
+
+pub fn parse_managed_tool_reply(raw: str) -> ManagedToolReply {
+    let trimmed = raw.trim()
+    if !is_valid_json_object(trimmed) {
+        return .Error {
+            error_kind: "SessionUnavailable",
+            message: "managed session returned malformed tool_call reply",
+        }
+    }
+    let root = std.json.Cursor.new(trimmed)
+    let ok_opt: Option<std.json.Cursor> = match try root.get_field("ok") {
+        .Ok(v) => v
+        .Err(_) => return .Error {
+            error_kind: "SessionUnavailable",
+            message: "tool_call reply invalid 'ok' field",
+        },
+    }
+    let .Some(ok_c) = ok_opt else {
+        return .Error {
+            error_kind: "SessionUnavailable",
+            message: "tool_call reply missing boolean 'ok' field",
+        }
+    }
+    let .Some(ok_val) = cursor_strict_bool(ok_c) else {
+        return .Error {
+            error_kind: "SessionUnavailable",
+            message: "tool_call reply 'ok' field must be a boolean",
+        }
+    }
+    if ok_val {
+        return .OkJson(trimmed)
+    }
+    let k_opt: Option<std.json.Cursor> = match try root.get_field("error_kind") {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+    let has_valid_kind = match k_opt {
+        .Some(kc) => match cursor_strict_str(kc) {
+            .Some(s) => !s.is_empty() && !has_ascii_ctl_byte(s)
+            .None => false
+        }
+        .None => false
+    }
+    let m_opt: Option<std.json.Cursor> = match try root.get_field("message") {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+    let has_valid_msg = match m_opt {
+        .Some(mc) => match cursor_strict_str(mc) {
+            .Some(s) => !s.is_empty() && !has_ascii_ctl_byte(s)
+            .None => false
+        }
+        .None => false
+    }
+    if has_valid_kind && has_valid_msg {
+        return .StructuredErrorJson(trimmed)
+    }
+    let (error_kind, message) = read_reply_error_fields(root, "SessionDenied", "managed session denied tool call")
+    .Error { error_kind, message }
+}

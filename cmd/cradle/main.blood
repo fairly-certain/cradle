@@ -161,8 +161,8 @@ USAGE:
                                               Read bounded log slice or follow live logcat
   cradle shot <target> [--route R] [--peer HOST] [--out PATH] [--format png|jpeg|webp] [--max-size N] [--crop X,Y,W,H] [--annotate] [--node @eN] [--diff-against FILE] [--diff-threshold F] [--to-shelf] [--dry-run] [--json]
                                               Capture screenshot (resize/crop/annotate/node/visual diff or push to shelf)
-  cradle mcp [--peer HOST ...] [--allow-control] [--no-mux] [--shot-dir DIR]
-                                              Run native MCP JSON-RPC 2.0 server over stdio
+  cradle mcp [--peer HOST ...] [--allow-control] [--no-mux] [--shot-dir DIR] [--sw-session-socket PATH]
+                                              Run native MCP JSON-RPC 2.0 server over stdio (optional managed session socket)
   cradle ui <target> [--compact] [--diff FILE] [--route R] [--peer HOST] [--no-mux] [--json]
                                               Dump visible UI accessibility hierarchy (daemon JSON or uiautomator XML)
   cradle act <target> <tap|long-press|fill|scroll-to> [--ref @eN] [--snapshot-id ID] [--text S] [--text-contains S] [--id S] [--desc S] [--class S] [--index N] [--clickable] [--enabled] [--value S] [--no-clear] [--max-scrolls N] [--direction down|up|left|right] [--duration-ms N] [--route R] [--peer HOST] [--no-mux] [--force] [--dry-run] [--json]
@@ -708,8 +708,59 @@ priv fn write_mcp_frame(mode: cradle_core.McpFrameMode, body: str) -> bool needs
     }
 }
 
+priv fn resolve_mcp_server_config(args: [str], cfg: cradle_core.CradleConfig) -> Result<cradle_providers.McpServerConfig, str> needs { cradle_providers.Runner } {
+    let mcp_skip: Vec<str> = ["--peer", "--shot-dir", "--sw-session-socket"]
+    let pos = positional_args(args, mcp_skip.view_of())
+    if pos.len() > 0 {
+        return .Err("unexpected argument for mcp: ${pos[0]}")
+    }
+    let shot_dir = match flag_value_strict(args, "--shot-dir") {
+        .Err(msg) => return .Err(msg)
+        .Ok(.None) => ""
+        .Ok(.Some(v)) => {
+            if v.is_empty() || !v.starts_with("/") || cradle_core.has_ascii_ctl_byte(v) {
+                return .Err("invalid --shot-dir '$v' (must be an absolute path without control characters)")
+            }
+            v
+        }
+    }
+    let managed_session_socket = match flag_value_strict(args, "--sw-session-socket") {
+        .Err(msg) => return .Err(msg)
+        .Ok(.Some(v)) => {
+            if !cradle_core.is_valid_managed_session_socket(v) {
+                return .Err("invalid --sw-session-socket '$v' (must be an absolute file path without '.', '..', or control characters)")
+            }
+            v
+        }
+        .Ok(.None) => match cradle_providers.Runner.env_var("SW_MOBILE_SESSION_SOCKET") {
+            .None => ""
+            .Some(env_v) => {
+                if env_v.is_empty() {
+                    ""
+                } else if !cradle_core.is_valid_managed_session_socket(env_v) {
+                    return .Err("invalid SW_MOBILE_SESSION_SOCKET '$env_v' (must be an absolute file path without '.', '..', or control characters)")
+                } else {
+                    env_v
+                }
+            }
+        }
+    }
+    let auto_mux = if !managed_session_socket.is_empty() {
+        false
+    } else {
+        !has_flag(args, "--no-mux")
+    }
+    .Ok(cradle_providers.McpServerConfig {
+        config: cfg.clone(),
+        allow_control: has_flag(args, "--allow-control"),
+        auto_mux,
+        shot_dir,
+        managed_session_socket,
+    })
+}
+
 priv fn run_mcp_stdio_loop(srv: cradle_providers.McpServerConfig) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    if srv.auto_mux {
+    if srv.auto_mux && srv.managed_session_socket.is_empty() {
         if cradle_providers.ensure_hydraulics_mux_warm() is .Some(warn) {
             std.sys.Stdio.eprintln("cradle mcp: warn: $warn")
         }
@@ -767,7 +818,7 @@ priv fn run_mcp_stdio_loop(srv: cradle_providers.McpServerConfig) -> u8 needs { 
 priv fn run_mcp_stdio_loop_parallel(
     srv: cradle_providers.McpServerConfig,
 ) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
-    if srv.auto_mux {
+    if srv.auto_mux && srv.managed_session_socket.is_empty() {
         if cradle_providers.ensure_hydraulics_mux_warm() is .Some(warn) {
             std.sys.Stdio.eprintln("cradle mcp: warn: $warn")
         }
@@ -1518,28 +1569,9 @@ pub fn main() -> u8 {
                 print_help()
                 return 0
             }
-            let mcp_skip: Vec<str> = ["--peer", "--shot-dir"]
-            let pos = positional_args(args.view_of(), mcp_skip.view_of())
-            if pos.len() > 0 {
-                emit_error("InvalidArgs", "unexpected argument for mcp: ${pos[0]}", as_json)
-                return 2
-            }
-            let shot_dir = match flag_value_strict(args.view_of(), "--shot-dir") {
+            let srv = match resolve_mcp_server_config(args.view_of(), cfg) {
+                .Ok(s) => s
                 .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
-                .Ok(.None) => ""
-                .Ok(.Some(v)) => {
-                    if v.is_empty() || !v.starts_with("/") || cradle_core.has_ascii_ctl_byte(v) {
-                        emit_error("InvalidArgs", "invalid --shot-dir '$v' (must be an absolute path without control characters)", as_json)
-                        return 2
-                    }
-                    v
-                }
-            }
-            let srv = cradle_providers.McpServerConfig {
-                config: cfg,
-                allow_control: has_flag(args.view_of(), "--allow-control"),
-                auto_mux: !has_flag(args.view_of(), "--no-mux"),
-                shot_dir,
             }
             return run_mcp_stdio_loop_parallel(srv)
         }
@@ -2123,6 +2155,7 @@ priv layer FakeCliMcpRunner(mux_exit: i32, move mux_calls: std.sync.Shared<std.s
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "run_mcp_stdio_loop handles Content-Length, newline-delimited, and clean EOF shutdown" {
@@ -2211,6 +2244,7 @@ priv layer FakeCliActFailRunner: cradle_providers.Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "cmd_act preserves structured failure JSON and exits non-zero (B2)" {
@@ -2224,4 +2258,115 @@ test "cmd_act preserves structured failure JSON and exits non-zero (B2)" {
         let out_txt = std.sys.Stdio.Capture.stdout_text()?
         assert out_txt.trim() == "{\"ok\":false,\"code\":\"rpc_failed\",\"dispatched\":true,\"error\":\"injection failed\"}"
     }
+}
+
+priv layer FakeEnvMcpRunner(session_env: Option<str>, move mux_calls: std.sync.Shared<std.sync.Atomic<u64>>): cradle_providers.Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "mux" {
+            std.sync.Shared.with(mux_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        }
+        cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "SW_MOBILE_SESSION_SOCKET" {
+            return session_env.clone()
+        }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { cradle_providers.ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+}
+
+test "resolve_mcp_server_config parses --sw-session-socket, env fallback, disables auto_mux, and rejects invalid paths" {
+    let mux_calls = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move mux_calls)
+    let cfg = cradle_core.default_config()
+
+    // 1. Standalone default leaves managed_session_socket empty and auto_mux true.
+    provide { FakeEnvMcpRunner(.None, std.sync.Shared.share(mux_calls)) } {
+        let argv: Vec<str> = ["mcp"]
+        let .Ok(srv) = resolve_mcp_server_config(argv.view_of(), cfg) else { assert false; return }
+        assert srv.managed_session_socket.is_empty()
+        assert srv.auto_mux
+    }
+
+    // 2. CLI --sw-session-socket <PATH> and =<PATH> both force auto_mux = false.
+    provide { FakeEnvMcpRunner(.Some("/env/ignored.sock"), std.sync.Shared.share(mux_calls)) } {
+        let argv1: Vec<str> = ["mcp", "--sw-session-socket", "/run/user/1000/sw.sock"]
+        let .Ok(srv1) = resolve_mcp_server_config(argv1.view_of(), cfg) else { assert false; return }
+        assert srv1.managed_session_socket == "/run/user/1000/sw.sock"
+        assert !srv1.auto_mux
+
+        let argv2: Vec<str> = ["mcp", "--sw-session-socket=/run/user/1000/sw2.sock"]
+        let .Ok(srv2) = resolve_mcp_server_config(argv2.view_of(), cfg) else { assert false; return }
+        assert srv2.managed_session_socket == "/run/user/1000/sw2.sock"
+        assert !srv2.auto_mux
+    }
+
+    // 3. Env var SW_MOBILE_SESSION_SOCKET fallback works and forces auto_mux = false.
+    provide { FakeEnvMcpRunner(.Some("/run/user/1000/from-env.sock"), std.sync.Shared.share(mux_calls)) } {
+        let argv: Vec<str> = ["mcp"]
+        let .Ok(srv) = resolve_mcp_server_config(argv.view_of(), cfg) else { assert false; return }
+        assert srv.managed_session_socket == "/run/user/1000/from-env.sock"
+        assert !srv.auto_mux
+    }
+
+    // 4. Reject invalid CLI paths and invalid env var paths.
+    provide { FakeEnvMcpRunner(.None, std.sync.Shared.share(mux_calls)) } {
+        let rel: Vec<str> = ["mcp", "--sw-session-socket", "rel/sw.sock"]
+        assert resolve_mcp_server_config(rel.view_of(), cfg).is_err()
+        let dotdot: Vec<str> = ["mcp", "--sw-session-socket", "/tmp/../sw.sock"]
+        assert resolve_mcp_server_config(dotdot.view_of(), cfg).is_err()
+        let ctl: Vec<str> = ["mcp", "--sw-session-socket", "/tmp/sw\n.sock"]
+        assert resolve_mcp_server_config(ctl.view_of(), cfg).is_err()
+        let empty_v: Vec<str> = ["mcp", "--sw-session-socket="]
+        assert resolve_mcp_server_config(empty_v.view_of(), cfg).is_err()
+    }
+    provide { FakeEnvMcpRunner(.Some("relative/env.sock"), std.sync.Shared.share(mux_calls)) } {
+        let argv: Vec<str> = ["mcp"]
+        assert resolve_mcp_server_config(argv.view_of(), cfg).is_err()
+    }
+    provide { FakeEnvMcpRunner(.Some("/tmp/../env.sock"), std.sync.Shared.share(mux_calls)) } {
+        let argv: Vec<str> = ["mcp"]
+        assert resolve_mcp_server_config(argv.view_of(), cfg).is_err()
+    }
+    provide { FakeEnvMcpRunner(.Some("/tmp/env\x00.sock"), std.sync.Shared.share(mux_calls)) } {
+        let argv: Vec<str> = ["mcp"]
+        assert resolve_mcp_server_config(argv.view_of(), cfg).is_err()
+    }
+
+    // 5. run_mcp_stdio_loop never warms ambient mux when managed_session_socket is set (even if auto_mux: true).
+    let managed_srv = cradle_providers.McpServerConfig {
+        config: cfg,
+        allow_control: false,
+        auto_mux: true,
+        managed_session_socket: "/run/user/1000/sw.sock",
+    }
+    provide { std.sys.Stdio.Capture, FakeEnvMcpRunner(.None, std.sync.Shared.share(mux_calls)) } {
+        std.sys.Stdio.Capture.feed_text(cradle_core.format_mcp_frame(.NewlineDelimited, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
+        let rc = run_mcp_stdio_loop(managed_srv)
+        assert rc == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+    assert std.sync.Shared.with(mux_calls, |a| a.load(.SeqCst)) == 0u64
 }

@@ -76,10 +76,12 @@ pub service Runner {
     fn sleep_ms(ms: u64)
     fn pid_alive(pid: u32) -> bool
     fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str>
+    fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str>
 }
 
 const UNIX_IPC_POLL_TOKEN: u64 = 1
 const UNIX_IPC_MAX_REPLY_BYTES: u64 = 131_072
+const UNIX_IPC_READ_CHUNK_BYTES: u64 = 65_536
 const MAX_SYMLINK_HOPS: u32 = 32u32
 const MAX_CANON_STEPS: u32 = 1024u32
 const MCP_MAX_SCREENSHOT_BYTES: u64 = 134_217_728u64
@@ -88,23 +90,25 @@ priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
     if deadline_ns > now_ns { deadline_ns - now_ns } else { 0 }
 }
 
-priv fn sys_unix_roundtrip_inner(
+priv fn sys_unix_roundtrip_core(
     socket_path: str,
     payload: str,
     deadline_ns: u64,
-) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    max_bytes: u64,
+    strict_bounded: bool,
+) -> Result<str, str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let fd = std.sys.Unix.connect(socket_path) catch {
-        std.sys.IoError { .. } => return .None,
+        std.sys.IoError { .. } => return .Err("Unavailable"),
     }
     defer std.sys.Net.close_quiet(move fd)
     if std.sys.Clock.now() >= deadline_ns {
-        return .None
+        return .Err("Timeout")
     }
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
-        return .None
+        return .Err("Unavailable")
     }
     let poller = std.sys.Poll.open() catch {
-        std.sys.IoError { .. } => return .None,
+        std.sys.IoError { .. } => return .Err("Unavailable"),
     }
     defer {
         let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
@@ -112,7 +116,7 @@ priv fn sys_unix_roundtrip_inner(
     }
     let write_interest = std.sys.Interest.of(.Writable)
     if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: UNIX_IPC_POLL_TOKEN }, write_interest)) is .Err(_) {
-        return .None
+        return .Err("Unavailable")
     }
 
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
@@ -125,20 +129,20 @@ priv fn sys_unix_roundtrip_inner(
             e => .Err(e),
         }
         match step {
-            .Ok(0) => return .None
+            .Ok(0) => return .Err("Unavailable")
             .Ok(n) => sent += n
             .Err(std.sys.IoError { kind, .. }) => {
                 if kind is .WouldBlock {
                     let now_ns = std.sys.Clock.now()
                     if now_ns >= deadline_ns {
-                        return .None
+                        return .Err("Timeout")
                     }
                     events.clear()
                     let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns))) catch {
-                        std.sys.IoError { .. } => return .None,
+                        std.sys.IoError { .. } => return .Err("Unavailable"),
                     }
                 } else {
-                    return .None
+                    return .Err("Unavailable")
                 }
             }
         }
@@ -146,16 +150,21 @@ priv fn sys_unix_roundtrip_inner(
 
     let read_interest = std.sys.Interest.of(.Readable)
     if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: UNIX_IPC_POLL_TOKEN }, read_interest)) is .Err(_) {
-        return .None
+        return .Err("Unavailable")
     }
 
-    let reply = std.bytes.Bytes.with_capacity(UNIX_IPC_MAX_REPLY_BYTES)
+    let reply = std.bytes.Bytes.with_capacity(4096)
+    let read_limit = if strict_bounded { max_bytes.saturating_add(1u64) } else { max_bytes }
+    let newline_pos: Option<u64> = .None
     loop {
-        if reply.len() >= UNIX_IPC_MAX_REPLY_BYTES {
+        if reply.len() >= read_limit {
             break
         }
+        let prev_len = reply.len()
+        let rem = read_limit - prev_len
+        let want = if rem > UNIX_IPC_READ_CHUNK_BYTES { UNIX_IPC_READ_CHUNK_BYTES } else { rem }
         let step: Result<u64, std.sys.IoError> = try {
-            .Ok(std.sys.Net.recv_upto(fd, mut reply, UNIX_IPC_MAX_REPLY_BYTES - reply.len())?)
+            .Ok(std.sys.Net.recv_upto(fd, mut reply, want)?)
         } catch {
             e => .Err(e),
         }
@@ -163,32 +172,75 @@ priv fn sys_unix_roundtrip_inner(
             .Ok(0) => break
             .Ok(_) => {
                 let raw = reply.view_of()
-                let done = loop (i: u64 = 0) {
-                    if i >= raw.len() { break false }
-                    if raw[i] == '\n' { break true }
+                let scan_end = if raw.len() < read_limit { raw.len() } else { read_limit }
+                let found: Option<u64> = loop (i: u64 = prev_len) {
+                    if i >= scan_end { break .None }
+                    if raw[i] == '\n' { break .Some(i) }
                     continue(i + 1)
                 }
-                if done { break }
+                if found is .Some(pos) {
+                    newline_pos = .Some(pos)
+                    break
+                }
+                if strict_bounded && raw.len() > max_bytes {
+                    return .Err("ReplyTooLarge")
+                }
             }
             .Err(std.sys.IoError { kind, .. }) => {
                 if kind is .WouldBlock {
                     let now_ns = std.sys.Clock.now()
                     if now_ns >= deadline_ns {
-                        return .None
+                        return .Err("Timeout")
                     }
                     events.clear()
                     let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns))) catch {
-                        std.sys.IoError { .. } => return .None,
+                        std.sys.IoError { .. } => return .Err("Unavailable"),
                     }
                 } else {
-                    return .None
+                    return .Err("Unavailable")
                 }
             }
         }
     }
-    match try std.text.from_utf8_slice(reply.view_of()) {
-        .Ok(text) => .Some(text)
-        .Err(_) => .None
+    let raw = reply.view_of()
+    let slice = if !strict_bounded {
+        raw
+    } else {
+        match newline_pos {
+            .Some(pos) => raw[0..pos]
+            .None => {
+                if raw.len() > max_bytes {
+                    return .Err("ReplyTooLarge")
+                }
+                if raw.is_empty() {
+                    return .Err("Unavailable")
+                }
+                raw
+            }
+        }
+    }
+    match try std.text.from_utf8_slice(slice) {
+        .Ok(text) => .Ok(text)
+        .Err(_) => .Err("Unavailable")
+    }
+}
+
+priv fn sys_unix_roundtrip_bounded(
+    socket_path: str,
+    payload: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+) -> Result<str, str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if socket_path.is_empty() || timeout_ms == 0u64 || max_bytes == 0u64 {
+        return .Err("Unavailable")
+    }
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    try {
+        with_timeout(std.time.millis(timeout_ms.to_i64())) {
+            sys_unix_roundtrip_core(socket_path, payload, deadline_ns, max_bytes, true)
+        }
+    } catch {
+        std.tasks.Timeout {} => .Err("Timeout")
     }
 }
 
@@ -201,12 +253,16 @@ priv fn sys_unix_roundtrip(
         return .None
     }
     let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
-    try {
+    let res = try {
         with_timeout(std.time.millis(timeout_ms.to_i64())) {
-            sys_unix_roundtrip_inner(socket_path, payload, deadline_ns)
+            sys_unix_roundtrip_core(socket_path, payload, deadline_ns, UNIX_IPC_MAX_REPLY_BYTES, false)
         }
     } catch {
-        std.tasks.Timeout {} => .None
+        std.tasks.Timeout {} => .Err("Timeout")
+    }
+    match res {
+        .Ok(text) => .Some(text)
+        .Err(_) => .None
     }
 }
 
@@ -861,6 +917,10 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
     fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str> {
         sys_unix_roundtrip(socket_path, payload, timeout_ms)
     }
+
+    fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> {
+        sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes)
+    }
 }
 
 /// Worker-safe Runner layer that does not require `std.sys.Env`, suitable inside `fork { ... }`.
@@ -1069,5 +1129,9 @@ pub layer Runner.Worker(android_home: str, home_dir: str, xdg_runtime_dir: str):
 
     fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str> {
         sys_unix_roundtrip(socket_path, payload, timeout_ms)
+    }
+
+    fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> {
+        sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes)
     }
 }

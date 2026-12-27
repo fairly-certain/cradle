@@ -5,6 +5,7 @@ pub struct McpServerConfig {
     pub allow_control: bool = false
     pub auto_mux: bool = true
     pub shot_dir: str = ""
+    pub managed_session_socket: str = ""
 }
 
 @derive(std.Json)
@@ -167,7 +168,89 @@ priv fn resolve_confined_mcp_dir(raw_path: str, field_name: str, canonical_root:
     .Ok(resolved)
 }
 
+priv fn run_managed_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, srv: McpServerConfig) -> str needs { Runner } {
+    if call is .FleetRun { .. } {
+        return cradle_core.format_mcp_tool_error(
+            id,
+            "PolicyBlocked",
+            "fleet_run is disabled in managed session mode; operate only on the single leased device",
+        )
+    }
+    if !cradle_core.is_valid_managed_session_socket(srv.managed_session_socket) {
+        return cradle_core.format_mcp_tool_error(
+            id,
+            "SessionUnavailable",
+            "configured managed session socket path is invalid",
+        )
+    }
+    let info_raw = match Runner.unix_roundtrip_bounded(
+        srv.managed_session_socket,
+        cradle_core.MANAGED_SESSION_INFO_REQ,
+        cradle_core.MANAGED_SESSION_INFO_TIMEOUT_MS,
+        cradle_core.MANAGED_SESSION_MAX_REPLY_BYTES,
+    ) {
+        .Ok(raw) => raw
+        .Err("ReplyTooLarge") => return cradle_core.format_mcp_tool_error(
+            id,
+            "SessionReplyTooLarge",
+            "managed session reply exceeded maximum allowed size",
+        )
+        .Err(_) => return cradle_core.format_mcp_tool_error(
+            id,
+            "SessionUnavailable",
+            "managed session socket unavailable or timed out",
+        )
+    }
+    let info = match cradle_core.parse_managed_session_info(info_raw) {
+        .Ok(parsed) => parsed
+        .Err((kind, msg)) => return cradle_core.format_mcp_tool_error(id, kind, msg),
+    }
+    match call {
+        .ListDevices { raw } => {
+            let out = cradle_core.managed_session_to_list_output(info)
+            let body = if raw {
+                std.json.encode(out)
+            } else {
+                std.json.encode(McpDevicesOnlyOutput { devices: out.devices, warnings: out.warnings })
+            }
+            return cradle_core.format_mcp_tool_ok(id, body)
+        }
+        _ => ()
+    }
+    if cradle_core.check_managed_mcp_policy(info, call, srv.allow_control) is .Err((kind, msg)) {
+        return cradle_core.format_mcp_tool_error(id, kind, msg)
+    }
+    let req_json = cradle_core.format_managed_tool_call_request(info, call)
+    let timeout_ms = cradle_core.managed_tool_timeout_ms(call)
+    let reply_raw = match Runner.unix_roundtrip_bounded(
+        srv.managed_session_socket,
+        req_json,
+        timeout_ms,
+        cradle_core.MANAGED_SESSION_MAX_REPLY_BYTES,
+    ) {
+        .Ok(raw) => raw
+        .Err("ReplyTooLarge") => return cradle_core.format_mcp_tool_error(
+            id,
+            "SessionReplyTooLarge",
+            "managed session reply exceeded maximum allowed size",
+        )
+        .Err(_) => return cradle_core.format_mcp_tool_error(
+            id,
+            "SessionUnavailable",
+            "managed session socket disconnected during tool_call",
+        )
+    }
+    match cradle_core.parse_managed_tool_reply(reply_raw) {
+        .OkJson(body) => cradle_core.format_mcp_tool_ok(id, body)
+        .StructuredErrorJson(body) => cradle_core.format_mcp_tool_error_raw(id, body)
+        .Error { error_kind, message } => cradle_core.format_mcp_tool_error(id, error_kind, message)
+    }
+}
+
 priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, srv: McpServerConfig) -> str needs { Runner } {
+    if !srv.managed_session_socket.is_empty() {
+        return run_managed_mcp_tool(id, call, srv)
+    }
     let skip_top_control_gate = match call {
         .ReplayFlow { flow_file, dry_run, .. } => !flow_file.is_empty() && !dry_run
         _ => false
@@ -277,11 +360,11 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                     )
                 }
                 let shot_opts = cradle_core.ShotOptions {
-                    format: options.format,
+                    format: options.format.clone(),
                     max_size: options.max_size,
-                    crop: options.crop,
+                    crop: options.crop.clone(),
                     annotate: options.annotate,
-                    node: options.node,
+                    node: options.node.clone(),
                     diff_against: safe_diff_against,
                     diff_threshold: options.diff_threshold,
                     has_diff_threshold: options.has_diff_threshold,
@@ -357,13 +440,13 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
             .Act { target, route, options } => {
                 let t = resolve_target_local_first(srv.config, target, route)?
                 let act_opts = cradle_core.ActOptions {
-                    action: options.action,
-                    selector: options.selector,
-                    value: options.value,
+                    action: options.action.clone(),
+                    selector: options.selector.clone(),
+                    value: options.value.clone(),
                     no_clear: options.no_clear,
                     max_scrolls: options.max_scrolls,
                     has_max_scrolls: options.has_max_scrolls,
-                    direction: options.direction,
+                    direction: options.direction.clone(),
                     has_direction: options.has_direction,
                     duration_ms: options.duration_ms,
                     has_duration_ms: options.has_duration_ms,
@@ -384,9 +467,9 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                     mode: "for",
                     timeout_ms: options.timeout_ms,
                     quiet_ms: options.quiet_ms,
-                    condition: options.condition,
-                    activity: options.activity,
-                    selector: options.selector,
+                    condition: options.condition.clone(),
+                    activity: options.activity.clone(),
+                    selector: options.selector.clone(),
                     no_mux,
                 }
                 let raw_json = wait_target(t, wait_opts)?
@@ -433,12 +516,12 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
             .GetLogs { target, route, options } => {
                 let t = resolve_target_local_first(srv.config, target, route)?
                 let lg_opts = cradle_core.LogcatOptions {
-                    package_name: options.package_name,
+                    package_name: options.package_name.clone(),
                     pid: options.pid,
                     has_pid: options.has_pid,
-                    tag: options.tag,
-                    level: options.level,
-                    buffer: options.buffer,
+                    tag: options.tag.clone(),
+                    level: options.level.clone(),
+                    buffer: options.buffer.clone(),
                     lines: options.lines,
                     max_bytes: options.max_bytes,
                     since_ms: options.since_ms,
@@ -452,7 +535,7 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
             .AppState { target, route, options } => {
                 let t = resolve_target_local_first(srv.config, target, route)?
                 let st_opts = cradle_core.AppStateOptions {
-                    package_name: options.package_name,
+                    package_name: options.package_name.clone(),
                     no_gfxinfo: options.no_gfxinfo,
                     no_notifications: options.no_notifications,
                     timeout_ms: options.timeout_ms,
@@ -618,6 +701,13 @@ pub fn handle_mcp_message_parallel(
 ) -> Option<str> needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     match cradle_core.parse_mcp_request(raw_json) {
         .ToolsCall { id, call: .FleetRun { op, targets, select_all, concurrency, compact, package_name, out_dir, flow_file, flow_json, logcat, capture_on_error, no_fallback_coords, timeout_ms, force, dry_run } } => {
+            if !srv.managed_session_socket.is_empty() {
+                return .Some(cradle_core.format_mcp_tool_error(
+                    id,
+                    "PolicyBlocked",
+                    "fleet_run is disabled in managed session mode; operate only on the single leased device",
+                ))
+            }
             if cradle_core.is_mutating_fleet_op(op) && !srv.allow_control && !dry_run {
                 return .Some(cradle_core.format_mcp_tool_error(
                     id,

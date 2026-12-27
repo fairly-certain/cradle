@@ -155,6 +155,7 @@ layer FakeRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "discover_all_with merges local android, avds, sw mobile, and mac ssh peer targets" {
@@ -358,6 +359,7 @@ layer FakeStaleFocusRunner(move focus_calls: std.sync.Atomic<u64>): Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 layer FakeMissingHydraulicsRunner: Runner {
@@ -388,6 +390,7 @@ layer FakeMissingHydraulicsRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "mirror_target invokes focus for stale session and falls back to spawning fresh hydraulics" {
@@ -499,6 +502,7 @@ layer FakeAdbNoHydraulicsRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "run_doctor reports direct-usb unavailable when hydraulics is missing without failing doctor" {
@@ -570,6 +574,7 @@ layer FakeNoLibusbRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 layer FakeLibusbNoAdbRunner: Runner {
@@ -616,6 +621,7 @@ layer FakeLibusbNoAdbRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 layer FakeMissingServerJarRunner: Runner {
@@ -671,6 +677,7 @@ layer FakeMissingServerJarRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "run_doctor reports direct-usb unavailable when doctor --json reports libusb false" {
@@ -744,6 +751,7 @@ layer FakeIncompatibleServerJarRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "run_doctor reports hydraulics-server missing while preserving honest direct-usb readiness" {
@@ -856,6 +864,7 @@ layer FakeLinuxProcRunner(move hyd_calls: std.sync.Shared<std.sync.Atomic<u64>>)
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "list_hydraulics_sessions reads session files in-process on Linux /proc without spawning hydraulics" {
@@ -923,6 +932,7 @@ layer FakeFastPathRunner(move ssh_calls: std.sync.Shared<std.sync.Atomic<u64>>, 
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "resolve_target_local_first skips slow peer and sw discovery for exact local ready usb/emulator targets" {
@@ -1030,6 +1040,7 @@ layer FakeMuxRunner(move saw_mux_probe: std.sync.Shared<std.sync.Atomic<u64>>, m
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "ssh_control_dir enables ControlMaster multiplexing in peer discovery and mirror_target uses native --peer" {
@@ -1113,6 +1124,7 @@ layer FakeRouteFallbackRunner(move adb_devices_calls: std.sync.Shared<std.sync.A
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "resolve_target_local_first falls back on --route local offline usb and does not double-run adb on --route wifi" {
@@ -1175,6 +1187,7 @@ layer FakeXdgDirRunner(xdg_dir: str): Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "ssh_control_dir rejects paths of length 46..=55, whitespace, and percent" {
@@ -1325,6 +1338,7 @@ layer FakeMacSessionsRunner(
         }
         .None
     }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "list_hydraulics_sessions corroborates macOS PIDs via ping socket and normalizes trailing slashes" {
@@ -1402,6 +1416,7 @@ layer FakeMacRetryPingRunner(move ping_calls: std.sync.Shared<std.sync.Atomic<u6
         }
         .None
     }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "list_hydraulics_sessions retries transient macOS ping failure once at 250ms" {
@@ -1499,6 +1514,7 @@ layer FakePeerRouteRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "resolve_target_local_first targets peer adb fast-path on --route <peer> and falls back cleanly" {
@@ -1673,6 +1689,7 @@ layer FakeDirectFocusRunner(
         }
         reply.clone()
     }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 priv fn make_live_target(serial: str) -> cradle_core.Target {
@@ -1934,6 +1951,7 @@ layer FakeZeroAdbMirrorRunner(
         }
         reply.clone()
     }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "try_focus_running_mirror matches exact local serial with zero subprocesses and skips aliases" {
@@ -2165,6 +2183,7 @@ layer FakeSingleAdbFallbackRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "resolve_target_local_first fallback calls adb devices -l once while still running mdns, peers, and sw" {
@@ -2343,6 +2362,7 @@ layer FakeThreeIdenticalPhonesRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 layer FakePeerCollisionTwoOnMacRunner(
@@ -2404,6 +2424,7 @@ layer FakePeerCollisionTwoOnMacRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "resolve_target_local_first rejects generated slugs on peer fast-path across colliding Pixel 9 devices" {
@@ -2512,6 +2533,7 @@ layer FakeLocalPeerEmulatorRunner(
         }
         .None
     }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "mirror_target isolates local vs peer emulator-5554 sessions" {
@@ -2619,6 +2641,7 @@ layer FakePeerOnlySessionRunner(move ipc_calls: std.sync.Shared<std.sync.Atomic<
         std.sync.Shared.with(ipc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
         .Some("ok\n")
     }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 layer FakeAliasSlugCollisionRunner(
@@ -2682,6 +2705,7 @@ layer FakeAliasSlugCollisionRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "resolve_target_local_first alias colliding with generated slug resolves SERA1 not SERA2" {
@@ -2762,6 +2786,7 @@ layer FakePeerDirectUnavailableRunner(
         }
         .None
     }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "mirror_target never calls hydraulics focus when peer direct IPC is unavailable" {
@@ -2887,6 +2912,7 @@ layer FakeCliFocusExitRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "mirror_target preserves all four focus states across CLI focus fallback" {
@@ -2989,6 +3015,7 @@ layer FakeHomeTrailingSlashRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "resolve_hydraulics_sessions_dir normalizes trailing slashes via std.path.join" {
@@ -3095,6 +3122,7 @@ layer FakeIpcV2Runner(
         }
         .None
     }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 priv fn make_ipc_target() -> cradle_core.Target {
@@ -3309,6 +3337,7 @@ priv layer FakeIpcMutationPolicyRunner(
         std.sync.Shared.with(ipc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
         .Some(reply.clone())
     }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 priv fn assert_ipc_mutation_fails_closed(t: cradle_core.Target, reply: str, want_substr: str) {
@@ -3464,6 +3493,7 @@ priv layer FakeAdbAmStartRunner(
         }
         .None
     }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "open_deeplink propagates definitive Android IPC failure without adb retry and validates adb stdout (B3)" {
@@ -3807,6 +3837,7 @@ priv layer FakeAgentRpcRunner(
         }
         .None
     }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "agent mutating RPCs enforce owner guard unless forced and honor dry-run with zero calls" {
@@ -4391,6 +4422,7 @@ priv layer FakeBadUiDumpRunner(dump_stdout: str): Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "dump_ui_tree rejects uiautomator fallback output missing valid hierarchy tags (M4)" {
@@ -4467,6 +4499,7 @@ priv layer FakeDupRpcErrorRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 priv fn assert_dup_rpc_error_fails_closed(t: cradle_core.Target, payload: str) {
@@ -4554,6 +4587,7 @@ priv layer FakeMuxDoctorRunner(mux_json: str): Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "run_doctor reports hydraulics-mux running and stopped cleanly without failing doc.ok" {
@@ -4703,6 +4737,7 @@ priv layer FakeMcpRunner(
         std.sync.Shared.with(ipc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
         .Some("{\"ok\":true,\"path\":\"/tmp/crop.webp\",\"width\":1080,\"height\":2424,\"bytes\":9999,\"elapsed_ms\":4}\n")
     }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "capture_screenshot_with bypasses mirror IPC for webp/max-size/crop and passes flags to hydraulics shot" {
@@ -4957,6 +4992,7 @@ priv layer FakeNoMuxAndMuxWarnRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "M3 & M4: --no-mux propagates to MCP hydraulics RPCs, mux start warnings surface, and id-less requests stay silent" {
@@ -5366,6 +5402,7 @@ priv layer FakeWave2Runner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 priv fn make_wave2_target(owner: str) -> cradle_core.Target {
@@ -6141,6 +6178,7 @@ priv layer FakeWave3Runner(
         }
         .None
     }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 priv fn wave3_target(name: str, serial: str, owner: str) -> cradle_core.Target {
@@ -6728,6 +6766,7 @@ priv layer FakeMutatingFlowRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_sock: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
 }
 
 test "B2 replay_flow and run_fleet freeze validated flow JSON once at preflight" {
@@ -6903,4 +6942,391 @@ test "M7 bundle_failure never falls back to ADB when hydraulics screenshot times
         mi += 1u64
     }
     assert std.sync.Shared.with(adb_calls, |a| a.load(.SeqCst)) == 0u64
+}
+
+priv layer FakeManagedSessionRunner(
+    session_info_reply: Option<str>,
+    tool_reply: Result<str, str>,
+    move proc_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move ipc_payloads: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    move ipc_sockets: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    move ipc_timeouts: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+): Runner {
+    fn run(_program: str, move _args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        std.sync.Shared.with(proc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        CmdResult { exit_code: 127, stdout: "", stderr: "unexpected subprocess in managed mode", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } {
+        std.sync.Shared.with(proc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        0
+    }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } {
+        std.sync.Shared.with(proc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        1
+    }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        std.sync.Shared.with(proc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        CmdResult { exit_code: 127, stdout: "", stderr: "unexpected subprocess in managed mode", timed_out: false, missing: true }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 9u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str> {
+        std.sync.Shared.with_mutex(ipc_sockets, |mut v| { v.push(socket_path.clone()) })
+        std.sync.Shared.with_mutex(ipc_payloads, |mut v| { v.push(payload.clone()) })
+        std.sync.Shared.with_mutex(ipc_timeouts, |mut v| { v.push(timeout_ms) })
+        if payload.contains("\"op\":\"session_info\"") {
+            return session_info_reply.clone()
+        }
+        match tool_reply.clone() {
+            .Ok(s) => .Some(s)
+            .Err(_) => .None,
+        }
+    }
+    fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, _max_bytes: u64) -> Result<str, str> {
+        std.sync.Shared.with_mutex(ipc_sockets, |mut v| { v.push(socket_path.clone()) })
+        std.sync.Shared.with_mutex(ipc_payloads, |mut v| { v.push(payload.clone()) })
+        std.sync.Shared.with_mutex(ipc_timeouts, |mut v| { v.push(timeout_ms) })
+        if payload.contains("\"op\":\"session_info\"") {
+            return match session_info_reply.clone() {
+                .Some(s) => .Ok(s)
+                .None => .Err("Unavailable"),
+            }
+        }
+        tool_reply.clone()
+    }
+}
+
+priv fn send_all_bytes(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.from_vec(data.to_vec())
+    let sent: u64 = 0u64
+    while sent < buf.len() {
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, buf, sent)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => return false
+            .Ok(n) => sent += n
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+priv fn repeat_ascii_byte(byte_val: u8, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push_byte(byte_val)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+test "managed session mode enforces isolation, caps, allowlists, forwarding, timeouts, and structured errors" {
+    let sock = "/run/user/1000/sw-mobile-session.sock"
+    let full_info = "{\"ok\":true,\"device_id\":\"emu-5554\",\"serial\":\"emulator-5554\",\"name\":\"Managed Android 15\",\"platform\":\"android\",\"boot_id\":\"boot-uuid-1234\",\"fence\":7,\"capabilities\":[\"observe\",\"control\",\"app_lifecycle\",\"open_action\"],\"allowed_packages\":[\"com.example.app\"],\"allowed_open_prefixes\":[\"https://staging.example.test/\"]}"
+    let no_ctrl_info = "{\"ok\":true,\"device_id\":\"emu-5554\",\"serial\":\"emulator-5554\",\"name\":\"Managed Android 15\",\"platform\":\"android\",\"boot_id\":\"boot-uuid-1234\",\"fence\":7,\"capabilities\":[\"observe\",\"app_lifecycle\",\"open_action\"],\"allowed_packages\":[\"com.example.app\"],\"allowed_open_prefixes\":[]}"
+    let ok_reply = "{\"ok\":true,\"dispatched\":true,\"result\":\"broker-ok\"}"
+    let denied_reply = "{\"ok\":false,\"message\":\"fence mismatch\"}"
+    let structured_err = "{\"ok\":false,\"error_kind\":\"StepFailed\",\"message\":\"button missing\",\"dispatched\":true,\"code\":17,\"step_index\":2}"
+
+    let proc_calls = std.sync.Shared.new_atomic(0u64)
+    let ipc_payloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    let ipc_sockets = std.sync.Shared.new_mutex(Vec.new<str>())
+    let ipc_timeouts = std.sync.Shared.new_mutex(Vec.new<u64>())
+    defer std.sync.Shared.release_atomic(move proc_calls)
+    defer std.sync.Shared.release_mutex(move ipc_payloads)
+    defer std.sync.Shared.release_mutex(move ipc_sockets)
+    defer std.sync.Shared.release_mutex(move ipc_timeouts)
+
+    let srv_rw = McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control: true,
+        auto_mux: false,
+        managed_session_socket: sock,
+    }
+
+    // 1. ListDevices returns ONLY the leased device with advertised id == emu-5554, which round-trips to device_info.
+    provide { FakeManagedSessionRunner(.Some(full_info.clone()), .Ok(ok_reply.clone()), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+        let .Some(list_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\",\"arguments\":{\"raw\":true}}}", srv_rw) else { assert false; return }
+        assert list_r.contains("\"isError\":false")
+        assert list_r.contains("emulator-5554")
+        assert list_r.contains("Managed Android 15")
+        assert !list_r.contains("oneplus-12")
+        assert !list_r.contains("SERUSB01")
+        // Verify advertised devices[0].id == "emu-5554" (not "sw-managed/emulator-5554") and round-trips.
+        assert list_r.contains("\\\"id\\\":\\\"emu-5554\\\"")
+        assert !list_r.contains("sw-managed/emulator-5554")
+        let .Some(rt_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"device_info\",\"arguments\":{\"target\":\"emu-5554\"}}}", srv_rw) else { assert false; return }
+        assert rt_r.contains("\"isError\":false") && rt_r.contains("broker-ok")
+
+        // 2. FleetRun refused with PolicyBlocked without touching broker or local procs.
+        let .Some(fl_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet_run\",\"arguments\":{\"op\":\"device-info\",\"all\":true}}}", srv_rw) else { assert false; return }
+        assert fl_r.contains("\"isError\":true")
+        assert fl_r.contains("PolicyBlocked")
+
+        // 3. Cross-target refused with TargetNotAuthorized.
+        let .Some(xt_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"device_info\",\"arguments\":{\"target\":\"pixel-personal\"}}}", srv_rw) else { assert false; return }
+        assert xt_r.contains("\"isError\":true")
+        assert xt_r.contains("TargetNotAuthorized")
+
+        // 4. Unallowlisted LaunchApp and OpenUrl refused with PolicyBlocked.
+        let .Some(pkg_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"launch_app\",\"arguments\":{\"target\":\"emu-5554\",\"package\":\"com.other.app\"}}}", srv_rw) else { assert false; return }
+        assert pkg_r.contains("\"isError\":true")
+        assert pkg_r.contains("PolicyBlocked")
+
+        let .Some(url_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"open_url\",\"arguments\":{\"target\":\"emu-5554\",\"url\":\"https://evil.example/\"}}}", srv_rw) else { assert false; return }
+        assert url_r.contains("\"isError\":true")
+        assert url_r.contains("PolicyBlocked")
+
+        // 5. ReplayFlow with flow_file blocked in managed mode.
+        let .Some(rf_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"replay_flow\",\"arguments\":{\"target\":\"emu-5554\",\"flow_file\":\"/tmp/flow.json\"}}}", srv_rw) else { assert false; return }
+        assert rf_r.contains("\"isError\":true")
+        assert rf_r.contains("PolicyBlocked")
+
+        // 6. Authorized DeviceInfo, LaunchApp, OpenUrl, Tap forwarded with boot_id + fence.
+        std.sync.Shared.with_mutex(ipc_payloads, |mut v| { v.clear() })
+        std.sync.Shared.with_mutex(ipc_timeouts, |mut v| { v.clear() })
+        let .Some(di_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"device_info\",\"arguments\":{\"target\":\"emu-5554\"}}}", srv_rw) else { assert false; return }
+        let .Some(la_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"launch_app\",\"arguments\":{\"target\":\"emulator-5554\",\"package\":\"com.example.app\"}}}", srv_rw) else { assert false; return }
+        let .Some(ou_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"open_url\",\"arguments\":{\"target\":\"Managed Android 15\",\"url\":\"https://staging.example.test/home\"}}}", srv_rw) else { assert false; return }
+        let .Some(tp_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"emu-5554\",\"x\":100,\"y\":200}}}", srv_rw) else { assert false; return }
+        assert di_r.contains("\"isError\":false") && di_r.contains("broker-ok")
+        assert la_r.contains("\"isError\":false") && la_r.contains("broker-ok")
+        assert ou_r.contains("\"isError\":false") && ou_r.contains("broker-ok")
+        assert tp_r.contains("\"isError\":false") && tp_r.contains("broker-ok")
+        std.sync.Shared.with_mutex(ipc_payloads, |v| {
+            let saw_di = false
+            let saw_la = false
+            let saw_ou = false
+            let saw_tp = false
+            let i: u64 = 0u64
+            while i < v.len() {
+                let p = v[i]
+                if p.contains("\"op\":\"tool_call\"") {
+                    assert p.contains("\"boot_id\":\"boot-uuid-1234\"")
+                    assert p.contains("\"fence\":7")
+                    assert p.contains("\"device_id\":\"emu-5554\"")
+                    assert p.contains("\"serial\":\"emulator-5554\"")
+                    if p.contains("\"tool\":\"device_info\"") { saw_di = true }
+                    if p.contains("\"tool\":\"launch_app\"") && p.contains("\"package\":\"com.example.app\"") { saw_la = true }
+                    if p.contains("\"tool\":\"open_url\"") && p.contains("\"url\":\"https://staging.example.test/home\"") { saw_ou = true }
+                    if p.contains("\"tool\":\"tap\"") && p.contains("\"x\":100") && p.contains("\"y\":200") { saw_tp = true }
+                }
+                i += 1u64
+            }
+            assert saw_di && saw_la && saw_ou && saw_tp
+        })
+
+        // 6b. Derived per-tool deadlines recorded at Runner boundary (default 15s, wait_for 20s->25s, run_batch 30s->35s, run_batch 60s->65s).
+        std.sync.Shared.with_mutex(ipc_timeouts, |mut v| { v.clear() })
+        let .Some(def_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"device_info\",\"arguments\":{\"target\":\"emu-5554\"}}}", srv_rw) else { assert false; return }
+        let .Some(wf_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_for\",\"arguments\":{\"target\":\"emu-5554\",\"activity\":\"Main\",\"timeout_ms\":20000}}}", srv_rw) else { assert false; return }
+        let .Some(rb30_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"run_batch\",\"arguments\":{\"target\":\"emu-5554\",\"steps\":[{\"op\":\"ui\"}],\"timeout_ms\":30000}}}", srv_rw) else { assert false; return }
+        let .Some(rb60_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"run_batch\",\"arguments\":{\"target\":\"emu-5554\",\"steps\":[{\"op\":\"ui\"}],\"timeout_ms\":60000}}}", srv_rw) else { assert false; return }
+        assert def_r.contains("\"isError\":false")
+        assert wf_r.contains("\"isError\":false")
+        assert rb30_r.contains("\"isError\":false")
+        assert rb60_r.contains("\"isError\":false")
+        std.sync.Shared.with_mutex(ipc_timeouts, |v| {
+            // Pairs of (session_info=3000, tool_call=derived)
+            assert v.len() == 8u64
+            assert v[0] == 3000u64 && v[1] == 15000u64
+            assert v[2] == 3000u64 && v[3] == 25000u64
+            assert v[4] == 3000u64 && v[5] == 35000u64
+            assert v[6] == 3000u64 && v[7] == 65000u64
+        })
+    }
+
+    // 7. Broker ok:false reply defaults error_kind to SessionDenied; structured error preserves fields verbatim.
+    provide { FakeManagedSessionRunner(.Some(full_info.clone()), .Ok(denied_reply), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+        let .Some(dn_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"device_info\",\"arguments\":{\"target\":\"emu-5554\"}}}", srv_rw) else { assert false; return }
+        assert dn_r.contains("\"isError\":true")
+        assert dn_r.contains("SessionDenied")
+        assert dn_r.contains("fence mismatch")
+    }
+    provide { FakeManagedSessionRunner(.Some(full_info.clone()), .Ok(structured_err), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+        let .Some(se_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"emu-5554\",\"x\":1,\"y\":2}}}", srv_rw) else { assert false; return }
+        assert se_r.contains("\"isError\":true")
+        assert se_r.contains("StepFailed")
+        assert se_r.contains("button missing")
+        assert se_r.contains("\\\"dispatched\\\":true")
+        assert se_r.contains("\\\"code\\\":17")
+        assert se_r.contains("\\\"step_index\\\":2")
+    }
+
+    // 8. Missing 'control' capability blocks Tap & RunBatch(tap) even with allow_control: true; empty open prefixes blocks OpenUrl.
+    provide { FakeManagedSessionRunner(.Some(no_ctrl_info), .Ok(ok_reply.clone()), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+        let .Some(nc_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"emu-5554\",\"x\":10,\"y\":20}}}", srv_rw) else { assert false; return }
+        assert nc_r.contains("\"isError\":true")
+        assert nc_r.contains("PolicyBlocked")
+        let .Some(np_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"open_url\",\"arguments\":{\"target\":\"emu-5554\",\"url\":\"https://staging.example.test/\"}}}", srv_rw) else { assert false; return }
+        assert np_r.contains("\"isError\":true")
+        assert np_r.contains("PolicyBlocked")
+        let .Some(nb_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"run_batch\",\"arguments\":{\"target\":\"emu-5554\",\"steps\":[{\"op\":\"launch\",\"package\":\"com.other.app\"}]}}}", srv_rw) else { assert false; return }
+        assert nb_r.contains("\"isError\":true")
+        assert nb_r.contains("PolicyBlocked")
+    }
+
+    // 9. Disconnected session socket fails closed with SessionUnavailable; ReplyTooLarge maps explicitly to SessionReplyTooLarge.
+    provide { FakeManagedSessionRunner(.None, .Err("Unavailable"), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+        let .Some(un_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"device_info\",\"arguments\":{\"target\":\"emu-5554\"}}}", srv_rw) else { assert false; return }
+        assert un_r.contains("\"isError\":true")
+        assert un_r.contains("SessionUnavailable")
+    }
+    provide { FakeManagedSessionRunner(.Some(full_info.clone()), .Err("Unavailable"), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+        let .Some(dc_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"device_info\",\"arguments\":{\"target\":\"emu-5554\"}}}", srv_rw) else { assert false; return }
+        assert dc_r.contains("\"isError\":true")
+        assert dc_r.contains("SessionUnavailable")
+    }
+    provide { FakeManagedSessionRunner(.Some(full_info.clone()), .Err("ReplyTooLarge"), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+        let .Some(tl_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"tools/call\",\"params\":{\"name\":\"get_logs\",\"arguments\":{\"target\":\"emu-5554\"}}}", srv_rw) else { assert false; return }
+        assert tl_r.contains("\"isError\":true")
+        assert tl_r.contains("SessionReplyTooLarge")
+    }
+
+    // 10. Revoked / zero-fence session_info fails closed with SessionRevoked.
+    let revoked_info = "{\"ok\":false,\"message\":\"session revoked\"}"
+    provide { FakeManagedSessionRunner(.Some(revoked_info), .Err("Unavailable"), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+        let .Some(rv_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\"}}", srv_rw) else { assert false; return }
+        assert rv_r.contains("\"isError\":true")
+        assert rv_r.contains("SessionRevoked")
+    }
+
+    assert std.sync.Shared.with(proc_calls, |a| a.load(.SeqCst)) == 0u64
+}
+
+test "Runner.Live unix_roundtrip_bounded handles >128KiB managed session reply and detects oversized replies" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot, Runner.Live } {
+        let pid = std.os.current_pid()
+        let sock = "/tmp/cradle-sw-large-$pid.sock"
+        let _ = try { std.sys.Fs.remove(sock)? }
+        defer {
+            let _ = try { std.sys.Fs.remove(sock)? }
+        }
+
+        let info_line = "{\"ok\":true,\"device_id\":\"emu-5554\",\"serial\":\"emulator-5554\",\"name\":\"Managed Android 15\",\"platform\":\"android\",\"boot_id\":\"boot-1\",\"fence\":3,\"capabilities\":[\"observe\"]}\n"
+        let big_pad = repeat_ascii_byte(120u8, 200_000u64) // 'x' * 200_000
+        let big_reply = "{\"ok\":true,\"logs\":\"${big_pad}\"}\n"
+        assert big_reply.len() > 200_000u64
+        let oversized_pad = repeat_ascii_byte(121u8, 2_097_200u64) // 'y' > 2 MiB
+        let oversized_reply = "{\"ok\":true,\"logs\":\"${oversized_pad}\"}\n"
+        assert oversized_reply.len() > cradle_core.MANAGED_SESSION_MAX_REPLY_BYTES
+
+        let ready = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move ready)
+        let srv_config = McpServerConfig {
+            config: cradle_core.default_config(),
+            allow_control: false,
+            auto_mux: false,
+            managed_session_socket: sock.clone(),
+        }
+        let ok_res: Option<str> = .None
+        let too_large_res: Option<str> = .None
+        let direct_exact: Result<str, str> = .Err("unset")
+        let direct_over: Result<str, str> = .Err("unset")
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let stop_srv = std.sync.Shared.share(stop)
+        defer std.sync.Shared.release_atomic(move stop_srv)
+        scope {
+            let srv = fork {
+                let l_opt: Option<std.os.Fd> = try { std.sys.Unix.listen(sock, 8)? }
+                if move l_opt is .Some(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    let _ = try std.sys.Net.set_nonblocking(lfd, true)
+                    let _ = ready.try_send(true)
+                    // 1: session_info, 2: get_logs (~200 KiB), 3: session_info, 4: get_logs (>2 MiB), 5: direct exact, 6: direct over.
+                    let deadline_ns = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+                    let idx: u64 = 0u64
+                    while idx < 6u64 && std.sys.Clock.now() < deadline_ns && !std.sync.Shared.with(stop_srv, |a| a.load(.SeqCst)) {
+                        match try std.sys.Unix.accept(lfd) {
+                            .Ok(cfd) => {
+                                defer std.sys.Net.close_quiet(move cfd)
+                                let buf = std.bytes.Bytes.with_capacity(1024)
+                                let _ = try { std.sys.Net.recv_upto(cfd, mut buf, 1024)? }
+                                if idx == 0u64 || idx == 2u64 {
+                                    let _ = send_all_bytes(cfd, std.bytes.of_str(info_line).view_of())
+                                } else if idx == 1u64 {
+                                    let _ = send_all_bytes(cfd, std.bytes.of_str(big_reply).view_of())
+                                } else if idx == 3u64 {
+                                    let _ = send_all_bytes(cfd, std.bytes.of_str(oversized_reply).view_of())
+                                } else if idx == 4u64 {
+                                    let _ = send_all_bytes(cfd, b"123456\n")
+                                } else {
+                                    let _ = send_all_bytes(cfd, b"1234567\n")
+                                }
+                                idx += 1u64
+                            }
+                            .Err(_) => {
+                                Runner.sleep_ms(10u64)
+                            }
+                        }
+                    }
+                } else {
+                    let _ = ready.try_send(false)
+                }
+            }
+            defer std.sync.Shared.with(stop, |a| a.store(true, .SeqCst))
+            let started = (try ready.recv()).unwrap_or(false)
+            if started {
+                ok_res = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_logs\",\"arguments\":{\"target\":\"emu-5554\"}}}", srv_config)
+                too_large_res = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_logs\",\"arguments\":{\"target\":\"emu-5554\"}}}", srv_config)
+                direct_exact = Runner.unix_roundtrip_bounded(sock, "x\n", 1000u64, 6u64)
+                direct_over = Runner.unix_roundtrip_bounded(sock, "y\n", 1000u64, 6u64)
+            }
+            std.sync.Shared.with(stop, |a| a.store(true, .SeqCst))
+            std.tasks.Task.join_ok(move srv)
+            assert started
+        }
+        let .Some(large_out) = ok_res else { assert false; return }
+        assert large_out.contains("\"isError\":false")
+        assert large_out.len() > 200_000u64
+        let .Some(over_out) = too_large_res else { assert false; return }
+        assert over_out.contains("\"isError\":true")
+        assert over_out.contains("SessionReplyTooLarge")
+        assert direct_exact == .Ok("123456")
+        assert direct_over == .Err("ReplyTooLarge")
+    } }
+}
+
+test "handle_mcp_message_parallel blocks fleet_run in managed session mode" {
+    let proc_calls = std.sync.Shared.new_atomic(0u64)
+    let ipc_payloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    let ipc_sockets = std.sync.Shared.new_mutex(Vec.new<str>())
+    let ipc_timeouts = std.sync.Shared.new_mutex(Vec.new<u64>())
+    defer std.sync.Shared.release_atomic(move proc_calls)
+    defer std.sync.Shared.release_mutex(move ipc_payloads)
+    defer std.sync.Shared.release_mutex(move ipc_sockets)
+    defer std.sync.Shared.release_mutex(move ipc_timeouts)
+
+    let srv = McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control: true,
+        auto_mux: false,
+        managed_session_socket: "/run/user/1000/sw-mobile-session.sock",
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeManagedSessionRunner(.None, .Err("Unavailable"), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+        let .Some(res) = handle_mcp_message_parallel("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet_run\",\"arguments\":{\"op\":\"ui\",\"all\":true}}}", srv) else { assert false; return }
+        assert res.contains("\"isError\":true")
+        assert res.contains("PolicyBlocked")
+    }
+    assert std.sync.Shared.with(proc_calls, |a| a.load(.SeqCst)) == 0u64
+    std.sync.Shared.with_mutex(ipc_payloads, |v| { assert v.is_empty() })
 }
