@@ -198,7 +198,7 @@ pub fn resolve_mux_socket_path_detailed(
     }
     if sessions_dir is .Some(dir) {
         if !dir.is_empty() {
-            let cand = std.path.join(dir, "mux.sock")
+            let cand = join_posix_path(dir, "mux.sock")
             return if is_valid_mux_socket_path(cand) {
                 .Default(cand)
             } else {

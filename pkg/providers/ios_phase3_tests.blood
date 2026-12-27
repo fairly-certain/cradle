@@ -1528,6 +1528,7 @@ test "M1 ios-usb launch_app force_stop passes --kill and M4 sim get_logcat honou
     }
 }
 
+@tag("uncached")
 test "B4 live paths_resolve_same detects lexical dot/dotdot and symlink aliases" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } {
         let tmp = std.r#test.TempDir.with_prefix("cradle-b4-paths")?
@@ -1555,6 +1556,7 @@ test "B4 live paths_resolve_same detects lexical dot/dotdot and symlink aliases"
     }
 }
 
+@tag("uncached")
 test "M4 sys_run_cmd_bounded_stdout bounds >4 MiB subprocess output during reading" {
     provide { std.sys.Host } {
         let cap: u64 = 4_194_304u64

@@ -65,6 +65,22 @@ priv fn encode_serial_for_filename(serial: str) -> str {
     out.into_str_lossy()
 }
 
+/// Joins `base` and `child` with `'/'` using POSIX path-join semantics without
+/// invoking `std.path.join`'s unchecked-UTF8 SSO intrinsic, keeping `cradle_core`
+/// pure tests 100% verdict-cacheable.
+priv fn join_posix_path(base: str, child: str) -> str {
+    if child.is_empty() {
+        return base.clone()
+    }
+    if base.is_empty() || child.byte(0u64) == '/' {
+        return child.clone()
+    }
+    if base.byte(base.len() - 1u64) == '/' {
+        return "${base}${child}"
+    }
+    "${base}/${child}"
+}
+
 /// Computes the deterministic local Unix socket path `<dir>/<encoded_serial>.<pid>.sock`
 /// matching `hydraulics.client.session_socket_path` byte-for-byte. Falls back to
 /// `s_<fnv1a64_hex>.<pid>.sock` when the full path exceeds 100 bytes.
@@ -73,10 +89,10 @@ pub fn hydraulics_session_socket_path(dir: str, serial: str, pid: u32) -> Option
         return .None
     }
     let encoded = encode_serial_for_filename(serial)
-    let full = std.path.join(dir, "${encoded}.${pid}.sock")
+    let full = join_posix_path(dir, "${encoded}.${pid}.sock")
     if full.len() > 100 {
         let digest = fnv1a_64_hex(serial)
-        .Some(std.path.join(dir, "s_${digest}.${pid}.sock"))
+        .Some(join_posix_path(dir, "s_${digest}.${pid}.sock"))
     } else {
         .Some(full)
     }

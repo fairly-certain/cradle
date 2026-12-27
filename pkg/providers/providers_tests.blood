@@ -1333,6 +1333,7 @@ test "ssh_control_dir rejects paths of length 46..=55, whitespace, and percent" 
     }
 }
 
+@tag("uncached")
 test "fs_ensure_private_dir validates mode, type, and symlink refusal on live filesystem" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let pid = std.os.current_pid()
@@ -1549,6 +1550,7 @@ test "list_hydraulics_sessions retries transient macOS ping failure once at 250m
     assert std.sync.Shared.with(pings, |a| a.load(.SeqCst)) == 2
 }
 
+@tag("uncached")
 test "Runner.Live pid_alive returns false for pid 0" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         assert !Runner.pid_alive(0u32)
@@ -1947,6 +1949,7 @@ test "mirror_target uses direct Unix IPC for ok/ok_fallback/err, forwards activa
     assert std.sync.Shared.with(d4, |a| a.load(.SeqCst)) == 1
 }
 
+@tag("uncached")
 test "Runner.Live unix_roundtrip completes loopback exchange and enforces bounded timeout" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let pid = std.os.current_pid()
@@ -2396,6 +2399,7 @@ test "resolve_target_local_first fallback calls adb devices -l once while still 
     assert std.sync.Shared.with(sw2, |a| a.load(.SeqCst)) == 2
 }
 
+@tag("uncached")
 test "Runner.Live unix_roundtrip returns None within bounded deadline when listener backlog is saturated" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let pid = std.os.current_pid()
@@ -5419,6 +5423,7 @@ test "B6: MCP screenshot enforces private root, rejects symlink/sibling/existing
     })
 }
 
+@tag("uncached")
 test "B6 Runner.Live: canonicalize_dir, lstat_exists, and move_file_no_clobber reject symlinks, loops, and overwrites" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let ts = Runner.now_ns()
@@ -6735,6 +6740,7 @@ test "bundle_failure handles live mirror dump_ring ok, ring_disabled, absent ses
     }
 }
 
+@tag("uncached")
 test "Runner.Live write_private_file_no_clobber and bundle_failure enforce 0700/0600, reject symlinks, and never clobber" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let tmp = std.r#test.TempDir.with_prefix("cradle-bundle-w3-")?
@@ -6913,6 +6919,7 @@ test "fleet pre-flight blocks ALL targets on BusyOwner and aggregates ui_diff_su
     })
 }
 
+@tag("uncached")
 test "Runner.Live run_fleet_parallel runs bounded fork workers with Runner.Worker and enforces pre-flight BusyOwner" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let t1 = wave3_target("pixel-9", "NONEXISTENT_F1", "idle")
@@ -7571,6 +7578,7 @@ test "managed session mode enforces isolation, caps, allowlists, forwarding, tim
     assert std.sync.Shared.with(proc_calls, |a| a.load(.SeqCst)) == 0u64
 }
 
+@tag("uncached")
 test "Runner.Live unix_roundtrip_bounded handles >128KiB managed session reply and detects oversized replies" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let pid = std.os.current_pid()
@@ -7669,6 +7677,7 @@ test "Runner.Live unix_roundtrip_bounded handles >128KiB managed session reply a
     } }
 }
 
+@tag("uncached")
 test "handle_mcp_message_parallel blocks fleet_run in managed session mode" {
     let proc_calls = std.sync.Shared.new_atomic(0u64)
     let ipc_payloads = std.sync.Shared.new_mutex(Vec.new<str>())
@@ -7985,6 +7994,7 @@ priv fn recv_adb_request_bounded(
     recv_exact_str_bounded(fd, n, stop, deadline_ns)
 }
 
+@tag("uncached")
 test "Runner.Live adb_tcp_query handles OKAY, empty OKAY, FAIL, invalid reply, and closed port" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let dev_body = "SERMOCK01\tdevice usb:1-1 model:Pixel_9 device:tokay transport_id:1\n"
@@ -8082,6 +8092,7 @@ test "Runner.Live adb_tcp_query handles OKAY, empty OKAY, FAIL, invalid reply, a
     } }
 }
 
+@tag("uncached")
 test "Runner.Live read_private_cache and write_private_cache enforce 0700/0600 and reject symlinks" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let tmp = std.r#test.TempDir.with_prefix("cradle-cache-test-")?
@@ -8173,6 +8184,7 @@ priv layer FakeSdkEnvRunner(
     fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
+@tag("uncached")
 test "WorkerEnv separates ANDROID_HOME and ANDROID_SDK_ROOT so incomplete ANDROID_HOME falls back to ANDROID_SDK_ROOT" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } {
         let tmp = std.r#test.TempDir.with_prefix("cradle-sdk-fallback-")?
@@ -8262,6 +8274,7 @@ priv layer FakeAvdFallbackRunner(
     fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
+@tag("uncached")
 test "fs_list_avd_inis handles relocated path= AVDs, path.rel=, and falls back on empty or unresolvable dir" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("cradle-avd-reloc-")?
@@ -8614,6 +8627,7 @@ priv fn has_target_serial(targets: [cradle_core.Target], serial: str) -> bool {
     false
 }
 
+@tag("uncached")
 test "peer devicectl cache handles cold miss, warm hit, fresh bypass, MCP fresh, TTL expiry, nonzero partial output, iOS timeout, and unreachable peer" {
     let cfg = cradle_core.default_config()
     cfg.enable_sw = false
@@ -8835,6 +8849,7 @@ priv layer ControlledLiveTcpAvdSharedRunner(avd_home: str, adb_sock: str): Share
     fn write_private_cache(path: str, content: str) -> bool { fs_write_private_cache(path, content) }
 }
 
+@tag("uncached")
 test "discover_all_parallel matches discover_all_with with live TCP ADB, relocated AVDs, and controlled xcrun on Linux and macOS" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("cradle-par-eq-")?
@@ -9038,6 +9053,7 @@ priv layer BarrierMultiPeerSharedRunner(
     fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
+@tag("uncached")
 test "production discover_all_parallel handles out-of-order multi-peer completion and canonical peer mDNS deduplication" {
     let cfg = cradle_core.default_config()
     cfg.enable_sw = false
@@ -9160,6 +9176,7 @@ priv layer ControlledDoctorSharedRunner: SharedRunner {
     fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
+@tag("uncached")
 test "run_doctor_parallel matches run_doctor canonical ordering" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { ControlledDoctorSharedRunner } {
@@ -10042,6 +10059,7 @@ test "resolve_hydraulics_mux_socket honours HYDRAULICS_MUX_SOCKET, rejects inval
     }
 }
 
+@tag("uncached")
 test "in-process mux client executes all Android RPCs, doctor, warm ping, and fleet with zero hydraulics subprocess spawns" {
     let st = std.sync.Shared.new_mutex(new_phase2_mux_state())
     defer std.sync.Shared.release_mutex(move st)
@@ -10377,6 +10395,7 @@ test "mutating ops fail closed with zero hydraulics and zero adb spawns on every
     assert checked == 15u64
 }
 
+@tag("uncached")
 test "Runner.Live and WorkerEnv live loopback mux.sock integration handles RPCs, B1/B2 security, fleet, no-clobber shot, disconnect, and timeout" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } {
         let pid = std.os.current_pid()
@@ -10769,6 +10788,7 @@ priv layer LiveUnixCountingRunner(
     fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
+@tag("uncached")
 test "B1 live Unix socket contradictory 2-line single-write response fails closed with 0 subprocess and 0 ADB calls" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let pid = std.os.current_pid()
@@ -10857,6 +10877,7 @@ test "B1 live Unix socket contradictory 2-line single-write response fails close
     }
 }
 
+@tag("uncached")
 test "B1 split-read live Unix socket 65536-byte line followed by second line fails closed with 0 subprocess and 0 ADB calls" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let pid = std.os.current_pid()
@@ -11457,6 +11478,7 @@ test "B3/M1/M2/M3/M4/M5/M6/M7/N3 Wave 2 review regression suite" {
     })
 }
 
+@tag("uncached")
 test "M5 live fs_rename_dir_no_clobber atomically refuses to overwrite an empty destination directory" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } {
         let tmp = std.r#test.TempDir.with_prefix("cradle-m5-noclobber")?

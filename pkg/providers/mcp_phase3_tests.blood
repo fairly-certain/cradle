@@ -532,6 +532,7 @@ priv fn p3_recv_next_notif(
     }
 }
 
+@tag("uncached")
 test "mcp phase3 loopback private mux.sock push bridge multiplexes, filters events, and closes cleanly" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
     let proc_pid = std.os.current_pid()
@@ -684,6 +685,7 @@ test "mcp phase3 loopback private mux.sock push bridge multiplexes, filters even
     }
 }
 
+@tag("uncached")
 test "mcp phase3 subscription cap, CRADLE_NO_MUX=1, --no-mux, and insecure 0644 socket rejection" {
     let lines = std.bytes.Bytes.with_capacity(2048u64)
     lines.push_str("List of devices attached\n")
@@ -941,6 +943,7 @@ iPhone Usb                00008030-0000000000000001 (UDID)              booted  
     }
 }
 
+@tag("uncached")
 test "B2 mcp_bridge_backoff_ms progression and reconnect recovery after more than 5 failures" {
     assert mcp_bridge_backoff_ms(1u32) == 250u64
     assert mcp_bridge_backoff_ms(2u32) == 500u64
@@ -1050,6 +1053,7 @@ test "B2 mcp_bridge_backoff_ms progression and reconnect recovery after more tha
     }
 }
 
+@tag("uncached")
 test "M6 CRADLE_NO_MUX=1 and no_mux skip mux.sock on peer discovery and pass --no-mux to hydraulics" {
     let adb_out = "List of devices attached\nSERM6 device usb:1-2 model:Pixel_9 device:tokay transport_id:1\n"
     let hyd_args = std.sync.Shared.new_mutex(Vec.new<str>())
@@ -1199,6 +1203,7 @@ priv layer Phase3DoctorProcessLayer(
     fn exit(_code: u8) { () }
 }
 
+@tag("uncached")
 test "M6 run_doctor and run_doctor_parallel forward --no-mux to hydraulics doctor and skip direct mux probes" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } {
         let hyd_args = std.sync.Shared.new_mutex(Vec.new<str>())
@@ -1438,6 +1443,7 @@ test "M10 pending MCP notifications coalesce under burst (preserving crash) and 
     assert !emitted.contains("device://pixel-9/ui")
 }
 
+@tag("uncached")
 test "M10 synchronized emit_next_mcp_notification_locked eliminates post-unsubscribe notification race" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let wake_ch = std.sync.Channel.new<bool>(16u64)

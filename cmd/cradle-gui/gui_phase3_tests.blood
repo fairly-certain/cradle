@@ -300,6 +300,7 @@ test "phase3 apply_live_ipc_push toggles transport, updates event hints, ignores
     assert state.view_cache.devices_vm[0].event_hint_label == ""
 }
 
+@tag("uncached")
 test "phase3 live worker subscribes to private mux.sock stream and delivers MuxStreamState and DeviceEvents" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let worker_env = cradle_providers.WorkerEnv {}
@@ -470,6 +471,7 @@ test "phase3 live worker subscribes to private mux.sock stream and delivers MuxS
     }
 }
 
+@tag("uncached")
 test "phase3 live worker handles mux.sock unsupported_op cleanly and keeps PerSessionPollAndPush" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let worker_env = cradle_providers.WorkerEnv {}
@@ -712,6 +714,7 @@ priv fn p3_send_all(cfd: std.os.Fd, data: [u8], stop: std.sync.Shared<std.sync.A
     off == data.len()
 }
 
+@tag("uncached")
 test "M7 GUI mux event stream handles burst >64KiB and rejects pre-ack device_event" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let worker_env = cradle_providers.WorkerEnv {}
@@ -930,6 +933,7 @@ test "M7 GUI mux event stream handles burst >64KiB and rejects pre-ack device_ev
     }
 }
 
+@tag("uncached")
 test "M8 GUI try_open_mux_event_conn preserves custom TCP endpoint and rejects unsupported endpoint" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let worker_env = cradle_providers.WorkerEnv {}

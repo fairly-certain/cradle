@@ -2865,6 +2865,7 @@ priv fn n3_run_loop_test(mode: cradle_core.McpFrameMode, label: str) needs { std
     }
 }
 
+@tag("uncached")
 test "N3 run_mcp_stdio_loop_parallel streams notifications concurrently in Content-Length and JSON-lines modes" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         n3_run_loop_test(.ContentLength, "cl")
@@ -2872,6 +2873,7 @@ test "N3 run_mcp_stdio_loop_parallel streams notifications concurrently in Conte
     }
 }
 
+@tag("uncached")
 test "M10 write_next_pending_mcp_notification_locked serializes stdout against unsubscribe response" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let in_ch = std.sync.Channel.new<Vec<u8>>(4u64)

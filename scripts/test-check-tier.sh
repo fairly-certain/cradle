@@ -51,6 +51,7 @@ make_repo() {
     printf 'lock\n' > "$REPO/package.lock"
     printf 'all:\n' > "$REPO/Makefile"
     printf '#!/usr/bin/env bash\n' > "$REPO/scripts/check-tier.sh"
+    printf '#!/usr/bin/env python3\n' > "$REPO/scripts/check-dev-hygiene.py"
     printf '# Cradle\n' > "$REPO/README.md"
     printf '# Notes\n' > "$REPO/docs/notes.md"
     printf 'fn core() {}\n' > "$REPO/pkg/core/core.blood"
@@ -179,12 +180,14 @@ git -C "$repo" -c commit.gpgsign=false -c tag.gpgSign=false commit -q -m "edit c
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "pkg/core fast" 0 \
 "check-tier [fast]: base=origin/main scope=pkg/core
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors pkg/core
-plan: ${FAKE_BLOOD} test --dev pkg/core" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached pkg/core" ""
 
 run_check_tier_env "$repo" "origin/main" "1" "0" smoke
 assert_case "pkg/core smoke" 0 \
 "check-tier [smoke]: base=origin/main scope=pkg/core pkg/providers cmd/cradle cmd/cradle-gui
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors pkg/core pkg/providers cmd/cradle cmd/cradle-gui
 plan: ${FAKE_BLOOD} lint pkg/core pkg/providers cmd/cradle cmd/cradle-gui
 plan: ${FAKE_BLOOD} test --dev pkg/core pkg/providers cmd/cradle cmd/cradle-gui" ""
@@ -196,12 +199,14 @@ printf 'fn helper() { /* edit */ }\n' > "$repo/pkg/providers/helper.blood"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "pkg/providers fast" 0 \
 "check-tier [fast]: base=origin/main scope=pkg/providers
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors pkg/providers
-plan: ${FAKE_BLOOD} test --dev pkg/providers" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached pkg/providers" ""
 
 run_check_tier_env "$repo" "origin/main" "1" "0" smoke
 assert_case "pkg/providers smoke" 0 \
 "check-tier [smoke]: base=origin/main scope=pkg/providers cmd/cradle cmd/cradle-gui
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors pkg/providers cmd/cradle cmd/cradle-gui
 plan: ${FAKE_BLOOD} lint pkg/providers cmd/cradle cmd/cradle-gui
 plan: ${FAKE_BLOOD} test --dev pkg/providers cmd/cradle cmd/cradle-gui" ""
@@ -213,12 +218,14 @@ printf 'fn main() { /* edit */ }\n' > "$repo/cmd/cradle/main.blood"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "cmd/cradle fast" 0 \
 "check-tier [fast]: base=origin/main scope=cmd/cradle
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors cmd/cradle
-plan: ${FAKE_BLOOD} test --dev cmd/cradle" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached cmd/cradle" ""
 
 run_check_tier_env "$repo" "origin/main" "1" "0" smoke
 assert_case "cmd/cradle smoke" 0 \
 "check-tier [smoke]: base=origin/main scope=cmd/cradle
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors cmd/cradle
 plan: ${FAKE_BLOOD} lint cmd/cradle
 plan: ${FAKE_BLOOD} test --dev cmd/cradle" ""
@@ -230,12 +237,14 @@ printf 'fn gui() { /* edit */ }\n' > "$repo/cmd/cradle-gui/main.blood"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "cmd/cradle-gui fast" 0 \
 "check-tier [fast]: base=origin/main scope=cmd/cradle-gui
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors cmd/cradle-gui
-plan: ${FAKE_BLOOD} test --dev cmd/cradle-gui" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached cmd/cradle-gui" ""
 
 run_check_tier_env "$repo" "origin/main" "1" "0" smoke
 assert_case "cmd/cradle-gui smoke" 0 \
 "check-tier [smoke]: base=origin/main scope=cmd/cradle-gui
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors cmd/cradle-gui
 plan: ${FAKE_BLOOD} lint cmd/cradle-gui
 plan: ${FAKE_BLOOD} test --dev cmd/cradle-gui" ""
@@ -243,28 +252,32 @@ plan: ${FAKE_BLOOD} test --dev cmd/cradle-gui" ""
 run_check_tier_env "$repo" "origin/main" "1" "1" fast
 assert_case "cmd/cradle-gui fast skip gui tests" 0 \
 "check-tier [fast]: base=origin/main scope=cmd/cradle-gui
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors cmd/cradle-gui
 check-tier [fast]: skipping cradle_gui tests (CRADLE_SKIP_GUI_TESTS=1); no non-GUI test packages selected" ""
 
 run_check_tier_env "$repo" "origin/main" "1" "1" smoke
 assert_case "cmd/cradle-gui smoke skip gui tests" 0 \
 "check-tier [smoke]: base=origin/main scope=cmd/cradle-gui
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors cmd/cradle-gui
 plan: ${FAKE_BLOOD} lint cmd/cradle-gui
 check-tier [smoke]: skipping cradle_gui tests (CRADLE_SKIP_GUI_TESTS=1); no non-GUI test packages selected" ""
 
-# 5. Docs-only edit
+# 5. Docs-only edit (still runs dev hygiene)
 make_repo docs; repo="$REPO"
 printf '# Cradle updated\n' > "$repo/README.md"
 printf '# Notes updated\n' > "$repo/docs/notes.md"
 
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "docs-only fast" 0 \
-"check-tier [fast]: no Blood files changed (base=origin/main)" ""
+"check-tier [fast]: no Blood files changed (base=origin/main)
+plan: python3 scripts/check-dev-hygiene.py" ""
 
 run_check_tier_env "$repo" "origin/main" "1" "0" smoke
 assert_case "docs-only smoke" 0 \
-"check-tier [smoke]: no Blood files changed (base=origin/main)" ""
+"check-tier [smoke]: no Blood files changed (base=origin/main)
+plan: python3 scripts/check-dev-hygiene.py" ""
 
 # 6. Workspace triggers: workspace.blood, package.lock, outside-package *.blood
 make_repo ws; repo="$REPO"
@@ -273,12 +286,14 @@ printf 'Workspace { toolchain: "0.0.25" }\n' > "$repo/workspace.blood"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "workspace.blood fast" 0 \
 "check-tier [fast]: base=origin/main scope=workspace
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors
-plan: ${FAKE_BLOOD} test --dev" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached" ""
 
 run_check_tier_env "$repo" "origin/main" "1" "0" smoke
 assert_case "workspace.blood smoke" 0 \
 "check-tier [smoke]: base=origin/main scope=workspace
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors
 plan: ${FAKE_BLOOD} lint
 plan: ${FAKE_BLOOD} test --dev" ""
@@ -286,6 +301,7 @@ plan: ${FAKE_BLOOD} test --dev" ""
 run_check_tier_env "$repo" "origin/main" "1" "1" smoke
 assert_case "workspace.blood smoke skip gui tests" 0 \
 "check-tier [smoke]: base=origin/main scope=workspace
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors
 plan: ${FAKE_BLOOD} lint
 plan: ${FAKE_BLOOD} test --dev -k cradle_core. -k cradle_providers. -k cradle." ""
@@ -296,8 +312,9 @@ printf 'lock-updated\n' > "$repo/package.lock"
 run_check_tier_env "$repo" "origin/main" "1" "1" fast
 assert_case "package.lock fast skip gui tests" 0 \
 "check-tier [fast]: base=origin/main scope=workspace
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors
-plan: ${FAKE_BLOOD} test --dev -k cradle_core. -k cradle_providers. -k cradle." ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached -k cradle_core. -k cradle_providers. -k cradle." ""
 
 make_repo outside-blood; repo="$REPO"
 printf 'fn bench() { /* edit */ }\n' > "$repo/bench/bench.blood"
@@ -305,8 +322,9 @@ printf 'fn bench() { /* edit */ }\n' > "$repo/bench/bench.blood"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "outside-package blood file fast" 0 \
 "check-tier [fast]: base=origin/main scope=workspace
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors
-plan: ${FAKE_BLOOD} test --dev" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached" ""
 
 # 7. Untracked .blood file
 make_repo untracked; repo="$REPO"
@@ -315,12 +333,14 @@ printf 'fn untracked() {}\n' > "$repo/pkg/providers/untracked.blood"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "untracked pkg/providers fast" 0 \
 "check-tier [fast]: base=origin/main scope=pkg/providers
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors pkg/providers
-plan: ${FAKE_BLOOD} test --dev pkg/providers" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached pkg/providers" ""
 
 run_check_tier_env "$repo" "origin/main" "1" "0" smoke
 assert_case "untracked pkg/providers smoke" 0 \
 "check-tier [smoke]: base=origin/main scope=pkg/providers cmd/cradle cmd/cradle-gui
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors pkg/providers cmd/cradle cmd/cradle-gui
 plan: ${FAKE_BLOOD} lint pkg/providers cmd/cradle cmd/cradle-gui
 plan: ${FAKE_BLOOD} test --dev pkg/providers cmd/cradle cmd/cradle-gui" ""
@@ -332,16 +352,18 @@ printf 'fn main() { /* uncommitted */ }\n' > "$repo/cmd/cradle/main.blood"
 run_check_tier_env "$repo" "nonexistent-ref" "1" "0" fast
 assert_case "nonexistent base fallback" 0 \
 "check-tier [fast]: base=HEAD scope=cmd/cradle
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors cmd/cradle
-plan: ${FAKE_BLOOD} test --dev cmd/cradle" \
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached cmd/cradle" \
 "check-tier: base ref 'nonexistent-ref' not found; falling back to HEAD"
 
 git -C "$repo" update-ref -d refs/remotes/origin/main
 run_check_tier "$repo" fast --plan
 assert_case "missing origin/main fallback" 0 \
 "check-tier [fast]: base=HEAD scope=cmd/cradle
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors cmd/cradle
-plan: ${FAKE_BLOOD} test --dev cmd/cradle" \
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached cmd/cradle" \
 "check-tier: base ref 'origin/main' not found; falling back to HEAD"
 
 # 9. BASE=HEAD measures working tree alone
@@ -353,14 +375,16 @@ git -C "$repo" -c commit.gpgsign=false -c tag.gpgSign=false commit -q -m "commit
 
 run_check_tier "$repo" fast --plan --base HEAD
 assert_case "BASE=HEAD clean working tree ignores commit" 0 \
-"check-tier [fast]: no Blood files changed (base=HEAD)" ""
+"check-tier [fast]: no Blood files changed (base=HEAD)
+plan: python3 scripts/check-dev-hygiene.py" ""
 
 printf 'fn main() { /* uncommitted */ }\n' > "$repo/cmd/cradle/main.blood"
 run_check_tier_env "$repo" "HEAD" "1" "0" fast
 assert_case "BASE=HEAD sees uncommitted only" 0 \
 "check-tier [fast]: base=HEAD scope=cmd/cradle
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors cmd/cradle
-plan: ${FAKE_BLOOD} test --dev cmd/cradle" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached cmd/cradle" ""
 
 # 10. Deleted .blood file scopes its package without passing deleted path
 make_repo deleted; repo="$REPO"
@@ -369,12 +393,14 @@ rm "$repo/pkg/providers/helper.blood"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "deleted .blood file fast" 0 \
 "check-tier [fast]: base=origin/main scope=pkg/providers
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors pkg/providers
-plan: ${FAKE_BLOOD} test --dev pkg/providers" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached pkg/providers" ""
 
 run_check_tier_env "$repo" "origin/main" "1" "0" smoke
 assert_case "deleted .blood file smoke" 0 \
 "check-tier [smoke]: base=origin/main scope=pkg/providers cmd/cradle cmd/cradle-gui
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors pkg/providers cmd/cradle cmd/cradle-gui
 plan: ${FAKE_BLOOD} lint pkg/providers cmd/cradle cmd/cradle-gui
 plan: ${FAKE_BLOOD} test --dev pkg/providers cmd/cradle cmd/cradle-gui" ""
@@ -386,8 +412,9 @@ git -C "$repo" mv pkg/core/core.blood pkg/providers/moved.blood
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "rename across packages fast" 0 \
 "check-tier [fast]: base=origin/main scope=pkg/core pkg/providers
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors pkg/core pkg/providers
-plan: ${FAKE_BLOOD} test --dev pkg/core pkg/providers" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached pkg/core pkg/providers" ""
 
 # 11. Unknown mode/flag and invalid/option-shaped base exit with code 2
 make_repo bad-args; repo="$REPO"
@@ -423,8 +450,9 @@ git -C "$repo" add -- "pkg/core/é.blood"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "non-ASCII staged path fast" 0 \
 "check-tier [fast]: base=origin/main scope=pkg/core
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors pkg/core
-plan: ${FAKE_BLOOD} test --dev pkg/core" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached pkg/core" ""
 
 make_repo special-utf8-untracked; repo="$REPO"
 printf 'fn accent() {}\n' > "$repo/pkg/core/é.blood"
@@ -432,8 +460,9 @@ printf 'fn accent() {}\n' > "$repo/pkg/core/é.blood"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "non-ASCII untracked path fast" 0 \
 "check-tier [fast]: base=origin/main scope=pkg/core
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors pkg/core
-plan: ${FAKE_BLOOD} test --dev pkg/core" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached pkg/core" ""
 
 make_repo special-space; repo="$REPO"
 printf 'fn spaced() {}\n' > "$repo/pkg/providers/with space.blood"
@@ -441,8 +470,9 @@ printf 'fn spaced() {}\n' > "$repo/pkg/providers/with space.blood"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "filename with spaces fast" 0 \
 "check-tier [fast]: base=origin/main scope=pkg/providers
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors pkg/providers
-plan: ${FAKE_BLOOD} test --dev pkg/providers" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached pkg/providers" ""
 
 make_repo special-quote; repo="$REPO"
 printf 'fn quoted() {}\n' > "$repo/cmd/cradle/quoted\"name.blood"
@@ -450,8 +480,9 @@ printf 'fn quoted() {}\n' > "$repo/cmd/cradle/quoted\"name.blood"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "filename with double quotes fast" 0 \
 "check-tier [fast]: base=origin/main scope=cmd/cradle
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors cmd/cradle
-plan: ${FAKE_BLOOD} test --dev cmd/cradle" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached cmd/cradle" ""
 
 # 13. Build-input & script-test triggers (scripts/*, Makefile, *.c/*.h)
 make_repo scripts-only; repo="$REPO"
@@ -460,12 +491,26 @@ printf '# comment\n' >> "$repo/scripts/check-tier.sh"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "scripts-only fast" 0 \
 "check-tier [fast]: base=origin/main scope=scripts
-plan: bash scripts/test-check-tier.sh" ""
+plan: python3 scripts/check-dev-hygiene.py
+plan: bash scripts/test-check-tier.sh
+plan: python3 scripts/check-dev-hygiene.py --self-test" ""
 
 run_check_tier_env "$repo" "origin/main" "1" "0" smoke
 assert_case "scripts-only smoke" 0 \
 "check-tier [smoke]: base=origin/main scope=scripts
-plan: bash scripts/test-check-tier.sh" ""
+plan: python3 scripts/check-dev-hygiene.py
+plan: bash scripts/test-check-tier.sh
+plan: python3 scripts/check-dev-hygiene.py --self-test" ""
+
+make_repo hygiene-script-only; repo="$REPO"
+printf '# update\n' >> "$repo/scripts/check-dev-hygiene.py"
+
+run_check_tier_env "$repo" "origin/main" "1" "0" fast
+assert_case "hygiene script edit fast" 0 \
+"check-tier [fast]: base=origin/main scope=scripts
+plan: python3 scripts/check-dev-hygiene.py
+plan: bash scripts/test-check-tier.sh
+plan: python3 scripts/check-dev-hygiene.py --self-test" ""
 
 make_repo makefile; repo="$REPO"
 printf '# updated\n' >> "$repo/Makefile"
@@ -473,25 +518,31 @@ printf '# updated\n' >> "$repo/Makefile"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "Makefile fast" 0 \
 "check-tier [fast]: base=origin/main scope=workspace scripts
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors
-plan: ${FAKE_BLOOD} test --dev
-plan: bash scripts/test-check-tier.sh" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached
+plan: bash scripts/test-check-tier.sh
+plan: python3 scripts/check-dev-hygiene.py --self-test" ""
 
 run_check_tier_env "$repo" "origin/main" "1" "0" smoke
 assert_case "Makefile smoke" 0 \
 "check-tier [smoke]: base=origin/main scope=workspace scripts
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors
 plan: ${FAKE_BLOOD} lint
 plan: ${FAKE_BLOOD} test --dev
-plan: bash scripts/test-check-tier.sh" ""
+plan: bash scripts/test-check-tier.sh
+plan: python3 scripts/check-dev-hygiene.py --self-test" ""
 
 run_check_tier_env "$repo" "origin/main" "1" "1" smoke
 assert_case "Makefile smoke skip gui tests" 0 \
 "check-tier [smoke]: base=origin/main scope=workspace scripts
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors
 plan: ${FAKE_BLOOD} lint
 plan: ${FAKE_BLOOD} test --dev -k cradle_core. -k cradle_providers. -k cradle.
-plan: bash scripts/test-check-tier.sh" ""
+plan: bash scripts/test-check-tier.sh
+plan: python3 scripts/check-dev-hygiene.py --self-test" ""
 
 make_repo pkg-c; repo="$REPO"
 printf 'int native_fn(void) { return 0; }\n' > "$repo/pkg/providers/native.c"
@@ -499,12 +550,14 @@ printf 'int native_fn(void) { return 0; }\n' > "$repo/pkg/providers/native.c"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "package .c file fast" 0 \
 "check-tier [fast]: base=origin/main scope=pkg/providers
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors pkg/providers
-plan: ${FAKE_BLOOD} test --dev pkg/providers" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached pkg/providers" ""
 
 run_check_tier_env "$repo" "origin/main" "1" "0" smoke
 assert_case "package .c file smoke" 0 \
 "check-tier [smoke]: base=origin/main scope=pkg/providers cmd/cradle cmd/cradle-gui
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors pkg/providers cmd/cradle cmd/cradle-gui
 plan: ${FAKE_BLOOD} lint pkg/providers cmd/cradle cmd/cradle-gui
 plan: ${FAKE_BLOOD} test --dev pkg/providers cmd/cradle cmd/cradle-gui" ""
@@ -515,8 +568,9 @@ printf '#define DEFS_OK 1\n' > "$repo/pkg/core/defs.h"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "package .h file fast" 0 \
 "check-tier [fast]: base=origin/main scope=pkg/core
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors pkg/core
-plan: ${FAKE_BLOOD} test --dev pkg/core" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached pkg/core" ""
 
 make_repo outside-c; repo="$REPO"
 printf 'int shim(void) { return 1; }\n' > "$repo/native/shim.c"
@@ -524,8 +578,9 @@ printf 'int shim(void) { return 1; }\n' > "$repo/native/shim.c"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "outside-package .c file fast" 0 \
 "check-tier [fast]: base=origin/main scope=workspace
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors
-plan: ${FAKE_BLOOD} test --dev" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached" ""
 
 make_repo outside-h; repo="$REPO"
 printf 'int ext(void) { return 1; }\n' > "$repo/include/ext.h"
@@ -533,8 +588,9 @@ printf 'int ext(void) { return 1; }\n' > "$repo/include/ext.h"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "outside-package .h file fast" 0 \
 "check-tier [fast]: base=origin/main scope=workspace
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors
-plan: ${FAKE_BLOOD} test --dev" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached" ""
 
 make_repo scripts-and-cradle; repo="$REPO"
 printf '# comment\n' >> "$repo/scripts/check-tier.sh"
@@ -543,17 +599,21 @@ printf 'fn main() { /* edit */ }\n' > "$repo/cmd/cradle/main.blood"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "scripts + cmd/cradle fast" 0 \
 "check-tier [fast]: base=origin/main scope=cmd/cradle scripts
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors cmd/cradle
-plan: ${FAKE_BLOOD} test --dev cmd/cradle
-plan: bash scripts/test-check-tier.sh" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached cmd/cradle
+plan: bash scripts/test-check-tier.sh
+plan: python3 scripts/check-dev-hygiene.py --self-test" ""
 
 run_check_tier_env "$repo" "origin/main" "1" "0" smoke
 assert_case "scripts + cmd/cradle smoke" 0 \
 "check-tier [smoke]: base=origin/main scope=cmd/cradle scripts
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors cmd/cradle
 plan: ${FAKE_BLOOD} lint cmd/cradle
 plan: ${FAKE_BLOOD} test --dev cmd/cradle
-plan: bash scripts/test-check-tier.sh" ""
+plan: bash scripts/test-check-tier.sh
+plan: python3 scripts/check-dev-hygiene.py --self-test" ""
 
 make_repo scripts-shim-c; repo="$REPO"
 printf 'int shim(void) { return 0; }\n' > "$repo/scripts/shim.c"
@@ -561,17 +621,21 @@ printf 'int shim(void) { return 0; }\n' > "$repo/scripts/shim.c"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "scripts/*.c cumulative fast" 0 \
 "check-tier [fast]: base=origin/main scope=workspace scripts
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors
-plan: ${FAKE_BLOOD} test --dev
-plan: bash scripts/test-check-tier.sh" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached
+plan: bash scripts/test-check-tier.sh
+plan: python3 scripts/check-dev-hygiene.py --self-test" ""
 
 run_check_tier_env "$repo" "origin/main" "1" "0" smoke
 assert_case "scripts/*.c cumulative smoke" 0 \
 "check-tier [smoke]: base=origin/main scope=workspace scripts
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors
 plan: ${FAKE_BLOOD} lint
 plan: ${FAKE_BLOOD} test --dev
-plan: bash scripts/test-check-tier.sh" ""
+plan: bash scripts/test-check-tier.sh
+plan: python3 scripts/check-dev-hygiene.py --self-test" ""
 
 make_repo scripts-defs-h; repo="$REPO"
 printf '#define SCRIPT_DEFS 1\n' > "$repo/scripts/defs.h"
@@ -579,9 +643,11 @@ printf '#define SCRIPT_DEFS 1\n' > "$repo/scripts/defs.h"
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "scripts/*.h cumulative fast" 0 \
 "check-tier [fast]: base=origin/main scope=workspace scripts
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors
-plan: ${FAKE_BLOOD} test --dev
-plan: bash scripts/test-check-tier.sh" ""
+plan: ${FAKE_BLOOD} test --dev --skip-tag fuzz,uncached
+plan: bash scripts/test-check-tier.sh
+plan: python3 scripts/check-dev-hygiene.py --self-test" ""
 
 make_repo scripts-aux-blood; repo="$REPO"
 printf 'fn aux() {}\n' > "$repo/scripts/aux.blood"
@@ -589,10 +655,12 @@ printf 'fn aux() {}\n' > "$repo/scripts/aux.blood"
 run_check_tier_env "$repo" "origin/main" "1" "0" smoke
 assert_case "scripts/*.blood cumulative smoke" 0 \
 "check-tier [smoke]: base=origin/main scope=workspace scripts
+plan: python3 scripts/check-dev-hygiene.py
 plan: ${FAKE_BLOOD} check --all-errors
 plan: ${FAKE_BLOOD} lint
 plan: ${FAKE_BLOOD} test --dev
-plan: bash scripts/test-check-tier.sh" ""
+plan: bash scripts/test-check-tier.sh
+plan: python3 scripts/check-dev-hygiene.py --self-test" ""
 
 printf 'PASS: %d/%d tests\n' "$passed" "$total"
 if [ "$failed" -ne 0 ]; then

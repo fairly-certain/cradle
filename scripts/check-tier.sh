@@ -10,8 +10,10 @@ Selects the Cradle packages affected by git changes relative to BASE
 untracked files.
 
 Modes:
-  fast   Check and test changed packages only (no lint, no dependants).
-  smoke  Check, lint, and test changed packages plus dependants.
+  fast   Run dev hygiene, then check and test changed packages only
+         (skips @tag("fuzz") and @tag("uncached") tests; no lint, no dependants).
+  smoke  Run dev hygiene, then check, lint, and run all tests on changed
+         packages plus dependants.
 
 Options:
   --plan        Print planned commands without executing them.
@@ -212,19 +214,9 @@ while IFS= read -r -d '' path; do
     esac
 done < "$paths_tmp"
 
-if [ "$full_workspace" -eq 0 ] \
-    && [ "$run_script_tests" -eq 0 ] \
-    && [ "$chg_core" -eq 0 ] \
-    && [ "$chg_providers" -eq 0 ] \
-    && [ "$chg_cradle" -eq 0 ] \
-    && [ "$chg_gui" -eq 0 ]; then
-    printf 'check-tier [%s]: no Blood files changed (base=%s)\n' "$mode" "$effective_base"
-    exit 0
-fi
-
 format_arg() {
     case "$1" in
-        ""|*[!A-Za-z0-9_./:=+-]*)
+        ""|*[!A-Za-z0-9_.,/:=+-]*)
             printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
             ;;
         *)
@@ -254,13 +246,26 @@ run_cmd() {
 }
 
 if [ "$full_workspace" -eq 0 ] \
+    && [ "$run_script_tests" -eq 0 ] \
+    && [ "$chg_core" -eq 0 ] \
+    && [ "$chg_providers" -eq 0 ] \
+    && [ "$chg_cradle" -eq 0 ] \
+    && [ "$chg_gui" -eq 0 ]; then
+    printf 'check-tier [%s]: no Blood files changed (base=%s)\n' "$mode" "$effective_base"
+    run_cmd python3 scripts/check-dev-hygiene.py
+    exit 0
+fi
+
+if [ "$full_workspace" -eq 0 ] \
     && [ "$chg_core" -eq 0 ] \
     && [ "$chg_providers" -eq 0 ] \
     && [ "$chg_cradle" -eq 0 ] \
     && [ "$chg_gui" -eq 0 ] \
     && [ "$run_script_tests" -eq 1 ]; then
     printf 'check-tier [%s]: base=%s scope=scripts\n' "$mode" "$effective_base"
+    run_cmd python3 scripts/check-dev-hygiene.py
     run_cmd bash scripts/test-check-tier.sh
+    run_cmd python3 scripts/check-dev-hygiene.py --self-test
     exit 0
 fi
 
@@ -271,17 +276,27 @@ if [ "$full_workspace" -eq 1 ]; then
         scope_label="workspace"
     fi
     printf 'check-tier [%s]: base=%s scope=%s\n' "$mode" "$effective_base" "$scope_label"
+    run_cmd python3 scripts/check-dev-hygiene.py
     run_cmd "$BLOOD" check --all-errors
     if [ "$mode" = "smoke" ]; then
         run_cmd "$BLOOD" lint
     fi
-    if [ "$CRADLE_SKIP_GUI_TESTS" = "1" ]; then
-        run_cmd "$BLOOD" test --dev -k cradle_core. -k cradle_providers. -k cradle.
+    if [ "$mode" = "fast" ]; then
+        if [ "$CRADLE_SKIP_GUI_TESTS" = "1" ]; then
+            run_cmd "$BLOOD" test --dev --skip-tag fuzz,uncached -k cradle_core. -k cradle_providers. -k cradle.
+        else
+            run_cmd "$BLOOD" test --dev --skip-tag fuzz,uncached
+        fi
     else
-        run_cmd "$BLOOD" test --dev
+        if [ "$CRADLE_SKIP_GUI_TESTS" = "1" ]; then
+            run_cmd "$BLOOD" test --dev -k cradle_core. -k cradle_providers. -k cradle.
+        else
+            run_cmd "$BLOOD" test --dev
+        fi
     fi
     if [ "$run_script_tests" -eq 1 ]; then
         run_cmd bash scripts/test-check-tier.sh
+        run_cmd python3 scripts/check-dev-hygiene.py --self-test
     fi
     exit 0
 fi
@@ -335,6 +350,7 @@ if [ "$run_script_tests" -eq 1 ]; then
 fi
 
 printf 'check-tier [%s]: base=%s scope=%s\n' "$mode" "$effective_base" "$scope_label"
+run_cmd python3 scripts/check-dev-hygiene.py
 run_cmd "$BLOOD" check --all-errors ${selected_pkgs[@]+"${selected_pkgs[@]}"}
 if [ "$mode" = "smoke" ]; then
     run_cmd "$BLOOD" lint ${selected_pkgs[@]+"${selected_pkgs[@]}"}
@@ -342,10 +358,13 @@ fi
 
 if [ "$test_pkg_count" -eq 0 ]; then
     printf 'check-tier [%s]: skipping cradle_gui tests (CRADLE_SKIP_GUI_TESTS=1); no non-GUI test packages selected\n' "$mode"
+elif [ "$mode" = "fast" ]; then
+    run_cmd "$BLOOD" test --dev --skip-tag fuzz,uncached ${test_pkgs[@]+"${test_pkgs[@]}"}
 else
     run_cmd "$BLOOD" test --dev ${test_pkgs[@]+"${test_pkgs[@]}"}
 fi
 
 if [ "$run_script_tests" -eq 1 ]; then
     run_cmd bash scripts/test-check-tier.sh
+    run_cmd python3 scripts/check-dev-hygiene.py --self-test
 fi

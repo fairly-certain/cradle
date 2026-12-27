@@ -1020,6 +1020,7 @@ priv fn stop_worker_and_measure_ms(live_req: std.sync.Channel<LiveIpcRequest>) -
     t0
 }
 
+@tag("uncached")
 test "run_live_ipc_worker happy path requires explicit ack before Subscribed, forwards Stats and Closing, and stops fast" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let proc_pid = std.os.current_pid()
@@ -1291,6 +1292,7 @@ priv fn run_disconnect_case(reject_reply: Option<str>, suffix: str, sess_pid: u3
     assert shutdown_ms < 1000u64
 }
 
+@tag("uncached")
 test "run_live_ipc_worker never emits Closing or Subscribed on rejected or legacy server disconnect" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         run_disconnect_case(.Some("{\"ok\":false,\"error\":\"too many subscribers\"}\n"), "rj", 4343u32)
@@ -1298,6 +1300,7 @@ test "run_live_ipc_worker never emits Closing or Subscribed on rejected or legac
     }
 }
 
+@tag("uncached")
 test "run_live_ipc_worker drops silent unacknowledged subscription after ack timeout without emitting Closing" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let proc_pid = std.os.current_pid()
@@ -1529,6 +1532,7 @@ priv fn accept_once_bounded(lfd: std.os.Fd, timeout_ns: u64) -> Option<std.os.Fd
     .None
 }
 
+@tag("uncached")
 test "live IPC worker reconciles fallback stats individually for uncovered sessions while another session is subscribed (M1)" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let proc_pid = std.os.current_pid()
@@ -1800,6 +1804,7 @@ priv fn batch_has_target(targets: [cradle_core.Target], serial: str, peer: str, 
     false
 }
 
+@tag("uncached")
 test "cradle-gui production startup discovery reuses prefetched local ADB and streams 3 progressive batches before slow peer iOS" {
     let adb_calls = std.sync.Shared.new_atomic(0u64)
     defer std.sync.Shared.release_atomic(move adb_calls)
@@ -1981,6 +1986,7 @@ priv layer FakeLivePingRunner(
     fn write_private_cache(path: str, content: str) -> bool { cradle_providers.SharedRunner.write_private_cache(path, content) }
 }
 
+@tag("uncached")
 test "cradle-gui startup discovery final batch preserves live mirror serials via Runner unix IPC" {
     let adb_calls = std.sync.Shared.new_atomic(0u64)
     let ping_calls = std.sync.Shared.new_atomic(0u64)
@@ -2101,6 +2107,7 @@ priv layer FastLocalAvdSharedRunner(
     fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
+@tag("uncached")
 test "cradle-gui Frame 1 paints local Android + AVD via zero-spawn ini, streams peer Android then peer iOS, and keeps zero-spinner refresh" {
     let emu_calls = std.sync.Shared.new_atomic(0u64)
     let ini_calls = std.sync.Shared.new_atomic(0u64)
@@ -2280,6 +2287,7 @@ priv layer MuxTelemetryRunner(
     fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
+@tag("uncached")
 test "run_live_ipc_worker refreshes hydraulics-mux status in-process with zero subprocess spawns and shuts down fast under long idle_wait" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let subproc_calls = std.sync.Shared.new_atomic(0u64)
@@ -2602,6 +2610,7 @@ priv layer SlowAdbWithAvdSharedRunner(
     fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
+@tag("uncached")
 test "B1 slow ADB does not block local AVD ini batch 1 delivery" {
     let release_adb = std.sync.Channel.new<bool>(2)
     let adb_entered = std.sync.Channel.new<bool>(2)
@@ -2741,6 +2750,7 @@ priv layer NoAvdIniCountingSharedRunner(
     fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
+@tag("uncached")
 test "N1 unavailable AVD ini directory is scanned only once before emulator fallback" {
     let ini_calls = std.sync.Shared.new_atomic(0u64)
     let emu_calls = std.sync.Shared.new_atomic(0u64)
@@ -2932,6 +2942,7 @@ priv layer EmptySessionsDetachedMirrorRunner(
     fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
+@tag("uncached")
 test "B3 forced reconcile clears optimistic Mirroring badge when detached mirror exits without creating a session" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let scan_calls = std.sync.Shared.new_atomic(0u64)
@@ -3105,6 +3116,7 @@ priv layer RealBlockingPeerSubprocSharedRunner(
     fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
+@tag("uncached")
 test "M1 active progressive discovery kills real 10s blocking subprocesses fast when stop flag is set" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let proc_pid = std.os.current_pid()
@@ -3160,6 +3172,7 @@ test "M1 active progressive discovery kills real 10s blocking subprocesses fast 
     }
 }
 
+@tag("uncached")
 test "M1 Runner.Live run_cancel kills real blocking sh sleep 10 and preserves normal stdout stderr exit" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         provide { std.sys.Env.Snapshot, cradle_providers.Runner.Live } {
@@ -3280,6 +3293,7 @@ priv layer StalledSequentialIpcRunner(
     fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
+@tag("uncached")
 test "M1 live IPC worker exits fast during stalled sequential session IPC" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let ipc_calls = std.sync.Shared.new_atomic(0u64)
@@ -3379,6 +3393,7 @@ priv layer ToggleMuxRunner(
     fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
+@tag("uncached")
 test "M2 full live channel never loses latest mux None transition and delivers once drained" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let mux_up = std.sync.Shared.new_atomic(true)
@@ -3446,6 +3461,7 @@ test "M2 full live channel never loses latest mux None transition and delivers o
     }
 }
 
+@tag("uncached")
 test "M2 full discovery results channel never drops final batch" {
     let adb_calls = std.sync.Shared.new_atomic(0u64)
     let release_ios = std.sync.Channel.new<bool>(1)
@@ -3495,6 +3511,7 @@ test "M2 full discovery results channel never drops final batch" {
     assert saw_final
 }
 
+@tag("uncached")
 test "M3 fallback live IPC worker emits initial, periodic, and forced snapshots without poller and stops cleanly" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let mux_up = std.sync.Shared.new_atomic(true)
@@ -3569,6 +3586,7 @@ test "M3 fallback live IPC worker emits initial, periodic, and forced snapshots 
     }
 }
 
+@tag("uncached")
 test "M4 compute_idle_wait_ms clamps fallback poll when wake_watcher_ok is false and signal_wake_fd avoids SIGPIPE" {
     // When wake_state == .FallbackPoll (wake_watcher_ok == false), idle waits must clamp to <= 100ms instead of 2000ms.
     assert compute_idle_wait_ms(false, .None, 1000u64, 2000u64, .FallbackPoll) == 100u64
@@ -3714,6 +3732,7 @@ test "B3 stale discovery batch after Reconcile does not overwrite authoritative 
     assert state.view_cache.devices_vm[0].live_badge_label == ""
 }
 
+@tag("uncached")
 test "M2 saturated 32-entry live channel queues Closing push event and delivers it once drained" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let proc_pid = std.os.current_pid()
@@ -3887,6 +3906,7 @@ priv layer TogglePresenceSubRunner(
     fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
+@tag("uncached")
 test "M2 saturated 32-entry live channel queues reconcile-disappeared Closing event and delivers it once drained" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let proc_pid = std.os.current_pid()
@@ -4107,6 +4127,7 @@ test "M2 same serial emulator-5554 across local and mac peer isolates stats and 
     assert !state.live_serials.contains("emulator-5554")
 }
 
+@tag("uncached")
 test "M2 queued Closing strips stale pending Reconcile so flush never resurrects closed session" {
     provide { std.os.Libc } {
         let targets: Vec<cradle_core.Target> = [
@@ -4241,6 +4262,7 @@ test "M2 queued Closing strips stale pending Reconcile so flush never resurrects
     }
 }
 
+@tag("uncached")
 test "M1 cancellable ADB TCP probe aborts promptly on silent TCP blackhole" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let port_ch = std.sync.Channel.new<u16>(1)

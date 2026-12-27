@@ -3,15 +3,19 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
-      - 'LICENSE*'
+    paths:
+      - '**'
+      - '!**/*.md'
+      - '!docs/**'
+      - '!LICENSE*'
+      - 'AGENTS.md'
   pull_request:
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
-      - 'LICENSE*'
+    paths:
+      - '**'
+      - '!**/*.md'
+      - '!docs/**'
+      - '!LICENSE*'
+      - 'AGENTS.md'
   workflow_dispatch:
 
 concurrency:
@@ -27,15 +31,16 @@ jobs:
     with:
       blood-version: v0.0.25
       macos-size: small
-      # Coreload Linux runs `blood check --all-errors`, `blood lint`, and `scripts/test-check-tier.sh`
-      # across the entire workspace (including `cradle_gui`), while `cradle_gui` runtime tests depend
-      # on `wgpu-native` and execute on macOS CI and Boat. PR runs use cached `--dev` tests and
-      # `--opt 2 --lto off` builds; `main` and `workflow_dispatch` run `--release` tests and
-      # `--opt 3 --lto thin` dist builds.
+      # Coreload Linux runs `make hygiene`, `blood check --all-errors`, `blood lint`, and
+      # `make test-scripts` across the entire workspace (including `cradle_gui`), while
+      # `cradle_gui` runtime tests depend on `wgpu-native` and execute on macOS CI and Boat.
+      # PR runs use cached `--dev` tests and `--opt 2 --lto off` builds; `main` and
+      # `workflow_dispatch` run `--release` tests and `--opt 3 --lto thin` dist builds.
       linux-command: |
+        make hygiene
         blood check --all-errors
         blood lint
-        bash scripts/test-check-tier.sh
+        make test-scripts
         if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
           blood test -k cradle_core. -k cradle_providers. -k cradle.
           make build

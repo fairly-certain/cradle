@@ -1,3 +1,6 @@
+SHELL := /usr/bin/env bash
+.SHELLFLAGS := -euo pipefail -c
+
 BLOOD ?= $(HOME)/.blood/bin/blood
 BLOOD_OPT ?= 2
 BLOOD_LTO ?= off
@@ -6,7 +9,10 @@ PREFIX ?= $(HOME)/.local/bin
 XDG_DATA_HOME ?= $(HOME)/.local/share
 UNAME_S := $(shell uname -s)
 
-.PHONY: check pre-push fast smoke typecheck lint test test-dev test-vm test-release test-scripts daemon-start daemon-stop daemon-status build-dev build-gui-dev build-all-dev build build-gui build-all build-dist build-gui-dist build-all-dist install clean
+.PHONY: check pre-push fast smoke hygiene typecheck lint test test-dev test-vm test-release test-scripts daemon-start daemon-stop daemon-status build-dev build-gui-dev build-all-dev build build-gui build-all build-dist build-gui-dist build-all-dist install clean
+
+hygiene:
+	python3 scripts/check-dev-hygiene.py
 
 fast:
 	@BLOOD="$(BLOOD)" $(if $(BASE),BASE="$(BASE)",) $(if $(PLAN),PLAN="$(PLAN)",) $(if $(CRADLE_SKIP_GUI_TESTS),CRADLE_SKIP_GUI_TESTS="$(CRADLE_SKIP_GUI_TESTS)",) bash scripts/check-tier.sh fast
@@ -34,6 +40,7 @@ test-dev:
 
 test-scripts:
 	bash scripts/test-check-tier.sh
+	python3 scripts/check-dev-hygiene.py --self-test
 
 test-vm:
 	"$(BLOOD)" test --engine vm
@@ -44,9 +51,9 @@ test-release:
 # Default `test` uses cached --dev verdicts; run `test-release`, `test-vm`, or `pre-push` for full verification.
 test: test-dev
 
-check: typecheck lint test-scripts test-dev
+check: hygiene typecheck lint test-scripts test-dev
 
-pre-push: typecheck lint test-scripts test-release build-all-dist
+pre-push: hygiene typecheck lint test-scripts test-release build-all-dist
 
 build-dev:
 	"$(BLOOD)" build --dev cradle.main -o cradle
@@ -86,6 +93,7 @@ ifeq ($(UNAME_S),Linux)
 	# drag-move, edge-resize, and taskbar icon stay intact.
 	# Desktop ID `cradle.desktop` matches pkg/ui's Wayland app_id ("cradle"), and
 	# `StartupWMClass=cradle-gui` matches pkg/ui's X11 WM_CLASS ("cradle-gui").
+	set -euo pipefail; \
 	exec_bin="$(PREFIX)/cradle-gui"; \
 	exec_bin_esc=$$(printf '%s' "$$exec_bin" | sed 's/\\/\\\\\\\\/g; s/"/\\\\"/g; s/\$$/\\\\$$/g; s/`/\\\\`/g; s/%/%%/g'); \
 	rm -f "$(XDG_DATA_HOME)/applications/cradle-gui.desktop"; \
