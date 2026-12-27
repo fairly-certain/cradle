@@ -69,7 +69,7 @@ Live profiling on Linux (`actuallymaybe-linux`) and Apple Silicon Mac (`ssh mac`
 1. **Direct `mux.sock` client inside `pkg/providers` (`hydraulics_mux_client.blood`):**
    - Implement a pure-core encoder/decoder in `pkg/core/hydraulics_ipc.blood` for `hydraulics-mux` JSON-lines requests/responses (`device_info`, `ui`, `shot`, `act`, `wait`, `batch`, `input`, `open_url`, `launch`, `logcat`, `app_state`, `replay`).
    - Send requests directly over `<sessions_dir>/mux.sock` via `Runner.unix_roundtrip_bounded` (honouring unique top-level JSON key checks, `dispatched: true|false` fail-closed semantics, and `--no-mux` fallback to `hydraulics` subprocess only on pre-dispatch `.Unavailable`).
-   - Share warm peer tunnel metadata with `hydraulics-mux` so `cradle mirror --peer <host>` skips redundant discovery/SSH handshake probes.
+   - Reuse warm peer tunnel ports exposed by `hydraulics-mux` `status` (`peer_tunnels: [{peer, port, idle_ms}]`) for zero-SSH peer Android discovery (`host:devices-l` / `host:mdns:services` over `127.0.0.1:<port>`, with transparent SSH fallback), while all peer RPCs (`device-info`, `ui`, `shot`, `act`, `wait`, `batch`, `input`, `open`, `launch`, `logcat`, `app-state`, `replay`) reuse the mux daemon's pooled peer tunnels directly over `mux.sock`. Note: `hydraulics mirror --peer <host>` still spawns its own mirror streaming window process because Hydraulics does not expose a `--peer-adb-port` CLI override.
 2. **Batch & Fleet acceleration:**
    - `cradle fleet` dispatches directly over `mux.sock` per worker instead of spawning N `hydraulics` processes, cutting 2-target `fleet device-info` (`234.18 ms`) down toward the slowest single target (`~40-60 ms`).
 

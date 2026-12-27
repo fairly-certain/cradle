@@ -1,0 +1,2251 @@
+namespace cradle_core
+
+/// Maximum allowed JSON-lines request size for `hydraulics-mux` (256 KiB).
+pub const MUX_MAX_REQ_BYTES: u64 = 262_144u64
+
+/// Maximum allowed JSON-lines response size for `hydraulics-mux` (96 MiB).
+pub const MUX_MAX_RESP_BYTES: u64 = 100_663_296u64
+
+/// Maximum allowed JSON-lines status response size for `hydraulics-mux` (256 KiB).
+pub const MUX_STATUS_MAX_RESP_BYTES: u64 = 262_144u64
+
+/// Maximum allowed Unix domain socket path length for `hydraulics-mux` (sun_path - 1).
+pub const MUX_MAX_SOCKET_PATH_BYTES: u64 = 103u64
+
+/// Default warm RPC timeout in milliseconds.
+pub const MUX_DEFAULT_WARM_TIMEOUT_MS: u64 = 5_000u64
+
+/// Default cold RPC timeout in milliseconds.
+pub const MUX_DEFAULT_COLD_TIMEOUT_MS: u64 = 10_000u64
+
+/// Upper cap for RPC timeout budget in milliseconds.
+pub const MUX_MAX_RPC_TIMEOUT_MS: u64 = 75_000u64
+
+/// Extra socket connect/framing slack added to RPC wait budget in milliseconds.
+pub const MUX_CONNECT_SLACK_MS: u64 = 3_000u64
+
+/// Default idle TTL for the on-device daemon in milliseconds.
+pub const MUX_DEFAULT_DAEMON_IDLE_MS: u32 = 300_000u32
+
+/// Default UI tree traversal depth cap.
+pub const MUX_DEFAULT_UI_MAX_DEPTH: u32 = 48u32
+
+/// Default UI tree node count cap.
+pub const MUX_DEFAULT_UI_MAX_NODES: u32 = 2_000u32
+
+/// Default snapshot encoding quality.
+pub const MUX_DEFAULT_SHOT_QUALITY: u32 = 90u32
+
+pub const HYD1_RPC_PING: u16 = 1u16
+pub const HYD1_RPC_STATUS: u16 = 2u16
+pub const HYD1_RPC_SHUTDOWN: u16 = 3u16
+pub const HYD1_RPC_SNAPSHOT: u16 = 10u16
+pub const HYD1_RPC_UI_TREE: u16 = 11u16
+pub const HYD1_RPC_INPUT: u16 = 12u16
+pub const HYD1_RPC_OPEN_URL: u16 = 13u16
+pub const HYD1_RPC_LAUNCH_APP: u16 = 14u16
+pub const HYD1_RPC_DEVICE_INFO: u16 = 15u16
+pub const HYD1_RPC_WAIT: u16 = 16u16
+pub const HYD1_RPC_SEMANTIC_ACTION: u16 = 17u16
+pub const HYD1_RPC_BATCH: u16 = 18u16
+pub const HYD1_RPC_LOGCAT: u16 = 19u16
+pub const HYD1_RPC_APP_STATE: u16 = 20u16
+
+pub const HYD1_SNAP_HEADER_LEN: u64 = 12u64
+pub const HYD1_SNAP_FMT_PNG: u8 = 1u8
+pub const HYD1_SNAP_FMT_JPEG: u8 = 2u8
+pub const HYD1_SNAP_FMT_RGBA: u8 = 3u8
+pub const HYD1_SNAP_FMT_WEBP: u8 = 4u8
+
+const MUX_MAX_TOP_LEVEL_KEYS: u64 = 32u64
+const MUX_MAX_STATUS_ENTRIES: u64 = 256u64
+const MUX_MAX_BATCH_STEPS: u64 = 32u64
+pub const MUX_MAX_BATCH_JSON_BYTES: u64 = 65_536u64
+const MUX_MAX_BATCH_JSON_DEPTH: u64 = 16u64
+const MUX_MAX_BATCH_URL_BYTES: u64 = 4_096u64
+const MUX_MAX_BATCH_TEXT_BYTES: u64 = 4_096u64
+const MUX_MAX_BATCH_PKG_BYTES: u64 = 255u64
+const MUX_MAX_BATCH_ACTIVITY_BYTES: u64 = 256u64
+
+/// Maximum JSON nesting depth allowed for Android UI trees and mux payloads (48-level UI trees ~ 98 JSON levels).
+pub const MUX_PAYLOAD_MAX_JSON_DEPTH: u64 = 128u64
+
+@derive(Eq, Show)
+pub enum MuxSocketResolution {
+    Default(str)
+    Override(str)
+    InvalidOverride(str)
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub struct MuxRpcRequest {
+    pub opcode: u16
+    pub body_json: str = "{}"
+    pub serial: str = ""
+    pub peer: str = ""
+    pub adb_endpoint: str = ""
+    pub select_usb: bool = false
+    pub select_tcpip: bool = false
+    pub timeout_ms: u64 = MUX_DEFAULT_WARM_TIMEOUT_MS
+    pub cold_timeout_ms: u64 = MUX_DEFAULT_COLD_TIMEOUT_MS
+    pub daemon_idle_ms: u32 = MUX_DEFAULT_DAEMON_IDLE_MS
+    pub server_jar: str = ""
+}
+
+@derive(Eq, Show)
+pub struct MuxResponse {
+    pub ok: bool
+    pub code: str = ""
+    pub dispatched: bool = false
+    pub warm: bool = false
+    pub mux_hit: bool = false
+    pub elapsed_ms: u64 = 0u64
+    pub payload_b64: str = ""
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
+pub struct MuxConnInfo {
+    pub peer: str = ""
+    pub serial: str = ""
+    pub rpc_count: u64 = 0u64
+    pub idle_ms: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct MuxPeerInfo {
+    pub peer: str = ""
+    pub port: u16 = 0u16
+    pub idle_ms: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct MuxStatus {
+    pub ok: bool = false
+    pub running: bool = false
+    pub pid: u32 = 0u32
+    pub socket: str = ""
+    pub uptime_ms: u64 = 0u64
+    pub idle_ttl_ms: u64 = 0u64
+    pub connections: Vec<MuxConnInfo> = []
+    pub peer_tunnels: Vec<MuxPeerInfo> = []
+}
+
+@derive(Eq, Show)
+pub struct MuxParsedSnapshot {
+    pub width: u32
+    pub height: u32
+    pub format: str
+    pub image_bytes: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct CompiledReplayBatch {
+    pub flow_name: str
+    pub step_ops: Vec<str>
+    pub steps_json: str
+}
+
+priv struct MuxReplayStepRecord {
+    pub index: u64
+    pub op: str
+    pub ok: bool
+    pub elapsed_ms: u64
+    pub dispatched: bool
+    pub healed: bool
+}
+
+/// Validates a `hydraulics-mux` Unix socket path: at most 103 bytes, absolute without
+/// dot segments, trailing slash, ASCII control bytes, spaces, or tabs.
+pub fn is_valid_mux_socket_path(path: str) -> bool {
+    if path.len() > MUX_MAX_SOCKET_PATH_BYTES {
+        return false
+    }
+    if split_abs_path(path).is_none() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == ' ' || b == '\t' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Resolves the `hydraulics-mux` Unix domain socket path with explicit distinction
+/// between default `<sessions_dir>/mux.sock`, valid explicit `HYDRAULICS_MUX_SOCKET`
+/// override, invalid explicit override, and unavailable default.
+pub fn resolve_mux_socket_path_detailed(
+    sessions_dir: Option<str>,
+    override_opt: Option<str>,
+) -> MuxSocketResolution {
+    if override_opt is .Some(raw) {
+        if !raw.is_empty() {
+            return if is_valid_mux_socket_path(raw) {
+                .Override(raw.clone())
+            } else {
+                .InvalidOverride("invalid HYDRAULICS_MUX_SOCKET '$raw' (must be an absolute path <= $MUX_MAX_SOCKET_PATH_BYTES bytes without '.', '..', spaces, tabs, or control characters)")
+            }
+        }
+    }
+    if sessions_dir is .Some(dir) {
+        if !dir.is_empty() {
+            let cand = std.path.join(dir, "mux.sock")
+            return if is_valid_mux_socket_path(cand) {
+                .Default(cand)
+            } else {
+                .Unavailable
+            }
+        }
+    }
+    .Unavailable
+}
+
+/// Resolves the `hydraulics-mux` Unix domain socket path. A non-empty explicit override
+/// is validated strictly and never falls back to `<sessions_dir>/mux.sock` when invalid.
+pub fn resolve_mux_socket_path(
+    sessions_dir: Option<str>,
+    override_opt: Option<str>,
+) -> Option<str> {
+    match resolve_mux_socket_path_detailed(sessions_dir, override_opt) {
+        .Default(p) | .Override(p) => .Some(p)
+        .InvalidOverride(_) | .Unavailable => .None
+    }
+}
+
+/// Formats an `AdbTcpEndpoint` for `hydraulics-mux`, bracketing IPv6 hosts.
+pub fn format_mux_adb_endpoint(ep: AdbTcpEndpoint) -> str {
+    if ep.host.contains(":") {
+        "[${ep.host}]:${ep.port}"
+    } else {
+        "${ep.host}:${ep.port}"
+    }
+}
+
+/// Computes the client socket wait budget in milliseconds for a mux RPC call.
+pub fn compute_mux_wait_ms(warm_timeout_ms: u64, cold_timeout_ms: u64) -> u64 {
+    let eff_warm = if warm_timeout_ms > 0u64 {
+        warm_timeout_ms
+    } else {
+        MUX_DEFAULT_WARM_TIMEOUT_MS
+    }
+    let eff_cold = if cold_timeout_ms > 0u64 {
+        cold_timeout_ms
+    } else {
+        MUX_DEFAULT_COLD_TIMEOUT_MS
+    }
+    let capped = std.num.min(std.num.max(eff_warm, eff_cold), MUX_MAX_RPC_TIMEOUT_MS)
+    capped.saturating_add(MUX_CONNECT_SLACK_MS)
+}
+
+/// Computes the exact remaining socket wait (ms) for a mux RPC bounded by an absolute
+/// monotonic `deadline_ns` without adding `MUX_CONNECT_SLACK_MS` (matching
+/// `hydraulics/apps/hydraulics/mux.blood:compute_mux_deadline_wait_ns`).
+/// Returns `.None` when `now_ns >= deadline_ns`.
+pub fn compute_mux_deadline_wait_ms(
+    now_ns: u64,
+    deadline_ns: u64,
+    warm_cap_ms: u64,
+    cold_cap_ms: u64,
+) -> Option<u64> {
+    if now_ns >= deadline_ns {
+        return .None
+    }
+    let rem_ns = deadline_ns - now_ns
+    let eff_warm = if warm_cap_ms > 0u64 {
+        warm_cap_ms
+    } else {
+        MUX_DEFAULT_WARM_TIMEOUT_MS
+    }
+    let eff_cold = if cold_cap_ms > 0u64 {
+        cold_cap_ms
+    } else {
+        MUX_DEFAULT_COLD_TIMEOUT_MS
+    }
+    let cap_ns = std.num.min(std.num.max(eff_warm, eff_cold), MUX_MAX_RPC_TIMEOUT_MS).saturating_mul(1_000_000u64)
+    let wait_ns = std.num.min(rem_ns, cap_ns)
+    .Some(std.num.max(1u64, wait_ns / 1_000_000u64))
+}
+
+/// Strips everything from the first `'?'` or `'#'` onward, appending `"?<redacted>"`
+/// or `"#<redacted>"` (matching `hydraulics/apps/hydraulics/ipc.blood:redact_url_for_log`).
+pub fn redact_url_for_log(url: str) -> str {
+    let i: u64 = 0u64
+    while i < url.len() {
+        let b = url.byte(i)
+        if b == '?' {
+            let prefix: view str = url[0..i]
+            return "${prefix}?<redacted>"
+        }
+        if b == '#' {
+            let prefix: view str = url[0..i]
+            return "${prefix}#<redacted>"
+        }
+        i += 1u64
+    }
+    url.clone()
+}
+
+/// Encodes a `hydraulics-mux` ping request line.
+pub fn encode_mux_ping_request() -> str {
+    "{\"op\":\"ping\"}\n"
+}
+
+/// Encodes a `hydraulics-mux` status request line.
+pub fn encode_mux_status_request() -> str {
+    "{\"op\":\"status\"}\n"
+}
+
+/// Encodes a `MuxRpcRequest` as a single newline-terminated JSON line matching
+/// `hydraulics.client.encode_mux_request(.Rpc { .. })`.
+pub fn encode_mux_rpc_request(req: MuxRpcRequest) -> str {
+    let w = std.json.Writer.with_capacity(256u64 + req.body_json.len())
+    w.begin_object()
+    w.field_str("op", "rpc")
+    w.field_u64("opcode", req.opcode.to_u64())
+    w.field_str("body_json", req.body_json)
+    w.field_str("serial", req.serial)
+    w.field_str("peer", req.peer)
+    w.field_str("adb_endpoint", req.adb_endpoint)
+    w.field_bool("select_usb", req.select_usb)
+    w.field_bool("select_tcpip", req.select_tcpip)
+    w.field_u64("timeout_ms", req.timeout_ms)
+    w.field_u64("cold_timeout_ms", req.cold_timeout_ms)
+    w.field_u64("daemon_idle_ms", req.daemon_idle_ms.to_u64())
+    w.field_str("server_jar", req.server_jar)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn validate_mux_line_bytes(raw: [u8], max_bytes: u64) -> Result<[u8], str> {
+    if raw.len() > max_bytes {
+        return .Err("mux JSON line exceeds maximum length ($max_bytes bytes)")
+    }
+    if raw.is_empty() {
+        return .Err("empty mux JSON line")
+    }
+    let end = raw.len()
+    if raw[end - 1u64] == '\n' {
+        end -= 1u64
+        if end > 0u64 && raw[end - 1u64] == '\r' {
+            end -= 1u64
+        }
+    }
+    if end == 0u64 {
+        return .Err("empty mux JSON line")
+    }
+    let i: u64 = 0u64
+    while i < end {
+        let b = raw[i]
+        if b == '\n' || b == '\r' {
+            return .Err("unexpected embedded newline in mux JSON line")
+        }
+        i += 1u64
+    }
+    let line: [u8] = raw[0..end]
+    std.bytes.validate_utf8(line) catch {
+        std.Malformed { .. } => return .Err("mux JSON line is not valid UTF-8"),
+    }
+    .Ok(line)
+}
+
+priv fn b64_std_val(b: u8) -> Option<u8> {
+    if b >= 'A' && b <= 'Z' {
+        return .Some(b - 'A')
+    }
+    if b >= 'a' && b <= 'z' {
+        return .Some((b - 'a') + 26u8)
+    }
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0') + 52u8)
+    }
+    if b == '+' {
+        return .Some(62u8)
+    }
+    if b == '/' {
+        return .Some(63u8)
+    }
+    .None
+}
+
+/// Validates standard RFC 4648 base64 strictly: empty or length multiple of 4,
+/// standard `[A-Za-z0-9+/]` alphabet, valid trailing `=` / `==` padding only,
+/// and canonical zeroed trailing pad bits (RFC 4648 Section 3.5).
+pub fn is_valid_strict_standard_base64(s: str) -> bool {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if n == 0u64 {
+        return true
+    }
+    if (n & 3u64) != 0u64 {
+        return false
+    }
+    let body_end = n - 4u64
+    let i: u64 = 0u64
+    while i < body_end {
+        if b64_std_val(bytes[i]).is_none() {
+            return false
+        }
+        i += 1u64
+    }
+    let .Some(_) = b64_std_val(bytes[body_end]) else { return false }
+    let .Some(v1) = b64_std_val(bytes[body_end + 1u64]) else { return false }
+    let b2 = bytes[body_end + 2u64]
+    let b3 = bytes[body_end + 3u64]
+    if b2 == '=' {
+        if b3 != '=' {
+            return false
+        }
+        return (v1 & 0x0Fu8) == 0u8
+    }
+    let .Some(v2) = b64_std_val(b2) else { return false }
+    if b3 == '=' {
+        return (v2 & 0x03u8) == 0u8
+    }
+    b64_std_val(b3).is_some()
+}
+
+priv fn validate_mux_object_frame(line: [u8], label: str, max_depth: u64) -> Result<(), str> {
+    let probe = std.json.Cursor.new(line)
+    let root_kind = probe.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed $label JSON"),
+    }
+    if !(root_kind is .Object) {
+        return .Err("$label must be a JSON object")
+    }
+    probe.skip_value() catch {
+        std.json.Bad { .. } => return .Err("malformed $label JSON"),
+    }
+    if !probe.at_end() {
+        return .Err("trailing data after $label JSON object")
+    }
+    if !check_cursor_no_dup_keys_with_depth(std.json.Cursor.new(line), 0u64, max_depth) {
+        return .Err("$label contains duplicate JSON keys or excessive nesting")
+    }
+    .Ok(())
+}
+
+priv fn mux_cursor_bool(c: std.json.Cursor, err_msg: str) -> Result<bool, str> {
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err(err_msg.clone()),
+    }
+    if k != .Bool {
+        return .Err(err_msg.clone())
+    }
+    let v = c.as_bool() catch {
+        std.json.Bad { .. } => return .Err(err_msg.clone()),
+    }
+    .Ok(v)
+}
+
+priv fn mux_cursor_str(c: std.json.Cursor, err_msg: str) -> Result<str, str> {
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err(err_msg.clone()),
+    }
+    if k != .Str {
+        return .Err(err_msg.clone())
+    }
+    let v = c.as_str() catch {
+        std.json.Bad { .. } => return .Err(err_msg.clone()),
+    }
+    .Ok(v)
+}
+
+priv fn mux_cursor_u64(c: std.json.Cursor, err_msg: str) -> Result<u64, str> {
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err(err_msg.clone()),
+    }
+    if k != .Number {
+        return .Err(err_msg.clone())
+    }
+    let raw = c.raw() catch {
+        std.json.Bad { .. } => return .Err(err_msg.clone()),
+    }
+    if raw.is_empty() {
+        return .Err(err_msg.clone())
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b < '0' || b > '9' {
+            return .Err(err_msg.clone())
+        }
+        i += 1u64
+    }
+    let s = match try std.text.from_utf8_slice(raw) {
+        .Ok(v) => v
+        .Err(_) => return .Err(err_msg.clone()),
+    }
+    let parsed: Option<u64> = try { std.num.parse_u64(s)? }
+    match parsed {
+        .Some(v) => .Ok(v)
+        .None => .Err(err_msg.clone()),
+    }
+}
+
+/// Decodes and strictly validates a single `MuxResponse` JSON line from raw bytes.
+/// Rejects oversized lines, embedded newlines, invalid UTF-8, trailing data, >32 top-level
+/// keys, duplicate keys at any depth (including Unicode-escaped duplicates), wrong field
+/// types, malformed non-empty `payload_b64` (even when `ok == false`), and any error reply
+/// lacking an explicit boolean `dispatched` field.
+pub fn decode_mux_response_bytes(raw: [u8]) -> Result<MuxResponse, str> {
+    let line = validate_mux_line_bytes(raw, MUX_MAX_RESP_BYTES)?
+    validate_mux_object_frame(line, "mux response", MUX_PAYLOAD_MAX_JSON_DEPTH)?
+    let c = std.json.Cursor.new(line)
+    let key_count: u64 = 0u64
+    let ok = false
+    let has_ok = false
+    let code = ""
+    let dispatched = false
+    let has_dispatched = false
+    let warm = false
+    let mux_hit = false
+    let elapsed_ms: u64 = 0u64
+    let payload_b64 = ""
+    let error = ""
+
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed mux response JSON"),
+        }
+        let .Some(f) = field_opt else { break }
+        key_count += 1u64
+        if key_count > MUX_MAX_TOP_LEVEL_KEYS {
+            return .Err("too many top-level JSON keys")
+        }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed mux response key"),
+        }
+        match key {
+            "ok" => {
+                ok = mux_cursor_bool(f.value, "ok must be a boolean")?
+                has_ok = true
+            }
+            "code" => {
+                code = mux_cursor_str(f.value, "code must be a string")?
+            }
+            "dispatched" => {
+                dispatched = mux_cursor_bool(f.value, "dispatched must be a boolean")?
+                has_dispatched = true
+            }
+            "warm" => {
+                warm = mux_cursor_bool(f.value, "warm must be a boolean")?
+            }
+            "mux_hit" => {
+                mux_hit = mux_cursor_bool(f.value, "mux_hit must be a boolean")?
+            }
+            "elapsed_ms" => {
+                elapsed_ms = mux_cursor_u64(f.value, "elapsed_ms must be a non-negative integer")?
+            }
+            "payload_b64" => {
+                payload_b64 = mux_cursor_str(f.value, "payload_b64 must be a string")?
+            }
+            "error" => {
+                error = mux_cursor_str(f.value, "error must be a string")?
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed mux response JSON"),
+                }
+            }
+        }
+    }
+    if !c.at_end() {
+        return .Err("trailing data after mux response JSON object")
+    }
+    if !has_ok {
+        return .Err("missing ok field in mux response")
+    }
+    if !ok && !has_dispatched {
+        return .Err("missing required 'dispatched' boolean on mux error response")
+    }
+    if !payload_b64.is_empty() && !is_valid_strict_standard_base64(payload_b64) {
+        return .Err("invalid base64 payload in mux response")
+    }
+    .Ok(MuxResponse {
+        ok
+        code
+        dispatched
+        warm
+        mux_hit
+        elapsed_ms
+        payload_b64
+        error
+    })
+}
+
+/// Decodes and strictly validates a single `MuxResponse` JSON line from `str`.
+pub fn decode_mux_response(raw: str) -> Result<MuxResponse, str> {
+    decode_mux_response_bytes(raw)
+}
+
+/// Decodes `resp.payload_b64` into raw bytes using strict standard RFC 4648 base64.
+pub fn decode_mux_response_payload(resp: MuxResponse) -> Result<Vec<u8>, str> {
+    if resp.payload_b64.is_empty() {
+        return .Ok([])
+    }
+    if !is_valid_strict_standard_base64(resp.payload_b64) {
+        return .Err("invalid base64 payload in mux response")
+    }
+    let decoded = std.enc.base64_decode_vec_with(resp.payload_b64, .Standard, .Strict) catch {
+        std.Malformed { .. } => return .Err("invalid base64 payload in mux response"),
+    }
+    .Ok(decoded)
+}
+
+priv fn decode_mux_conn_info(mut c: std.json.Cursor) -> Result<MuxConnInfo, str> {
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed connection entry"),
+    }
+    if !(k is .Object) {
+        return .Err("connection entry must be a JSON object")
+    }
+    let key_count: u64 = 0u64
+    let peer = ""
+    let serial = ""
+    let rpc_count: u64 = 0u64
+    let idle_ms: u64 = 0u64
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed connection entry"),
+        }
+        let .Some(f) = field_opt else { break }
+        key_count += 1u64
+        if key_count > MUX_MAX_TOP_LEVEL_KEYS {
+            return .Err("too many top-level JSON keys")
+        }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed connection key"),
+        }
+        match key {
+            "peer" => {
+                peer = mux_cursor_str(f.value, "connection peer must be a string")?
+            }
+            "serial" => {
+                serial = mux_cursor_str(f.value, "connection serial must be a string")?
+            }
+            "rpc_count" => {
+                rpc_count = mux_cursor_u64(f.value, "connection rpc_count must be an integer")?
+            }
+            "idle_ms" => {
+                idle_ms = mux_cursor_u64(f.value, "connection idle_ms must be an integer")?
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed connection entry"),
+                }
+            }
+        }
+    }
+    .Ok(MuxConnInfo { peer, serial, rpc_count, idle_ms })
+}
+
+priv fn decode_mux_peer_info(mut c: std.json.Cursor) -> Result<MuxPeerInfo, str> {
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed peer_tunnel entry"),
+    }
+    if !(k is .Object) {
+        return .Err("peer_tunnel entry must be a JSON object")
+    }
+    let key_count: u64 = 0u64
+    let peer = ""
+    let port_u64: u64 = 0u64
+    let idle_ms: u64 = 0u64
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed peer_tunnel entry"),
+        }
+        let .Some(f) = field_opt else { break }
+        key_count += 1u64
+        if key_count > MUX_MAX_TOP_LEVEL_KEYS {
+            return .Err("too many top-level JSON keys")
+        }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed peer_tunnel key"),
+        }
+        match key {
+            "peer" => {
+                peer = mux_cursor_str(f.value, "peer_tunnel peer must be a string")?
+            }
+            "port" => {
+                port_u64 = mux_cursor_u64(f.value, "peer_tunnel port must be an integer")?
+            }
+            "idle_ms" => {
+                idle_ms = mux_cursor_u64(f.value, "peer_tunnel idle_ms must be an integer")?
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed peer_tunnel entry"),
+                }
+            }
+        }
+    }
+    if port_u64 > std.u16.MAX.to_u64() {
+        return .Err("peer_tunnel port out of u16 range")
+    }
+    .Ok(MuxPeerInfo { peer, port: port_u64.to_u16(), idle_ms })
+}
+
+/// Decodes and strictly validates a single `MuxStatus` JSON line from raw bytes.
+pub fn decode_mux_status_bytes(raw: [u8]) -> Result<MuxStatus, str> {
+    let line = validate_mux_line_bytes(raw, MUX_STATUS_MAX_RESP_BYTES)?
+    validate_mux_object_frame(line, "mux status", MUX_PAYLOAD_MAX_JSON_DEPTH)?
+    let c = std.json.Cursor.new(line)
+    let key_count: u64 = 0u64
+    let ok = false
+    let has_ok = false
+    let running = false
+    let pid_u64: u64 = 0u64
+    let socket = ""
+    let uptime_ms: u64 = 0u64
+    let idle_ttl_ms: u64 = 0u64
+    let connections: Vec<MuxConnInfo> = []
+    let peer_tunnels: Vec<MuxPeerInfo> = []
+
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed mux status JSON"),
+        }
+        let .Some(f) = field_opt else { break }
+        key_count += 1u64
+        if key_count > MUX_MAX_TOP_LEVEL_KEYS {
+            return .Err("too many top-level JSON keys")
+        }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed mux status key"),
+        }
+        match key {
+            "ok" => {
+                ok = mux_cursor_bool(f.value, "ok must be a boolean")?
+                has_ok = true
+            }
+            "running" => {
+                running = mux_cursor_bool(f.value, "running must be a boolean")?
+            }
+            "pid" => {
+                pid_u64 = mux_cursor_u64(f.value, "pid must be a non-negative integer")?
+            }
+            "socket" => {
+                socket = mux_cursor_str(f.value, "socket must be a string")?
+            }
+            "uptime_ms" => {
+                uptime_ms = mux_cursor_u64(f.value, "uptime_ms must be a non-negative integer")?
+            }
+            "idle_ttl_ms" => {
+                idle_ttl_ms = mux_cursor_u64(f.value, "idle_ttl_ms must be a non-negative integer")?
+            }
+            "connections" => {
+                let ak = f.value.kind() catch {
+                    std.json.Bad { .. } => return .Err("malformed connections array"),
+                }
+                if !(ak is .Array) {
+                    return .Err("connections must be a JSON array")
+                }
+                loop {
+                    let elem_opt = f.value.next_elem() catch {
+                        std.json.Bad { .. } => return .Err("malformed connections array"),
+                    }
+                    let .Some(elem) = elem_opt else { break }
+                    if connections.len() >= MUX_MAX_STATUS_ENTRIES {
+                        return .Err("too many connections entries in status")
+                    }
+                    connections.push(decode_mux_conn_info(mut elem)?)
+                }
+            }
+            "peer_tunnels" => {
+                let ak = f.value.kind() catch {
+                    std.json.Bad { .. } => return .Err("malformed peer_tunnels array"),
+                }
+                if !(ak is .Array) {
+                    return .Err("peer_tunnels must be a JSON array")
+                }
+                loop {
+                    let elem_opt = f.value.next_elem() catch {
+                        std.json.Bad { .. } => return .Err("malformed peer_tunnels array"),
+                    }
+                    let .Some(elem) = elem_opt else { break }
+                    if peer_tunnels.len() >= MUX_MAX_STATUS_ENTRIES {
+                        return .Err("too many peer_tunnels entries in status")
+                    }
+                    peer_tunnels.push(decode_mux_peer_info(mut elem)?)
+                }
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed mux status JSON"),
+                }
+            }
+        }
+    }
+    if !c.at_end() {
+        return .Err("trailing data after mux status JSON object")
+    }
+    if !has_ok {
+        return .Err("missing ok field in mux status")
+    }
+    if pid_u64 > std.u32.MAX.to_u64() {
+        return .Err("pid out of u32 range")
+    }
+    .Ok(MuxStatus {
+        ok
+        running
+        pid: pid_u64.to_u32()
+        socket
+        uptime_ms
+        idle_ttl_ms
+        connections
+        peer_tunnels
+    })
+}
+
+/// Decodes and strictly validates a single `MuxStatus` JSON line from `str`.
+pub fn decode_mux_status(raw: str) -> Result<MuxStatus, str> {
+    decode_mux_status_bytes(raw)
+}
+
+/// Returns `true` only when a mux error explicitly proves non-dispatch due to queue
+/// saturation or an unsupported opcode, permitting fallback to the CLI subprocess.
+pub fn should_fallback_to_subprocess_on_mux_err(resp: MuxResponse) -> bool {
+    !resp.ok
+        && !resp.dispatched
+        && (resp.code == "worker_queue_full" || resp.code == "unsupported_op")
+}
+
+/// Returns `true` only when a mux error explicitly proves non-dispatch because the
+/// device daemon is unavailable, permitting fallback to ADB.
+pub fn should_fallback_to_adb_on_mux_err(resp: MuxResponse) -> bool {
+    !resp.ok && !resp.dispatched && resp.code == "daemon_unavailable"
+}
+
+/// Builds the `HYD1_RPC_DEVICE_INFO` (15) JSON body.
+pub fn build_mux_device_info_body() -> str {
+    "{}"
+}
+
+/// Builds the `HYD1_RPC_UI_TREE` (11) JSON body matching `daemon_client.blood`.
+pub fn build_mux_ui_tree_body(compact: bool) -> str {
+    let w = std.json.Writer.with_capacity(144u64)
+    w.begin_object()
+    w.field_u64("display_id", 0u64)
+    w.field_u64("max_depth", MUX_DEFAULT_UI_MAX_DEPTH.to_u64())
+    w.field_u64("max_nodes", MUX_DEFAULT_UI_MAX_NODES.to_u64())
+    w.field_bool("include_invisible", false)
+    if compact {
+        w.field_bool("compact", true)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Builds the `HYD1_RPC_SNAPSHOT` (10) JSON body with optional crop rectangle.
+pub fn build_mux_snapshot_body(format: str, max_size: u16, crop: Option<ShotCrop>) -> str {
+    let w = std.json.Writer.with_capacity(192u64)
+    w.begin_object()
+    w.field_u64("display_id", 0u64)
+    w.field_str("format", format)
+    w.field_u64("quality", MUX_DEFAULT_SHOT_QUALITY.to_u64())
+    w.field_u64("max_size", max_size.to_u64())
+    if crop is .Some(c) {
+        w.key("crop")
+        w.begin_object()
+        w.field_i64("x", c.x.to_i64())
+        w.field_i64("y", c.y.to_i64())
+        w.field_i64("w", c.w.to_i64())
+        w.field_i64("h", c.h.to_i64())
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn has_mux_selector_field(sel: SemanticSelector, include_enabled: bool) -> bool {
+    !sel.ref_id.is_empty()
+        || !sel.snapshot_id.is_empty()
+        || !sel.text.is_empty()
+        || !sel.text_contains.is_empty()
+        || !sel.resource_id.is_empty()
+        || !sel.content_desc.is_empty()
+        || !sel.class_name.is_empty()
+        || sel.has_index
+        || sel.clickable
+        || (include_enabled && sel.enabled)
+}
+
+priv fn write_mux_selector_object(
+    mut w: std.json.Writer,
+    sel: SemanticSelector,
+    include_enabled: bool,
+) {
+    w.begin_object()
+    if !sel.ref_id.is_empty() { w.field_str("ref", sel.ref_id) }
+    if !sel.snapshot_id.is_empty() { w.field_str("snapshot_id", sel.snapshot_id) }
+    if !sel.text.is_empty() { w.field_str("text", sel.text) }
+    if !sel.text_contains.is_empty() { w.field_str("text_contains", sel.text_contains) }
+    if !sel.resource_id.is_empty() { w.field_str("resource_id", sel.resource_id) }
+    if !sel.content_desc.is_empty() { w.field_str("content_desc", sel.content_desc) }
+    if !sel.class_name.is_empty() { w.field_str("class_name", sel.class_name) }
+    if sel.has_index { w.field_i64("index", sel.index.to_i64()) }
+    if sel.clickable { w.field_bool("clickable", true) }
+    if include_enabled && sel.enabled { w.field_bool("enabled", true) }
+    w.end_object()
+}
+
+priv fn map_mux_act_wire_name(kind: str) -> Result<str, str> {
+    match kind {
+        "tap" => .Ok("tap")
+        "long-press" | "long_press" => .Ok("long_press")
+        "fill" => .Ok("fill")
+        "scroll-to" | "scroll_to" => .Ok("scroll_to")
+        _ => .Err("unsupported semantic action '$kind'"),
+    }
+}
+
+/// Builds the `HYD1_RPC_SEMANTIC_ACTION` (17) JSON body matching `daemon_client.blood`.
+pub fn build_mux_semantic_action_body(options: ActOptions) -> Result<str, str> {
+    let action = map_mux_act_wire_name(options.action)?
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_u64("display_id", 0u64)
+    w.field_str("action", action)
+    w.key("selector")
+    write_mux_selector_object(mut w, options.selector, true)
+    if action == "fill" {
+        w.field_str("value", options.value.clone().unwrap_or(""))
+        w.field_bool("clear", !options.no_clear)
+    } else if action == "scroll_to" {
+        w.field_u64("max_scrolls", options.max_scrolls.to_u64())
+        w.field_str("direction", options.direction)
+    } else if action == "long_press" {
+        w.field_u64("duration_ms", options.duration_ms.to_u64())
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Builds the `HYD1_RPC_WAIT` (16) JSON body matching `daemon_client.blood`.
+/// Selector objects in `wait for` omit `enabled`.
+pub fn build_mux_wait_body(options: WaitOptions) -> Result<str, str> {
+    let mode = options.mode
+    if mode != "for" && mode != "idle" && mode != "change" {
+        return .Err("unsupported wait mode '$mode'")
+    }
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_u64("display_id", 0u64)
+    w.field_str("mode", mode)
+    w.field_u64("timeout_ms", options.timeout_ms.to_u64())
+    if mode == "idle" {
+        w.field_u64("quiet_ms", options.quiet_ms.to_u64())
+    } else if mode == "for" {
+        let cond = if options.condition.is_empty() {
+            "present"
+        } else {
+            options.condition
+        }
+        w.field_str("condition", cond)
+        if !options.activity.is_empty() {
+            w.field_str("activity", options.activity)
+        }
+        if has_mux_selector_field(options.selector, false) {
+            w.key("selector")
+            write_mux_selector_object(mut w, options.selector, false)
+        }
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn mux_cursor_i64(c: std.json.Cursor, err_msg: str) -> Result<i64, str> {
+    match cursor_strict_i64(c) {
+        .Some(v) => .Ok(v)
+        .None => .Err(err_msg.clone()),
+    }
+}
+
+priv fn batch_is_valid_ui_ref(s: str) -> bool {
+    if !is_valid_ui_ref(s) {
+        return false
+    }
+    let digits: view str = s[2..s.len()]
+    let parsed: Option<u64> = try { std.num.parse_u64(digits.to_owned())? }
+    match parsed {
+        .Some(v) => v >= 1u64 && v <= 0x7FFF_FFFFu64
+        .None => false
+    }
+}
+
+priv fn validate_mux_batch_selector_object(mut c: std.json.Cursor, step_idx: u64) -> Result<(), str> {
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err("batch step $step_idx field selector must be a JSON object"),
+    }
+    if !(k is .Object) {
+        return .Err("batch step $step_idx field selector must be a JSON object")
+    }
+    let count: u32 = 0u32
+    let has_ref = false
+    let has_snapshot_id = false
+    let index_val: i64 = 0i64
+    loop {
+        let fo = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("batch step $step_idx malformed selector object"),
+        }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("batch step $step_idx malformed selector key"),
+        }
+        match key {
+            "ref" => {
+                let rv = mux_cursor_str(f.value, "batch step $step_idx selector.ref must be a string")?
+                if !batch_is_valid_ui_ref(rv) {
+                    return .Err("batch step $step_idx has invalid selector.ref '$rv' (expected @eN)")
+                }
+                has_ref = true
+                count += 1u32
+            }
+            "snapshot_id" => {
+                let sid = mux_cursor_str(f.value, "batch step $step_idx selector.snapshot_id must be a string")?
+                if sid.is_empty() || sid.len() > 64u64 || has_ascii_ctl_byte(sid) {
+                    return .Err("batch step $step_idx has invalid selector.snapshot_id")
+                }
+                has_snapshot_id = true
+            }
+            "text" | "text_contains" | "resource_id" | "content_desc" | "class_name" => {
+                let sv = mux_cursor_str(f.value, "batch step $step_idx selector.$key must be a string")?
+                if sv.len() > MUX_MAX_BATCH_TEXT_BYTES {
+                    return .Err("batch step $step_idx selector.$key exceeds $MUX_MAX_BATCH_TEXT_BYTES bytes")
+                }
+                count += 1u32
+            }
+            "role" => {
+                let rv = mux_cursor_str(f.value, "batch step $step_idx selector.role must be a string")?
+                if rv.trim().is_empty() || rv.len() > MUX_MAX_BATCH_TEXT_BYTES || has_ascii_ctl_byte(rv) {
+                    return .Err("batch step $step_idx selector.role must be non-empty (<= $MUX_MAX_BATCH_TEXT_BYTES bytes) without control bytes")
+                }
+                count += 1u32
+            }
+            "index" => {
+                let iv = mux_cursor_i64(f.value, "batch step $step_idx selector.index must be an integer")?
+                if iv < 0i64 || iv > 10_000i64 {
+                    return .Err("batch step $step_idx has invalid selector.index $iv")
+                }
+                index_val = iv
+            }
+            "clickable" | "enabled" => {
+                let _ = mux_cursor_bool(f.value, "batch step $step_idx selector.$key must be a boolean")?
+                count += 1u32
+            }
+            _ => return .Err("batch step $step_idx unknown selector field '$key'"),
+        }
+    }
+    if has_snapshot_id && !has_ref {
+        return .Err("batch step $step_idx selector.snapshot_id requires selector.ref")
+    }
+    if has_ref && index_val > 0i64 {
+        return .Err("batch step $step_idx selector.ref cannot be combined with index > 0")
+    }
+    if count == 0u32 {
+        return .Err("batch step $step_idx selector requires at least one predicate")
+    }
+    .Ok(())
+}
+
+priv fn validate_mux_batch_step(mut c: std.json.Cursor, step_idx: u64) -> Result<(), str> {
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("batch step $step_idx must be a JSON object"),
+    }
+    if !(kind is .Object) {
+        return .Err("batch step $step_idx must be a JSON object")
+    }
+    let op = ""
+    let has_op = false
+    let action = ""
+    let has_action = false
+    let mode = ""
+    let has_mode = false
+    let has_x = false
+    let x_val: i64 = 0i64
+    let has_y = false
+    let y_val: i64 = 0i64
+    let has_x1 = false
+    let x1_val: i64 = 0i64
+    let has_y1 = false
+    let y1_val: i64 = 0i64
+    let has_x2 = false
+    let x2_val: i64 = 0i64
+    let has_y2 = false
+    let y2_val: i64 = 0i64
+    let has_dur = false
+    let dur_val: i64 = 0i64
+    let has_keycode = false
+    let keycode_val: i64 = 0i64
+    let has_key_name = false
+    let key_name_val = ""
+    let has_selector_obj = false
+    let has_text = false
+    let text_val = ""
+    let has_url = false
+    let url_val = ""
+    let has_pkg = false
+    let pkg_val = ""
+    let has_flat_selector = false
+    let has_value = false
+    let has_activity = false
+    let has_timeout_ms = false
+    let timeout_ms_val: i64 = 0i64
+    let has_quiet_ms = false
+    let quiet_ms_val: i64 = 0i64
+    let has_max_scrolls = false
+    let max_scrolls_val: i64 = 0i64
+    let has_direction = false
+    let direction_val = ""
+    let has_format = false
+    let format_val = ""
+    let has_quality = false
+    let quality_val: i64 = 0i64
+    let has_max_size = false
+    let max_size_val: i64 = 0i64
+    let has_max_depth = false
+    let max_depth_val: i64 = 0i64
+    let has_max_nodes = false
+    let max_nodes_val: i64 = 0i64
+    let has_condition = false
+    let condition_val = ""
+
+    loop {
+        let fo = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed batch step $step_idx"),
+        }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed batch step $step_idx key"),
+        }
+        match key {
+            "op" => {
+                op = mux_cursor_str(f.value, "batch step $step_idx field op must be a string")?
+                has_op = true
+            }
+            "action" => {
+                action = mux_cursor_str(f.value, "batch step $step_idx field action must be a string")?
+                has_action = true
+            }
+            "mode" => {
+                mode = mux_cursor_str(f.value, "batch step $step_idx field mode must be a string")?
+                has_mode = true
+            }
+            "condition" => {
+                condition_val = mux_cursor_str(f.value, "batch step $step_idx field condition must be a string")?
+                has_condition = true
+            }
+            "x" => {
+                x_val = mux_cursor_i64(f.value, "batch step $step_idx field x must be an integer")?
+                has_x = true
+            }
+            "y" => {
+                y_val = mux_cursor_i64(f.value, "batch step $step_idx field y must be an integer")?
+                has_y = true
+            }
+            "x1" => {
+                x1_val = mux_cursor_i64(f.value, "batch step $step_idx field x1 must be an integer")?
+                has_x1 = true
+            }
+            "y1" => {
+                y1_val = mux_cursor_i64(f.value, "batch step $step_idx field y1 must be an integer")?
+                has_y1 = true
+            }
+            "x2" => {
+                x2_val = mux_cursor_i64(f.value, "batch step $step_idx field x2 must be an integer")?
+                has_x2 = true
+            }
+            "y2" => {
+                y2_val = mux_cursor_i64(f.value, "batch step $step_idx field y2 must be an integer")?
+                has_y2 = true
+            }
+            "duration_ms" => {
+                dur_val = mux_cursor_i64(f.value, "batch step $step_idx field duration_ms must be an integer")?
+                has_dur = true
+            }
+            "keycode" => {
+                keycode_val = mux_cursor_i64(f.value, "batch step $step_idx field keycode must be an integer")?
+                has_keycode = true
+            }
+            "key" => {
+                key_name_val = mux_cursor_str(f.value, "batch step $step_idx field key must be a string")?
+                has_key_name = true
+            }
+            "selector" => {
+                validate_mux_batch_selector_object(mut f.value, step_idx)?
+                has_selector_obj = true
+            }
+            "text" => {
+                text_val = mux_cursor_str(f.value, "batch step $step_idx field text must be a string")?
+                has_text = true
+            }
+            "text_contains" => {
+                let sv = mux_cursor_str(f.value, "batch step $step_idx field text_contains must be a string")?
+                if sv.len() > MUX_MAX_BATCH_TEXT_BYTES {
+                    return .Err("batch step $step_idx field text_contains exceeds $MUX_MAX_BATCH_TEXT_BYTES bytes")
+                }
+                has_flat_selector = true
+            }
+            "url" => {
+                url_val = mux_cursor_str(f.value, "batch step $step_idx field url must be a string")?
+                has_url = true
+            }
+            "package" => {
+                pkg_val = mux_cursor_str(f.value, "batch step $step_idx field package must be a string")?
+                has_pkg = true
+            }
+            "ref" | "snapshot_id" | "resource_id" | "content_desc" | "class_name" => {
+                let sv = mux_cursor_str(f.value, "batch step $step_idx field $key must be a string")?
+                if (key == "resource_id" || key == "content_desc" || key == "class_name")
+                    && sv.len() > MUX_MAX_BATCH_TEXT_BYTES
+                {
+                    return .Err("batch step $step_idx field $key exceeds $MUX_MAX_BATCH_TEXT_BYTES bytes")
+                }
+                has_flat_selector = true
+            }
+            "role" => {
+                let rv = mux_cursor_str(f.value, "batch step $step_idx field role must be a string")?
+                if rv.trim().is_empty() || rv.len() > MUX_MAX_BATCH_TEXT_BYTES || has_ascii_ctl_byte(rv) {
+                    return .Err("batch step $step_idx field role must be non-empty (<= $MUX_MAX_BATCH_TEXT_BYTES bytes) without control bytes")
+                }
+                has_flat_selector = true
+            }
+            "index" => {
+                let _ = mux_cursor_i64(f.value, "batch step $step_idx field index must be an integer")?
+                has_flat_selector = true
+            }
+            "clickable" | "enabled" => {
+                let _ = mux_cursor_bool(f.value, "batch step $step_idx field $key must be a boolean")?
+                has_flat_selector = true
+            }
+            "value" => {
+                let _ = mux_cursor_str(f.value, "batch step $step_idx field value must be a string")?
+                has_value = true
+            }
+            "activity" => {
+                let s = mux_cursor_str(f.value, "batch step $step_idx field activity must be a string")?
+                if s.is_empty() || s.len() > MUX_MAX_BATCH_ACTIVITY_BYTES || has_ascii_ctl_byte(s) {
+                    return .Err("batch step $step_idx has invalid activity")
+                }
+                has_activity = true
+            }
+            "timeout_ms" => {
+                timeout_ms_val = mux_cursor_i64(f.value, "batch step $step_idx field timeout_ms must be an integer")?
+                has_timeout_ms = true
+            }
+            "quiet_ms" => {
+                quiet_ms_val = mux_cursor_i64(f.value, "batch step $step_idx field quiet_ms must be an integer")?
+                has_quiet_ms = true
+            }
+            "max_scrolls" => {
+                max_scrolls_val = mux_cursor_i64(f.value, "batch step $step_idx field max_scrolls must be an integer")?
+                has_max_scrolls = true
+            }
+            "direction" => {
+                direction_val = mux_cursor_str(f.value, "batch step $step_idx field direction must be a string")?
+                has_direction = true
+            }
+            "format" => {
+                format_val = mux_cursor_str(f.value, "batch step $step_idx field format must be a string")?
+                has_format = true
+            }
+            "quality" => {
+                quality_val = mux_cursor_i64(f.value, "batch step $step_idx field quality must be an integer")?
+                has_quality = true
+            }
+            "max_size" => {
+                max_size_val = mux_cursor_i64(f.value, "batch step $step_idx field max_size must be an integer")?
+                has_max_size = true
+            }
+            "max_depth" => {
+                max_depth_val = mux_cursor_i64(f.value, "batch step $step_idx field max_depth must be an integer")?
+                has_max_depth = true
+            }
+            "max_nodes" => {
+                max_nodes_val = mux_cursor_i64(f.value, "batch step $step_idx field max_nodes must be an integer")?
+                has_max_nodes = true
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed batch step $step_idx"),
+                }
+            }
+        }
+    }
+
+    if !has_op || op.is_empty() {
+        return .Err("batch step $step_idx missing required string field 'op'")
+    }
+
+    match op {
+        "tap" => {
+            if !has_x || !has_y || x_val < 0i64 || y_val < 0i64 || x_val > 0x7FFF_FFFFi64 || y_val > 0x7FFF_FFFFi64 {
+                return .Err("batch step $step_idx (tap) requires non-negative integers x and y")
+            }
+        }
+        "swipe" => {
+            if !has_x1 || !has_y1 || !has_x2 || !has_y2
+                || x1_val < 0i64 || y1_val < 0i64 || x2_val < 0i64 || y2_val < 0i64
+                || x1_val > 0x7FFF_FFFFi64 || y1_val > 0x7FFF_FFFFi64
+                || x2_val > 0x7FFF_FFFFi64 || y2_val > 0x7FFF_FFFFi64
+            {
+                return .Err("batch step $step_idx (swipe) requires non-negative integers x1, y1, x2, y2")
+            }
+            if has_dur && (dur_val < 1i64 || dur_val > 5_000i64) {
+                return .Err("batch step $step_idx (swipe) duration_ms must be in 1..=5000")
+            }
+        }
+        "key" => {
+            if has_keycode == has_key_name {
+                return .Err("batch step $step_idx (key) requires exactly one of 'keycode' or 'key'")
+            }
+            if has_keycode && (keycode_val < 0i64 || keycode_val > 0x7FFF_FFFFi64) {
+                return .Err("batch step $step_idx (key) requires non-negative integer keycode")
+            }
+            if has_key_name && (key_name_val.is_empty() || has_ascii_ctl_byte(key_name_val)) {
+                return .Err("batch step $step_idx (key) requires non-empty key name")
+            }
+        }
+        "text" => {
+            if !has_text || text_val.is_empty() || text_val.len() > MUX_MAX_BATCH_TEXT_BYTES || has_nul_byte(text_val) {
+                return .Err("batch step $step_idx (text) requires non-empty text (<= $MUX_MAX_BATCH_TEXT_BYTES bytes, no NUL)")
+            }
+        }
+        "semantic" => {
+            if !has_action {
+                return .Err("batch step $step_idx (semantic) requires 'action'")
+            }
+            if action != "tap" && action != "long_press" && action != "fill" && action != "scroll_to" {
+                return .Err("batch step $step_idx (semantic) has invalid action '$action'")
+            }
+            if action == "fill" && !has_value {
+                return .Err("batch step $step_idx (semantic fill) requires string field 'value'")
+            }
+            if has_dur && (dur_val < 100i64 || dur_val > 5_000i64) {
+                return .Err("batch step $step_idx (semantic) duration_ms must be in 100..=5000")
+            }
+            if has_max_scrolls && (max_scrolls_val < 1i64 || max_scrolls_val > 20i64) {
+                return .Err("batch step $step_idx (semantic) max_scrolls must be in 1..=20")
+            }
+            if has_direction
+                && direction_val != "down"
+                && direction_val != "up"
+                && direction_val != "left"
+                && direction_val != "right"
+            {
+                return .Err("batch step $step_idx (semantic) invalid direction '$direction_val'")
+            }
+            if has_flat_selector || has_text {
+                return .Err("batch step $step_idx (semantic) selector fields must be nested under 'selector'")
+            }
+            if !has_selector_obj {
+                return .Err("batch step $step_idx (semantic) requires 'selector' object")
+            }
+        }
+        "open" => {
+            if !has_url || url_val.is_empty() || url_val.len() > MUX_MAX_BATCH_URL_BYTES || has_ascii_ctl_byte(url_val) {
+                return .Err("batch step $step_idx (open) requires valid non-empty url (<= $MUX_MAX_BATCH_URL_BYTES bytes)")
+            }
+        }
+        "launch" => {
+            if !has_pkg || pkg_val.len() > MUX_MAX_BATCH_PKG_BYTES || !is_valid_android_package(pkg_val) {
+                return .Err("batch step $step_idx (launch) requires valid Android package name")
+            }
+        }
+        "wait" => {
+            if !has_mode || (mode != "for" && mode != "idle" && mode != "change") {
+                return .Err("batch step $step_idx (wait) requires mode in 'for', 'idle', or 'change'")
+            }
+            if has_timeout_ms && (timeout_ms_val < 1i64 || timeout_ms_val > 30_000i64) {
+                return .Err("batch step $step_idx (wait) timeout_ms must be in 1..=30000")
+            }
+            if has_quiet_ms && (quiet_ms_val < 10i64 || quiet_ms_val > 10_000i64) {
+                return .Err("batch step $step_idx (wait) quiet_ms must be in 10..=10000")
+            }
+            if has_condition
+                && condition_val != "present"
+                && condition_val != "gone"
+                && condition_val != "enabled"
+                && condition_val != "focused"
+            {
+                return .Err("batch step $step_idx (wait) invalid condition '$condition_val'")
+            }
+            if has_flat_selector || has_text {
+                return .Err("batch step $step_idx (wait) selector fields must be nested under 'selector'")
+            }
+            if mode == "for" && !has_selector_obj && !has_activity {
+                return .Err("batch step $step_idx (wait for) requires 'selector' or 'activity'")
+            }
+        }
+        "ui" => {
+            if has_max_depth && (max_depth_val < 1i64 || max_depth_val > 60i64) {
+                return .Err("batch step $step_idx (ui) max_depth must be in 1..=60")
+            }
+            if has_max_nodes && (max_nodes_val < 1i64 || max_nodes_val > 10_000i64) {
+                return .Err("batch step $step_idx (ui) max_nodes must be in 1..=10000")
+            }
+        }
+        "shot" => {
+            if has_format && format_val != "png" && format_val != "jpeg" && format_val != "webp" {
+                return .Err("batch step $step_idx (shot) format must be png, jpeg, or webp")
+            }
+            if has_quality && (quality_val < 1i64 || quality_val > 100i64) {
+                return .Err("batch step $step_idx (shot) quality must be in 1..=100")
+            }
+            if has_max_size && (max_size_val < 0i64 || max_size_val > 65_535i64) {
+                return .Err("batch step $step_idx (shot) max_size must be in 0..=65535")
+            }
+        }
+        _ => return .Err("batch step $step_idx has unsupported op '$op'"),
+    }
+    .Ok(())
+}
+
+/// Strictly validates a `HYD1_RPC_BATCH` steps document (`[...]` or `{"steps":[...]}`)
+/// matching `hydraulics/pkg/core/ui_tree.blood:validate_batch_steps_json` (65,536-byte cap,
+/// duplicate-key and nesting checks, 1..=32 steps, and per-op field/type/range checks).
+/// Returns the validated trimmed `[...]` array JSON and step count.
+pub fn validate_mux_batch_steps_json(raw: str) -> Result<(u64, str), str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("batch steps JSON is empty")
+    }
+    if trimmed.len() > MUX_MAX_BATCH_JSON_BYTES {
+        return .Err("batch steps JSON exceeds $MUX_MAX_BATCH_JSON_BYTES bytes")
+    }
+    let probe = std.json.Cursor.new(trimmed)
+    let root_kind = probe.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed batch steps JSON"),
+    }
+    probe.skip_value() catch {
+        std.json.Bad { .. } => return .Err("malformed batch steps JSON"),
+    }
+    if !probe.at_end() {
+        return .Err("trailing data after batch steps JSON")
+    }
+    if !check_cursor_no_dup_keys_with_depth(std.json.Cursor.new(trimmed), 0u64, MUX_MAX_BATCH_JSON_DEPTH) {
+        return .Err("batch steps contains duplicate JSON keys or excessive nesting")
+    }
+    let steps_str = match root_kind {
+        .Array => trimmed.clone()
+        .Object => {
+            let root = std.json.Cursor.new(trimmed)
+            let steps_opt = root.get_field("steps") catch {
+                std.json.Bad { .. } => return .Err("batch file contains invalid 'steps' field"),
+            }
+            let .Some(sc) = steps_opt else {
+                return .Err("batch JSON object missing required 'steps' array")
+            }
+            let sk = sc.kind() catch {
+                std.json.Bad { .. } => return .Err("batch field 'steps' must be an array"),
+            }
+            if !(sk is .Array) {
+                return .Err("batch field 'steps' must be a JSON array")
+            }
+            let raw_bytes = sc.raw() catch {
+                std.json.Bad { .. } => return .Err("could not read 'steps' array from batch file"),
+            }
+            let s = match try std.text.from_utf8_slice(raw_bytes) {
+                .Ok(v) => v
+                .Err(_) => return .Err("batch file 'steps' is not valid UTF-8"),
+            }
+            s.trim()
+        }
+        _ => return .Err("batch steps JSON must be an array or an object containing 'steps'"),
+    }
+
+    let iter = std.json.Cursor.new(steps_str)
+    let count: u64 = 0u64
+    loop {
+        let eo = iter.next_elem() catch {
+            std.json.Bad { .. } => return .Err("malformed batch steps array"),
+        }
+        let .Some(step_c) = eo else { break }
+        if count >= MUX_MAX_BATCH_STEPS {
+            return .Err("batch exceeds maximum of $MUX_MAX_BATCH_STEPS steps")
+        }
+        validate_mux_batch_step(mut step_c, count)?
+        count += 1u64
+    }
+    if count == 0u64 {
+        return .Err("batch must contain at least 1 step")
+    }
+    .Ok((count, steps_str))
+}
+
+/// Validates a batch file JSON document (`[...]` or `{"steps":[...]}`) with full Hydraulics
+/// parity and returns the trimmed `[...]` array JSON.
+pub fn extract_batch_steps_array_json(raw: str) -> Result<str, str> {
+    let (_count, steps_str) = validate_mux_batch_steps_json(raw)?
+    .Ok(steps_str)
+}
+
+/// Builds the `HYD1_RPC_BATCH` (18) JSON body using a validated `[...]` steps array.
+pub fn build_mux_batch_body(
+    timeout_ms: u32,
+    capture_on_error: bool,
+    steps_array_json: str,
+) -> Result<str, str> {
+    let trimmed = steps_array_json.trim()
+    if !trimmed.starts_with("[") {
+        return .Err("batch steps must be a JSON array")
+    }
+    let (_count, validated_steps) = validate_mux_batch_steps_json(trimmed)?
+    let w = std.json.Writer.with_capacity(128u64 + validated_steps.len())
+    w.begin_object()
+    w.field_u64("display_id", 0u64)
+    w.field_u64("timeout_ms", timeout_ms.to_u64())
+    w.field_bool("capture_on_error", capture_on_error)
+    w.field_raw("steps", validated_steps) catch {
+        std.json.Bad { .. } => return .Err("malformed batch steps JSON"),
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Builds the `HYD1_RPC_INPUT` (12) tap JSON body.
+pub fn build_mux_input_tap_body(x: i32, y: i32) -> Result<str, str> {
+    if x < 0 || y < 0 {
+        return .Err("input tap coordinates must be non-negative")
+    }
+    let w = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.field_str("kind", "tap")
+    w.field_u64("x", x.to_u64())
+    w.field_u64("y", y.to_u64())
+    w.field_u64("display_id", 0u64)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Builds the `HYD1_RPC_INPUT` (12) swipe JSON body.
+pub fn build_mux_input_swipe_body(
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    duration_ms: u32,
+) -> Result<str, str> {
+    if x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0 {
+        return .Err("input swipe coordinates must be non-negative")
+    }
+    if duration_ms < 1u32 || duration_ms > 5_000u32 {
+        return .Err("input swipe duration_ms must be in 1..=5000")
+    }
+    let w = std.json.Writer.with_capacity(160u64)
+    w.begin_object()
+    w.field_str("kind", "swipe")
+    w.field_u64("x1", x1.to_u64())
+    w.field_u64("y1", y1.to_u64())
+    w.field_u64("x2", x2.to_u64())
+    w.field_u64("y2", y2.to_u64())
+    w.field_u64("duration_ms", duration_ms.to_u64())
+    w.field_u64("display_id", 0u64)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Builds the `HYD1_RPC_INPUT` (12) text JSON body.
+pub fn build_mux_input_text_body(text: str) -> str {
+    let w = std.json.Writer.with_capacity(96u64 + text.len())
+    w.begin_object()
+    w.field_str("kind", "text")
+    w.field_str("text", text)
+    w.field_u64("display_id", 0u64)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds the `HYD1_RPC_INPUT` (12) key JSON body.
+pub fn build_mux_input_key_body(keycode: i32) -> Result<str, str> {
+    if keycode < 0 {
+        return .Err("input keycode must be non-negative")
+    }
+    let w = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.field_str("kind", "key")
+    w.field_u64("keycode", keycode.to_u64())
+    w.field_u64("display_id", 0u64)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Builds the `HYD1_RPC_OPEN_URL` (13) JSON body.
+pub fn build_mux_open_url_body(url: str) -> str {
+    let w = std.json.Writer.with_capacity(96u64 + url.len())
+    w.begin_object()
+    w.field_str("url", url)
+    w.field_u64("display_id", 0u64)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds the `HYD1_RPC_LAUNCH_APP` (14) JSON body.
+pub fn build_mux_launch_app_body(package_name: str, force_stop: bool) -> str {
+    let w = std.json.Writer.with_capacity(128u64 + package_name.len())
+    w.begin_object()
+    w.field_str("package", package_name)
+    w.field_bool("force_stop", force_stop)
+    w.field_u64("display_id", 0u64)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds the `HYD1_RPC_LOGCAT` (19) JSON body matching `daemon_client.blood`.
+pub fn build_mux_logcat_body(options: LogcatOptions) -> str {
+    let w = std.json.Writer.with_capacity(224u64)
+    w.begin_object()
+    if !options.package_name.is_empty() { w.field_str("package", options.package_name) }
+    if options.pid > 0u32 { w.field_u64("pid", options.pid.to_u64()) }
+    if !options.tag.is_empty() { w.field_str("tag", options.tag) }
+    if !options.level.is_empty() { w.field_str("level", options.level) }
+    w.field_str("buffer", options.buffer)
+    w.field_u64("lines", options.lines.to_u64())
+    w.field_u64("max_bytes", options.max_bytes.to_u64())
+    if options.has_since_ms { w.field_u64("since_ms", options.since_ms) }
+    w.field_u64("timeout_ms", options.timeout_ms.to_u64())
+    w.end_object()
+    w.finish()
+}
+
+/// Builds the `HYD1_RPC_APP_STATE` (20) JSON body matching `daemon_client.blood`.
+pub fn build_mux_app_state_body(options: AppStateOptions) -> str {
+    let w = std.json.Writer.with_capacity(160u64)
+    w.begin_object()
+    if !options.package_name.is_empty() { w.field_str("package", options.package_name) }
+    w.field_bool("include_gfxinfo", !options.no_gfxinfo)
+    w.field_bool("include_notifications", !options.no_notifications)
+    w.field_u64("timeout_ms", options.timeout_ms.to_u64())
+    w.end_object()
+    w.finish()
+}
+
+/// Validates that raw payload bytes are UTF-8 containing a single JSON object with no
+/// trailing tokens and no duplicate keys at any depth.
+pub fn validate_mux_json_object_payload(raw: [u8]) -> Result<str, str> {
+    if raw.is_empty() {
+        return .Err("empty mux RPC JSON payload")
+    }
+    let text = match try std.text.from_utf8_slice(raw) {
+        .Ok(s) => s
+        .Err(_) => return .Err("mux RPC JSON payload is not valid UTF-8"),
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .Err("empty mux RPC JSON payload")
+    }
+    validate_mux_object_frame(trimmed, "mux RPC payload", MUX_PAYLOAD_MAX_JSON_DEPTH)?
+    .Ok(trimmed.clone())
+}
+
+/// Parses a 12-byte big-endian `HYD1_RPC_SNAPSHOT` payload `[w:u32][h:u32][fmt:u8][0][0][0][img]`.
+/// Supports PNG (1), JPEG (2), and WebP (4), checks magic bytes, and rejects RGBA (3).
+pub fn parse_mux_snapshot_payload(raw: [u8]) -> Result<MuxParsedSnapshot, str> {
+    if raw.len() < HYD1_SNAP_HEADER_LEN {
+        return .Err("truncated snapshot response header (${raw.len()} bytes, expected at least 12)")
+    }
+    let width = std.bytes.load_u32_be(raw, 0u64)
+    let height = std.bytes.load_u32_be(raw, 4u64)
+    let fmt_code = raw[8]
+    if raw[9] != 0u8 || raw[10] != 0u8 || raw[11] != 0u8 {
+        return .Err("invalid snapshot response header reserved bytes")
+    }
+    if width == 0u32 || height == 0u32 {
+        return .Err("invalid snapshot dimensions ${width}x${height}")
+    }
+    let format = match fmt_code {
+        HYD1_SNAP_FMT_PNG => "png"
+        HYD1_SNAP_FMT_JPEG => "jpeg"
+        HYD1_SNAP_FMT_WEBP => "webp"
+        HYD1_SNAP_FMT_RGBA => return .Err("unsupported RGBA snapshot payload format"),
+        _ => return .Err("unknown snapshot format code: $fmt_code"),
+    }
+    let img_len = raw.len() - HYD1_SNAP_HEADER_LEN
+    if img_len == 0u64 {
+        return .Err("snapshot response image payload is empty")
+    }
+    let img_view: [u8] = raw[HYD1_SNAP_HEADER_LEN..raw.len()]
+    if fmt_code == HYD1_SNAP_FMT_PNG {
+        if img_view.len() < 4u64
+            || img_view[0] != 0x89u8
+            || img_view[1] != 0x50u8
+            || img_view[2] != 0x4Eu8
+            || img_view[3] != 0x47u8
+        {
+            return .Err("snapshot payload does not start with PNG magic bytes")
+        }
+    } else if fmt_code == HYD1_SNAP_FMT_JPEG {
+        if img_view.len() < 2u64 || img_view[0] != 0xFFu8 || img_view[1] != 0xD8u8 {
+            return .Err("snapshot payload does not start with JPEG magic bytes")
+        }
+    } else if img_view.len() < 12u64
+        || img_view[0] != 'R'
+        || img_view[1] != 'I'
+        || img_view[2] != 'F'
+        || img_view[3] != 'F'
+        || img_view[8] != 'W'
+        || img_view[9] != 'E'
+        || img_view[10] != 'B'
+        || img_view[11] != 'P'
+    {
+        return .Err("snapshot payload does not start with WebP RIFF magic bytes")
+    }
+    let out = std.bytes.Bytes.with_capacity(img_len)
+    out.push_bytes(img_view)
+    .Ok(MuxParsedSnapshot {
+        width
+        height
+        format
+        image_bytes: std.bytes.Bytes.into_vec(move out)
+    })
+}
+
+/// Formats a `hydraulics shot --json` reply matching `daemon_client.blood`.
+pub fn format_mux_shot_reply_json(
+    out_path: str,
+    width: u32,
+    height: u32,
+    format: str,
+    bytes: u64,
+    elapsed_ms: u64,
+    warm: bool,
+) -> str {
+    let w = std.json.Writer.with_capacity(256u64 + out_path.len())
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("path", out_path)
+    w.field_u64("width", width.to_u64())
+    w.field_u64("height", height.to_u64())
+    w.field_str("format", format)
+    w.field_u64("bytes", bytes)
+    w.field_u64("elapsed_ms", elapsed_ms)
+    w.field_bool("warm", warm)
+    w.end_object()
+    w.finish()
+}
+
+/// Returns `true` when `raw_json` is a valid JSON object containing top-level
+/// `"compact": true` or an `"elements"` array.
+pub fn ui_json_is_compact(raw_json: str) -> bool {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let probe = std.json.Cursor.new(trimmed)
+    let root_kind = probe.kind() catch {
+        std.json.Bad { .. } => return false,
+    }
+    if !(root_kind is .Object) {
+        return false
+    }
+    probe.skip_value() catch {
+        std.json.Bad { .. } => return false,
+    }
+    if !probe.at_end() {
+        return false
+    }
+    let c = std.json.Cursor.new(trimmed)
+    loop {
+        let fo = c.next_field() catch {
+            std.json.Bad { .. } => return false,
+        }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return false,
+        }
+        if key == "compact" {
+            let k = f.value.kind() catch {
+                std.json.Bad { .. } => return false,
+            }
+            if k == .Bool {
+                let b = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return false,
+                }
+                if b {
+                    return true
+                }
+            } else {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return false,
+                }
+            }
+        } else if key == "elements" {
+            let k = f.value.kind() catch {
+                std.json.Bad { .. } => return false,
+            }
+            if k == .Array {
+                return true
+            }
+            f.value.skip_value() catch {
+                std.json.Bad { .. } => return false,
+            }
+        } else {
+            f.value.skip_value() catch {
+                std.json.Bad { .. } => return false,
+            }
+        }
+    }
+    false
+}
+
+priv fn write_optional_raw_selector(mut w: std.json.Writer, sel_opt: Option<str>) -> bool {
+    if sel_opt is .Some(sel_raw) {
+        w.field_raw("selector", sel_raw) catch {
+            std.json.Bad { .. } => return false,
+        }
+    }
+    true
+}
+
+/// Compiles a validated version-1 replay flow JSON document into a single-round-trip
+/// `HYD1_RPC_BATCH` steps array matching `hydraulics/pkg/core/flow.blood:786-872`.
+/// Returns `.None` when invalid, outside 1..=32 steps, or containing `fallback_ratio`
+/// while `no_fallback_coords` is `false`.
+pub fn compile_replay_flow_to_mux_batch(
+    raw_flow: str,
+    no_fallback_coords: bool,
+) -> Option<CompiledReplayBatch> {
+    let .Ok(summary) = validate_replay_flow_json(raw_flow) else {
+        return .None
+    }
+    if summary.steps_count == 0u64 || summary.steps_count > MUX_MAX_BATCH_STEPS {
+        return .None
+    }
+    let flow_name = if summary.name.is_empty() {
+        "flow"
+    } else {
+        summary.name
+    }
+    let trimmed = raw_flow.trim()
+    let root = std.json.Cursor.new(trimmed)
+    let sc_opt = root.get_field("steps") catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(sc) = sc_opt else {
+        return .None
+    }
+    let step_ops: Vec<str> = []
+    let w = std.json.Writer.with_capacity(128u64 + summary.steps_count * 96u64)
+    w.begin_array()
+
+    loop {
+        let eo = sc.next_elem() catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let .Some(ec) = eo else { break }
+        let op = ""
+        let selector_raw: Option<str> = .None
+        let value_str = ""
+        let clear_val = true
+        let duration_ms: u64 = 600u64
+        let direction = "down"
+        let max_scrolls: u64 = 5u64
+        let key_str = ""
+        let url_str = ""
+        let pkg_str = ""
+        let force_stop = false
+        let condition = "present"
+        let activity = ""
+        let quiet_ms: u64 = 150u64
+        let timeout_ms: u64 = 5_000u64
+
+        loop {
+            let fo = ec.next_field() catch {
+                std.json.Bad { .. } => return .None,
+            }
+            let .Some(f) = fo else { break }
+            let key = f.key_str() catch {
+                std.json.Bad { .. } => return .None,
+            }
+            match key {
+                "op" => {
+                    op = f.value.as_str() catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                }
+                "selector" => {
+                    let rb = f.value.raw() catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                    let rs = match try std.text.from_utf8_slice(rb) {
+                        .Ok(s) => s
+                        .Err(_) => return .None,
+                    }
+                    selector_raw = .Some(rs)
+                }
+                "fallback_ratio" => {
+                    if !no_fallback_coords {
+                        return .None
+                    }
+                    f.value.skip_value() catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                }
+                "value" => {
+                    value_str = f.value.as_str() catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                }
+                "clear" => {
+                    clear_val = f.value.as_bool() catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                }
+                "duration_ms" => {
+                    let .Ok(v) = mux_cursor_u64(f.value, "invalid duration_ms") else {
+                        return .None
+                    }
+                    duration_ms = v
+                }
+                "direction" => {
+                    direction = f.value.as_str() catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                }
+                "max_scrolls" => {
+                    let .Ok(v) = mux_cursor_u64(f.value, "invalid max_scrolls") else {
+                        return .None
+                    }
+                    max_scrolls = v
+                }
+                "key" => {
+                    key_str = f.value.as_str() catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                }
+                "url" => {
+                    url_str = f.value.as_str() catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                }
+                "package" => {
+                    pkg_str = f.value.as_str() catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                }
+                "force_stop" => {
+                    force_stop = f.value.as_bool() catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                }
+                "condition" => {
+                    condition = f.value.as_str() catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                }
+                "activity" => {
+                    activity = f.value.as_str() catch {
+                        std.json.Bad { .. } => return .None,
+                    }
+                }
+                "quiet_ms" => {
+                    let .Ok(v) = mux_cursor_u64(f.value, "invalid quiet_ms") else {
+                        return .None
+                    }
+                    quiet_ms = v
+                }
+                "timeout_ms" => {
+                    let .Ok(v) = mux_cursor_u64(f.value, "invalid timeout_ms") else {
+                        return .None
+                    }
+                    timeout_ms = v
+                }
+                _ => return .None,
+            }
+        }
+
+        step_ops.push(op.clone())
+        w.begin_object()
+        match op {
+            "tap" => {
+                w.field_str("op", "semantic")
+                w.field_str("action", "tap")
+                if !write_optional_raw_selector(mut w, selector_raw) { return .None }
+            }
+            "long_press" => {
+                w.field_str("op", "semantic")
+                w.field_str("action", "long_press")
+                w.field_u64("duration_ms", duration_ms)
+                if !write_optional_raw_selector(mut w, selector_raw) { return .None }
+            }
+            "fill" => {
+                w.field_str("op", "semantic")
+                w.field_str("action", "fill")
+                w.field_str("value", value_str)
+                w.field_bool("clear", clear_val)
+                if !write_optional_raw_selector(mut w, selector_raw) { return .None }
+            }
+            "scroll_to" => {
+                w.field_str("op", "semantic")
+                w.field_str("action", "scroll_to")
+                w.field_str("direction", direction)
+                w.field_u64("max_scrolls", max_scrolls)
+                if !write_optional_raw_selector(mut w, selector_raw) { return .None }
+            }
+            "key" => {
+                let .Some(kc) = resolve_android_keycode_for_flow(key_str) else {
+                    return .None
+                }
+                w.field_str("op", "key")
+                w.field_u64("keycode", kc.to_u64())
+            }
+            "open" => {
+                w.field_str("op", "open")
+                w.field_str("url", url_str)
+            }
+            "launch" => {
+                w.field_str("op", "launch")
+                w.field_str("package", pkg_str)
+                if force_stop {
+                    w.field_bool("force_stop", true)
+                }
+            }
+            "wait_for" => {
+                w.field_str("op", "wait")
+                w.field_str("mode", "for")
+                w.field_str("condition", condition)
+                w.field_u64("timeout_ms", timeout_ms)
+                if !activity.is_empty() {
+                    w.field_str("activity", activity)
+                }
+                if !write_optional_raw_selector(mut w, selector_raw) { return .None }
+            }
+            "wait_idle" => {
+                w.field_str("op", "wait")
+                w.field_str("mode", "idle")
+                w.field_u64("quiet_ms", quiet_ms)
+                w.field_u64("timeout_ms", timeout_ms)
+            }
+            "wait_change" => {
+                w.field_str("op", "wait")
+                w.field_str("mode", "change")
+                w.field_u64("timeout_ms", timeout_ms)
+            }
+            "assert_present" => {
+                w.field_str("op", "wait")
+                w.field_str("mode", "for")
+                w.field_str("condition", "present")
+                w.field_u64("timeout_ms", timeout_ms)
+                if !write_optional_raw_selector(mut w, selector_raw) { return .None }
+            }
+            "assert_gone" => {
+                w.field_str("op", "wait")
+                w.field_str("mode", "for")
+                w.field_str("condition", "gone")
+                w.field_u64("timeout_ms", timeout_ms)
+                if !write_optional_raw_selector(mut w, selector_raw) { return .None }
+            }
+            _ => return .None,
+        }
+        w.end_object()
+    }
+
+    w.end_array()
+    .Some(CompiledReplayBatch {
+        flow_name
+        step_ops
+        steps_json: w.finish()
+    })
+}
+
+/// Validates a `HYD1_RPC_BATCH` reply and formats it as the replay JSON envelope
+/// matching `emit_replay_result` in `daemon_client.blood:6470-6527`.
+/// Returns `.Ok((ok, err_msg, formatted_json))`.
+pub fn format_mux_batch_reply_as_replay(
+    batch_raw_json: str,
+    flow_name: str,
+    step_ops: [str],
+    elapsed_ms: u64,
+) -> Result<(bool, str, str), str> {
+    let trimmed = batch_raw_json.trim()
+    if trimmed.is_empty() {
+        return .Err("empty batch RPC reply")
+    }
+    validate_mux_object_frame(trimmed, "batch RPC reply", MUX_PAYLOAD_MAX_JSON_DEPTH)?
+    let .Some(reply) = parse_hydraulics_structured_rpc_reply(trimmed) else {
+        return .Err("invalid batch RPC reply envelope")
+    }
+
+    let ok_val = reply.ok
+    let code_val = reply.code
+    let err_msg = reply.error
+    let dispatched_any = reply.dispatched ?? false
+    let failed_step_opt: Option<u64> = .None
+    let err_ui_raw: Option<str> = .None
+    let err_shot_b64: Option<str> = .None
+    let records: Vec<MuxReplayStepRecord> = []
+    let completed: u64 = 0u64
+
+    let c = std.json.Cursor.new(trimmed)
+    loop {
+        let fo = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed batch RPC reply JSON"),
+        }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed batch RPC reply key"),
+        }
+        if key == "failed_step" || key == "failed_index" {
+            let fi = mux_cursor_u64(f.value, "batch reply failed_step must be a non-negative integer")?
+            failed_step_opt = .Some(fi)
+        } else if key == "steps" {
+            let sk = f.value.kind() catch {
+                std.json.Bad { .. } => return .Err("malformed batch reply steps array"),
+            }
+            if !(sk is .Array) {
+                return .Err("batch reply steps must be a JSON array")
+            }
+            let sidx: u64 = 0u64
+            loop {
+                let eo = f.value.next_elem() catch {
+                    std.json.Bad { .. } => return .Err("malformed batch reply steps array"),
+                }
+                let .Some(ec) = eo else { break }
+                let ek = ec.kind() catch {
+                    std.json.Bad { .. } => return .Err("malformed batch reply step entry"),
+                }
+                if !(ek is .Object) {
+                    return .Err("batch reply step entry must be a JSON object")
+                }
+                let s_ok = false
+                let s_ms: u64 = 0u64
+                let s_disp = false
+                let s_op = if sidx < step_ops.len() {
+                    step_ops[sidx].clone()
+                } else {
+                    "unknown"
+                }
+                loop {
+                    let sfo = ec.next_field() catch {
+                        std.json.Bad { .. } => return .Err("malformed batch reply step entry"),
+                    }
+                    let .Some(sf) = sfo else { break }
+                    let skey = sf.key_str() catch {
+                        std.json.Bad { .. } => return .Err("malformed batch reply step key"),
+                    }
+                    match skey {
+                        "ok" => {
+                            s_ok = mux_cursor_bool(sf.value, "batch step ok must be a boolean")?
+                        }
+                        "elapsed_ms" => {
+                            s_ms = mux_cursor_u64(sf.value, "batch step elapsed_ms must be a non-negative integer")?
+                        }
+                        "dispatched" => {
+                            s_disp = mux_cursor_bool(sf.value, "batch step dispatched must be a boolean")?
+                        }
+                        _ => {
+                            sf.value.skip_value() catch {
+                                std.json.Bad { .. } => return .Err("malformed batch reply step field"),
+                            }
+                        }
+                    }
+                }
+                if s_ok {
+                    completed += 1u64
+                }
+                if s_disp {
+                    dispatched_any = true
+                }
+                records.push(MuxReplayStepRecord {
+                    index: sidx
+                    op: s_op
+                    ok: s_ok
+                    elapsed_ms: s_ms
+                    dispatched: s_disp
+                    healed: false
+                })
+                sidx += 1u64
+            }
+        } else if key == "error_ui" {
+            let uk = f.value.kind() catch {
+                std.json.Bad { .. } => return .Err("malformed error_ui in batch reply"),
+            }
+            if uk != .Null {
+                let rb = f.value.raw() catch {
+                    std.json.Bad { .. } => return .Err("malformed error_ui in batch reply"),
+                }
+                let rs = match try std.text.from_utf8_slice(rb) {
+                    .Ok(s) => s
+                    .Err(_) => return .Err("error_ui in batch reply is not valid UTF-8"),
+                }
+                err_ui_raw = .Some(rs)
+            } else {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed error_ui in batch reply"),
+                }
+            }
+        } else if key == "error_shot_b64" {
+            let bk = f.value.kind() catch {
+                std.json.Bad { .. } => return .Err("malformed error_shot_b64 in batch reply"),
+            }
+            if bk != .Null {
+                let bs = mux_cursor_str(f.value, "batch reply error_shot_b64 must be a string")?
+                if !bs.is_empty() && !is_valid_strict_standard_base64(bs) {
+                    return .Err("invalid base64 error_shot_b64 in batch reply")
+                }
+                err_shot_b64 = .Some(bs)
+            } else {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed error_shot_b64 in batch reply"),
+                }
+            }
+        } else {
+            f.value.skip_value() catch {
+                std.json.Bad { .. } => return .Err("malformed batch RPC reply field"),
+            }
+        }
+    }
+
+    if ok_val && completed == 0u64 && records.is_empty() {
+        completed = step_ops.len()
+    }
+
+    let w = std.json.Writer.with_capacity(512u64 + records.len() * 80u64)
+    w.begin_object()
+    w.field_bool("ok", ok_val)
+    w.field_str("flow", flow_name)
+    w.field_u64("steps_total", step_ops.len())
+    w.field_u64("steps_completed", completed)
+    if failed_step_opt is .Some(fi) {
+        w.field_u64("failed_step", fi)
+    }
+    let safe_err_msg = if ok_val { "" } else { redact_url_for_log(err_msg) }
+    if !ok_val {
+        w.field_str("code", if code_val.is_empty() { "rpc_failed" } else { code_val })
+        w.field_str("error", safe_err_msg)
+    }
+    w.field_bool("dispatched", dispatched_any)
+    w.field_u64("elapsed_ms", elapsed_ms)
+    w.key("steps")
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < records.len() {
+        let st = records[i]
+        w.begin_object()
+        w.field_u64("index", st.index)
+        w.field_str("op", st.op)
+        w.field_bool("ok", st.ok)
+        w.field_u64("elapsed_ms", st.elapsed_ms)
+        w.field_bool("dispatched", st.dispatched)
+        w.field_bool("healed", st.healed)
+        w.end_object()
+        i += 1u64
+    }
+    w.end_array()
+    if err_ui_raw is .Some(ujson) {
+        w.field_raw("error_ui", ujson) catch {
+            std.json.Bad { .. } => return .Err("malformed error_ui JSON in batch reply"),
+        }
+    }
+    if err_shot_b64 is .Some(b64) {
+        w.field_str("error_shot_b64", b64)
+    }
+    w.end_object()
+    .Ok((ok_val, safe_err_msg, w.finish()))
+}

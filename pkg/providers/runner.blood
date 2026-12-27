@@ -15,6 +15,7 @@ pub enum ProviderErrorKind {
     CommandFailed
     TimedOut
     NotInstalled
+    InvalidArgs
 }
 
 pub fn ProviderErrorKind.code(k: ProviderErrorKind) -> str {
@@ -23,6 +24,7 @@ pub fn ProviderErrorKind.code(k: ProviderErrorKind) -> str {
         .CommandFailed => "CommandFailed"
         .TimedOut => "TimedOut"
         .NotInstalled => "NotInstalled"
+        .InvalidArgs => "InvalidArgs"
     }
 }
 
@@ -54,6 +56,10 @@ pub fn err_exec_failed(program: str, detail: str) -> ProviderError {
     ProviderError { kind: .ExecFailed, message: "failed to start '$program': $detail" }
 }
 
+pub fn err_invalid_args(detail: str) -> ProviderError {
+    ProviderError { kind: .InvalidArgs, message: detail.clone() }
+}
+
 @derive(Eq, Show)
 pub struct WorkerEnv {
     pub android_home: str = ""
@@ -67,6 +73,11 @@ pub struct WorkerEnv {
     pub adb_server_socket: str = ""
     pub adb_server_address: str = ""
     pub adb_server_port: str = ""
+    pub android_adb_server_socket: str = ""
+    pub hydraulics_mux_socket: str = ""
+    pub hydraulics_no_mux: str = ""
+    pub hydraulics_server_jar: str = ""
+    pub hydraulics_server_path: str = ""
     pub cradle_config: str = ""
 }
 
@@ -83,6 +94,11 @@ pub fn capture_worker_env() -> WorkerEnv needs { Runner } {
         adb_server_socket: Runner.env_var("ADB_SERVER_SOCKET") ?? "",
         adb_server_address: Runner.env_var("ANDROID_ADB_SERVER_ADDRESS") ?? "",
         adb_server_port: Runner.env_var("ANDROID_ADB_SERVER_PORT") ?? "",
+        android_adb_server_socket: Runner.env_var("ANDROID_ADB_SERVER_SOCKET") ?? "",
+        hydraulics_mux_socket: Runner.env_var("HYDRAULICS_MUX_SOCKET") ?? "",
+        hydraulics_no_mux: Runner.env_var("HYDRAULICS_NO_MUX") ?? "",
+        hydraulics_server_jar: Runner.env_var("HYDRAULICS_SERVER_JAR") ?? "",
+        hydraulics_server_path: Runner.env_var("HYDRAULICS_SERVER_PATH") ?? "",
         cradle_config: Runner.env_var("CRADLE_CONFIG") ?? "",
     }
 }
@@ -121,6 +137,21 @@ priv fn worker_env_var(env: WorkerEnv, key: str) -> Option<str> {
     if key == "ANDROID_ADB_SERVER_PORT" && !env.adb_server_port.is_empty() {
         return .Some(env.adb_server_port.clone())
     }
+    if key == "ANDROID_ADB_SERVER_SOCKET" && !env.android_adb_server_socket.is_empty() {
+        return .Some(env.android_adb_server_socket.clone())
+    }
+    if key == "HYDRAULICS_MUX_SOCKET" && !env.hydraulics_mux_socket.is_empty() {
+        return .Some(env.hydraulics_mux_socket.clone())
+    }
+    if key == "HYDRAULICS_NO_MUX" && !env.hydraulics_no_mux.is_empty() {
+        return .Some(env.hydraulics_no_mux.clone())
+    }
+    if key == "HYDRAULICS_SERVER_JAR" && !env.hydraulics_server_jar.is_empty() {
+        return .Some(env.hydraulics_server_jar.clone())
+    }
+    if key == "HYDRAULICS_SERVER_PATH" && !env.hydraulics_server_path.is_empty() {
+        return .Some(env.hydraulics_server_path.clone())
+    }
     if key == "CRADLE_CONFIG" && !env.cradle_config.is_empty() {
         return .Some(env.cradle_config.clone())
     }
@@ -138,6 +169,7 @@ pub service Runner {
     fn list_dir(path: str) -> Vec<str>
     fn ensure_private_dir(path: str) -> bool
     fn write_file(path: str, content: str) fails { ProviderError }
+    fn write_file_bytes(path: str, move data: Vec<u8>) fails { ProviderError }
     fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError }
     fn random_bytes(count: u64) -> Vec<u8>
     fn now_ns() -> u64
@@ -150,6 +182,8 @@ pub service Runner {
     fn pid_alive(pid: u32) -> bool
     fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str>
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str>
+    fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
+    fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str>
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>>
     fn read_private_cache(path: str) -> Option<str>
@@ -168,6 +202,7 @@ pub shareable service SharedRunner {
     fn list_dir(path: str) -> Vec<str>
     fn ensure_private_dir(path: str) -> bool
     fn write_file(path: str, content: str) fails { ProviderError }
+    fn write_file_bytes(path: str, move data: Vec<u8>) fails { ProviderError }
     fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError }
     fn random_bytes(count: u64) -> Vec<u8>
     fn now_ns() -> u64
@@ -178,6 +213,9 @@ pub shareable service SharedRunner {
     fn remove_file_quiet(path: str)
     fn sleep_ms(ms: u64)
     fn pid_alive(pid: u32) -> bool
+    fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str>
+    fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
+    fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str>
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>>
     fn read_private_cache(path: str) -> Option<str>
@@ -190,9 +228,116 @@ const UNIX_IPC_READ_CHUNK_BYTES: u64 = 65_536
 const MAX_SYMLINK_HOPS: u32 = 32u32
 const MAX_CANON_STEPS: u32 = 1024u32
 const MCP_MAX_SCREENSHOT_BYTES: u64 = 134_217_728u64
+const POSIX_S_IFMT: u16 = 0o170000u16
+const POSIX_S_IFDIR: u16 = 0o040000u16
+const POSIX_S_IFLNK: u16 = 0o120000u16
+const POSIX_S_IFSOCK: u16 = 0o140000u16
+const POSIX_PERM_MASK: u16 = 0o7777u16
 
 priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
     if deadline_ns > now_ns { deadline_ns - now_ns } else { 0 }
+}
+
+/// Mirrors `hydraulics` `ipc_probe_owned_socket` + `ipc_verify_private_socket_0600` BEFORE
+/// connecting or sending any bytes on `mux.sock`:
+/// - Parent directory is opened with `O_DIRECTORY | O_NOFOLLOW` and verified to be a real
+///   directory owned by current EUID (and mode `0700` when `require_parent_0700` is true).
+/// - Socket path is checked via `fstatat(..., AT_SYMLINK_NOFOLLOW)`: missing path returns
+///   `"ConnectUnavailable"`; symlink, non-socket, wrong owner, or mode != `0600` returns
+///   `"SecurityRejected"`.
+priv fn verify_private_unix_socket_path(
+    socket_path: str,
+    require_parent_0700: bool,
+) -> Result<u32, str> needs { std.os.Libc } {
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) {
+        return .Err("SecurityRejected")
+    }
+    let .Some((parent_dir, base)) = cradle_core.split_abs_path(socket_path) else {
+        return .Err("SecurityRejected")
+    }
+    let .Some(euid) = std.os.current_euid() else {
+        return .Err("SecurityRejected")
+    }
+    let dir_fd = std.os.DirFd.open_dir_nofollow(parent_dir) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT {
+                return .Err("ConnectUnavailable")
+            }
+            return .Err("SecurityRejected")
+        }
+    }
+    defer std.os.DirFd.close_quiet(move dir_fd)
+    let dst = dir_fd.borrow().fstat() catch {
+        std.os.Errno { .. } => return .Err("SecurityRejected"),
+    }
+    let dmode = std.sys.stat_mode(dst)
+    if (dmode & POSIX_S_IFMT) != POSIX_S_IFDIR || std.sys.stat_uid(dst) != euid {
+        return .Err("SecurityRejected")
+    }
+    let sst = dir_fd.fstatat(base, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT {
+                return .Err("ConnectUnavailable")
+            }
+            return .Err("SecurityRejected")
+        }
+    }
+    if require_parent_0700 && (dmode & POSIX_PERM_MASK) != 0o0700u16 {
+        return .Err("SecurityRejected")
+    }
+    let smode = std.sys.stat_mode(sst)
+    let stype = smode & POSIX_S_IFMT
+    if stype == POSIX_S_IFLNK || stype != POSIX_S_IFSOCK {
+        return .Err("SecurityRejected")
+    }
+    if std.sys.stat_uid(sst) != euid {
+        return .Err("SecurityRejected")
+    }
+    if (smode & POSIX_PERM_MASK) != 0o0600u16 {
+        return .Err("SecurityRejected")
+    }
+    .Ok(euid)
+}
+
+priv fn unix_connect_bounded(
+    socket_path: str,
+    deadline_ns: u64,
+    private_socket: bool,
+) -> Result<std.os.Fd, str> needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Err("Timeout")
+        }
+        let res: Result<std.os.Fd, std.os.Errno> = try {
+            .Ok(std.os.unix_connect_nonblocking(socket_path)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move res {
+            .Ok(fd) => return .Ok(move fd)
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.ENOENT || code == std.os.ECONNREFUSED {
+                    return .Err("ConnectUnavailable")
+                }
+                if code == std.os.EAGAIN || code == std.os.EINTR || code == std.os.EINPROGRESS {
+                    let now_ns = std.sys.Clock.now()
+                    if now_ns >= deadline_ns {
+                        return .Err("Timeout")
+                    }
+                    let rem_ns = deadline_ns - now_ns
+                    let wait_ns = if rem_ns > 5_000_000u64 { 5_000_000u64 } else { rem_ns }
+                    if (try std.tasks.sleep(std.time.nanos(wait_ns))) is .Err(_) {
+                        return .Err("Timeout")
+                    }
+                    continue
+                }
+                if private_socket {
+                    return .Err("SecurityRejected")
+                }
+                return .Err("ConnectUnavailable")
+            }
+        }
+    }
 }
 
 priv fn sys_unix_roundtrip_core(
@@ -201,19 +346,38 @@ priv fn sys_unix_roundtrip_core(
     deadline_ns: u64,
     max_bytes: u64,
     strict_bounded: bool,
-) -> Result<str, str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let fd = std.sys.Unix.connect(socket_path) catch {
-        std.sys.IoError { .. } => return .Err("Unavailable"),
+    private_socket: bool,
+    require_parent_0700: bool,
+    require_eof: bool,
+) -> Result<str, str> needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if std.sys.Clock.now() >= deadline_ns {
+        return .Err("Timeout")
     }
+    let expected_euid: u32 = 0u32
+    if private_socket {
+        expected_euid = verify_private_unix_socket_path(socket_path, require_parent_0700)?
+    }
+    if std.sys.Clock.now() >= deadline_ns {
+        return .Err("Timeout")
+    }
+    let fd = unix_connect_bounded(socket_path, deadline_ns, private_socket)?
     defer std.sys.Net.close_quiet(move fd)
+    if private_socket {
+        let peer = std.os.unix_peer(fd) catch {
+            std.os.Errno { .. } => return .Err("SecurityRejected"),
+        }
+        if peer.uid() != expected_euid {
+            return .Err("SecurityRejected")
+        }
+    }
     if std.sys.Clock.now() >= deadline_ns {
         return .Err("Timeout")
     }
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
-        return .Err("Unavailable")
+        return .Err("ConnectUnavailable")
     }
     let poller = std.sys.Poll.open() catch {
-        std.sys.IoError { .. } => return .Err("Unavailable"),
+        std.sys.IoError { .. } => return .Err("ConnectUnavailable"),
     }
     defer {
         let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
@@ -221,33 +385,61 @@ priv fn sys_unix_roundtrip_core(
     }
     let write_interest = std.sys.Interest.of(.Writable)
     if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: UNIX_IPC_POLL_TOKEN }, write_interest)) is .Err(_) {
-        return .Err("Unavailable")
+        return .Err("ConnectUnavailable")
     }
 
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
     let req: [u8] = payload
     let sent: u64 = 0
     while sent < req.len() {
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Err("Timeout")
+        }
         let step: Result<u64, std.sys.IoError> = try {
             .Ok(std.sys.Net.send_vectored2(fd, req[sent..req.len()], b"")?)
         } catch {
             e => .Err(e),
         }
         match step {
-            .Ok(0) => return .Err("Unavailable")
+            .Ok(0) => return .Err("Disconnected")
             .Ok(n) => sent += n
             .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .Other { code } && code == std.os.EINTR {
+                    if std.sys.Clock.now() >= deadline_ns {
+                        return .Err("Timeout")
+                    }
+                    continue
+                }
                 if kind is .WouldBlock {
                     let now_ns = std.sys.Clock.now()
                     if now_ns >= deadline_ns {
                         return .Err("Timeout")
                     }
                     events.clear()
-                    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns))) catch {
-                        std.sys.IoError { .. } => return .Err("Unavailable"),
+                    let wait_res: Result<u64, std.sys.IoError> = try {
+                        .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns)))?)
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match wait_res {
+                        .Ok(0) => {
+                            if std.sys.Clock.now() >= deadline_ns {
+                                return .Err("Timeout")
+                            }
+                        }
+                        .Ok(_) => ()
+                        .Err(std.sys.IoError { kind: wkind, .. }) => {
+                            if wkind is .Other { code: wcode } && wcode == std.os.EINTR {
+                                if std.sys.Clock.now() >= deadline_ns {
+                                    return .Err("Timeout")
+                                }
+                                continue
+                            }
+                            return .Err("IoError")
+                        }
                     }
                 } else {
-                    return .Err("Unavailable")
+                    return .Err("Disconnected")
                 }
             }
         }
@@ -255,15 +447,18 @@ priv fn sys_unix_roundtrip_core(
 
     let read_interest = std.sys.Interest.of(.Readable)
     if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: UNIX_IPC_POLL_TOKEN }, read_interest)) is .Err(_) {
-        return .Err("Unavailable")
+        return .Err("IoError")
     }
 
     let reply = std.bytes.Bytes.with_capacity(4096)
-    let read_limit = if strict_bounded { max_bytes.saturating_add(1u64) } else { max_bytes }
+    let read_limit = if strict_bounded { max_bytes.saturating_add(2u64) } else { max_bytes }
     let newline_pos: Option<u64> = .None
     loop {
         if reply.len() >= read_limit {
             break
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Err("Timeout")
         }
         let prev_len = reply.len()
         let rem = read_limit - prev_len
@@ -287,22 +482,110 @@ priv fn sys_unix_roundtrip_core(
                     newline_pos = .Some(pos)
                     break
                 }
-                if strict_bounded && raw.len() > max_bytes {
+                if strict_bounded && (raw.len() > max_bytes.saturating_add(1u64) || (raw.len() == max_bytes.saturating_add(1u64) && raw[max_bytes] != '\r')) {
                     return .Err("ReplyTooLarge")
                 }
             }
             .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .Other { code } && code == std.os.EINTR {
+                    if std.sys.Clock.now() >= deadline_ns {
+                        return .Err("Timeout")
+                    }
+                    continue
+                }
                 if kind is .WouldBlock {
                     let now_ns = std.sys.Clock.now()
                     if now_ns >= deadline_ns {
                         return .Err("Timeout")
                     }
                     events.clear()
-                    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns))) catch {
-                        std.sys.IoError { .. } => return .Err("Unavailable"),
+                    let wait_res: Result<u64, std.sys.IoError> = try {
+                        .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns)))?)
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match wait_res {
+                        .Ok(0) => {
+                            if std.sys.Clock.now() >= deadline_ns {
+                                return .Err("Timeout")
+                            }
+                        }
+                        .Ok(_) => ()
+                        .Err(std.sys.IoError { kind: wkind, .. }) => {
+                            if wkind is .Other { code: wcode } && wcode == std.os.EINTR {
+                                if std.sys.Clock.now() >= deadline_ns {
+                                    return .Err("Timeout")
+                                }
+                                continue
+                            }
+                            return .Err("IoError")
+                        }
                     }
                 } else {
-                    return .Err("Unavailable")
+                    return .Err("Disconnected")
+                }
+            }
+        }
+    }
+    if strict_bounded {
+        if newline_pos is .Some(pos) {
+            if pos + 1u64 < reply.len() {
+                return .Err("MalformedFraming")
+            }
+            if require_eof {
+                let trailing = std.bytes.Bytes.with_capacity(1u64)
+                loop {
+                    if std.sys.Clock.now() >= deadline_ns {
+                        return .Err("Timeout")
+                    }
+                    let eof_step: Result<u64, std.sys.IoError> = try {
+                        .Ok(std.sys.Net.recv_upto(fd, mut trailing, 1u64)?)
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match eof_step {
+                        .Ok(0) => break
+                        .Ok(_) => return .Err("MalformedFraming")
+                        .Err(std.sys.IoError { kind, .. }) => {
+                            if kind is .Other { code } && code == std.os.EINTR {
+                                if std.sys.Clock.now() >= deadline_ns {
+                                    return .Err("Timeout")
+                                }
+                                continue
+                            }
+                            if kind is .WouldBlock {
+                                let now_ns = std.sys.Clock.now()
+                                if now_ns >= deadline_ns {
+                                    return .Err("Timeout")
+                                }
+                                events.clear()
+                                let wait_res: Result<u64, std.sys.IoError> = try {
+                                    .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns)))?)
+                                } catch {
+                                    e => .Err(e),
+                                }
+                                match wait_res {
+                                    .Ok(0) => {
+                                        if std.sys.Clock.now() >= deadline_ns {
+                                            return .Err("Timeout")
+                                        }
+                                    }
+                                    .Ok(_) => ()
+                                    .Err(std.sys.IoError { kind: wkind, .. }) => {
+                                        if wkind is .Other { code: wcode } && wcode == std.os.EINTR {
+                                            if std.sys.Clock.now() >= deadline_ns {
+                                                return .Err("Timeout")
+                                            }
+                                            continue
+                                        }
+                                        return .Err("IoError")
+                                    }
+                                }
+                            } else {
+                                return .Err("Disconnected")
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -312,13 +595,19 @@ priv fn sys_unix_roundtrip_core(
         raw
     } else {
         match newline_pos {
-            .Some(pos) => raw[0..pos]
+            .Some(pos) => {
+                let end = if pos > 0u64 && raw[pos - 1u64] == '\r' { pos - 1u64 } else { pos }
+                if end > max_bytes {
+                    return .Err("ReplyTooLarge")
+                }
+                raw[0..end]
+            }
             .None => {
                 if raw.len() > max_bytes {
                     return .Err("ReplyTooLarge")
                 }
                 if raw.is_empty() {
-                    return .Err("Unavailable")
+                    return .Err("Disconnected")
                 }
                 raw
             }
@@ -326,7 +615,7 @@ priv fn sys_unix_roundtrip_core(
     }
     match try std.text.from_utf8_slice(slice) {
         .Ok(text) => .Ok(text)
-        .Err(_) => .Err("Unavailable")
+        .Err(_) => .Err("IoError")
     }
 }
 
@@ -335,32 +624,71 @@ priv fn sys_unix_roundtrip_bounded(
     payload: str,
     timeout_ms: u64,
     max_bytes: u64,
-) -> Result<str, str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+) -> Result<str, str> needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     if socket_path.is_empty() || timeout_ms == 0u64 || max_bytes == 0u64 {
-        return .Err("Unavailable")
+        return .Err("ConnectUnavailable")
     }
     let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
     try {
         with_timeout(std.time.millis(timeout_ms.to_i64())) {
-            sys_unix_roundtrip_core(socket_path, payload, deadline_ns, max_bytes, true)
+            sys_unix_roundtrip_core(socket_path, payload, deadline_ns, max_bytes, true, false, false, false)
         }
     } catch {
         std.tasks.Timeout {} => .Err("Timeout")
     }
 }
 
+priv fn sys_unix_roundtrip_private_until(
+    socket_path: str,
+    payload: str,
+    deadline_ns: u64,
+    max_bytes: u64,
+    require_parent_0700: bool,
+) -> Result<str, str> needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if socket_path.is_empty() || max_bytes == 0u64 {
+        return .Err("SecurityRejected")
+    }
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= deadline_ns {
+        return .Err("Timeout")
+    }
+    let rem_ns = deadline_ns - now_ns
+    let cap_ns = if rem_ns > 86_400_000_000_000u64 { 86_400_000_000_000u64 } else { rem_ns }
+    try {
+        with_timeout(std.time.nanos(cap_ns)) {
+            sys_unix_roundtrip_core(socket_path, payload, deadline_ns, max_bytes, true, true, require_parent_0700, true)
+        }
+    } catch {
+        std.tasks.Timeout {} => .Err("Timeout")
+    }
+}
+
+priv fn sys_unix_roundtrip_private(
+    socket_path: str,
+    payload: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+    require_parent_0700: bool,
+) -> Result<str, str> needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if socket_path.is_empty() || timeout_ms == 0u64 || max_bytes == 0u64 {
+        return .Err("SecurityRejected")
+    }
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    sys_unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700)
+}
+
 priv fn sys_unix_roundtrip(
     socket_path: str,
     payload: str,
     timeout_ms: u64,
-) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+) -> Option<str> needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     if socket_path.is_empty() || timeout_ms == 0u64 {
         return .None
     }
     let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
     let res = try {
         with_timeout(std.time.millis(timeout_ms.to_i64())) {
-            sys_unix_roundtrip_core(socket_path, payload, deadline_ns, UNIX_IPC_MAX_REPLY_BYTES, false)
+            sys_unix_roundtrip_core(socket_path, payload, deadline_ns, UNIX_IPC_MAX_REPLY_BYTES, false, false, false, false)
         }
     } catch {
         std.tasks.Timeout {} => .Err("Timeout")
@@ -422,6 +750,9 @@ priv fn sys_adb_tcp_query_fd(
     let req: [u8] = req_str
     let sent: u64 = 0
     while sent < req.len() {
+        if std.sys.Clock.now() >= deadline_ns {
+            return .None
+        }
         let step: Result<u64, std.sys.IoError> = try {
             .Ok(std.sys.Net.send_vectored2(fd, req[sent..req.len()], b"")?)
         } catch {
@@ -1352,6 +1683,27 @@ priv fn fs_write_file_text(path: str, content: str) needs { std.sys.Fs } fails {
     }
 }
 
+priv fn fs_write_file_bytes(path: str, move data: Vec<u8>) needs { std.sys.Fs } fails { ProviderError } {
+    if path.is_empty() || cradle_core.has_ascii_ctl_byte(path) {
+        fail err_exec_failed("fs", "invalid destination path '$path'")
+    }
+    let parent: Option<str> = try { std.path.parent(path)? }
+    if parent is .Some(dir) {
+        if !dir.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                std.sys.IoError { .. } => fail err_exec_failed("fs", "could not create directory $dir")
+            }
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(path, data.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail err_exec_failed("fs", "could not write $path")
+    }
+}
+
 priv fn sys_random_bytes(count: u64) -> Vec<u8> needs { std.sys.Random } {
     let opt: Option<Vec<u8>> = try { std.sys.Random.bytes(count)? }
     match opt {
@@ -1371,6 +1723,7 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
     fn list_dir(path: str) -> Vec<str> { fs_list_dir(path) }
     fn ensure_private_dir(path: str) -> bool { fs_ensure_private_dir(path) }
     fn write_file(path: str, content: str) fails { ProviderError } { fs_write_file_text(path, content)? }
+    fn write_file_bytes(path: str, move data: Vec<u8>) fails { ProviderError } { fs_write_file_bytes(path, move data)? }
     fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError } { fs_write_private_file_no_clobber(path, content)? }
     fn random_bytes(count: u64) -> Vec<u8> { sys_random_bytes(count) }
     fn now_ns() -> u64 { std.sys.Clock.now() }
@@ -1383,6 +1736,8 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
     fn pid_alive(pid: u32) -> bool { sys_pid_alive(pid) }
     fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str> { sys_unix_roundtrip(socket_path, payload, timeout_ms) }
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
+    fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
+    fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { sys_adb_tcp_query(host, port, service_cmd, timeout_ms) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
     fn read_private_cache(path: str) -> Option<str> { fs_read_private_cache(path) }
@@ -1401,6 +1756,7 @@ pub layer Runner.Worker(env: WorkerEnv): Runner needs { std.sys.Process, std.sys
     fn list_dir(path: str) -> Vec<str> { fs_list_dir(path) }
     fn ensure_private_dir(path: str) -> bool { fs_ensure_private_dir(path) }
     fn write_file(path: str, content: str) fails { ProviderError } { fs_write_file_text(path, content)? }
+    fn write_file_bytes(path: str, move data: Vec<u8>) fails { ProviderError } { fs_write_file_bytes(path, move data)? }
     fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError } { fs_write_private_file_no_clobber(path, content)? }
     fn random_bytes(count: u64) -> Vec<u8> { sys_random_bytes(count) }
     fn now_ns() -> u64 { std.sys.Clock.now() }
@@ -1413,6 +1769,8 @@ pub layer Runner.Worker(env: WorkerEnv): Runner needs { std.sys.Process, std.sys
     fn pid_alive(pid: u32) -> bool { sys_pid_alive(pid) }
     fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str> { sys_unix_roundtrip(socket_path, payload, timeout_ms) }
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
+    fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
+    fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { sys_adb_tcp_query(host, port, service_cmd, timeout_ms) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
     fn read_private_cache(path: str) -> Option<str> { fs_read_private_cache(path) }
@@ -1431,6 +1789,7 @@ pub layer SharedRunner.Worker(env: WorkerEnv): SharedRunner needs { std.sys.Proc
     fn list_dir(path: str) -> Vec<str> { fs_list_dir(path) }
     fn ensure_private_dir(path: str) -> bool { fs_ensure_private_dir(path) }
     fn write_file(path: str, content: str) fails { ProviderError } { fs_write_file_text(path, content)? }
+    fn write_file_bytes(path: str, move data: Vec<u8>) fails { ProviderError } { fs_write_file_bytes(path, move data)? }
     fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError } { fs_write_private_file_no_clobber(path, content)? }
     fn random_bytes(count: u64) -> Vec<u8> { sys_random_bytes(count) }
     fn now_ns() -> u64 { std.sys.Clock.now() }
@@ -1441,6 +1800,9 @@ pub layer SharedRunner.Worker(env: WorkerEnv): SharedRunner needs { std.sys.Proc
     fn remove_file_quiet(path: str) { fs_remove_file_quiet(path) }
     fn sleep_ms(ms: u64) { std.time.sleep(std.time.millis(ms.to_i64())) }
     fn pid_alive(pid: u32) -> bool { sys_pid_alive(pid) }
+    fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
+    fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
+    fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { sys_adb_tcp_query(host, port, service_cmd, timeout_ms) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
     fn read_private_cache(path: str) -> Option<str> { fs_read_private_cache(path) }
@@ -1459,6 +1821,7 @@ pub layer Runner.FromShared: Runner needs { SharedRunner } {
     fn list_dir(path: str) -> Vec<str> { SharedRunner.list_dir(path) }
     fn ensure_private_dir(path: str) -> bool { SharedRunner.ensure_private_dir(path) }
     fn write_file(path: str, content: str) fails { ProviderError } { SharedRunner.write_file(path, content)? }
+    fn write_file_bytes(path: str, move data: Vec<u8>) fails { ProviderError } { SharedRunner.write_file_bytes(path, move data)? }
     fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError } { SharedRunner.write_private_file_no_clobber(path, content)? }
     fn random_bytes(count: u64) -> Vec<u8> { SharedRunner.random_bytes(count) }
     fn now_ns() -> u64 { SharedRunner.now_ns() }
@@ -1470,7 +1833,9 @@ pub layer Runner.FromShared: Runner needs { SharedRunner } {
     fn sleep_ms(ms: u64) { SharedRunner.sleep_ms(ms) }
     fn pid_alive(pid: u32) -> bool { SharedRunner.pid_alive(pid) }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { SharedRunner.unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
+    fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { SharedRunner.unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
+    fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { SharedRunner.unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { SharedRunner.adb_tcp_query(host, port, service_cmd, timeout_ms) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { SharedRunner.list_avd_inis(dir_path) }
     fn read_private_cache(path: str) -> Option<str> { SharedRunner.read_private_cache(path) }

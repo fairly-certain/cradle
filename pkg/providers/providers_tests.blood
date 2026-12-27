@@ -144,6 +144,7 @@ layer FakeRunner: Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -155,7 +156,9 @@ layer FakeRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -352,6 +355,7 @@ layer FakeStaleFocusRunner(move focus_calls: std.sync.Atomic<u64>): Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -363,7 +367,9 @@ layer FakeStaleFocusRunner(move focus_calls: std.sync.Atomic<u64>): Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -387,6 +393,7 @@ layer FakeMissingHydraulicsRunner: Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -398,7 +405,9 @@ layer FakeMissingHydraulicsRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -503,6 +512,7 @@ layer FakeAdbNoHydraulicsRunner: Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -514,7 +524,9 @@ layer FakeAdbNoHydraulicsRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -579,6 +591,7 @@ layer FakeNoLibusbRunner: Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -590,7 +603,9 @@ layer FakeNoLibusbRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -630,6 +645,7 @@ layer FakeLibusbNoAdbRunner: Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -641,7 +657,9 @@ layer FakeLibusbNoAdbRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -690,6 +708,7 @@ layer FakeMissingServerJarRunner: Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -701,7 +720,9 @@ layer FakeMissingServerJarRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -768,6 +789,7 @@ layer FakeIncompatibleServerJarRunner: Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -779,7 +801,9 @@ layer FakeIncompatibleServerJarRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -885,6 +909,7 @@ layer FakeLinuxProcRunner(move hyd_calls: std.sync.Shared<std.sync.Atomic<u64>>)
     }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -896,7 +921,9 @@ layer FakeLinuxProcRunner(move hyd_calls: std.sync.Shared<std.sync.Atomic<u64>>)
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -957,6 +984,7 @@ layer FakeFastPathRunner(move ssh_calls: std.sync.Shared<std.sync.Atomic<u64>>, 
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -968,7 +996,9 @@ layer FakeFastPathRunner(move ssh_calls: std.sync.Shared<std.sync.Atomic<u64>>, 
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -1076,6 +1106,7 @@ layer FakeMuxRunner(
         path == "/run/user/1000/cradle-ssh"
     }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -1087,7 +1118,9 @@ layer FakeMuxRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -1170,6 +1203,7 @@ layer FakeRouteFallbackRunner(move adb_devices_calls: std.sync.Shared<std.sync.A
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -1181,7 +1215,9 @@ layer FakeRouteFallbackRunner(move adb_devices_calls: std.sync.Shared<std.sync.A
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -1237,6 +1273,7 @@ layer FakeXdgDirRunner(xdg_dir: str): Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { true }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -1248,7 +1285,9 @@ layer FakeXdgDirRunner(xdg_dir: str): Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -1380,6 +1419,7 @@ layer FakeMacSessionsRunner(
     }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -1403,7 +1443,9 @@ layer FakeMacSessionsRunner(
         }
         .None
     }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -1462,6 +1504,7 @@ layer FakeMacRetryPingRunner(move ping_calls: std.sync.Shared<std.sync.Atomic<u6
     }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -1485,7 +1528,9 @@ layer FakeMacRetryPingRunner(move ping_calls: std.sync.Shared<std.sync.Atomic<u6
         }
         .None
     }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -1587,6 +1632,7 @@ layer FakePeerRouteRunner(
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -1598,7 +1644,9 @@ layer FakePeerRouteRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -1761,6 +1809,7 @@ layer FakeDirectFocusRunner(
     }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -1777,7 +1826,9 @@ layer FakeDirectFocusRunner(
         }
         reply.clone()
     }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -2026,6 +2077,7 @@ layer FakeZeroAdbMirrorRunner(
     }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -2043,7 +2095,9 @@ layer FakeZeroAdbMirrorRunner(
         }
         reply.clone()
     }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -2268,6 +2322,7 @@ layer FakeSingleAdbFallbackRunner(
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -2279,7 +2334,9 @@ layer FakeSingleAdbFallbackRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -2460,6 +2517,7 @@ layer FakeThreeIdenticalPhonesRunner(
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -2471,7 +2529,9 @@ layer FakeThreeIdenticalPhonesRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -2535,6 +2595,7 @@ layer FakePeerCollisionTwoOnMacRunner(
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -2546,7 +2607,9 @@ layer FakePeerCollisionTwoOnMacRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -2638,6 +2701,7 @@ layer FakeLocalPeerEmulatorRunner(
     }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -2659,7 +2723,9 @@ layer FakeLocalPeerEmulatorRunner(
         }
         .None
     }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -2757,6 +2823,7 @@ layer FakePeerOnlySessionRunner(move ipc_calls: std.sync.Shared<std.sync.Atomic<
     }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -2771,7 +2838,9 @@ layer FakePeerOnlySessionRunner(move ipc_calls: std.sync.Shared<std.sync.Atomic<
         std.sync.Shared.with(ipc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
         .Some("ok\n")
     }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -2837,6 +2906,7 @@ layer FakeAliasSlugCollisionRunner(
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -2848,7 +2918,9 @@ layer FakeAliasSlugCollisionRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -2917,6 +2989,7 @@ layer FakePeerDirectUnavailableRunner(
     }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -2933,7 +3006,9 @@ layer FakePeerDirectUnavailableRunner(
         }
         .None
     }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -3052,6 +3127,7 @@ layer FakeCliFocusExitRunner(
     }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -3063,7 +3139,9 @@ layer FakeCliFocusExitRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -3159,6 +3237,7 @@ layer FakeHomeTrailingSlashRunner: Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -3170,7 +3249,9 @@ layer FakeHomeTrailingSlashRunner: Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -3252,6 +3333,7 @@ layer FakeIpcV2Runner(
     }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -3281,7 +3363,9 @@ layer FakeIpcV2Runner(
         }
         .None
     }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -3483,6 +3567,7 @@ priv layer FakeIpcMutationPolicyRunner(
     }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -3500,7 +3585,9 @@ priv layer FakeIpcMutationPolicyRunner(
         std.sync.Shared.with(ipc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
         .Some(reply.clone())
     }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -3644,6 +3731,7 @@ priv layer FakeAdbAmStartRunner(
     }
     fn ensure_private_dir(_path: str) -> bool { true }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -3660,7 +3748,9 @@ priv layer FakeAdbAmStartRunner(
         }
         .None
     }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -3980,6 +4070,7 @@ priv layer FakeAgentRpcRunner(
     }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -4008,7 +4099,9 @@ priv layer FakeAgentRpcRunner(
         }
         .None
     }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -4586,6 +4679,7 @@ priv layer FakeBadUiDumpRunner(dump_stdout: str): Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -4597,7 +4691,9 @@ priv layer FakeBadUiDumpRunner(dump_stdout: str): Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -4667,6 +4763,7 @@ priv layer FakeDupRpcErrorRunner(
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -4678,7 +4775,9 @@ priv layer FakeDupRpcErrorRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -4759,6 +4858,7 @@ priv layer FakeMuxDoctorRunner(mux_json: str): Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -4770,7 +4870,9 @@ priv layer FakeMuxDoctorRunner(mux_json: str): Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -4903,6 +5005,7 @@ priv layer FakeMcpRunner(
         path == "/run/user/1000/cradle/shots"
     }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -4924,7 +5027,9 @@ priv layer FakeMcpRunner(
         std.sync.Shared.with(ipc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
         .Some("{\"ok\":true,\"path\":\"/tmp/crop.webp\",\"width\":1080,\"height\":2424,\"bytes\":9999,\"elapsed_ms\":4}\n")
     }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -5162,6 +5267,7 @@ priv layer FakeNoMuxAndMuxWarnRunner(
         path == "/priv/xdg/cradle/shots" || path == "/priv/home/.cache/cradle/shots"
     }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0xabu8) }
     fn now_ns() -> u64 { 4242u64 }
@@ -5183,7 +5289,9 @@ priv layer FakeNoMuxAndMuxWarnRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -5575,6 +5683,7 @@ priv layer FakeWave2Runner(
     fn write_file(path: str, _content: str) fails { ProviderError } {
         std.sync.Shared.with_mutex(written_files, |mut v| { v.push(path.clone()) })
     }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(path: str, _content: str) fails { ProviderError } {
         std.sync.Shared.with_mutex(written_files, |mut v| { v.push(path.clone()) })
     }
@@ -5597,7 +5706,9 @@ priv layer FakeWave2Runner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -6334,6 +6445,7 @@ priv layer FakeWave3Runner(
     fn write_file(path: str, content: str) fails { ProviderError } {
         std.sync.Shared.with_mutex(written, |mut v| { v.push((path.clone(), content.clone())) })
     }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError } {
         if path.ends_with("/manifest.json") && mode == "manifest_clobber" {
             fail err_exec_failed("fs", "refusing to overwrite existing path or symlink '$path'")
@@ -6377,7 +6489,9 @@ priv layer FakeWave3Runner(
         }
         .None
     }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -6958,6 +7072,7 @@ priv layer FakeMutatingFlowRunner(
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0u8) }
     fn now_ns() -> u64 { 1_000_000_000u64 }
@@ -6969,7 +7084,9 @@ priv layer FakeMutatingFlowRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_sock: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -7181,6 +7298,7 @@ priv layer FakeManagedSessionRunner(
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 9u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -7215,6 +7333,8 @@ priv layer FakeManagedSessionRunner(
         }
         tool_reply.clone()
     }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -7471,7 +7591,9 @@ test "Runner.Live unix_roundtrip_bounded handles >128KiB managed session reply a
                             .Ok(cfd) => {
                                 defer std.sys.Net.close_quiet(move cfd)
                                 // BSD/macOS accept() inherits O_NONBLOCK from lfd; restore blocking mode for test I/O.
-                                let _ = try std.sys.Net.set_nonblocking(cfd, false)
+                                if (try std.sys.Net.set_nonblocking(cfd, false)) is .Err(_) {
+                                    continue
+                                }
                                 let buf = std.bytes.Bytes.with_capacity(1024)
                                 let _ = try { std.sys.Net.recv_upto(cfd, mut buf, 1024)? }
                                 if idx == 0u64 || idx == 2u64 {
@@ -7824,6 +7946,7 @@ priv layer FakeSdkEnvRunner(
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -7835,7 +7958,9 @@ priv layer FakeSdkEnvRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -7910,6 +8035,7 @@ priv layer FakeAvdFallbackRunner(
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -7921,7 +8047,9 @@ priv layer FakeAvdFallbackRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .Some("") }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -8051,6 +8179,7 @@ priv layer FakeZeroSpawnLocalRunner(
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -8062,7 +8191,9 @@ priv layer FakeZeroSpawnLocalRunner(
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, _timeout_ms: u64) -> Option<str> {
         std.sync.Shared.with(tcp_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
         if !tcp_ok || host != "127.0.0.1" || port != 5037u16 {
@@ -8241,6 +8372,7 @@ priv layer FakePeerCacheRunner(
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { true }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0u8) }
     fn now_ns() -> u64 { std.sync.Shared.with_mutex(state, |st| st.clock_ns) }
@@ -8251,6 +8383,9 @@ priv layer FakePeerCacheRunner(
     fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .Some("") }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(path: str) -> Option<str> {
@@ -8474,6 +8609,7 @@ priv layer ControlledLiveTcpAvdSharedRunner(avd_home: str, adb_sock: str): Share
     fn list_dir(path: str) -> Vec<str> { fs_list_dir(path) }
     fn ensure_private_dir(path: str) -> bool { fs_ensure_private_dir(path) }
     fn write_file(path: str, content: str) fails { ProviderError } { fs_write_file_text(path, content)? }
+    fn write_file_bytes(path: str, move data: Vec<u8>) fails { ProviderError } { fs_write_file_bytes(path, move data)? }
     fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError } { fs_write_private_file_no_clobber(path, content)? }
     fn random_bytes(count: u64) -> Vec<u8> { sys_random_bytes(count) }
     fn now_ns() -> u64 { std.sys.Clock.now() }
@@ -8484,6 +8620,9 @@ priv layer ControlledLiveTcpAvdSharedRunner(avd_home: str, adb_sock: str): Share
     fn remove_file_quiet(path: str) { fs_remove_file_quiet(path) }
     fn sleep_ms(ms: u64) { std.time.sleep(std.time.millis(ms.to_i64())) }
     fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { sys_adb_tcp_query(host, port, service_cmd, timeout_ms) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
     fn read_private_cache(path: str) -> Option<str> { fs_read_private_cache(path) }
@@ -8665,6 +8804,7 @@ priv layer BarrierMultiPeerSharedRunner(
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -8675,6 +8815,9 @@ priv layer BarrierMultiPeerSharedRunner(
     fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, service_cmd: str, _timeout_ms: u64) -> Option<str> {
         if service_cmd == "host:devices-l" {
             return .Some("")
@@ -8791,6 +8934,7 @@ priv layer ControlledDoctorSharedRunner: SharedRunner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -8801,6 +8945,9 @@ priv layer ControlledDoctorSharedRunner: SharedRunner {
     fn remove_file_quiet(_path: str) { () }
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -8842,4 +8989,2264 @@ test "run_doctor_parallel matches run_doctor canonical ordering" {
             assert doc_par.tools[7].name == "direct-usb"
         }
     }
+}
+
+// =============================================================================
+// Phase 2: Zero-Spawn In-Process `hydraulics-mux` Client Tests
+// =============================================================================
+
+priv fn phase2_str_with_byte(prefix: str, b: u8, suffix: str) -> str {
+    let p: [u8] = prefix
+    let s: [u8] = suffix
+    let buf = std.bytes.Bytes.with_capacity(p.len() + 1u64 + s.len())
+    buf.push_bytes(p)
+    buf.push_byte(b)
+    buf.push_bytes(s)
+    buf.to_str() ?? ""
+}
+
+priv fn phase2_test_png_bytes() -> Vec<u8> {
+    [
+        0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+    ]
+}
+
+priv fn phase2_test_snapshot_payload(w: u32, h: u32, fmt: u8, png: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(12u64 + png.len())
+    buf.push_byte(((w >> 24u32) & 0xffu32).to_u8())
+    buf.push_byte(((w >> 16u32) & 0xffu32).to_u8())
+    buf.push_byte(((w >> 8u32) & 0xffu32).to_u8())
+    buf.push_byte((w & 0xffu32).to_u8())
+    buf.push_byte(((h >> 24u32) & 0xffu32).to_u8())
+    buf.push_byte(((h >> 16u32) & 0xffu32).to_u8())
+    buf.push_byte(((h >> 8u32) & 0xffu32).to_u8())
+    buf.push_byte((h & 0xffu32).to_u8())
+    buf.push_byte(fmt)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_bytes(png)
+    buf.view_of().to_vec()
+}
+
+priv fn phase2_encode_mux_ok_bytes(payload: [u8]) -> str {
+    let b64 = if payload.is_empty() {
+        ""
+    } else {
+        std.enc.base64_str(payload, .Standard)
+    }
+    let w = std.json.Writer.with_capacity(192u64 + b64.len())
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("code", "")
+    w.field_bool("dispatched", false)
+    w.field_bool("warm", true)
+    w.field_bool("mux_hit", true)
+    w.field_u64("elapsed_ms", 2u64)
+    w.field_str("payload_b64", b64)
+    w.field_str("error", "")
+    w.end_object()
+    w.finish()
+}
+
+priv fn phase2_encode_mux_ok_str(body: str) -> str {
+    let raw: [u8] = body
+    phase2_encode_mux_ok_bytes(raw)
+}
+
+priv fn phase2_encode_mux_err(code: str, dispatched: bool, error: str) -> str {
+    let w = std.json.Writer.with_capacity(192u64 + code.len() + error.len())
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("code", code)
+    w.field_bool("dispatched", dispatched)
+    w.field_bool("warm", false)
+    w.field_bool("mux_hit", false)
+    w.field_u64("elapsed_ms", 0u64)
+    w.field_str("payload_b64", "")
+    w.field_str("error", error)
+    w.end_object()
+    w.finish()
+}
+
+priv fn phase2_json_opt_bool(raw: str, key: str) -> bool {
+    let parsed: Option<bool> = try {
+        let c = std.json.Cursor.new(raw)
+        (c.opt_bool(key)?) ?? false
+    }
+    parsed ?? false
+}
+
+priv fn phase2_json_opt_u64(raw: str, key: str) -> Option<u64> {
+    let parsed: Option<Option<u64>> = try {
+        let c = std.json.Cursor.new(raw)
+        c.opt_u64(key)?
+    }
+    match parsed {
+        .Some(v) => v
+        .None => .None
+    }
+}
+
+priv fn phase2_parse_and_reply_mux(payload: str) -> Result<str, str> {
+    let trimmed = payload.trim()
+    let parsed: Option<Result<str, str>> = try {
+        let c = std.json.Cursor.new(trimmed)
+        if !(c.kind()? is .Object) {
+            return .Ok(phase2_encode_mux_err("invalid_args", false, "request must be object"))
+        }
+        let op = ""
+        let opcode: u64 = 0u64
+        let body_json = ""
+        let seen_op = false
+        let seen_opcode = false
+        let seen_serial = false
+        let seen_peer = false
+        let seen_adb_endpoint = false
+        let seen_body = false
+        let seen_timeout = false
+        let seen_cold_timeout = false
+        let seen_keys: Vec<str> = Vec.new<str>()
+        loop {
+            let .Some(f) = c.next_field()? else { break }
+            let key = f.key_str()?
+            let ki: u64 = 0u64
+            while ki < seen_keys.len() {
+                if seen_keys[ki] == key {
+                    return .Ok(phase2_encode_mux_err("invalid_args", false, "duplicate key"))
+                }
+                ki += 1u64
+            }
+            seen_keys.push(key.clone())
+            match key {
+                "op" => {
+                    op = f.value.as_str()?
+                    seen_op = true
+                }
+                "opcode" => {
+                    opcode = f.value.as_u64()?
+                    seen_opcode = true
+                }
+                "serial" => {
+                    let _ = f.value.as_str()?
+                    seen_serial = true
+                }
+                "peer" => {
+                    let _ = f.value.as_str()?
+                    seen_peer = true
+                }
+                "adb_endpoint" => {
+                    let _ = f.value.as_str()?
+                    seen_adb_endpoint = true
+                }
+                "body_json" => {
+                    body_json = f.value.as_str()?
+                    seen_body = true
+                }
+                "timeout_ms" => {
+                    let _ = f.value.as_u64()?
+                    seen_timeout = true
+                }
+                "cold_timeout_ms" => {
+                    let _ = f.value.as_u64()?
+                    seen_cold_timeout = true
+                }
+                _ => {
+                    f.value.skip_value()?
+                }
+            }
+        }
+        if !c.at_end() || !seen_op {
+            return .Ok(phase2_encode_mux_err("invalid_args", false, "missing op or trailing data"))
+        }
+        if op == "ping" {
+            return .Ok("{\"ok\":true,\"code\":\"\",\"dispatched\":false,\"warm\":false,\"mux_hit\":false,\"elapsed_ms\":0,\"payload_b64\":\"\",\"error\":\"\"}")
+        }
+        if op == "status" {
+            return .Ok("{\"ok\":true,\"running\":true,\"pid\":9911,\"socket\":\"/run/user/1000/hydraulics/sessions/mux.sock\",\"uptime_ms\":12000,\"idle_ttl_ms\":120000,\"connections\":[{\"peer\":\"\",\"serial\":\"SERMUX01\",\"rpc_count\":4,\"idle_ms\":50}],\"peer_tunnels\":[{\"peer\":\"mac\",\"port\":5038,\"idle_ms\":100}]}")
+        }
+        if op != "rpc" {
+            return .Ok(phase2_encode_mux_err("unsupported_op", false, "unknown op"))
+        }
+        if !seen_opcode || !seen_serial || !seen_peer || !seen_adb_endpoint || !seen_body || !seen_timeout || !seen_cold_timeout {
+            return .Ok(phase2_encode_mux_err("invalid_args", false, "missing rpc envelope fields"))
+        }
+        if opcode == cradle_core.HYD1_RPC_DEVICE_INFO.to_u64() {
+            return .Ok(phase2_encode_mux_ok_str("{\"ok\":true,\"model\":\"Pixel 9\",\"sdk\":35,\"width\":1080,\"height\":2400}"))
+        }
+        if opcode == cradle_core.HYD1_RPC_UI_TREE.to_u64() {
+            if phase2_json_opt_bool(body_json, "compact") {
+                return .Ok(phase2_encode_mux_ok_str("{\"display_id\":0,\"width\":1080,\"height\":2400,\"snapshot_id\":\"s-mux\",\"compact\":true,\"node_count\":1,\"truncated\":false,\"elements\":[{\"ref\":\"@e1\",\"text\":\"Continue\"}]}"))
+            }
+            return .Ok(phase2_encode_mux_ok_str("{\"display_id\":0,\"width\":1080,\"height\":2400,\"node_count\":1,\"truncated\":false,\"roots\":[{\"class\":\"android.widget.FrameLayout\",\"text\":\"Home\"}]}"))
+        }
+        if opcode == cradle_core.HYD1_RPC_SNAPSHOT.to_u64() {
+            let png = phase2_test_png_bytes()
+            let frame = phase2_test_snapshot_payload(1080u32, 2400u32, 1u8, png.view_of())
+            return .Ok(phase2_encode_mux_ok_bytes(frame.view_of()))
+        }
+        if opcode == cradle_core.HYD1_RPC_INPUT.to_u64()
+            || opcode == cradle_core.HYD1_RPC_OPEN_URL.to_u64()
+            || opcode == cradle_core.HYD1_RPC_LAUNCH_APP.to_u64()
+        {
+            return .Ok(phase2_encode_mux_ok_str("{}"))
+        }
+        if opcode == cradle_core.HYD1_RPC_SEMANTIC_ACTION.to_u64() {
+            return .Ok(phase2_encode_mux_ok_str("{\"ok\":true,\"dispatched\":true,\"elapsed_ms\":3}"))
+        }
+        if opcode == cradle_core.HYD1_RPC_WAIT.to_u64() {
+            return .Ok(phase2_encode_mux_ok_str("{\"ok\":true,\"matched\":true,\"elapsed_ms\":5}"))
+        }
+        if opcode == cradle_core.HYD1_RPC_BATCH.to_u64() {
+            return .Ok(phase2_encode_mux_ok_str("{\"ok\":true,\"dispatched\":true,\"elapsed_ms\":9,\"steps\":[{\"index\":0,\"ok\":true,\"elapsed_ms\":4,\"dispatched\":true}]}"))
+        }
+        if opcode == cradle_core.HYD1_RPC_LOGCAT.to_u64() {
+            return .Ok(phase2_encode_mux_ok_str("{\"ok\":true,\"lines\":[\"I/Test: ok\"],\"truncated\":false}"))
+        }
+        if opcode == cradle_core.HYD1_RPC_APP_STATE.to_u64() {
+            return .Ok(phase2_encode_mux_ok_str("{\"ok\":true,\"foreground_package\":\"com.example.app\",\"screen_on\":true}"))
+        }
+        .Ok(phase2_encode_mux_err("unsupported_op", false, "unknown opcode"))
+    }
+    match parsed {
+        .Some(res) => res
+        .None => .Ok(phase2_encode_mux_err("invalid_args", false, "malformed mux request JSON"))
+    }
+}
+
+priv struct FakePhase2MuxState {
+    proc_calls: u64
+    hyd_calls: u64
+    hyd_mux_calls: u64
+    adb_calls: u64
+    ssh_calls: u64
+    mux_calls: u64
+    hyd_args: Vec<str>
+    mux_reqs: Vec<str>
+    mux_sockets: Vec<str>
+    mux_timeouts: Vec<u64>
+    mux_deadlines: Vec<u64>
+    mux_require_parent_0700: Vec<bool>
+    written_byte_paths: Vec<str>
+    written_bytes: Vec<u8>
+    allow_doctor_probes: bool
+    forced_mux_reply: Option<Result<str, str>>
+    xdg_dir: str
+    home_dir: str
+    mux_sock_override: str
+    no_mux_env: str
+    adb_server_socket: str
+    android_adb_server_socket: str
+    adb_server_address: str
+    adb_server_port: str
+    hydraulics_server_jar: str
+    hydraulics_server_path: str
+    peer_adb_port: u16
+    peer_adb_reply: Option<str>
+    peer_mdns_reply: Option<str>
+    ssh_mdns_reply: str
+    ssh_adb_empty: bool
+}
+
+priv fn new_phase2_mux_state() -> FakePhase2MuxState {
+    FakePhase2MuxState {
+        proc_calls: 0u64,
+        hyd_calls: 0u64,
+        hyd_mux_calls: 0u64,
+        adb_calls: 0u64,
+        ssh_calls: 0u64,
+        mux_calls: 0u64,
+        hyd_args: Vec.new<str>(),
+        mux_reqs: Vec.new<str>(),
+        mux_sockets: Vec.new<str>(),
+        mux_timeouts: Vec.new<u64>(),
+        mux_deadlines: Vec.new<u64>(),
+        mux_require_parent_0700: Vec.new<bool>(),
+        written_byte_paths: Vec.new<str>(),
+        written_bytes: Vec.new<u8>(),
+        allow_doctor_probes: false,
+        forced_mux_reply: .None,
+        xdg_dir: "/run/user/1000",
+        home_dir: "",
+        mux_sock_override: "",
+        no_mux_env: "",
+        adb_server_socket: "",
+        android_adb_server_socket: "",
+        adb_server_address: "",
+        adb_server_port: "",
+        hydraulics_server_jar: "",
+        hydraulics_server_path: "",
+        peer_adb_port: 0u16,
+        peer_adb_reply: .None,
+        peer_mdns_reply: .None,
+        ssh_mdns_reply: "",
+        ssh_adb_empty: false,
+    }
+}
+
+priv layer FakePhase2MuxSharedRunner(
+    state: std.sync.Shared<std.sync.Mutex<FakePhase2MuxState>>,
+): SharedRunner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        std.sync.Shared.with_mutex(state, |mut st| {
+            st.proc_calls += 1u64
+            if program == "hydraulics" {
+                if args.len() >= 1u64 && args[0] == "mux" {
+                    st.hyd_mux_calls += 1u64
+                    return CmdResult {
+                        exit_code: 1,
+                        stdout: "",
+                        stderr: "must not spawn hydraulics mux",
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                if st.allow_doctor_probes && args.len() >= 1u64 && args[0] == "--version" {
+                    return CmdResult {
+                        exit_code: 0,
+                        stdout: "hydraulics 0.3.0\n",
+                        stderr: "",
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                if st.allow_doctor_probes && args.len() >= 2u64 && args[0] == "doctor" && args[1] == "--json" {
+                    return CmdResult {
+                        exit_code: 0,
+                        stdout: "{\"ok\":true,\"server_jar\":{\"found\":true,\"path\":\"/opt/h.jar\"},\"direct_usb\":{\"ok\":true,\"libusb\":true,\"adb_devices\":1,\"error\":\"\"}}\n",
+                        stderr: "",
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                st.hyd_calls += 1u64
+                st.hyd_args.push(std.text.join(args, " "))
+                if args.len() >= 1u64 && args[0] == "device-info" {
+                    return CmdResult {
+                        exit_code: 0,
+                        stdout: "{\"ok\":true,\"model\":\"Pixel 9\"}\n",
+                        stderr: "",
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                if args.len() >= 1u64 && args[0] == "act" {
+                    return CmdResult {
+                        exit_code: 0,
+                        stdout: "{\"ok\":true,\"target\":\"@e1\",\"dispatched\":true,\"elapsed_ms\":1}\n",
+                        stderr: "",
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                if args.len() >= 1u64 && args[0] == "replay" {
+                    return CmdResult {
+                        exit_code: 0,
+                        stdout: "{\"ok\":true,\"flow\":\"sub\",\"steps_total\":1,\"steps_completed\":1,\"dispatched\":false,\"elapsed_ms\":4,\"steps\":[{\"index\":0,\"op\":\"wait_idle\",\"ok\":true,\"elapsed_ms\":4,\"dispatched\":false,\"healed\":false}]}\n",
+                        stderr: "",
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "{\"ok\":true,\"status\":\"ok\"}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if program == "ssh" {
+                st.ssh_calls += 1u64
+                let joined = std.text.join(args, " ")
+                if joined.contains("__CRADLE_DEVICECTL__") {
+                    return CmdResult {
+                        exit_code: 0,
+                        stdout: "__CRADLE_DEVICECTL__\nName   Hostname   Identifier   State   Model   Reality\n__CRADLE_DEVICECTL_RC__\n0\n",
+                        stderr: "",
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                if joined.contains("__CRADLE_ADB__") {
+                    let adb_body = if st.ssh_adb_empty {
+                        ""
+                    } else {
+                        "List of devices attached\nSERSSH01 device usb:1-1 model:Pixel_SSH device:tokay transport_id:1\n"
+                    }
+                    return CmdResult {
+                        exit_code: 0,
+                        stdout: "__CRADLE_ADB__\n${adb_body}__CRADLE_MDNS__\n${st.ssh_mdns_reply}",
+                        stderr: "",
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "List of devices attached\nSERSSH01 device usb:1-1 model:Pixel_SSH device:tokay transport_id:1\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if program == "adb" {
+                if st.allow_doctor_probes && args.len() >= 1u64 && args[0] == "version" {
+                    return CmdResult {
+                        exit_code: 0,
+                        stdout: "Android Debug Bridge version 1.0.41\n",
+                        stderr: "",
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                st.adb_calls += 1u64
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+        })
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } {
+        std.sync.Shared.with_mutex(state, |mut st| { st.proc_calls += 1u64 })
+        0u32
+    }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } {
+        std.sync.Shared.with_mutex(state, |mut st| { st.proc_calls += 1u64 })
+        1
+    }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        std.sync.Shared.with_mutex(state, |mut st| { st.proc_calls += 1u64 })
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(key: str) -> Option<str> {
+        std.sync.Shared.with_mutex(state, |st| {
+            if key == "XDG_RUNTIME_DIR" && !st.xdg_dir.is_empty() {
+                return .Some(st.xdg_dir.clone())
+            }
+            if key == "HOME" && !st.home_dir.is_empty() {
+                return .Some(st.home_dir.clone())
+            }
+            if key == "HYDRAULICS_MUX_SOCKET" && !st.mux_sock_override.is_empty() {
+                return .Some(st.mux_sock_override.clone())
+            }
+            if key == "HYDRAULICS_NO_MUX" && !st.no_mux_env.is_empty() {
+                return .Some(st.no_mux_env.clone())
+            }
+            if key == "ADB_SERVER_SOCKET" && !st.adb_server_socket.is_empty() {
+                return .Some(st.adb_server_socket.clone())
+            }
+            if key == "ANDROID_ADB_SERVER_SOCKET" && !st.android_adb_server_socket.is_empty() {
+                return .Some(st.android_adb_server_socket.clone())
+            }
+            if key == "ANDROID_ADB_SERVER_ADDRESS" && !st.adb_server_address.is_empty() {
+                return .Some(st.adb_server_address.clone())
+            }
+            if key == "ANDROID_ADB_SERVER_PORT" && !st.adb_server_port.is_empty() {
+                return .Some(st.adb_server_port.clone())
+            }
+            if key == "HYDRAULICS_SERVER_JAR" && !st.hydraulics_server_jar.is_empty() {
+                return .Some(st.hydraulics_server_jar.clone())
+            }
+            if key == "HYDRAULICS_SERVER_PATH" && !st.hydraulics_server_path.is_empty() {
+                return .Some(st.hydraulics_server_path.clone())
+            }
+            .None
+        })
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(path: str, move data: Vec<u8>) fails { ProviderError } {
+        std.sync.Shared.with_mutex(state, |mut st| {
+            st.written_byte_paths.push(path.clone())
+            st.written_bytes = data.clone()
+        })
+    }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> {
+        .Err("ConnectUnavailable")
+    }
+    fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, _max_bytes: u64, require_parent_0700: bool) -> Result<str, str> {
+        let forced = std.sync.Shared.with_mutex(state, |mut st| {
+            st.mux_calls += 1u64
+            st.mux_sockets.push(socket_path.clone())
+            st.mux_reqs.push(payload.clone())
+            st.mux_timeouts.push(timeout_ms)
+            st.mux_require_parent_0700.push(require_parent_0700)
+            st.forced_mux_reply.clone()
+        })
+        match forced {
+            .Some(res) => res
+            .None => phase2_parse_and_reply_mux(payload)
+        }
+    }
+    fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, _max_bytes: u64, require_parent_0700: bool) -> Result<str, str> {
+        let now_ns = 1_700_000_000_000_000_000u64
+        let rem_ms = if deadline_ns > now_ns { (deadline_ns - now_ns) / 1_000_000u64 } else { 0u64 }
+        let forced = std.sync.Shared.with_mutex(state, |mut st| {
+            st.mux_calls += 1u64
+            st.mux_sockets.push(socket_path.clone())
+            st.mux_reqs.push(payload.clone())
+            st.mux_timeouts.push(rem_ms)
+            st.mux_deadlines.push(deadline_ns)
+            st.mux_require_parent_0700.push(require_parent_0700)
+            st.forced_mux_reply.clone()
+        })
+        match forced {
+            .Some(res) => res
+            .None => phase2_parse_and_reply_mux(payload)
+        }
+    }
+    fn adb_tcp_query(host: str, port: u16, service_cmd: str, _timeout_ms: u64) -> Option<str> {
+        std.sync.Shared.with_mutex(state, |st| {
+            if host == "127.0.0.1" && st.peer_adb_port > 0u16 && port == st.peer_adb_port {
+                if service_cmd == "host:devices-l" {
+                    return st.peer_adb_reply.clone()
+                }
+                if service_cmd == "host:mdns:services" {
+                    return st.peer_mdns_reply.clone()
+                }
+            }
+            .None
+        })
+    }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+priv fn make_phase2_target(name: str, serial: str) -> cradle_core.Target {
+    cradle_core.Target {
+        name: name.clone(),
+        serial: serial.clone(),
+        platform: "android",
+        location: "local",
+        transport: "usb",
+        state: "ready",
+        owner: "idle",
+        model: "Pixel 9",
+        peer: "",
+        hardware_id: serial.clone(),
+        capabilities: [
+            "mirror", "shot", "debug", "open", "ui", "tap", "swipe",
+            "type", "key", "launch", "act", "wait", "batch",
+            "logcat", "app-state", "replay", "fleet",
+        ],
+        limitations: Vec.new<str>(),
+    }
+}
+
+priv fn phase2_read_line_from_fd_bounded(
+    fd: std.os.Fd,
+    max_bytes: u64,
+    deadline_ns: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        return .None
+    }
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p
+        .Err(_) => return .None
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    if (try std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: 2u64 },
+        std.sys.Interest.of(.Readable),
+    )) is .Err(_) {
+        return .None
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    while buf.len() < max_bytes {
+        if std.sync.Shared.with(stop, |a| a.load(.SeqCst)) {
+            return .None
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            return .None
+        }
+        let prev = buf.len()
+        let rem = max_bytes - prev
+        let chunk = if rem > 4096u64 { 4096u64 } else { rem }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut buf, chunk)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => break
+            .Ok(_) => {
+                let raw = buf.view_of()
+                let i = prev
+                while i < raw.len() {
+                    if raw[i] == '\n' {
+                        return try { std.text.from_utf8_slice(raw[0..i])? }
+                    }
+                    i += 1u64
+                }
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .Other { code } && code == std.os.EINTR {
+                    continue
+                }
+                if kind is .WouldBlock {
+                    let rem_ns = deadline_ns.saturating_sub(std.sys.Clock.now())
+                    let slice_ns = if rem_ns > 20_000_000u64 { 20_000_000u64 } else { rem_ns }
+                    events.clear()
+                    let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(slice_ns))
+                } else {
+                    return .None
+                }
+            }
+        }
+    }
+    if buf.is_empty() {
+        return .None
+    }
+    try { std.text.from_utf8_slice(buf.view_of())? }
+}
+
+priv fn phase2_reset_counters(state: std.sync.Shared<std.sync.Mutex<FakePhase2MuxState>>) {
+    std.sync.Shared.with_mutex(state, |mut st| {
+        st.proc_calls = 0u64
+        st.hyd_calls = 0u64
+        st.hyd_mux_calls = 0u64
+        st.adb_calls = 0u64
+        st.ssh_calls = 0u64
+        st.mux_calls = 0u64
+        st.hyd_args.clear()
+        st.mux_reqs.clear()
+        st.mux_sockets.clear()
+        st.mux_timeouts.clear()
+        st.mux_deadlines.clear()
+        st.mux_require_parent_0700.clear()
+    })
+}
+
+priv fn assert_phase2_mutating_fails_closed(
+    t: cradle_core.Target,
+    state: std.sync.Shared<std.sync.Mutex<FakePhase2MuxState>>,
+    reply: Result<str, str>,
+) {
+    phase2_reset_counters(state)
+    std.sync.Shared.with_mutex(state, |mut st| {
+        st.forced_mux_reply = .Some(reply.clone())
+    })
+    let opts = cradle_core.ActionOptions {}
+    provide { FakePhase2MuxSharedRunner(state) } {
+        provide { Runner.FromShared } {
+            let r_tap: Result<cradle_core.ActionOutput, ProviderError> = try {
+                .Ok(input_tap(t, 10, 20, opts)?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert r_tap.is_err()
+
+            let r_swipe: Result<cradle_core.ActionOutput, ProviderError> = try {
+                .Ok(input_swipe(t, 1, 2, 3, 4, 200u32, opts)?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert r_swipe.is_err()
+
+            let r_text: Result<cradle_core.ActionOutput, ProviderError> = try {
+                .Ok(input_text(t, "hello", opts)?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert r_text.is_err()
+
+            let r_key: Result<cradle_core.ActionOutput, ProviderError> = try {
+                .Ok(input_key(t, "enter", opts)?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert r_key.is_err()
+
+            let r_open: Result<cradle_core.ActionOutput, ProviderError> = try {
+                .Ok(open_deeplink(t, "https://example.com/x", opts)?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert r_open.is_err()
+
+            let r_launch: Result<cradle_core.ActionOutput, ProviderError> = try {
+                .Ok(launch_app(t, "com.example.app", false, opts)?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert r_launch.is_err()
+
+            let r_act: Result<(str, cradle_core.ActionOutput), ProviderError> = try {
+                .Ok(semantic_act(t, cradle_core.ActOptions {
+                    action: "tap",
+                    selector: cradle_core.SemanticSelector { ref_id: "@e1" },
+                })?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert r_act.is_err()
+
+            let r_batch: Result<(str, cradle_core.ActionOutput), ProviderError> = try {
+                .Ok(run_batch(t, cradle_core.BatchOptions {
+                    steps_json: "[{\"op\":\"tap\",\"x\":1,\"y\":2}]",
+                })?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert r_batch.is_err()
+
+            let r_replay: Result<(str, cradle_core.ActionOutput), ProviderError> = try {
+                .Ok(replay_flow(t, cradle_core.ReplayOptions {
+                    flow_json: "{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"OK\"}}]}",
+                    force: true,
+                })?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert r_replay.is_err()
+        }
+    }
+    std.sync.Shared.with_mutex(state, |st| {
+        assert st.mux_calls == 9u64
+        assert st.hyd_calls == 0u64
+        assert st.adb_calls == 0u64
+    })
+}
+
+test "resolve_hydraulics_mux_socket honours HYDRAULICS_MUX_SOCKET, rejects invalid paths, and defaults to sessions_dir/mux.sock" {
+    let st = std.sync.Shared.new_mutex(new_phase2_mux_state())
+    defer std.sync.Shared.release_mutex(move st)
+
+    // 1. Valid override wins over XDG_RUNTIME_DIR and HOME.
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.xdg_dir = "/run/user/1000"
+        s.home_dir = "/home/tester"
+        s.mux_sock_override = "/tmp/custom-mux.sock"
+    })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            assert resolve_hydraulics_mux_socket() == .Some("/tmp/custom-mux.sock")
+        }
+    }
+
+    // 2. Boundary length == 103 bytes is accepted.
+    let ok_103 = "/tmp/${repeat_ascii_byte(97u8, 93u64)}.sock"
+    assert ok_103.len() == 103u64
+    std.sync.Shared.with_mutex(st, |mut s| { s.mux_sock_override = ok_103.clone() })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            assert resolve_hydraulics_mux_socket() == .Some(ok_103.clone())
+        }
+    }
+
+    // 3. Invalid overrides return .None and NEVER fall back to XDG_RUNTIME_DIR/HOME defaults.
+    let bad_overrides: Vec<str> = [
+        "/tmp/bad mux.sock",
+        "/tmp/bad\tmux.sock",
+        "/tmp/bad\nmux.sock",
+        "/tmp/bad\rmux.sock",
+        phase2_str_with_byte("/tmp/bad", 0x01u8, ".sock"),
+        phase2_str_with_byte("/tmp/bad", 0x7fu8, ".sock"),
+        "mux.sock",
+        "sessions/mux.sock",
+        "/tmp/../mux.sock",
+        "/tmp/./mux.sock",
+        "/tmp/a/..",
+        "/tmp/.",
+        "/tmp/${repeat_ascii_byte(97u8, 94u64)}.sock",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_overrides.len() {
+        let bad = bad_overrides[bi]
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.xdg_dir = "/run/user/1000"
+            s.home_dir = "/home/tester"
+            s.mux_sock_override = bad.clone()
+        })
+        provide { FakePhase2MuxSharedRunner(st) } {
+            provide { Runner.FromShared } {
+                assert resolve_hydraulics_mux_socket().is_none()
+            }
+        }
+        bi += 1u64
+    }
+
+    // 4. Empty override falls back to $XDG_RUNTIME_DIR/hydraulics/sessions/mux.sock, then $HOME/.cache/hydraulics/sessions/mux.sock, then .None.
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.mux_sock_override = ""
+        s.xdg_dir = "/run/user/1000/"
+        s.home_dir = "/home/tester"
+    })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            assert resolve_hydraulics_mux_socket() == .Some("/run/user/1000/hydraulics/sessions/mux.sock")
+        }
+    }
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.xdg_dir = ""
+        s.home_dir = "/home/tester"
+    })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            assert resolve_hydraulics_mux_socket() == .Some("/home/tester/.cache/hydraulics/sessions/mux.sock")
+        }
+    }
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.xdg_dir = ""
+        s.home_dir = ""
+    })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            assert resolve_hydraulics_mux_socket().is_none()
+        }
+    }
+}
+
+test "in-process mux client executes all Android RPCs, doctor, warm ping, and fleet with zero hydraulics subprocess spawns" {
+    let st = std.sync.Shared.new_mutex(new_phase2_mux_state())
+    defer std.sync.Shared.release_mutex(move st)
+    let t1 = make_phase2_target("pixel-9", "SERMUX01")
+    let t2 = make_phase2_target("pixel-8a", "SERMUX02")
+    let two: Vec<cradle_core.Target> = [t1.clone(), t2]
+    let want_png = phase2_test_png_bytes()
+
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            assert ensure_hydraulics_mux_warm().is_none()
+            assert probe_hydraulics_mux_ping()
+
+            let .Some(mux_st) = probe_hydraulics_mux_status() else { assert false; return }
+            assert mux_st.running
+            assert mux_st.pid == 9911u32
+            assert mux_st.connections.len() == 1u64
+            assert mux_st.peer_tunnels.len() == 1u64
+
+            let .Some(doc_chk) = probe_hydraulics_mux_doctor_check() else { assert false; return }
+            assert doc_chk.name == "hydraulics-mux"
+            assert doc_chk.available
+            assert doc_chk.detail == "pid=9911 (1 conn, 1 peer)"
+
+            let (info_raw, info_src) = get_device_info_with(t1, false)?
+            assert info_src == "hydraulics-daemon"
+            assert info_raw.contains("Pixel 9")
+
+            let (ui_full, ui_full_src) = dump_ui_tree_options(t1, cradle_core.UiOptions {})?
+            assert ui_full_src == "hydraulics-daemon"
+            assert ui_full.contains("FrameLayout")
+
+            let (ui_compact, ui_compact_src) = dump_ui_tree_options(t1, cradle_core.UiOptions { compact: true })?
+            assert ui_compact_src == "hydraulics-daemon"
+            assert ui_compact.contains("\"compact\":true")
+            assert ui_compact.contains("\"elements\"")
+
+            let (_shot_raw, shot_out) = capture_screenshot_detailed(t1, "/tmp/mux-shot.png", cradle_core.ShotOptions {})?
+            assert shot_out.ok
+            std.sync.Shared.with_mutex(st, |s| {
+                let last_req = s.mux_reqs[s.mux_reqs.len() - 1u64]
+                assert phase2_json_opt_u64(last_req, "opcode") == .Some(cradle_core.HYD1_RPC_SNAPSHOT.to_u64())
+                assert phase2_json_opt_u64(last_req, "cold_timeout_ms") == .Some(10_000u64)
+            })
+
+            let tap_out = input_tap(t1, 120, 340, cradle_core.ActionOptions {})?
+            assert tap_out.ok
+
+            let swipe_out = input_swipe(t1, 10, 20, 30, 40, 450u32, cradle_core.ActionOptions {})?
+            assert swipe_out.ok
+            std.sync.Shared.with_mutex(st, |s| {
+                let last_req = s.mux_reqs[s.mux_reqs.len() - 1u64]
+                assert phase2_json_opt_u64(last_req, "opcode") == .Some(cradle_core.HYD1_RPC_INPUT.to_u64())
+                let .Some(tms) = phase2_json_opt_u64(last_req, "timeout_ms") else { assert false; return }
+                assert tms >= 5_450u64
+            })
+
+            let text_out = input_text(t1, "hello mux", cradle_core.ActionOptions {})?
+            assert text_out.ok
+            let key_name_out = input_key(t1, "enter", cradle_core.ActionOptions {})?
+            assert key_name_out.ok
+            let key_num_out = input_key(t1, "66", cradle_core.ActionOptions {})?
+            assert key_num_out.ok
+
+            let open_out = open_deeplink(t1, "https://example.com/mux", cradle_core.ActionOptions {})?
+            assert open_out.ok
+
+            let launch_out = launch_app(t1, "com.example.app", true, cradle_core.ActionOptions {})?
+            assert launch_out.ok
+            std.sync.Shared.with_mutex(st, |s| {
+                let last_req = s.mux_reqs[s.mux_reqs.len() - 1u64]
+                assert phase2_json_opt_u64(last_req, "opcode") == .Some(cradle_core.HYD1_RPC_LAUNCH_APP.to_u64())
+                let .Some(cms) = phase2_json_opt_u64(last_req, "cold_timeout_ms") else { assert false; return }
+                assert cms == 10_000u64
+            })
+
+            let (_a1, a1_out) = semantic_act(t1, cradle_core.ActOptions { action: "tap", selector: cradle_core.SemanticSelector { ref_id: "@e1" } })?
+            assert a1_out.ok
+            let (_a2, a2_out) = semantic_act(t1, cradle_core.ActOptions { action: "fill", selector: cradle_core.SemanticSelector { resource_id: "email" }, value: .Some("a@b.test") })?
+            assert a2_out.ok
+            let (_a3, a3_out) = semantic_act(t1, cradle_core.ActOptions { action: "scroll-to", selector: cradle_core.SemanticSelector { text_contains: "Save" } })?
+            assert a3_out.ok
+            let (_a4, a4_out) = semantic_act(t1, cradle_core.ActOptions { action: "long-press", selector: cradle_core.SemanticSelector { ref_id: "@e2" } })?
+            assert a4_out.ok
+
+            let wf = wait_target(t1, cradle_core.WaitOptions { mode: "for", timeout_ms: 2000u32, selector: cradle_core.SemanticSelector { text: "OK" } })?
+            assert wf.contains("\"matched\":true")
+            let wi = wait_target(t1, cradle_core.WaitOptions { mode: "idle", timeout_ms: 2000u32 })?
+            assert wi.contains("\"matched\":true")
+            let wc = wait_target(t1, cradle_core.WaitOptions { mode: "change", timeout_ms: 2000u32 })?
+            assert wc.contains("\"matched\":true")
+
+            let (batch_raw, batch_out) = run_batch(t1, cradle_core.BatchOptions { steps_json: "[{\"op\":\"tap\",\"x\":1,\"y\":2}]" })?
+            assert batch_out.ok
+            assert batch_raw.contains("\"steps\"")
+
+            let lc_raw = get_logcat(t1, cradle_core.LogcatOptions {})?
+            assert lc_raw.contains("I/Test: ok")
+
+            let as_raw = get_app_state(t1, cradle_core.AppStateOptions {})?
+            assert as_raw.contains("com.example.app")
+
+            let (rep_raw, rep_out) = replay_flow(t1, cradle_core.ReplayOptions {
+                flow_json: "{\"version\":1,\"steps\":[{\"op\":\"wait_idle\"}]}",
+            })?
+            assert rep_out.ok
+            assert rep_raw.contains("\"ok\":true")
+
+            let fl_info = run_fleet_with_runner(two.view_of(), cradle_core.FleetOptions { op: "device-info" })?
+            assert fl_info.ok && fl_info.succeeded == 2u64
+            let fl_ui = run_fleet_with_runner(two.view_of(), cradle_core.FleetOptions { op: "ui", compact: true })?
+            assert fl_ui.ok && fl_ui.succeeded == 2u64
+            let fl_lc = run_fleet_with_runner(two.view_of(), cradle_core.FleetOptions { op: "logcat" })?
+            assert fl_lc.ok && fl_lc.succeeded == 2u64
+            let fl_as = run_fleet_with_runner(two.view_of(), cradle_core.FleetOptions { op: "app-state" })?
+            assert fl_as.ok && fl_as.succeeded == 2u64
+            let fl_rp = run_fleet_with_runner(two.view_of(), cradle_core.FleetOptions {
+                op: "replay",
+                flow_json: "{\"version\":1,\"steps\":[{\"op\":\"wait_idle\"}]}",
+            })?
+            assert fl_rp.ok && fl_rp.succeeded == 2u64
+        }
+    }
+
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.proc_calls == 0u64
+        assert s.mux_calls > 25u64
+        assert s.written_byte_paths.contains("/tmp/mux-shot.png")
+        assert s.written_bytes == want_png
+    })
+
+    // Doctor (sequential and parallel) reports hydraulics-mux directly from mux.sock without spawning `hydraulics mux status`.
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.allow_doctor_probes = true
+        s.hyd_mux_calls = 0u64
+        s.mux_calls = 0u64
+    })
+    let cfg = cradle_core.default_config()
+    cfg.enable_sw = false
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { FakePhase2MuxSharedRunner(st) } {
+            let doc_seq = provide { Runner.FromShared } { run_doctor(cfg) }
+            assert doc_seq.tools.len() == 10u64
+            assert doc_seq.tools[9].name == "hydraulics-mux"
+            assert doc_seq.tools[9].available
+            assert doc_seq.tools[9].detail == "pid=9911 (1 conn, 1 peer)"
+
+            let doc_par = run_doctor_parallel_with_shared_runner(cfg)
+            assert doc_par.tools.len() == 10u64
+            assert doc_par.tools[9].name == "hydraulics-mux"
+            assert doc_par.tools[9].available
+            assert doc_par.tools[9].detail == "pid=9911 (1 conn, 1 peer)"
+        }
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.hyd_mux_calls == 0u64
+        assert s.mux_calls >= 2u64
+    })
+}
+
+test "mux pre-connect ConnectUnavailable, safe pre-dispatch errors, and --no-mux fallback semantics" {
+    let st = std.sync.Shared.new_mutex(new_phase2_mux_state())
+    defer std.sync.Shared.release_mutex(move st)
+    let t = make_phase2_target("pixel-9", "SERMUX01")
+
+    // 1. Pre-connect ConnectUnavailable falls back cleanly to hydraulics subprocess.
+    phase2_reset_counters(st)
+    std.sync.Shared.with_mutex(st, |mut s| { s.forced_mux_reply = .Some(.Err("ConnectUnavailable")) })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let (_raw, src) = get_device_info_with(t, false)?
+            assert src == "hydraulics-daemon"
+            let tap = input_tap(t, 10, 20, cradle_core.ActionOptions {})?
+            assert tap.ok && tap.command[0] == "hydraulics"
+        }
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.hyd_calls == 2u64
+        assert s.adb_calls == 0u64
+    })
+
+    // 2. worker_queue_full and unsupported_op with dispatched=false fall back cleanly to hydraulics subprocess.
+    let subproc_codes: Vec<str> = ["worker_queue_full", "unsupported_op"]
+    let si: u64 = 0u64
+    while si < subproc_codes.len() {
+        let code = subproc_codes[si]
+        phase2_reset_counters(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.forced_mux_reply = .Some(.Ok(phase2_encode_mux_err(code, false, "recoverable pre-dispatch")))
+        })
+        provide { FakePhase2MuxSharedRunner(st) } {
+            provide { Runner.FromShared } {
+                let tap = input_tap(t, 10, 20, cradle_core.ActionOptions {})?
+                assert tap.ok && tap.command[0] == "hydraulics"
+            }
+        }
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.hyd_calls == 1u64
+            assert s.adb_calls == 0u64
+        })
+        si += 1u64
+    }
+
+    // 3. daemon_unavailable with dispatched=false falls back directly to adb on input_tap (0 hydraulics spawns)
+    //    and fails on daemon-only semantic_act (0 hydraulics, 0 adb).
+    phase2_reset_counters(st)
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.forced_mux_reply = .Some(.Ok(phase2_encode_mux_err("daemon_unavailable", false, "no jar")))
+    })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let tap = input_tap(t, 10, 20, cradle_core.ActionOptions {})?
+            assert tap.ok && tap.command[0] == "adb"
+            let act_err: Result<(str, cradle_core.ActionOutput), ProviderError> = try {
+                .Ok(semantic_act(t, cradle_core.ActOptions { action: "tap", selector: cradle_core.SemanticSelector { ref_id: "@e1" } })?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert act_err.is_err()
+        }
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.hyd_calls == 0u64
+        assert s.adb_calls == 1u64
+    })
+
+    // 4. Definitive pre-dispatch errors with dispatched=false fail immediately with 0 hydraulics and 0 adb spawns.
+    let def_codes: Vec<str> = ["invalid_args", "not_found", "stale_ref", "control_disabled", "timeout"]
+    let di: u64 = 0u64
+    while di < def_codes.len() {
+        let code = def_codes[di]
+        phase2_reset_counters(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.forced_mux_reply = .Some(.Ok(phase2_encode_mux_err(code, false, "definitive $code")))
+        })
+        provide { FakePhase2MuxSharedRunner(st) } {
+            provide { Runner.FromShared } {
+                let tap_err: Result<cradle_core.ActionOutput, ProviderError> = try {
+                    .Ok(input_tap(t, 10, 20, cradle_core.ActionOptions {})?)
+                } catch {
+                    cradle_core.TargetError { .. } => { assert false; return }
+                    e => .Err(e),
+                }
+                assert tap_err.is_err()
+
+                let act_err: Result<(str, cradle_core.ActionOutput), ProviderError> = try {
+                    .Ok(semantic_act(t, cradle_core.ActOptions { action: "tap", selector: cradle_core.SemanticSelector { ref_id: "@e1" } })?)
+                } catch {
+                    cradle_core.TargetError { .. } => { assert false; return }
+                    e => .Err(e),
+                }
+                assert act_err.is_err()
+            }
+        }
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.mux_calls == 2u64
+            assert s.hyd_calls == 0u64
+            assert s.adb_calls == 0u64
+        })
+        di += 1u64
+    }
+
+    // 5. Explicit no_mux: true skips unix_roundtrip_bounded and invokes hydraulics with --no-mux.
+    phase2_reset_counters(st)
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.forced_mux_reply = .None
+        s.no_mux_env = ""
+    })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let out = input_tap(t, 10, 20, cradle_core.ActionOptions { no_mux: true })?
+            assert out.ok && out.command[0] == "hydraulics"
+        }
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.mux_calls == 0u64
+        assert s.hyd_calls == 1u64
+        assert s.hyd_args.len() == 1u64
+        assert s.hyd_args[0].contains("--no-mux")
+    })
+
+    // 6. HYDRAULICS_NO_MUX=1 skips unix_roundtrip_bounded and invokes hydraulics with --no-mux.
+    phase2_reset_counters(st)
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.forced_mux_reply = .None
+        s.no_mux_env = "1"
+    })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let out = input_tap(t, 10, 20, cradle_core.ActionOptions {})?
+            assert out.ok && out.command[0] == "hydraulics"
+        }
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.mux_calls == 0u64
+        assert s.hyd_calls == 1u64
+        assert s.hyd_args.len() == 1u64
+        assert s.hyd_args[0].contains("--no-mux")
+    })
+}
+
+test "mutating ops fail closed with zero hydraulics and zero adb spawns on every post-send or ambiguous mux error" {
+    let st = std.sync.Shared.new_mutex(new_phase2_mux_state())
+    defer std.sync.Shared.release_mutex(move st)
+    let t = make_phase2_target("pixel-9", "SERMUX01")
+
+    let modes: Vec<Result<str, str>> = [
+        .Err("Disconnected"),
+        .Err("Timeout"),
+        .Err("ReplyTooLarge"),
+        .Err("MalformedFraming"),
+        .Err("SecurityRejected"),
+        .Err("IoError"),
+        .Err("Unavailable"),
+        .Ok("not-valid-json"),
+        .Ok("{\"ok\":false,\"code\":\"worker_queue_full\",\"dispatched\":false,\"dispatched\":true,\"error\":\"dup\"}"),
+        .Ok("{\"ok\":false,\"code\":\"worker_queue_full\",\"dispatched\":false,\"\\u0064ispatched\":true,\"error\":\"esc-dup\"}"),
+        .Ok("{\"ok\":false,\"code\":\"worker_queue_full\",\"error\":\"missing dispatched\"}"),
+        .Ok("{\"ok\":false,\"code\":\"worker_queue_full\",\"dispatched\":\"false\",\"error\":\"non-bool\"}"),
+        .Ok("{\"ok\":false,\"code\":\"worker_queue_full\",\"dispatched\":true,\"error\":\"already dispatched\"}"),
+        .Ok("{\"ok\":false,\"code\":\"worker_queue_full\",\"dispatched\":false,\"payload_b64\":\"AA=\",\"error\":\"bad b64\"}"),
+        .Ok("{\"ok\":false,\"code\":\"worker_queue_full\",\"dispatched\":false}\n{\"ok\":true,\"dispatched\":true}\n"),
+    ]
+    assert modes.len() == 15u64
+    let i: u64 = 0u64
+    let checked: u64 = 0u64
+    while i < modes.len() {
+        assert_phase2_mutating_fails_closed(t, st, modes[i].clone())
+        checked += 1u64
+        i += 1u64
+    }
+    assert checked == 15u64
+}
+
+test "Runner.Live and WorkerEnv live loopback mux.sock integration handles RPCs, B1/B2 security, fleet, no-clobber shot, disconnect, and timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffffu64
+        let dir = "/tmp/cradle-mux-$pid-$nonce"
+        let sock = "$dir/mux.sock"
+        let wide_dir = "/tmp/cradle-muxw-$pid-$nonce"
+        let wide_sock = "$wide_dir/mux.sock"
+        let bad_mode_sock = "$dir/badmode.sock"
+        let link_sock = "$dir/link.sock"
+        let reg_sock = "$dir/reg.sock"
+        assert sock.len() <= 103u64
+        let _ = try { std.sys.Fs.create_dir_mode(dir, 0o700u32)? }
+        let _ = try { std.sys.Fs.create_dir_mode(wide_dir, 0o755u32)? }
+        defer {
+            let _ = try { std.sys.Fs.remove(link_sock)? }
+            let _ = try { std.sys.Fs.remove(reg_sock)? }
+            let _ = try { std.sys.Fs.remove(bad_mode_sock)? }
+            let _ = try { std.sys.Fs.remove(sock)? }
+            let _ = try { std.sys.Fs.remove(wide_sock)? }
+            let _ = try { std.sys.Fs.remove("$dir/shot-pub.png")? }
+            let _ = try { std.sys.Fs.remove("$dir/existing.png")? }
+            let _ = try { std.sys.Fs.remove("$dir/existing-link.png")? }
+            let _ = try { std.sys.Fs.remove("$dir/shot-tmp1.png")? }
+            let _ = try { std.sys.Fs.remove("$dir/shot-tmp2.png")? }
+            let _ = try { std.sys.Fs.remove("$dir/shot-tmp3.png")? }
+            let _ = try { std.sys.Fs.remove(dir)? }
+            let _ = try { std.sys.Fs.remove(wide_dir)? }
+        }
+
+        // 1. Pre-connect failure on nonexistent socket returns ConnectUnavailable.
+        let pre_res = provide { std.sys.Env.Snapshot, Runner.Live } {
+            Runner.unix_roundtrip_private(sock, "{\"op\":\"ping\"}\n", 500u64, 65_536u64, true)
+        }
+        assert pre_res == .Err("ConnectUnavailable")
+
+        // 2. WorkerEnv propagates HYDRAULICS_MUX_SOCKET, ADB_SERVER_SOCKET, ANDROID_ADB_SERVER_SOCKET,
+        //    HYDRAULICS_NO_MUX, HYDRAULICS_SERVER_JAR, HYDRAULICS_SERVER_PATH.
+        let wenv = WorkerEnv {
+            adb_server_socket: "tcp:127.0.0.1:5037",
+            android_adb_server_socket: "tcp:127.0.0.1:5039",
+            hydraulics_mux_socket: sock.clone(),
+            hydraulics_no_mux: "",
+            hydraulics_server_jar: "",
+            hydraulics_server_path: "",
+        }
+        let wenv_jar = WorkerEnv {
+            hydraulics_server_jar: "/opt/custom-server.jar",
+            hydraulics_server_path: "/opt/custom-path.jar",
+        }
+        provide { Runner.Worker(wenv.clone()) } {
+            assert Runner.env_var("HYDRAULICS_MUX_SOCKET") == .Some(sock.clone())
+            assert Runner.env_var("ADB_SERVER_SOCKET") == .Some("tcp:127.0.0.1:5037")
+            assert Runner.env_var("ANDROID_ADB_SERVER_SOCKET") == .Some("tcp:127.0.0.1:5039")
+            assert Runner.env_var("HYDRAULICS_NO_MUX").is_none()
+        }
+        provide { Runner.Worker(wenv_jar) } {
+            assert Runner.env_var("HYDRAULICS_SERVER_JAR") == .Some("/opt/custom-server.jar")
+            assert Runner.env_var("HYDRAULICS_SERVER_PATH") == .Some("/opt/custom-path.jar")
+        }
+
+        // 3. B2 live socket security checks: wrong mode (0666), symlink, regular file, wide parent (0755 with require_parent_0700).
+        std.sys.write_text(reg_sock, "not a socket")?
+        let bm_fd = std.sys.Unix.listen_with_mode(bad_mode_sock, 4, 0o666u32)?
+        defer std.sys.Net.close_quiet(move bm_fd)
+        let w_fd = std.sys.Unix.listen_with_mode(wide_sock, 4, 0o600u32)?
+        defer std.sys.Net.close_quiet(move w_fd)
+
+        // 4. Live loopback 0600 mux.sock listener inside 0700 dir with bounded Poll+deadline server reads (N2).
+        let ready = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move ready)
+        let release_hang = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move release_hang)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let stop_srv = std.sync.Shared.share(stop)
+        defer std.sync.Shared.release_atomic(move stop_srv)
+
+        let t1 = make_phase2_target("pixel-9", "SERMUX01")
+        let t2 = make_phase2_target("pixel-8a", "SERMUX02")
+        let t_disc = make_phase2_target("pixel-disc", "SERDISC")
+        let t_two_lines = make_phase2_target("pixel-2line", "SER2LINE")
+        let two: Vec<cradle_core.Target> = [t1.clone(), t2]
+
+        let ping_ok = false
+        let status_ok = false
+        let info_ok = false
+        let ui_ok = false
+        let tap_ok = false
+        let logcat_ok = false
+        let fleet_ok = false
+        let disc_direct: Result<str, str> = .Ok("unexpected")
+        let disc_tap_failed = false
+        let two_line_direct: Result<str, str> = .Ok("unexpected")
+        let two_line_tap_failed = false
+        let bad_mode_direct: Result<str, str> = .Ok("unexpected")
+        let link_direct: Result<str, str> = .Ok("unexpected")
+        let reg_direct: Result<str, str> = .Ok("unexpected")
+        let wide_parent_direct: Result<str, str> = .Ok("unexpected")
+        let timeout_direct: Result<str, str> = .Ok("unexpected")
+        let expired_until_direct: Result<str, str> = .Ok("unexpected")
+        let active_until_direct: Result<str, str> = .Ok("unexpected")
+        let shot_pub_ok = false
+        let cap2_staged_ok = false
+        let cap3_staged_ok = false
+        let shot_no_clobber_file_ok = false
+        let shot_no_clobber_link_ok = false
+
+        scope {
+            let srv = fork {
+                let l_opt: Option<std.os.Fd> = try { std.sys.Unix.listen_with_mode(sock, 16, 0o600u32)? }
+                if move l_opt is .Some(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    match try std.sys.Poll.open() {
+                        .Ok(poller) => {
+                            let reg_ok = (try std.sys.Net.set_nonblocking(lfd, true)).is_ok()
+                                && (try std.sys.Poll.register_fd(mut poller, lfd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))).is_ok()
+                            defer {
+                                let _ = try std.sys.Poll.deregister_fd(mut poller, lfd.borrow())
+                                let _ = try std.sys.Poll.close(mut poller)
+                            }
+                            if reg_ok {
+                                let _ = ready.try_send(true)
+                                let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                                let deadline_ns = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+                                while std.sys.Clock.now() < deadline_ns && !std.sync.Shared.with(stop_srv, |a| a.load(.SeqCst)) {
+                                    match try std.sys.Unix.accept(lfd) {
+                                        .Ok(cfd) => {
+                                            defer std.sys.Net.close_quiet(move cfd)
+                                            let .Some(req_line) = phase2_read_line_from_fd_bounded(cfd, 65_536u64, deadline_ns, stop_srv) else {
+                                                continue
+                                            }
+                                            if req_line.contains("disconnect-probe") || req_line.contains("SERDISC") {
+                                                continue
+                                            }
+                                            if req_line.contains("two-line-probe") || req_line.contains("SER2LINE") {
+                                                // B1: send TWO contradictory JSON lines in ONE write!
+                                                let contradictory = "{\"ok\":false,\"code\":\"worker_queue_full\",\"dispatched\":false}\n{\"ok\":true,\"dispatched\":true}\n"
+                                                let _ = send_all_bytes_bounded(cfd, std.bytes.of_str(contradictory).view_of(), stop_srv, deadline_ns)
+                                                continue
+                                            }
+                                            if req_line.contains("timeout-probe") {
+                                                let _ = std.sync.Channel.recv_timeout(release_hang, 3_000_000_000u64)
+                                                continue
+                                            }
+                                            let reply_body = match phase2_parse_and_reply_mux(req_line) {
+                                                .Ok(s) => s
+                                                .Err(_) => phase2_encode_mux_err("invalid_args", false, "bad req")
+                                            }
+                                            let wire = "${reply_body}\n"
+                                            let _ = send_all_bytes_bounded(cfd, std.bytes.of_str(wire).view_of(), stop_srv, deadline_ns)
+                                        }
+                                        .Err(_) => {
+                                            events.clear()
+                                            let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(20_000_000u64))
+                                        }
+                                    }
+                                }
+                            } else {
+                                let _ = ready.try_send(false)
+                            }
+                        }
+                        .Err(_) => {
+                            let _ = ready.try_send(false)
+                        }
+                    }
+                } else {
+                    let _ = ready.try_send(false)
+                }
+            }
+            defer {
+                std.sync.Shared.with(stop, |a| a.store(true, .SeqCst))
+                let _ = release_hang.try_send(true)
+            }
+            let started = (try ready.recv()).unwrap_or(false)
+            if started {
+                let _ = try std.sys.Fs.symlink(sock, link_sock)
+                provide { Runner.Worker(wenv) } {
+                    // B2 rejections (never ConnectUnavailable!)
+                    bad_mode_direct = Runner.unix_roundtrip_private(bad_mode_sock, "{\"op\":\"ping\"}\n", 500u64, 4_096u64, false)
+                    link_direct = Runner.unix_roundtrip_private(link_sock, "{\"op\":\"ping\"}\n", 500u64, 4_096u64, false)
+                    reg_direct = Runner.unix_roundtrip_private(reg_sock, "{\"op\":\"ping\"}\n", 500u64, 4_096u64, false)
+                    wide_parent_direct = Runner.unix_roundtrip_private(wide_sock, "{\"op\":\"ping\"}\n", 500u64, 4_096u64, true)
+
+                    ping_ok = probe_hydraulics_mux_ping()
+                    if probe_hydraulics_mux_status() is .Some(ms) {
+                        status_ok = ms.running && ms.pid == 9911u32
+                    }
+                    let info_res: Option<(str, str)> = try { get_device_info_with(t1, false)? }
+                    if info_res is .Some((info_raw, info_src)) {
+                        info_ok = info_src == "hydraulics-daemon" && info_raw.contains("Pixel 9")
+                    }
+                    let ui_res: Option<(str, str)> = try { dump_ui_tree_options(t1, cradle_core.UiOptions { compact: true })? }
+                    if ui_res is .Some((ui_raw, ui_src)) {
+                        ui_ok = ui_src == "hydraulics-daemon" && ui_raw.contains("\"compact\":true")
+                    }
+                    let tap_res: Option<cradle_core.ActionOutput> = try { input_tap(t1, 10, 20, cradle_core.ActionOptions {})? }
+                    if tap_res is .Some(tap) {
+                        tap_ok = tap.ok
+                    }
+                    let lc_res: Option<str> = try { get_logcat(t1, cradle_core.LogcatOptions {})? }
+                    if lc_res is .Some(lc) {
+                        logcat_ok = lc.contains("I/Test: ok")
+                    }
+                    let fl_res: Option<cradle_core.FleetOutput> = try {
+                        run_fleet_parallel(two.view_of(), cradle_core.FleetOptions {
+                            op: "device-info",
+                            concurrency: 2u32,
+                        })?
+                    }
+                    if fl_res is .Some(fl) {
+                        fleet_ok = fl.ok && fl.succeeded == 2u64
+                    }
+
+                    // N3: live no-clobber screenshot publication using real write_file_bytes + move_file_no_clobber!
+                    let want_png = phase2_test_png_bytes()
+                    let tmp1 = "$dir/shot-tmp1.png"
+                    let pub1 = "$dir/shot-pub.png"
+                    let cap1: Option<(str, cradle_core.ActionOutput)> = try {
+                        capture_screenshot_detailed(t1, tmp1, cradle_core.ShotOptions {})?
+                    }
+                    if cap1 is .Some((_, out1)) && out1.ok {
+                        if (try Runner.move_file_no_clobber(tmp1, pub1)).is_ok() {
+                            let st_pub: Option<std.sys.Stat> = try { std.sys.Fs.lstat(pub1)? }
+                            let got_bytes: Option<Vec<u8>> = try { std.sys.Fs.read(pub1)? }
+                            shot_pub_ok = !Runner.lstat_exists(tmp1)
+                                && got_bytes == .Some(want_png.clone())
+                                && match st_pub { .Some(s) => (s.mode & 0o777u16) == 0o600u16, .None => false }
+                        }
+                    }
+                    // No-clobber refuses overwriting existing file and cleans tmp.
+                    let existing_f = "$dir/existing.png"
+                    let _ = try std.sys.write_text(existing_f, "KEEP-SHOT")
+                    let tmp2 = "$dir/shot-tmp2.png"
+                    let cap2_res: Result<(str, cradle_core.ActionOutput), str> = try {
+                        .Ok(capture_screenshot_detailed(t1, tmp2, cradle_core.ShotOptions {})?)
+                    } catch {
+                        cradle_core.TargetError { message, .. } => .Err(message)
+                        ProviderError { message, .. } => .Err(message)
+                    }
+                    let staged2_bytes: Option<Vec<u8>> = try { std.sys.Fs.read(tmp2)? }
+                    cap2_staged_ok = cap2_res is .Ok((_, out2))
+                        && out2.ok
+                        && Runner.lstat_exists(tmp2)
+                        && staged2_bytes == .Some(want_png.clone())
+                    let r_ovf: Result<(), ProviderError> = try { Runner.move_file_no_clobber(tmp2, existing_f)?; .Ok(()) } catch { e => .Err(e) }
+                    shot_no_clobber_file_ok = cap2_staged_ok
+                        && (r_ovf is .Err(ProviderError { message, .. }) && message.contains("refusing to overwrite"))
+                        && !Runner.lstat_exists(tmp2)
+                        && Runner.read_file(existing_f) == .Some("KEEP-SHOT")
+                    // No-clobber refuses overwriting symlink and leaves target untouched.
+                    let existing_l = "$dir/existing-link.png"
+                    let _ = try std.sys.Fs.symlink(existing_f, existing_l)
+                    let tmp3 = "$dir/shot-tmp3.png"
+                    let cap3_res: Result<(str, cradle_core.ActionOutput), str> = try {
+                        .Ok(capture_screenshot_detailed(t1, tmp3, cradle_core.ShotOptions {})?)
+                    } catch {
+                        cradle_core.TargetError { message, .. } => .Err(message)
+                        ProviderError { message, .. } => .Err(message)
+                    }
+                    let staged3_bytes: Option<Vec<u8>> = try { std.sys.Fs.read(tmp3)? }
+                    cap3_staged_ok = cap3_res is .Ok((_, out3))
+                        && out3.ok
+                        && Runner.lstat_exists(tmp3)
+                        && staged3_bytes == .Some(want_png.clone())
+                    let r_ovl: Result<(), ProviderError> = try { Runner.move_file_no_clobber(tmp3, existing_l)?; .Ok(()) } catch { e => .Err(e) }
+                    shot_no_clobber_link_ok = cap3_staged_ok
+                        && (r_ovl is .Err(ProviderError { message, .. }) && message.contains("refusing to overwrite"))
+                        && !Runner.lstat_exists(tmp3)
+                        && Runner.read_file(existing_f) == .Some("KEEP-SHOT")
+
+                    // B1: live contradictory 2-line single-write response fails closed!
+                    two_line_direct = Runner.unix_roundtrip_private(sock, "two-line-probe\n", 1000u64, 65_536u64, false)
+                    let two_line_res: Result<cradle_core.ActionOutput, ProviderError> = try {
+                        .Ok(input_tap(t_two_lines, 10, 20, cradle_core.ActionOptions {})?)
+                    } catch {
+                        cradle_core.TargetError { message, .. } => .Err(ProviderError { kind: .ExecFailed, message })
+                        e => .Err(e),
+                    }
+                    two_line_tap_failed = two_line_res.is_err()
+
+                    disc_direct = Runner.unix_roundtrip_private(sock, "disconnect-probe\n", 1000u64, 65_536u64, false)
+                    let disc_res: Result<cradle_core.ActionOutput, ProviderError> = try {
+                        .Ok(input_tap(t_disc, 10, 20, cradle_core.ActionOptions {})?)
+                    } catch {
+                        cradle_core.TargetError { message, .. } => .Err(ProviderError { kind: .ExecFailed, message })
+                        e => .Err(e),
+                    }
+                    disc_tap_failed = disc_res.is_err()
+                    timeout_direct = Runner.unix_roundtrip_private(sock, "timeout-probe\n", 150u64, 65_536u64, false)
+                    let _ = release_hang.try_send(true)
+                    // M5: absolute monotonic deadline preserved end-to-end without restarting.
+                    let expired_dl = std.sys.Clock.now()
+                    expired_until_direct = Runner.unix_roundtrip_private_until(sock, "{\"op\":\"ping\"}\n", expired_dl, 65_536u64, false)
+                    let active_dl = std.sys.Clock.now().saturating_add(150_000_000u64)
+                    active_until_direct = Runner.unix_roundtrip_private_until(sock, "timeout-probe\n", active_dl, 65_536u64, false)
+                    let _ = release_hang.try_send(true)
+                }
+            }
+            std.sync.Shared.with(stop, |a| a.store(true, .SeqCst))
+            let _ = release_hang.try_send(true)
+            std.tasks.Task.join_ok(move srv)
+            assert started
+        }
+
+        assert bad_mode_direct == .Err("SecurityRejected")
+        assert link_direct == .Err("SecurityRejected")
+        assert reg_direct == .Err("SecurityRejected")
+        assert wide_parent_direct == .Err("SecurityRejected")
+        assert ping_ok
+        assert status_ok
+        assert info_ok
+        assert ui_ok
+        assert tap_ok
+        assert logcat_ok
+        assert fleet_ok
+        assert shot_pub_ok
+        assert cap2_staged_ok
+        assert cap3_staged_ok
+        assert shot_no_clobber_file_ok
+        assert shot_no_clobber_link_ok
+        assert two_line_direct == .Err("MalformedFraming")
+        assert two_line_tap_failed
+        assert disc_direct == .Err("Disconnected")
+        assert disc_tap_failed
+        assert timeout_direct == .Err("Timeout")
+        assert expired_until_direct == .Err("Timeout")
+        assert active_until_direct == .Err("Timeout")
+    }
+}
+
+priv layer LiveUnixCountingRunner(
+    sock_path: str,
+    proc_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    fn run(_program: str, move _args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        std.sync.Shared.with(proc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        CmdResult { exit_code: 0, stdout: "{\"ok\":true}\n", stderr: "", timed_out: false, missing: false }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } {
+        std.sync.Shared.with(proc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        0u32
+    }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } {
+        std.sync.Shared.with(proc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        1
+    }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        std.sync.Shared.with(proc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        CmdResult { exit_code: 1, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "HYDRAULICS_MUX_SOCKET" {
+            return .Some(sock_path.clone())
+        }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { std.sys.Clock.now() }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> {
+        sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes)
+    }
+    fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> {
+        sys_unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700)
+    }
+    fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> {
+        sys_unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700)
+    }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> {
+        std.sync.Shared.with(proc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        .None
+    }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+test "B1 live Unix socket contradictory 2-line single-write response fails closed with 0 subprocess and 0 ADB calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffffu64
+        let dir = "/tmp/cradle-b1-$pid-$nonce"
+        let sock = "$dir/mux.sock"
+        let _ = try { std.sys.Fs.create_dir_mode(dir, 0o700u32)? }
+        defer {
+            let _ = try { std.sys.Fs.remove(sock)? }
+            let _ = try { std.sys.Fs.remove(dir)? }
+        }
+        let ready = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move ready)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let stop_srv = std.sync.Shared.share(stop)
+        defer std.sync.Shared.release_atomic(move stop_srv)
+        let proc_calls = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move proc_calls)
+        let t = make_phase2_target("pixel-9", "SERB1")
+        let failed = false
+        scope {
+            let srv = fork {
+                let l_opt: Option<std.os.Fd> = try { std.sys.Unix.listen_with_mode(sock, 4, 0o600u32)? }
+                if move l_opt is .Some(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    match try std.sys.Poll.open() {
+                        .Ok(poller) => {
+                            let reg_ok = (try std.sys.Net.set_nonblocking(lfd, true)).is_ok()
+                                && (try std.sys.Poll.register_fd(mut poller, lfd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))).is_ok()
+                            defer {
+                                let _ = try std.sys.Poll.deregister_fd(mut poller, lfd.borrow())
+                                let _ = try std.sys.Poll.close(mut poller)
+                            }
+                            if reg_ok {
+                                let _ = ready.try_send(true)
+                                let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                                let dl = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+                                while std.sys.Clock.now() < dl && !std.sync.Shared.with(stop_srv, |a| a.load(.SeqCst)) {
+                                    match try std.sys.Unix.accept(lfd) {
+                                        .Ok(cfd) => {
+                                            defer std.sys.Net.close_quiet(move cfd)
+                                            if phase2_read_line_from_fd_bounded(cfd, 65_536u64, dl, stop_srv).is_some() {
+                                                let payload = "{\"ok\":false,\"code\":\"worker_queue_full\",\"dispatched\":false}\n{\"ok\":true,\"dispatched\":true}\n"
+                                                let _ = send_all_bytes_bounded(cfd, std.bytes.of_str(payload).view_of(), stop_srv, dl)
+                                            }
+                                            break
+                                        }
+                                        .Err(_) => {
+                                            events.clear()
+                                            let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(20_000_000u64))
+                                        }
+                                    }
+                                }
+                            } else {
+                                let _ = ready.try_send(false)
+                            }
+                        }
+                        .Err(_) => {
+                            let _ = ready.try_send(false)
+                        }
+                    }
+                } else {
+                    let _ = ready.try_send(false)
+                }
+            }
+            defer std.sync.Shared.with(stop, |a| a.store(true, .SeqCst))
+            let started = (try ready.recv()).unwrap_or(false)
+            if started {
+                provide { LiveUnixCountingRunner(sock.clone(), proc_calls) } {
+                    let res: Result<cradle_core.ActionOutput, ProviderError> = try {
+                        .Ok(input_tap(t, 10, 20, cradle_core.ActionOptions {})?)
+                    } catch {
+                        cradle_core.TargetError { message, .. } => .Err(ProviderError { kind: .ExecFailed, message })
+                        e => .Err(e),
+                    }
+                    failed = res.is_err()
+                }
+            }
+            std.sync.Shared.with(stop, |a| a.store(true, .SeqCst))
+            std.tasks.Task.join_ok(move srv)
+            assert started
+        }
+        assert failed
+        assert std.sync.Shared.with(proc_calls, |a| a.load(.SeqCst)) == 0u64
+    }
+}
+
+test "B1 split-read live Unix socket 65536-byte line followed by second line fails closed with 0 subprocess and 0 ADB calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffffu64
+        let dir = "/tmp/cradle-b1s-$pid-$nonce"
+        let sock = "$dir/mux.sock"
+        let _ = try { std.sys.Fs.create_dir_mode(dir, 0o700u32)? }
+        defer {
+            let _ = try { std.sys.Fs.remove(sock)? }
+            let _ = try { std.sys.Fs.remove(dir)? }
+        }
+        // Build line 1 of exact length 65,536 bytes ending in '\n' at byte 65,535
+        // so the 65,536-byte recv chunk ends right on '\n' and line 2 arrives on a separate read!
+        let pfx = "{\"ok\":false,\"code\":\"worker_queue_full\",\"dispatched\":false,\"error\":\""
+        let sfx = "\"}\n"
+        let pad_len = 65_536u64 - pfx.len() - sfx.len()
+        let line1_buf = std.bytes.Bytes.with_capacity(65_536u64)
+        line1_buf.push_bytes(std.bytes.of_str(pfx).view_of())
+        let pi: u64 = 0u64
+        while pi < pad_len {
+            line1_buf.push_byte('x')
+            pi += 1u64
+        }
+        line1_buf.push_bytes(std.bytes.of_str(sfx).view_of())
+        let line1 = line1_buf.into_str_lossy()
+        assert line1.len() == 65_536u64
+        assert line1.byte(65_535u64) == '\n'
+        let line2 = "{\"ok\":true,\"dispatched\":true}\n"
+
+        let ready = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move ready)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let stop_srv = std.sync.Shared.share(stop)
+        defer std.sync.Shared.release_atomic(move stop_srv)
+        let proc_calls = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move proc_calls)
+        let t = make_phase2_target("pixel-9", "SERB1SPLIT")
+        let direct_res: Result<str, str> = .Ok("unexpected")
+        let tap_failed = false
+
+        scope {
+            let srv = fork {
+                let l_opt: Option<std.os.Fd> = try { std.sys.Unix.listen_with_mode(sock, 4, 0o600u32)? }
+                if move l_opt is .Some(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    match try std.sys.Poll.open() {
+                        .Ok(poller) => {
+                            let reg_ok = (try std.sys.Net.set_nonblocking(lfd, true)).is_ok()
+                                && (try std.sys.Poll.register_fd(mut poller, lfd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))).is_ok()
+                            defer {
+                                let _ = try std.sys.Poll.deregister_fd(mut poller, lfd.borrow())
+                                let _ = try std.sys.Poll.close(mut poller)
+                            }
+                            if reg_ok {
+                                let _ = ready.try_send(true)
+                                let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                                let dl = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+                                let handled: u64 = 0u64
+                                while handled < 2u64 && std.sys.Clock.now() < dl && !std.sync.Shared.with(stop_srv, |a| a.load(.SeqCst)) {
+                                    match try std.sys.Unix.accept(lfd) {
+                                        .Ok(cfd) => {
+                                            defer std.sys.Net.close_quiet(move cfd)
+                                            if phase2_read_line_from_fd_bounded(cfd, 65_536u64, dl, stop_srv).is_some() {
+                                                let _ = send_all_bytes_bounded(cfd, std.bytes.of_str(line1).view_of(), stop_srv, dl)
+                                                let _ = send_all_bytes_bounded(cfd, std.bytes.of_str(line2).view_of(), stop_srv, dl)
+                                                handled += 1u64
+                                            }
+                                        }
+                                        .Err(_) => {
+                                            events.clear()
+                                            let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(20_000_000u64))
+                                        }
+                                    }
+                                }
+                            } else {
+                                let _ = ready.try_send(false)
+                            }
+                        }
+                        .Err(_) => {
+                            let _ = ready.try_send(false)
+                        }
+                    }
+                } else {
+                    let _ = ready.try_send(false)
+                }
+            }
+            defer std.sync.Shared.with(stop, |a| a.store(true, .SeqCst))
+            let started = (try ready.recv()).unwrap_or(false)
+            if started {
+                provide { LiveUnixCountingRunner(sock.clone(), proc_calls) } {
+                    direct_res = Runner.unix_roundtrip_private(sock, "split-probe\n", 2_000u64, cradle_core.MUX_MAX_RESP_BYTES, false)
+                    let res: Result<cradle_core.ActionOutput, ProviderError> = try {
+                        .Ok(input_tap(t, 10, 20, cradle_core.ActionOptions {})?)
+                    } catch {
+                        cradle_core.TargetError { message, .. } => .Err(ProviderError { kind: .ExecFailed, message })
+                        e => .Err(e),
+                    }
+                    tap_failed = res.is_err()
+                }
+            }
+            std.sync.Shared.with(stop, |a| a.store(true, .SeqCst))
+            std.tasks.Task.join_ok(move srv)
+            assert started
+        }
+        assert direct_res == .Err("MalformedFraming")
+        assert tap_failed
+        assert std.sync.Shared.with(proc_calls, |a| a.load(.SeqCst)) == 0u64
+    }
+}
+
+test "B3/M1/M2/M3/M4/M5/M6/M7/N3 Wave 2 review regression suite" {
+    let st = std.sync.Shared.new_mutex(new_phase2_mux_state())
+    defer std.sync.Shared.release_mutex(move st)
+    let t = make_phase2_target("pixel-9", "SERMUX01")
+    let t_peer = cradle_core.Target {
+        name: "mac-pixel",
+        serial: "SERPEER01",
+        platform: "android",
+        location: "mac",
+        transport: "usb",
+        state: "ready",
+        owner: "idle",
+        model: "Pixel 9",
+        peer: "mac",
+        hardware_id: "SERPEER01",
+        capabilities: [
+            "mirror", "shot", "debug", "open", "ui", "tap", "swipe",
+            "type", "key", "launch", "act", "wait", "batch",
+            "logcat", "app-state", "replay", "fleet",
+        ],
+        limitations: Vec.new<str>(),
+    }
+
+    // 1. B3: Unrepresentable ADB endpoints reject pre-dispatch with InvalidArgs (0 mux, 0 hydraulics, 0 adb — never silently target 127.0.0.1:5037!).
+    let bad_adb_sockets: Vec<str> = [
+        "tcp:custom-adb-host.lan:5037",
+        "localfilesystem:/tmp/adb.sock",
+    ]
+    let b3i: u64 = 0u64
+    while b3i < bad_adb_sockets.len() {
+        let bad_sock = bad_adb_sockets[b3i]
+        phase2_reset_counters(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.forced_mux_reply = .None
+            s.adb_server_socket = bad_sock.clone()
+        })
+        provide { FakePhase2MuxSharedRunner(st) } {
+            provide { Runner.FromShared } {
+                let r_mux: Result<cradle_core.ActionOutput, ProviderError> = try {
+                    .Ok(input_tap(t, 10, 20, cradle_core.ActionOptions {})?)
+                } catch {
+                    cradle_core.TargetError { .. } => { assert false; return }
+                    e => .Err(e),
+                }
+                assert r_mux is .Err(ProviderError { kind: .InvalidArgs, .. })
+                let r_nomux: Result<cradle_core.ActionOutput, ProviderError> = try {
+                    .Ok(input_tap(t, 10, 20, cradle_core.ActionOptions { no_mux: true })?)
+                } catch {
+                    cradle_core.TargetError { .. } => { assert false; return }
+                    e => .Err(e),
+                }
+                assert r_nomux is .Err(ProviderError { kind: .InvalidArgs, .. })
+            }
+        }
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.mux_calls == 0u64
+            assert s.hyd_calls == 0u64
+            assert s.adb_calls == 0u64
+        })
+        b3i += 1u64
+    }
+    // Non-IP ANDROID_ADB_SERVER_ADDRESS also rejects pre-dispatch with InvalidArgs (0 mux, 0 hydraulics, 0 adb).
+    phase2_reset_counters(st)
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.adb_server_socket = ""
+        s.adb_server_address = "adb.internal"
+    })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let r_addr: Result<cradle_core.ActionOutput, ProviderError> = try {
+                .Ok(input_tap(t, 10, 20, cradle_core.ActionOptions {})?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert r_addr is .Err(ProviderError { kind: .InvalidArgs, .. })
+        }
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.mux_calls == 0u64
+        assert s.hyd_calls == 0u64
+        assert s.adb_calls == 0u64
+    })
+    // Valid custom ANDROID_ADB_SERVER_ADDRESS/PORT without ADB_SERVER_SOCKET works over direct mux,
+    // and rejects pre-dispatch with clear InvalidArgs (telling user to set ADB_SERVER_SOCKET=tcp:127.0.0.1:5038)
+    // when falling back to hydraulics subprocess!
+    phase2_reset_counters(st)
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.adb_server_socket = ""
+        s.adb_server_address = "127.0.0.1"
+        s.adb_server_port = "5038"
+        s.forced_mux_reply = .None
+    })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let out_custom = input_tap(t, 10, 20, cradle_core.ActionOptions {})?
+            assert out_custom.ok
+        }
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.mux_calls == 1u64
+        assert s.hyd_calls == 0u64
+        assert s.mux_reqs[0].contains("\"adb_endpoint\":\"127.0.0.1:5038\"")
+    })
+    phase2_reset_counters(st)
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.forced_mux_reply = .Some(.Err("ConnectUnavailable"))
+    })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let r_fb: Result<cradle_core.ActionOutput, ProviderError> = try {
+                .Ok(input_tap(t, 10, 20, cradle_core.ActionOptions {})?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert r_fb is .Err(ProviderError { kind: .InvalidArgs, message }) && message.contains("ADB_SERVER_SOCKET=tcp:127.0.0.1:5038")
+            let r_fb_nomux: Result<cradle_core.ActionOutput, ProviderError> = try {
+                .Ok(input_tap(t, 10, 20, cradle_core.ActionOptions { no_mux: true })?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert r_fb_nomux is .Err(ProviderError { kind: .InvalidArgs, message }) && message.contains("ADB_SERVER_SOCKET=tcp:127.0.0.1:5038")
+        }
+    }
+    std.sync.Shared.with_mutex(st, |mut s| {
+        assert s.hyd_calls == 0u64
+        assert s.adb_calls == 0u64
+        s.forced_mux_reply = .None
+        s.adb_server_address = ""
+        s.adb_server_port = ""
+        s.adb_server_socket = "tcp:custom-adb-host.lan:5037"
+    })
+
+    // 2. N3: Peer target sends adb_endpoint == "" over mux even when local ADB_SERVER_SOCKET is set!
+    phase2_reset_counters(st)
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let out = input_tap(t_peer, 10, 20, cradle_core.ActionOptions {})?
+            assert out.ok
+        }
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.mux_calls == 1u64
+        assert s.hyd_calls == 0u64
+        assert s.mux_reqs[0].contains("\"peer\":\"mac\"")
+        assert s.mux_reqs[0].contains("\"adb_endpoint\":\"\"")
+        assert !s.mux_reqs[0].contains("127.0.0.1:5037")
+        s.adb_server_socket = ""
+    })
+
+    // 3. M4: HYDRAULICS_SERVER_JAR and HYDRAULICS_SERVER_PATH decline direct mux pre-dispatch.
+    phase2_reset_counters(st)
+    std.sync.Shared.with_mutex(st, |mut s| { s.hydraulics_server_jar = "/opt/custom-hydraulics.jar" })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let out = input_tap(t, 10, 20, cradle_core.ActionOptions {})?
+            assert out.ok
+        }
+    }
+    std.sync.Shared.with_mutex(st, |mut s| {
+        assert s.mux_calls == 0u64
+        assert s.hyd_calls == 1u64
+        s.hydraulics_server_jar = ""
+        s.hydraulics_server_path = "/opt/custom-path.jar"
+    })
+    phase2_reset_counters(st)
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let out = input_tap(t, 10, 20, cradle_core.ActionOptions {})?
+            assert out.ok
+        }
+    }
+    std.sync.Shared.with_mutex(st, |mut s| {
+        assert s.mux_calls == 0u64
+        assert s.hyd_calls == 1u64
+        s.hydraulics_server_path = ""
+    })
+
+    // 4. M1 + M5: replay_flow delegates capture_on_error=true to subprocess; uses direct mux bounded by timeout_ms+10_000 for capture_on_error=false.
+    phase2_reset_counters(st)
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let (raw_cap, out_cap) = replay_flow(t, cradle_core.ReplayOptions {
+                flow_json: "{\"version\":1,\"steps\":[{\"op\":\"wait_idle\"}]}",
+                capture_on_error: true,
+                no_fallback_coords: true,
+                timeout_ms: 8_000u32,
+            })?
+            assert out_cap.ok && raw_cap.contains("\"ok\":true")
+        }
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.mux_calls == 0u64
+        assert s.hyd_calls == 1u64
+    })
+
+    phase2_reset_counters(st)
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let (raw_fast, out_fast) = replay_flow(t, cradle_core.ReplayOptions {
+                flow_json: "{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Go\"},\"fallback_ratio\":[0.5,0.5]}]}",
+                capture_on_error: false,
+                no_fallback_coords: true,
+                timeout_ms: 8_000u32,
+                force: true,
+            })?
+            assert out_fast.ok && raw_fast.contains("\"ok\":true")
+        }
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.mux_calls == 1u64
+        assert s.hyd_calls == 0u64
+        // M5: replay socket wait is strictly <= requested + 10_000 (18_000), never +13_000,
+        // and absolute deadline_ns is passed straight to unix_roundtrip_private_until!
+        assert s.mux_timeouts[0] == 18_000u64
+        assert s.mux_deadlines.len() == 1u64
+        assert s.mux_deadlines[0] == 1_700_000_018_000_000_000u64
+    })
+
+    // 4b. M2: Valid 16-step fill replay flow (> 65,536 compiled bytes) delegates cleanly to
+    // hydraulics subprocess both WITH and WITHOUT --no-mux (0 mux calls, 1 hydraulics call each).
+    let val4k_buf = std.bytes.Bytes.with_capacity(4_096u64)
+    let vi: u64 = 0u64
+    while vi < 4_096u64 {
+        val4k_buf.push_byte('a')
+        vi += 1u64
+    }
+    let val4k = val4k_buf.into_str_lossy()
+    let big_w = std.json.Writer.with_capacity(70_000u64)
+    big_w.begin_object()
+    big_w.field_u64("version", 1u64)
+    big_w.field_str("name", "large-fill")
+    big_w.key("steps")
+    big_w.begin_array()
+    let fi: u64 = 0u64
+    while fi < 16u64 {
+        big_w.begin_object()
+        big_w.field_str("op", "fill")
+        big_w.key("selector")
+        big_w.begin_object()
+        big_w.field_str("resource_id", "id/field_$fi")
+        big_w.end_object()
+        big_w.field_str("value", val4k)
+        big_w.end_object()
+        fi += 1u64
+    }
+    big_w.end_array()
+    big_w.end_object()
+    let big_fill_flow = big_w.finish()
+    assert big_fill_flow.len() > 65_536u64
+    assert big_fill_flow.len() <= cradle_core.FLOW_MAX_JSON_BYTES
+    assert cradle_core.validate_replay_flow_json(big_fill_flow).is_ok()
+
+    phase2_reset_counters(st)
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let (raw_big_mux, out_big_mux) = replay_flow(t, cradle_core.ReplayOptions {
+                flow_json: big_fill_flow.clone(),
+                capture_on_error: false,
+                no_fallback_coords: true,
+                timeout_ms: 8_000u32,
+                force: true,
+                no_mux: false,
+            })?
+            assert out_big_mux.ok && raw_big_mux.contains("\"ok\":true")
+        }
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.mux_calls == 0u64
+        assert s.hyd_calls == 1u64
+        assert s.adb_calls == 0u64
+    })
+
+    phase2_reset_counters(st)
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let (raw_big_nomux, out_big_nomux) = replay_flow(t, cradle_core.ReplayOptions {
+                flow_json: big_fill_flow.clone(),
+                capture_on_error: false,
+                no_fallback_coords: true,
+                timeout_ms: 8_000u32,
+                force: true,
+                no_mux: true,
+            })?
+            assert out_big_nomux.ok && raw_big_nomux.contains("\"ok\":true")
+        }
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.mux_calls == 0u64
+        assert s.hyd_calls == 1u64
+        assert s.adb_calls == 0u64
+        assert s.hyd_args[0].contains("--no-mux")
+    })
+
+    // 5. M2: run_batch rejects invalid step args BEFORE touching mux.sock (0 mux, 0 subprocess).
+    phase2_reset_counters(st)
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let r_bad_tap: Result<(str, cradle_core.ActionOutput), ProviderError> = try {
+                .Ok(run_batch(t, cradle_core.BatchOptions { steps_json: "[{\"op\":\"tap\",\"x\":1}]" })?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert r_bad_tap.is_err()
+
+            let r_flat_sem: Result<(str, cradle_core.ActionOutput), ProviderError> = try {
+                .Ok(run_batch(t, cradle_core.BatchOptions { steps_json: "[{\"op\":\"semantic\",\"action\":\"tap\",\"text\":\"Flat\"}]" })?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert r_flat_sem.is_err()
+        }
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.mux_calls == 0u64
+        assert s.hyd_calls == 0u64
+    })
+
+    // 6. M3: dump_ui_tree_options succeeds over mux for a 48-level deep Android UI tree.
+    let buf48 = std.bytes.Bytes.with_capacity(4096u64)
+    buf48.push_bytes(b"{\"display_id\":0,\"roots\":[")
+    let l48: u64 = 0u64
+    while l48 < 48u64 {
+        buf48.push_bytes(b"{\"class\":\"Frame\",\"children\":[")
+        l48 += 1u64
+    }
+    buf48.push_bytes(b"{\"class\":\"Text\",\"text\":\"DeepLeaf\"}")
+    let c48: u64 = 0u64
+    while c48 < 48u64 {
+        buf48.push_bytes(b"]}")
+        c48 += 1u64
+    }
+    buf48.push_bytes(b"]}")
+    let tree48 = buf48.into_str_lossy()
+    phase2_reset_counters(st)
+    std.sync.Shared.with_mutex(st, |mut s| { s.forced_mux_reply = .Some(.Ok(phase2_encode_mux_ok_str(tree48))) })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let (got_ui, src) = dump_ui_tree_options(t, cradle_core.UiOptions {})?
+            assert src == "hydraulics-daemon"
+            assert got_ui.contains("DeepLeaf")
+        }
+    }
+    std.sync.Shared.with_mutex(st, |mut s| {
+        assert s.mux_calls == 1u64
+        assert s.hyd_calls == 0u64
+        s.forced_mux_reply = .None
+    })
+
+    // 7. M6: Invalid explicit HYDRAULICS_MUX_SOCKET fails with ProviderErrorKind.InvalidArgs (0 mux, 0 subprocess, 0 adb),
+    //    and mutating fleet replay reports dispatched == false!
+    phase2_reset_counters(st)
+    std.sync.Shared.with_mutex(st, |mut s| { s.mux_sock_override = "/tmp/bad space.sock" })
+    let two_targets: Vec<cradle_core.Target> = [t.clone(), make_phase2_target("pixel-8a", "SERMUX02")]
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let r_inv: Result<cradle_core.ActionOutput, ProviderError> = try {
+                .Ok(input_tap(t, 10, 20, cradle_core.ActionOptions {})?)
+            } catch {
+                cradle_core.TargetError { .. } => { assert false; return }
+                e => .Err(e),
+            }
+            assert r_inv is .Err(ProviderError { kind: .InvalidArgs, message }) && message.contains("HYDRAULICS_MUX_SOCKET")
+            assert ensure_hydraulics_mux_warm().is_some()
+            let fl_inv = run_fleet_with_runner(two_targets.view_of(), cradle_core.FleetOptions {
+                op: "replay",
+                flow_json: "{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Pay\"}}]}",
+                force: true,
+            })?
+            assert !fl_inv.ok
+            assert fl_inv.failed == 2u64
+            assert !fl_inv.results[0].dispatched
+            assert !fl_inv.results[1].dispatched
+        }
+    }
+    std.sync.Shared.with_mutex(st, |mut s| {
+        assert s.mux_calls == 0u64
+        assert s.hyd_calls == 0u64
+        assert s.hyd_mux_calls == 0u64
+        assert s.adb_calls == 0u64
+        s.mux_sock_override = ""
+    })
+
+    // 8. M7: Warm peer tunnel in mux status (mac -> port 5038) is reused via direct TCP ADB with 0 SSH spawns for peer Android discovery!
+    phase2_reset_counters(st)
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.peer_adb_port = 5038u16
+        s.peer_adb_reply = .Some("SERWARM01 device usb:1-2 model:Pixel_Warm device:panther transport_id:1\n")
+        s.peer_mdns_reply = .Some("")
+    })
+    let cfg_m7 = cradle_core.default_config()
+    cfg_m7.peers = ["mac"]
+    cfg_m7.enable_sw = false
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let fast_list = discover_peer_adb_fast("mac", cfg_m7)
+            assert fast_list.targets.len() == 1u64
+            assert fast_list.targets[0].serial == "SERWARM01"
+            assert fast_list.targets[0].peer == "mac"
+            let probe_ok = probe_ssh_peer_android_with_port("mac", 2_000u64, .Some(5038u16))
+            assert probe_ok.reachable && probe_ok.adb_targets.len() == 1u64 && probe_ok.adb_targets[0].serial == "SERWARM01"
+        }
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.ssh_calls == 0u64
+        assert s.mux_calls == 1u64
+    })
+    // M7: When TCP devices-l succeeds on the warm port but TCP mdns:services returns None,
+    // SSH recovery runs and populates mDNS targets AND preserves warm TCP adb_targets even if
+    // the remote `adb devices -l` fails (exiting 0 with an empty __CRADLE_ADB__ section)!
+    phase2_reset_counters(st)
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.peer_adb_port = 5038u16
+        s.peer_adb_reply = .Some("SERWARM01 device usb:1-2 model:Pixel_Warm device:panther transport_id:1\n")
+        s.peer_mdns_reply = .None
+        s.ssh_adb_empty = true
+        s.ssh_mdns_reply = "adb-SERMDNS01-xyz\t_adb-tls-connect._tcp\t192.0.2.55:37777\n"
+    })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let recovered = probe_ssh_peer_android_with_port("mac", 2_000u64, .Some(5038u16))
+            assert recovered.reachable
+            assert recovered.adb_targets.len() == 1u64
+            assert recovered.adb_targets[0].serial == "SERWARM01"
+            assert recovered.mdns_raw.contains("192.0.2.55:37777")
+            let full_list = discover_all_with(cfg_m7)
+            let saw_warm = false
+            let saw_mdns = false
+            let mi: u64 = 0u64
+            while mi < full_list.targets.len() {
+                if full_list.targets[mi].serial == "SERWARM01" && full_list.targets[mi].peer == "mac" {
+                    saw_warm = true
+                }
+                if full_list.targets[mi].serial == "192.0.2.55:37777" && full_list.targets[mi].peer == "mac" {
+                    saw_mdns = true
+                }
+                mi += 1u64
+            }
+            assert saw_warm
+            assert saw_mdns
+        }
+    }
+    std.sync.Shared.with_mutex(st, |mut s| {
+        assert s.ssh_calls >= 2u64
+        s.ssh_adb_empty = false
+        s.ssh_mdns_reply = ""
+    })
+    // When adb_tcp_query fails on the warm port, falls back seamlessly to SSH!
+    phase2_reset_counters(st)
+    std.sync.Shared.with_mutex(st, |mut s| { s.peer_adb_reply = .None })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let fb_list = discover_peer_adb_fast("mac", cfg_m7)
+            assert fb_list.targets.len() == 1u64
+            assert fb_list.targets[0].serial == "SERSSH01"
+        }
+    }
+    std.sync.Shared.with_mutex(st, |mut s| {
+        assert s.ssh_calls == 1u64
+        s.peer_adb_port = 0u16
+    })
+
+    // 9. N3: Mutating fleet replay fails closed on post-send disconnect/timeout with 0 hydraulics and 0 adb spawns!
+    phase2_reset_counters(st)
+    std.sync.Shared.with_mutex(st, |mut s| { s.forced_mux_reply = .Some(.Err("Disconnected")) })
+    provide { FakePhase2MuxSharedRunner(st) } {
+        provide { Runner.FromShared } {
+            let fl = run_fleet_with_runner(two_targets.view_of(), cradle_core.FleetOptions {
+                op: "replay",
+                flow_json: "{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Pay\"}}]}",
+                force: true,
+            })?
+            assert !fl.ok
+            assert fl.failed == 2u64
+            assert fl.results[0].dispatched
+            assert fl.results[1].dispatched
+        }
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.mux_calls == 2u64
+        assert s.hyd_calls == 0u64
+        assert s.adb_calls == 0u64
+    })
 }

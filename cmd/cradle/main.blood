@@ -760,7 +760,8 @@ priv fn resolve_mcp_server_config(args: [str], cfg: cradle_core.CradleConfig) ->
             }
         }
     }
-    let auto_mux = if !managed_session_socket.is_empty() {
+    let env_no_mux = cradle_providers.Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1")
+    let auto_mux = if !managed_session_socket.is_empty() || env_no_mux {
         false
     } else {
         !has_flag(args, "--no-mux")
@@ -775,7 +776,7 @@ priv fn resolve_mcp_server_config(args: [str], cfg: cradle_core.CradleConfig) ->
 }
 
 priv fn run_mcp_stdio_loop(srv: cradle_providers.McpServerConfig) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    if srv.auto_mux && srv.managed_session_socket.is_empty() {
+    if srv.auto_mux && srv.managed_session_socket.is_empty() && cradle_providers.Runner.env_var("HYDRAULICS_NO_MUX") != .Some("1") {
         if cradle_providers.ensure_hydraulics_mux_warm() is .Some(warn) {
             std.sys.Stdio.eprintln("cradle mcp: warn: $warn")
         }
@@ -833,7 +834,7 @@ priv fn run_mcp_stdio_loop(srv: cradle_providers.McpServerConfig) -> u8 needs { 
 priv fn run_mcp_stdio_loop_parallel(
     srv: cradle_providers.McpServerConfig,
 ) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
-    if srv.auto_mux && srv.managed_session_socket.is_empty() {
+    if srv.auto_mux && srv.managed_session_socket.is_empty() && cradle_providers.Runner.env_var("HYDRAULICS_NO_MUX") != .Some("1") {
         if cradle_providers.ensure_hydraulics_mux_warm() is .Some(warn) {
             std.sys.Stdio.eprintln("cradle mcp: warn: $warn")
         }
@@ -2160,6 +2161,7 @@ priv layer FakeCliMcpRunner(mux_exit: i32, move mux_calls: std.sync.Shared<std.s
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { cradle_providers.ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -2171,7 +2173,9 @@ priv layer FakeCliMcpRunner(mux_exit: i32, move mux_calls: std.sync.Shared<std.s
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -2253,6 +2257,7 @@ priv layer FakeCliActFailRunner: cradle_providers.Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { cradle_providers.ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -2264,7 +2269,9 @@ priv layer FakeCliActFailRunner: cradle_providers.Runner {
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -2307,6 +2314,7 @@ priv layer FakeEnvMcpRunner(session_env: Option<str>, move mux_calls: std.sync.S
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { cradle_providers.ProviderError } { () }
     fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
@@ -2318,7 +2326,9 @@ priv layer FakeEnvMcpRunner(session_env: Option<str>, move mux_calls: std.sync.S
     fn sleep_ms(_ms: u64) { () }
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
-    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
     fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
     fn read_private_cache(_path: str) -> Option<str> { .None }
@@ -2411,4 +2421,91 @@ test "parse_list_flags parses --raw, --fresh, --json and stops at --" {
 
     let a4: Vec<str> = ["list", "--json", "--", "--fresh", "--raw"]
     assert parse_list_flags(a4.view_of()) == ListFlags { raw_mode: false, fresh: false, as_json: true }
+}
+
+priv layer FakeNoMuxEnvMcpRunner(
+    no_mux_val: Option<str>,
+    move mux_proc_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move mux_ipc_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): cradle_providers.Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        if program == "hydraulics" && args.len() >= 1 && args[0] == "mux" {
+            std.sync.Shared.with(mux_proc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        }
+        cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "HYDRAULICS_NO_MUX" {
+            return no_mux_val.clone()
+        }
+        if key == "XDG_RUNTIME_DIR" {
+            return .Some("/run/user/1000")
+        }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { cradle_providers.ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> {
+        std.sync.Shared.with(mux_ipc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        .Err("ConnectUnavailable")
+    }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> {
+        std.sync.Shared.with(mux_ipc_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        .Err("ConnectUnavailable")
+    }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+test "M6 HYDRAULICS_NO_MUX=1 disables MCP auto_mux and prevents mux ping or spawn in run_mcp_stdio_loop" {
+    let proc_calls = std.sync.Shared.new_atomic(0u64)
+    let ipc_calls = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move proc_calls)
+    defer std.sync.Shared.release_atomic(move ipc_calls)
+    let cfg = cradle_core.default_config()
+
+    provide { FakeNoMuxEnvMcpRunner(.Some("1"), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_calls)) } {
+        let argv: Vec<str> = ["mcp"]
+        let .Ok(srv) = resolve_mcp_server_config(argv.view_of(), cfg) else { assert false; return }
+        assert !srv.auto_mux
+
+        // Even if McpServerConfig explicitly sets auto_mux = true, run_mcp_stdio_loop and ensure_hydraulics_mux_warm skip mux!
+        let forced_srv = cradle_providers.McpServerConfig {
+            config: cfg,
+            allow_control: false,
+            auto_mux: true,
+        }
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(cradle_core.format_mcp_frame(.NewlineDelimited, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
+            let rc = run_mcp_stdio_loop(forced_srv)
+            assert rc == 0u8
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+        assert cradle_providers.ensure_hydraulics_mux_warm().is_none()
+    }
+    assert std.sync.Shared.with(proc_calls, |a| a.load(.SeqCst)) == 0u64
+    assert std.sync.Shared.with(ipc_calls, |a| a.load(.SeqCst)) == 0u64
 }

@@ -1114,8 +1114,8 @@ pub enum McpRequest {
     Error { id: JsonRpcId, code: i64, message: str }
 }
 
-fn check_no_dup_keys(c: std.json.Cursor, depth: u64) -> bool {
-    if depth > MAX_JSON_NESTING_DEPTH {
+fn check_cursor_no_dup_keys_with_depth(c: std.json.Cursor, depth: u64, max_depth: u64) -> bool {
+    if depth > max_depth {
         return false
     }
     let kind_opt: Option<std.json.Kind> = try { c.kind()? }
@@ -1142,7 +1142,7 @@ fn check_no_dup_keys(c: std.json.Cursor, depth: u64) -> bool {
                 return false
             }
             seen.push(key)
-            if !check_no_dup_keys(f.value, depth + 1u64) {
+            if !check_cursor_no_dup_keys_with_depth(f.value, depth + 1u64, max_depth) {
                 return false
             }
         }
@@ -1158,13 +1158,27 @@ fn check_no_dup_keys(c: std.json.Cursor, depth: u64) -> bool {
             }
             let .Ok(elem_opt) = elem_res else { return false }
             let .Some(elem) = elem_opt else { break }
-            if !check_no_dup_keys(elem, depth + 1u64) {
+            if !check_cursor_no_dup_keys_with_depth(elem, depth + 1u64, max_depth) {
                 return false
             }
         }
         return true
     }
     true
+}
+
+/// Recursively verifies that a JSON value has no duplicate object keys (including
+/// Unicode-escaped duplicates) and does not exceed `max_depth` nesting levels.
+pub fn check_no_dup_keys_with_depth(raw: str, max_depth: u64) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    check_cursor_no_dup_keys_with_depth(std.json.Cursor.new(trimmed), 0u64, max_depth)
+}
+
+fn check_no_dup_keys(c: std.json.Cursor, depth: u64) -> bool {
+    check_cursor_no_dup_keys_with_depth(c, depth, MAX_JSON_NESTING_DEPTH)
 }
 
 fn cursor_strict_i64(c: std.json.Cursor) -> Option<i64> {

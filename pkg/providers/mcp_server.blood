@@ -24,6 +24,14 @@ priv struct McpDevicesOnlyOutput {
 }
 
 pub fn ensure_hydraulics_mux_warm() -> Option<str> needs { Runner } {
+    if Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1") {
+        return .None
+    }
+    match probe_hydraulics_mux_ping_checked() {
+        .Ok(true) => return .None
+        .Err(msg) => return .Some(msg.clone())
+        .Ok(false) => ()
+    }
     let args: Vec<str> = ["mux", "start", "--json"]
     let res = Runner.run("hydraulics", move args, 3000u64)
     if res.missing {

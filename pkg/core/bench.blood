@@ -90,8 +90,7 @@ priv fn bench_fold_u64(acc: u64, v: u64) -> u64 {
     acc.wrapping_mul(0x9e3779b97f4a7c15u64).wrapping_add(v)
 }
 
-priv fn bench_fold_str(acc: u64, s: str) -> u64 {
-    let bytes: [u8] = s
+priv fn bench_fold_bytes(acc: u64, bytes: [u8]) -> u64 {
     let h = bench_fold_u64(acc, bytes.len())
     let i: u64 = 0u64
     while i < bytes.len() {
@@ -99,6 +98,11 @@ priv fn bench_fold_str(acc: u64, s: str) -> u64 {
         i += 1u64
     }
     h
+}
+
+priv fn bench_fold_str(acc: u64, s: str) -> u64 {
+    let bytes: [u8] = s
+    bench_fold_bytes(acc, bytes)
 }
 
 priv fn bench_fold_targets(acc: u64, targets: [Target]) -> u64 {
@@ -277,6 +281,100 @@ pub fn bench_qr_encode(mut b: std.perf.Bencher) -> u64 {
                 acc = h
             }
             .Err(_) => ()
+        }
+    }
+    acc.black_box()
+}
+
+fn bench_mux_response_fixture() -> str {
+    r#"{"ok":true,"code":"","dispatched":false,"warm":true,"mux_hit":true,"elapsed_ms":14,"payload_b64":"eyJtb2RlbCI6IlBpeGVsIDkiLCJ3aWR0aCI6MTA4MCwiaGVpZ2h0IjoyNDAwfQ==","error":""}"#
+}
+
+fn bench_mux_status_fixture() -> str {
+    r#"{"ok":true,"running":true,"pid":4242,"socket":"/run/user/1000/hydraulics/mux.sock","uptime_ms":91234,"idle_ttl_ms":120000,"connections":[{"peer":"","serial":"SERUSB01","rpc_count":17,"idle_ms":120},{"peer":"mac","serial":"SERWIFI02","rpc_count":5,"idle_ms":840}],"peer_tunnels":[{"peer":"mac","port":5038,"idle_ms":410}]}"#
+}
+
+fn bench_mux_snapshot_fixture() -> Vec<u8> {
+    let raw: Vec<u8> = [
+        0x00u8, 0x00u8, 0x04u8, 0x38u8,
+        0x00u8, 0x00u8, 0x09u8, 0x60u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8,
+        0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0Du8,
+    ]
+    raw
+}
+
+pub fn bench_mux_ipc_codec(mut b: std.perf.Bencher) -> u64 {
+    let resp_json = bench_mux_response_fixture()
+    let status_json = bench_mux_status_fixture()
+    let snap_raw = bench_mux_snapshot_fixture()
+    let flow_json = bench_replay_flow_fixture()
+    let rpc_req = MuxRpcRequest {
+        opcode: HYD1_RPC_UI_TREE
+        body_json: build_mux_ui_tree_body(true)
+        serial: "SERUSB01"
+        adb_endpoint: format_mux_adb_endpoint(AdbTcpEndpoint { host: "127.0.0.1", port: 5037u16 })
+        select_usb: true
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let ping_line = encode_mux_ping_request()
+        let status_req = encode_mux_status_request()
+        let rpc_line = encode_mux_rpc_request(rpc_req)
+        acc = bench_fold_str(bench_fold_str(bench_fold_str(acc, ping_line), status_req), rpc_line)
+
+        let .Ok(resp) = decode_mux_response(resp_json) else {
+            assert false
+            return 0u64
+        }
+        let flags = (if resp.ok { 1u64 } else { 0u64 })
+            | (if resp.warm { 2u64 } else { 0u64 })
+            | (if resp.mux_hit { 4u64 } else { 0u64 })
+        acc = bench_fold_u64(bench_fold_u64(acc, resp.elapsed_ms), flags)
+        let .Ok(payload_bytes) = decode_mux_response_payload(resp) else {
+            assert false
+            return 0u64
+        }
+        acc = bench_fold_bytes(acc, payload_bytes.view_of())
+
+        let .Ok(st) = decode_mux_status(status_json) else {
+            assert false
+            return 0u64
+        }
+        acc = bench_fold_str(bench_fold_u64(acc, st.pid.to_u64() + st.uptime_ms), st.socket)
+        let ci: u64 = 0u64
+        while ci < st.connections.len() {
+            let conn = st.connections[ci]
+            acc = bench_fold_str(bench_fold_str(acc, conn.peer), conn.serial)
+            acc = bench_fold_u64(bench_fold_u64(acc, conn.rpc_count), conn.idle_ms)
+            ci += 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < st.peer_tunnels.len() {
+            let pt = st.peer_tunnels[pi]
+            acc = bench_fold_str(acc, pt.peer)
+            acc = bench_fold_u64(bench_fold_u64(acc, pt.port.to_u64()), pt.idle_ms)
+            pi += 1u64
+        }
+
+        let .Ok(snap) = parse_mux_snapshot_payload(snap_raw.view_of()) else {
+            assert false
+            return 0u64
+        }
+        let dims = snap.width.to_u64() * 65536u64 + snap.height.to_u64()
+        acc = bench_fold_bytes(bench_fold_str(bench_fold_u64(acc, dims), snap.format), snap.image_bytes.view_of())
+
+        let .Some(compiled) = compile_replay_flow_to_mux_batch(flow_json, true) else {
+            assert false
+            return 0u64
+        }
+        acc = bench_fold_str(bench_fold_str(acc, compiled.flow_name), compiled.steps_json)
+        let oi: u64 = 0u64
+        while oi < compiled.step_ops.len() {
+            acc = bench_fold_str(acc, compiled.step_ops[oi])
+            oi += 1u64
         }
     }
     acc.black_box()

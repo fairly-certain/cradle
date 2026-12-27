@@ -1,0 +1,412 @@
+namespace cradle_providers
+
+@derive(Eq, Show)
+pub enum MuxCallOutcome {
+    FallbackToSubprocess
+    FallbackToAdb { code: str, message: str }
+    Ok { payload: Vec<u8>, warm: bool, mux_hit: bool, elapsed_ms: u64 }
+    PreDispatchErr { code: str, message: str }
+    PostDispatchErr { code: str, timed_out: bool, message: str }
+}
+
+pub fn resolve_hydraulics_mux_socket_detailed() -> cradle_core.MuxSocketResolution needs { Runner } {
+    cradle_core.resolve_mux_socket_path_detailed(
+        resolve_hydraulics_sessions_dir(),
+        Runner.env_var("HYDRAULICS_MUX_SOCKET"),
+    )
+}
+
+pub fn resolve_hydraulics_mux_socket() -> Option<str> needs { Runner } {
+    match resolve_hydraulics_mux_socket_detailed() {
+        .Default(p) | .Override(p) => .Some(p)
+        .InvalidOverride(_) | .Unavailable => .None
+    }
+}
+
+pub fn resolve_mux_adb_endpoint_for(peer: str) -> cradle_core.MuxAdbEndpointResolution needs { Runner } {
+    if !peer.is_empty() {
+        return .Default("")
+    }
+    cradle_core.resolve_mux_adb_endpoint(
+        Runner.env_var("ADB_SERVER_SOCKET"),
+        Runner.env_var("ANDROID_ADB_SERVER_SOCKET"),
+        Runner.env_var("ANDROID_ADB_SERVER_ADDRESS"),
+        Runner.env_var("ANDROID_ADB_SERVER_PORT"),
+    )
+}
+
+/// Validates ADB server endpoint env vars before spawning `hydraulics` subprocesses.
+/// Hydraulics subprocesses default malformed/non-TCP `ADB_SERVER_SOCKET` values to
+/// `127.0.0.1:5037` and ignore `ANDROID_ADB_SERVER_ADDRESS` / `ANDROID_ADB_SERVER_PORT`,
+/// so unrepresentable or unsupported custom endpoints must be rejected pre-dispatch.
+pub fn validate_hydraulics_subprocess_adb_endpoint(peer: str) needs { Runner } fails { ProviderError } {
+    if !peer.is_empty() {
+        return ()
+    }
+    match resolve_mux_adb_endpoint_for("") {
+        .Default(_) => ()
+        .Unsupported => fail err_invalid_args("unsupported ADB server endpoint configuration (Hydraulics requires a valid TCP IP/localhost endpoint via ADB_SERVER_SOCKET=tcp:HOST:PORT)")
+        .Explicit(ep) => {
+            let has_socket_env = match Runner.env_var("ADB_SERVER_SOCKET") {
+                .Some(v) => {
+                    if !v.trim().is_empty() {
+                        true
+                    } else if v.is_empty() {
+                        match Runner.env_var("ANDROID_ADB_SERVER_SOCKET") {
+                            .Some(a) => !a.trim().is_empty()
+                            .None => false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                .None => match Runner.env_var("ANDROID_ADB_SERVER_SOCKET") {
+                    .Some(a) => !a.trim().is_empty()
+                    .None => false
+                }
+            }
+            if !has_socket_env && ep != "127.0.0.1:5037" {
+                fail err_invalid_args("custom ANDROID_ADB_SERVER_ADDRESS/ANDROID_ADB_SERVER_PORT ($ep) is not supported by hydraulics subprocess fallback; set ADB_SERVER_SOCKET=tcp:$ep")
+            }
+        }
+    }
+}
+
+priv fn has_custom_hydraulics_server_override() -> bool needs { Runner } {
+    if Runner.env_var("HYDRAULICS_SERVER_JAR") is .Some(v) {
+        if !v.trim().is_empty() {
+            return true
+        }
+    }
+    if Runner.env_var("HYDRAULICS_SERVER_PATH") is .Some(v) {
+        if !v.trim().is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn probe_hydraulics_mux_ping_checked() -> Result<bool, str> needs { Runner } {
+    if Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1") {
+        return .Ok(false)
+    }
+    let (sock_path, require_parent_0700) = match resolve_hydraulics_mux_socket_detailed() {
+        .Default(p) => (p, true)
+        .Override(p) => (p, false)
+        .InvalidOverride(msg) => return .Err(msg)
+        .Unavailable => return .Ok(false)
+    }
+    let req = cradle_core.encode_mux_ping_request()
+    match Runner.unix_roundtrip_private(sock_path, req, 300u64, 4_096u64, require_parent_0700) {
+        .Ok(raw) => match cradle_core.decode_mux_response(raw) {
+            .Ok(resp) => .Ok(resp.ok)
+            .Err(_) => .Ok(false)
+        }
+        .Err("SecurityRejected") => .Err("refusing insecure hydraulics-mux socket '$sock_path' (must be owned 0600 socket with matching peer UID)")
+        .Err(_) => .Ok(false)
+    }
+}
+
+pub fn probe_hydraulics_mux_ping() -> bool needs { Runner } {
+    match probe_hydraulics_mux_ping_checked() {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+}
+
+pub fn probe_hydraulics_mux_status() -> Option<cradle_core.MuxStatus> needs { Runner } {
+    let (sock_path, require_parent_0700) = match resolve_hydraulics_mux_socket_detailed() {
+        .Default(p) => (p, true)
+        .Override(p) => (p, false)
+        .InvalidOverride(_) | .Unavailable => return .None
+    }
+    let req = cradle_core.encode_mux_status_request()
+    match Runner.unix_roundtrip_private(sock_path, req, 500u64, cradle_core.MUX_STATUS_MAX_RESP_BYTES, require_parent_0700) {
+        .Ok(raw) => match cradle_core.decode_mux_status(raw) {
+            .Ok(st) => if st.ok && st.running { .Some(st) } else { .None }
+            .Err(_) => .None
+        }
+        .Err(_) => .None
+    }
+}
+
+pub fn lookup_mux_peer_port_in_status(st_opt: Option<cradle_core.MuxStatus>, peer: str) -> Option<u16> {
+    if peer.is_empty() {
+        return .None
+    }
+    let .Some(st) = st_opt else {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < st.peer_tunnels.len() {
+        let pt = st.peer_tunnels[i]
+        if pt.peer == peer && pt.port > 0u16 {
+            return .Some(pt.port)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn probe_hydraulics_mux_peer_port(peer: str) -> Option<u16> needs { Runner } {
+    if peer.is_empty() || Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1") {
+        return .None
+    }
+    lookup_mux_peer_port_in_status(probe_hydraulics_mux_status(), peer)
+}
+
+pub fn probe_hydraulics_mux_doctor_check() -> Option<cradle_core.ToolCheck> needs { Runner } {
+    let .Some(st) = probe_hydraulics_mux_status() else {
+        return .None
+    }
+    .Some(cradle_core.ToolCheck {
+        name: "hydraulics-mux",
+        available: true,
+        role: "persistent host HYD1 multiplexer",
+        detail: "pid=${st.pid} (${st.connections.len()} conn, ${st.peer_tunnels.len()} peer)",
+    })
+}
+
+priv fn call_hydraulics_mux_rpc_core(
+    t: cradle_core.Target,
+    opcode: u16,
+    body_json: str,
+    warm_timeout_ms: u64,
+    cold_timeout_ms: u64,
+    wait_ms: u64,
+    deadline_ns_opt: Option<u64>,
+    no_mux: bool,
+) -> MuxCallOutcome needs { Runner } {
+    if no_mux || Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1") {
+        return .FallbackToSubprocess
+    }
+    let (sock_path, require_parent_0700) = match resolve_hydraulics_mux_socket_detailed() {
+        .Default(p) => (p, true)
+        .Override(p) => (p, false)
+        .InvalidOverride(msg) => return .PreDispatchErr {
+            code: "invalid_config",
+            message: msg,
+        }
+        .Unavailable => return .FallbackToSubprocess
+    }
+    let adb_endpoint = match resolve_mux_adb_endpoint_for(t.peer) {
+        .Default(ep) | .Explicit(ep) => ep
+        .Unsupported => return .PreDispatchErr {
+            code: "InvalidArgs",
+            message: "unsupported ADB server endpoint configuration (Hydraulics requires a valid TCP IP/localhost endpoint via ADB_SERVER_SOCKET=tcp:HOST:PORT)",
+        }
+    }
+    if has_custom_hydraulics_server_override() {
+        return .FallbackToSubprocess
+    }
+    let req = cradle_core.MuxRpcRequest {
+        opcode,
+        body_json: body_json.clone(),
+        serial: t.serial.clone(),
+        peer: t.peer.clone(),
+        adb_endpoint,
+        select_usb: false,
+        select_tcpip: false,
+        timeout_ms: warm_timeout_ms,
+        cold_timeout_ms,
+        daemon_idle_ms: cradle_core.MUX_DEFAULT_DAEMON_IDLE_MS,
+        server_jar: "",
+    }
+    let req_line = cradle_core.encode_mux_rpc_request(req)
+    if req_line.len() > cradle_core.MUX_MAX_REQ_BYTES {
+        return .FallbackToSubprocess
+    }
+    let roundtrip_res = match deadline_ns_opt {
+        .Some(dl_ns) => {
+            if Runner.now_ns() >= dl_ns {
+                return .PreDispatchErr {
+                    code: "timeout",
+                    message: "RPC deadline expired before mux dispatch",
+                }
+            }
+            Runner.unix_roundtrip_private_until(sock_path, req_line, dl_ns, cradle_core.MUX_MAX_RESP_BYTES, require_parent_0700)
+        }
+        .None => Runner.unix_roundtrip_private(sock_path, req_line, wait_ms, cradle_core.MUX_MAX_RESP_BYTES, require_parent_0700)
+    }
+    match roundtrip_res {
+        .Err("ConnectUnavailable") => .FallbackToSubprocess
+        .Err("SecurityRejected") => .PreDispatchErr {
+            code: "daemon_unavailable",
+            message: "refusing insecure hydraulics-mux socket '$sock_path' (must be owned 0600 socket with matching peer UID)",
+        }
+        .Err("Timeout") => .PostDispatchErr {
+            code: "timeout",
+            timed_out: true,
+            message: "hydraulics-mux timed out",
+        }
+        .Err("ReplyTooLarge") => .PostDispatchErr {
+            code: "io_error",
+            timed_out: false,
+            message: "hydraulics-mux reply exceeded maximum allowed size",
+        }
+        .Err("MalformedFraming") => .PostDispatchErr {
+            code: "io_error",
+            timed_out: false,
+            message: "hydraulics-mux reply contained malformed multi-line framing; dispatch status uncertain",
+        }
+        .Err(other) => .PostDispatchErr {
+            code: "io_error",
+            timed_out: false,
+            message: "hydraulics-mux socket error ($other); dispatch status uncertain",
+        }
+        .Ok(raw_reply) => match cradle_core.decode_mux_response(raw_reply) {
+            .Err(msg) => .PostDispatchErr {
+                code: "io_error",
+                timed_out: false,
+                message: "invalid hydraulics-mux reply: $msg",
+            }
+            .Ok(resp) => {
+                if resp.ok {
+                    let warm = resp.warm
+                    let mux_hit = resp.mux_hit
+                    let elapsed_ms = resp.elapsed_ms
+                    match cradle_core.decode_mux_response_payload(resp) {
+                        .Ok(payload) => .Ok { payload, warm, mux_hit, elapsed_ms }
+                        .Err(msg) => .PostDispatchErr {
+                            code: "io_error",
+                            timed_out: false,
+                            message: msg,
+                        }
+                    }
+                } else {
+                    let code = if resp.code.is_empty() { "rpc_failed" } else { resp.code.clone() }
+                    let msg = if !resp.error.is_empty() { resp.error.clone() } else { code.clone() }
+                    if resp.dispatched {
+                        let timed_out = code == "timeout"
+                        .PostDispatchErr { code, timed_out, message: msg }
+                    } else if cradle_core.should_fallback_to_subprocess_on_mux_err(resp) {
+                        .FallbackToSubprocess
+                    } else if cradle_core.should_fallback_to_adb_on_mux_err(resp) {
+                        .FallbackToAdb { code, message: msg }
+                    } else {
+                        .PreDispatchErr { code, message: msg }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn call_hydraulics_mux_rpc(
+    t: cradle_core.Target,
+    opcode: u16,
+    body_json: str,
+    warm_timeout_ms: u64,
+    cold_timeout_ms: u64,
+    no_mux: bool,
+) -> MuxCallOutcome needs { Runner } {
+    let wait_ms = cradle_core.compute_mux_wait_ms(warm_timeout_ms, cold_timeout_ms)
+    call_hydraulics_mux_rpc_core(t, opcode, body_json, warm_timeout_ms, cold_timeout_ms, wait_ms, .None, no_mux)
+}
+
+/// Calls `hydraulics-mux` strictly bounded by an absolute monotonic `deadline_ns`
+/// without adding `MUX_CONNECT_SLACK_MS` (matching `try_run_rpc_via_mux_with_deadline`).
+pub fn call_hydraulics_mux_rpc_until(
+    t: cradle_core.Target,
+    opcode: u16,
+    body_json: str,
+    deadline_ns: u64,
+    warm_cap_ms: u64,
+    cold_cap_ms: u64,
+    no_mux: bool,
+) -> MuxCallOutcome needs { Runner } {
+    if no_mux || Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1") {
+        return .FallbackToSubprocess
+    }
+    let now_ns = Runner.now_ns()
+    let .Some(wait_ms) = cradle_core.compute_mux_deadline_wait_ms(now_ns, deadline_ns, warm_cap_ms, cold_cap_ms) else {
+        return .PreDispatchErr {
+            code: "timeout",
+            message: "RPC deadline expired before mux dispatch",
+        }
+    }
+    let eff_warm_cap = if warm_cap_ms > 0u64 {
+        warm_cap_ms
+    } else {
+        cradle_core.MUX_DEFAULT_WARM_TIMEOUT_MS
+    }
+    let eff_cold_cap = if cold_cap_ms > 0u64 {
+        cold_cap_ms
+    } else {
+        cradle_core.MUX_DEFAULT_COLD_TIMEOUT_MS
+    }
+    let max_cap_ms = std.num.min(std.num.max(eff_warm_cap, eff_cold_cap), cradle_core.MUX_MAX_RPC_TIMEOUT_MS)
+    let capped_deadline_ns = std.num.min(deadline_ns, now_ns.saturating_add(max_cap_ms.saturating_mul(1_000_000u64)))
+    let eff_warm_ms = std.num.min(eff_warm_cap, wait_ms)
+    let eff_cold_ms = std.num.min(eff_cold_cap, wait_ms)
+    call_hydraulics_mux_rpc_core(t, opcode, body_json, eff_warm_ms, eff_cold_ms, wait_ms, .Some(capped_deadline_ns), no_mux)
+}
+
+fn mux_pre_dispatch_to_provider_error(code: str, message: str) -> ProviderError {
+    if code == "timeout" {
+        err_timed_out("hydraulics")
+    } else if code == "invalid_config" || code == "InvalidArgs" || code == "invalid_args" {
+        err_invalid_args(message)
+    } else {
+        err_command_failed("hydraulics", 1, message)
+    }
+}
+
+fn mux_outcome_to_provider_error(timed_out: bool, message: str) -> ProviderError {
+    if timed_out {
+        err_timed_out("hydraulics")
+    } else {
+        err_command_failed("hydraulics", 1, message)
+    }
+}
+
+fn verify_mutating_mux_ok_payload(payload: [u8]) fails { ProviderError } {
+    if payload.is_empty() {
+        return ()
+    }
+    let json = match cradle_core.validate_mux_json_object_payload(payload) {
+        .Ok(s) => s
+        .Err(msg) => fail err_command_failed("hydraulics", 1, msg)
+    }
+    let ok_state: Option<str> = try {
+        let c = std.json.Cursor.new(json)
+        match c.get_field("ok")? {
+            .None => "absent"
+            .Some(fc) => {
+                if fc.kind()? != .Bool {
+                    "non_bool"
+                } else if fc.as_bool()? {
+                    "true"
+                } else {
+                    "false"
+                }
+            }
+        }
+    }
+    match ok_state {
+        .Some("absent") => ()
+        .Some("true") => ()
+        .Some("false") => {
+            let err_detail: Option<str> = try {
+                let c = std.json.Cursor.new(json)
+                let e = c.opt_str("error")? ?? ""
+                if !e.is_empty() {
+                    e
+                } else {
+                    c.opt_str("code")? ?? ""
+                }
+            }
+            let msg = match err_detail {
+                .Some(s) => if !s.is_empty() { s } else { "hydraulics RPC returned ok=false" }
+                .None => "hydraulics RPC returned ok=false"
+            }
+            fail err_command_failed("hydraulics", 1, msg)
+        }
+        .Some("non_bool") => {
+            fail err_command_failed("hydraulics", 1, "hydraulics RPC returned non-boolean 'ok' field")
+        }
+        _ => {
+            fail err_command_failed("hydraulics", 1, "unreadable hydraulics RPC reply payload")
+        }
+    }
+}

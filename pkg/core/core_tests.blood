@@ -2899,4 +2899,741 @@ test "all benchmark fixtures parse cleanly and produce non-trivial results" {
         mi += 1u64
     }
     assert dark > 100u64 && dark < qr.modules.len() - 100u64
+
+    let .Ok(mux_resp) = decode_mux_response(bench_mux_response_fixture()) else { assert false; return }
+    assert mux_resp.ok && mux_resp.warm && mux_resp.mux_hit
+    let .Ok(mux_payload) = decode_mux_response_payload(mux_resp) else { assert false; return }
+    assert !mux_payload.is_empty()
+
+    let .Ok(mux_status) = decode_mux_status(bench_mux_status_fixture()) else { assert false; return }
+    assert mux_status.ok && mux_status.running && mux_status.connections.len() == 2u64
+    assert mux_status.peer_tunnels.len() == 1u64
+
+    let mux_snap_raw = bench_mux_snapshot_fixture()
+    let .Ok(mux_snap) = parse_mux_snapshot_payload(mux_snap_raw.view_of()) else { assert false; return }
+    assert mux_snap.width == 1080u32 && mux_snap.height == 2400u32 && mux_snap.format == "png"
+    assert mux_snap.image_bytes.len() == 12u64
+
+    let .Some(mux_batch) = compile_replay_flow_to_mux_batch(bench_replay_flow_fixture(), true) else {
+        assert false
+        return
+    }
+    assert mux_batch.flow_name == "onboarding-smoke"
+    assert mux_batch.step_ops.len() == 10u64
+    assert mux_batch.steps_json.starts_with("[")
+}
+
+priv fn make_test_snap_bytes(width: u32, height: u32, fmt: u8, r1: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HYD1_SNAP_HEADER_LEN + body.len())
+    out.push_byte(((width >> 24) & 0xFFu32).to_u8())
+    out.push_byte(((width >> 16) & 0xFFu32).to_u8())
+    out.push_byte(((width >> 8) & 0xFFu32).to_u8())
+    out.push_byte((width & 0xFFu32).to_u8())
+    out.push_byte(((height >> 24) & 0xFFu32).to_u8())
+    out.push_byte(((height >> 16) & 0xFFu32).to_u8())
+    out.push_byte(((height >> 8) & 0xFFu32).to_u8())
+    out.push_byte((height & 0xFFu32).to_u8())
+    out.push_byte(fmt)
+    out.push_byte(r1)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "mux socket path validation and resolution fail closed on invalid overrides" {
+    assert is_valid_mux_socket_path("/run/user/1000/hydraulics/mux.sock")
+    assert !is_valid_mux_socket_path("")
+    assert !is_valid_mux_socket_path("relative/mux.sock")
+    assert !is_valid_mux_socket_path("/tmp/dir/")
+    assert !is_valid_mux_socket_path("/tmp/../mux.sock")
+    assert !is_valid_mux_socket_path("/tmp/./mux.sock")
+    assert !is_valid_mux_socket_path("/tmp/my mux.sock")
+    assert !is_valid_mux_socket_path("/tmp/my\tmux.sock")
+    assert !is_valid_mux_socket_path("/tmp/my\nmux.sock")
+
+    // Exact 103-byte boundary succeeds; 104 bytes fails.
+    let exact_103 = std.bytes.Bytes.with_capacity(MUX_MAX_SOCKET_PATH_BYTES)
+    exact_103.push_byte('/')
+    let k: u64 = 1u64
+    while k < MUX_MAX_SOCKET_PATH_BYTES {
+        exact_103.push_byte('a')
+        k += 1u64
+    }
+    let path_103 = exact_103.into_str_lossy()
+    assert path_103.len() == MUX_MAX_SOCKET_PATH_BYTES
+    assert is_valid_mux_socket_path(path_103)
+    let path_104 = "${path_103}b"
+    assert !is_valid_mux_socket_path(path_104)
+
+    // Valid override wins.
+    assert resolve_mux_socket_path(.Some("/run/s"), .Some("/tmp/custom.sock")) == .Some("/tmp/custom.sock")
+    // Empty override falls back to default <sessions_dir>/mux.sock.
+    assert resolve_mux_socket_path(.Some("/run/s"), .Some("")) == .Some("/run/s/mux.sock")
+    assert resolve_mux_socket_path(.Some("/run/s"), .None) == .Some("/run/s/mux.sock")
+    // Invalid non-empty overrides never fall back to default.
+    assert resolve_mux_socket_path(.Some("/run/s"), .Some("   ")).is_none()
+    assert resolve_mux_socket_path(.Some("/run/s"), .Some("rel.sock")).is_none()
+    assert resolve_mux_socket_path(.Some("/run/s"), .Some("/tmp/../bad.sock")).is_none()
+    assert resolve_mux_socket_path(.Some("/run/s"), .Some("/tmp/a\nb.sock")).is_none()
+    assert resolve_mux_socket_path(.Some("/run/s"), .Some(path_104)).is_none()
+    // Too-long default sessions_dir returns None.
+    assert resolve_mux_socket_path(.Some(path_103), .None).is_none()
+    assert resolve_mux_socket_path(.None, .None).is_none()
+    assert resolve_mux_socket_path(.Some(""), .None).is_none()
+}
+
+test "mux request encoding, wait budget, and adb endpoint formatting" {
+    assert encode_mux_ping_request() == "{\"op\":\"ping\"}\n"
+    assert encode_mux_status_request() == "{\"op\":\"status\"}\n"
+    assert format_mux_adb_endpoint(AdbTcpEndpoint { host: "127.0.0.1", port: 5037u16 }) == "127.0.0.1:5037"
+    assert format_mux_adb_endpoint(AdbTcpEndpoint { host: "::1", port: 5037u16 }) == "[::1]:5037"
+
+    assert compute_mux_wait_ms(0u64, 0u64) == 13_000u64
+    assert compute_mux_wait_ms(20_000u64, 8_000u64) == 23_000u64
+    assert compute_mux_wait_ms(90_000u64, 10_000u64) == 78_000u64
+    assert compute_mux_wait_ms(5_000u64, 200_000u64) == 78_000u64
+
+    let line = encode_mux_rpc_request(MuxRpcRequest {
+        opcode: HYD1_RPC_UI_TREE
+        body_json: "{\"display_id\":0}"
+        serial: "SER1"
+        peer: "mac"
+        adb_endpoint: "[::1]:5037"
+        select_usb: true
+        select_tcpip: false
+        timeout_ms: 4_000u64
+        cold_timeout_ms: 9_000u64
+        daemon_idle_ms: 120_000u32
+        server_jar: "/tmp/hydraulics.jar"
+    })
+    assert line.ends_with("\n")
+    assert line.contains("\"op\":\"rpc\"")
+    assert line.contains("\"opcode\":11")
+    assert line.contains("\"body_json\":\"{\\\"display_id\\\":0}\"")
+    assert line.contains("\"serial\":\"SER1\"")
+    assert line.contains("\"peer\":\"mac\"")
+    assert line.contains("\"adb_endpoint\":\"[::1]:5037\"")
+    assert line.contains("\"select_usb\":true")
+    assert line.contains("\"select_tcpip\":false")
+    assert line.contains("\"timeout_ms\":4000")
+    assert line.contains("\"cold_timeout_ms\":9000")
+    assert line.contains("\"daemon_idle_ms\":120000")
+    assert line.contains("\"server_jar\":\"/tmp/hydraulics.jar\"")
+}
+
+test "mux response decoding enforces strict types, duplicate keys, and dispatch boundary" {
+    let ok_line = "{\"ok\":true,\"code\":\"\",\"dispatched\":false,\"warm\":true,\"mux_hit\":true,\"elapsed_ms\":7,\"payload_b64\":\"aGVsbG8=\",\"error\":\"\",\"extra\":{\"nested\":1}}\r\n"
+    let .Ok(resp) = decode_mux_response(ok_line) else { assert false; return }
+    assert resp.ok
+    assert resp.warm
+    assert resp.mux_hit
+    assert resp.elapsed_ms == 7u64
+    let .Ok(decoded) = decode_mux_response_payload(resp) else { assert false; return }
+    assert decoded.len() == 5u64
+    assert decoded[0] == 'h' && decoded[4] == 'o'
+
+    let .Ok(empty_payload) = decode_mux_response_payload(MuxResponse { ok: true, payload_b64: "" }) else { assert false; return }
+    assert empty_payload.is_empty()
+    assert decode_mux_response_payload(MuxResponse { ok: true, payload_b64: "%%%bad%%%" }).is_err()
+
+    // Rejection cases.
+    assert decode_mux_response("").is_err()
+    assert decode_mux_response("\n").is_err()
+    assert decode_mux_response("{\"ok\":true}\n{\"ok\":true}").is_err()
+    assert decode_mux_response("{\"ok\":true}\n\n").is_err()
+    assert decode_mux_response("{\"ok\":true} trailing").is_err()
+    assert decode_mux_response("[]").is_err()
+    assert decode_mux_response("{\"ok\":true,\"ok\":false}").is_err()
+    assert decode_mux_response("{\"ok\":true,\"o\\u006b\":false}").is_err()
+    assert decode_mux_response("{\"ok\":false,\"dispatched\":false,\"d\\u0069spatched\":true}").is_err()
+    assert decode_mux_response("{\"ok\":true,\"extra\":{\"a\":1,\"a\":2}}").is_err()
+    assert decode_mux_response("{}").is_err()
+    assert decode_mux_response("{\"ok\":\"true\"}").is_err()
+    assert decode_mux_response("{\"ok\":false,\"code\":\"timeout\"}").is_err()
+    assert decode_mux_response("{\"ok\":false,\"dispatched\":\"false\"}").is_err()
+    assert decode_mux_response("{\"ok\":false,\"dispatched\":0}").is_err()
+    assert decode_mux_response("{\"ok\":false,\"dispatched\":null}").is_err()
+    assert decode_mux_response("{\"ok\":true,\"elapsed_ms\":-1}").is_err()
+    assert decode_mux_response("{\"ok\":true,\"elapsed_ms\":1.5}").is_err()
+
+    // Fallback predicates fail closed.
+    assert should_fallback_to_subprocess_on_mux_err(MuxResponse { ok: false, dispatched: false, code: "worker_queue_full" })
+    assert should_fallback_to_subprocess_on_mux_err(MuxResponse { ok: false, dispatched: false, code: "unsupported_op" })
+    assert !should_fallback_to_subprocess_on_mux_err(MuxResponse { ok: false, dispatched: true, code: "worker_queue_full" })
+    assert !should_fallback_to_subprocess_on_mux_err(MuxResponse { ok: false, dispatched: true, code: "unsupported_op" })
+    assert !should_fallback_to_subprocess_on_mux_err(MuxResponse { ok: true, dispatched: false, code: "worker_queue_full" })
+    assert !should_fallback_to_subprocess_on_mux_err(MuxResponse { ok: false, dispatched: false, code: "invalid_args" })
+    assert !should_fallback_to_subprocess_on_mux_err(MuxResponse { ok: false, dispatched: false, code: "not_found" })
+    assert !should_fallback_to_subprocess_on_mux_err(MuxResponse { ok: false, dispatched: false, code: "stale_ref" })
+    assert !should_fallback_to_subprocess_on_mux_err(MuxResponse { ok: false, dispatched: false, code: "control_disabled" })
+    assert !should_fallback_to_subprocess_on_mux_err(MuxResponse { ok: false, dispatched: false, code: "timeout" })
+    assert !should_fallback_to_subprocess_on_mux_err(MuxResponse { ok: false, dispatched: false, code: "daemon_unavailable" })
+
+    assert should_fallback_to_adb_on_mux_err(MuxResponse { ok: false, dispatched: false, code: "daemon_unavailable" })
+    assert !should_fallback_to_adb_on_mux_err(MuxResponse { ok: false, dispatched: true, code: "daemon_unavailable" })
+    assert !should_fallback_to_adb_on_mux_err(MuxResponse { ok: false, dispatched: false, code: "worker_queue_full" })
+    assert !should_fallback_to_adb_on_mux_err(MuxResponse { ok: true, dispatched: false, code: "daemon_unavailable" })
+}
+
+test "mux status decoding validates structure, ranges, and duplicate keys" {
+    let raw = "{\"ok\":true,\"running\":true,\"pid\":1234,\"socket\":\"/tmp/mux.sock\",\"uptime_ms\":55,\"idle_ttl_ms\":120000,\"connections\":[{\"peer\":\"\",\"serial\":\"S1\",\"rpc_count\":9,\"idle_ms\":10}],\"peer_tunnels\":[{\"peer\":\"mac\",\"port\":5038,\"idle_ms\":20}]}\n"
+    let .Ok(st) = decode_mux_status(raw) else { assert false; return }
+    assert st.ok && st.running && st.pid == 1234u32
+    assert st.socket == "/tmp/mux.sock"
+    assert st.uptime_ms == 55u64 && st.idle_ttl_ms == 120_000u64
+    assert st.connections.len() == 1u64
+    assert st.connections[0].serial == "S1" && st.connections[0].rpc_count == 9u64
+    assert st.peer_tunnels.len() == 1u64
+    assert st.peer_tunnels[0].peer == "mac" && st.peer_tunnels[0].port == 5038u16
+
+    assert decode_mux_status("{\"running\":true}").is_err()
+    assert decode_mux_status("{\"ok\":true,\"ok\":true}").is_err()
+    assert decode_mux_status("{\"ok\":true,\"connections\":[{\"peer\":\"a\",\"peer\":\"b\"}]}").is_err()
+    assert decode_mux_status("{\"ok\":true,\"pid\":4294967296}").is_err()
+    assert decode_mux_status("{\"ok\":true,\"peer_tunnels\":[{\"peer\":\"mac\",\"port\":65536,\"idle_ms\":0}]}").is_err()
+}
+
+test "mux per-RPC body builders match hydraulics daemon wire protocol" {
+    assert build_mux_device_info_body() == "{}"
+    assert build_mux_ui_tree_body(false) == "{\"display_id\":0,\"max_depth\":48,\"max_nodes\":2000,\"include_invisible\":false}"
+    assert build_mux_ui_tree_body(true) == "{\"display_id\":0,\"max_depth\":48,\"max_nodes\":2000,\"include_invisible\":false,\"compact\":true}"
+
+    assert build_mux_snapshot_body("png", 0u16, .None) == "{\"display_id\":0,\"format\":\"png\",\"quality\":90,\"max_size\":0}"
+    assert build_mux_snapshot_body("jpeg", 1080u16, .Some(ShotCrop { x: 10, y: 20, w: 300, h: 400 })) == "{\"display_id\":0,\"format\":\"jpeg\",\"quality\":90,\"max_size\":1080,\"crop\":{\"x\":10,\"y\":20,\"w\":300,\"h\":400}}"
+
+    let .Ok(tap_act) = build_mux_semantic_action_body(ActOptions {
+        action: "tap"
+        selector: SemanticSelector { ref_id: "@e3", snapshot_id: "s1", text: "OK", text_contains: "O", resource_id: "id/ok", content_desc: "btn", class_name: "Button", index: 1, has_index: true, clickable: true, enabled: true }
+    }) else { assert false; return }
+    assert tap_act.contains("\"action\":\"tap\"")
+    assert tap_act.contains("\"ref\":\"@e3\"")
+    assert tap_act.contains("\"snapshot_id\":\"s1\"")
+    assert tap_act.contains("\"resource_id\":\"id/ok\"")
+    assert tap_act.contains("\"content_desc\":\"btn\"")
+    assert tap_act.contains("\"class_name\":\"Button\"")
+    assert tap_act.contains("\"index\":1")
+    assert tap_act.contains("\"clickable\":true")
+    assert tap_act.contains("\"enabled\":true")
+
+    let .Ok(lp_act) = build_mux_semantic_action_body(ActOptions {
+        action: "long-press"
+        selector: SemanticSelector { text: "Item" }
+        duration_ms: 900u32
+    }) else { assert false; return }
+    assert lp_act.contains("\"action\":\"long_press\"")
+    assert lp_act.contains("\"duration_ms\":900")
+
+    let .Ok(fill_act) = build_mux_semantic_action_body(ActOptions {
+        action: "fill"
+        selector: SemanticSelector { resource_id: "id/email" }
+        value: .Some("a@b.ie")
+        no_clear: true
+    }) else { assert false; return }
+    assert fill_act.contains("\"action\":\"fill\"")
+    assert fill_act.contains("\"value\":\"a@b.ie\"")
+    assert fill_act.contains("\"clear\":false")
+
+    let .Ok(scroll_act) = build_mux_semantic_action_body(ActOptions {
+        action: "scroll-to"
+        selector: SemanticSelector { text_contains: "Terms" }
+        max_scrolls: 7u32
+        direction: "up"
+    }) else { assert false; return }
+    assert scroll_act.contains("\"action\":\"scroll_to\"")
+    assert scroll_act.contains("\"max_scrolls\":7")
+    assert scroll_act.contains("\"direction\":\"up\"")
+    assert build_mux_semantic_action_body(ActOptions { action: "bogus", selector: SemanticSelector { text: "x" } }).is_err()
+
+    let .Ok(wait_for) = build_mux_wait_body(WaitOptions {
+        mode: "for"
+        timeout_ms: 4000u32
+        condition: "gone"
+        activity: "MainActivity"
+        selector: SemanticSelector { text: "Spinner", enabled: true }
+    }) else { assert false; return }
+    assert wait_for.contains("\"mode\":\"for\"")
+    assert wait_for.contains("\"condition\":\"gone\"")
+    assert wait_for.contains("\"activity\":\"MainActivity\"")
+    assert wait_for.contains("\"text\":\"Spinner\"")
+    assert !wait_for.contains("\"enabled\"")
+
+    let .Ok(wait_idle) = build_mux_wait_body(WaitOptions { mode: "idle", timeout_ms: 3000u32, quiet_ms: 250u32 }) else { assert false; return }
+    assert wait_idle == "{\"display_id\":0,\"mode\":\"idle\",\"timeout_ms\":3000,\"quiet_ms\":250}"
+    let .Ok(wait_change) = build_mux_wait_body(WaitOptions { mode: "change", timeout_ms: 2000u32 }) else { assert false; return }
+    assert wait_change == "{\"display_id\":0,\"mode\":\"change\",\"timeout_ms\":2000}"
+    assert build_mux_wait_body(WaitOptions { mode: "nope" }).is_err()
+
+    let .Ok(steps) = extract_batch_steps_array_json("{\"steps\":[{\"op\":\"key\",\"keycode\":4}]}") else { assert false; return }
+    assert steps == "[{\"op\":\"key\",\"keycode\":4}]"
+    let .Ok(raw_steps) = extract_batch_steps_array_json(" [{\"op\":\"key\",\"keycode\":3}] ") else { assert false; return }
+    assert raw_steps == "[{\"op\":\"key\",\"keycode\":3}]"
+    let .Ok(batch_body) = build_mux_batch_body(12_000u32, true, steps) else { assert false; return }
+    assert batch_body == "{\"display_id\":0,\"timeout_ms\":12000,\"capture_on_error\":true,\"steps\":[{\"op\":\"key\",\"keycode\":4}]}"
+    assert build_mux_batch_body(12_000u32, false, "[]").is_err()
+    assert build_mux_batch_body(12_000u32, false, "{bad").is_err()
+
+    assert build_mux_input_tap_body(12, 34) == .Ok("{\"kind\":\"tap\",\"x\":12,\"y\":34,\"display_id\":0}")
+    assert build_mux_input_tap_body(-1, 0).is_err()
+    assert build_mux_input_swipe_body(1, 2, 3, 4, 250u32) == .Ok("{\"kind\":\"swipe\",\"x1\":1,\"y1\":2,\"x2\":3,\"y2\":4,\"duration_ms\":250,\"display_id\":0}")
+    assert build_mux_input_swipe_body(0, 0, 1, 1, 0u32).is_err()
+    assert build_mux_input_swipe_body(0, 0, 1, 1, 5001u32).is_err()
+    assert build_mux_input_swipe_body(-1, 0, 1, 1, 200u32).is_err()
+    assert build_mux_input_text_body("hi\n") == "{\"kind\":\"text\",\"text\":\"hi\\n\",\"display_id\":0}"
+    assert build_mux_input_key_body(66) == .Ok("{\"kind\":\"key\",\"keycode\":66,\"display_id\":0}")
+    assert build_mux_input_key_body(-3).is_err()
+    assert build_mux_open_url_body("https://example.com") == "{\"url\":\"https://example.com\",\"display_id\":0}"
+    assert build_mux_launch_app_body("com.example.app", true) == "{\"package\":\"com.example.app\",\"force_stop\":true,\"display_id\":0}"
+
+    let lc_body = build_mux_logcat_body(LogcatOptions {
+        package_name: "com.example.app"
+        pid: 42u32
+        has_pid: true
+        tag: "App"
+        level: "E"
+        buffer: "main"
+        lines: 100u32
+        max_bytes: 8192u32
+        since_ms: 999u64
+        has_since_ms: true
+        timeout_ms: 2000u32
+    })
+    assert lc_body.contains("\"package\":\"com.example.app\"")
+    assert lc_body.contains("\"pid\":42")
+    assert lc_body.contains("\"tag\":\"App\"")
+    assert lc_body.contains("\"level\":\"E\"")
+    assert lc_body.contains("\"since_ms\":999")
+    assert lc_body.contains("\"timeout_ms\":2000")
+
+    let as_body = build_mux_app_state_body(AppStateOptions {
+        package_name: "com.example.app"
+        no_gfxinfo: true
+        no_notifications: false
+        timeout_ms: 2500u32
+    })
+    assert as_body == "{\"package\":\"com.example.app\",\"include_gfxinfo\":false,\"include_notifications\":true,\"timeout_ms\":2500}"
+}
+
+test "mux snapshot parsing, payload validation, shot reply, and ui compact detection" {
+    let png_body: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8]
+    let png_raw = make_test_snap_bytes(320u32, 240u32, HYD1_SNAP_FMT_PNG, 0u8, png_body.view_of())
+    let .Ok(png) = parse_mux_snapshot_payload(png_raw.view_of()) else { assert false; return }
+    assert png.width == 320u32 && png.height == 240u32 && png.format == "png" && png.image_bytes.len() == 6u64
+
+    let jpg_body: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8]
+    let jpg_raw = make_test_snap_bytes(64u32, 64u32, HYD1_SNAP_FMT_JPEG, 0u8, jpg_body.view_of())
+    let .Ok(jpg) = parse_mux_snapshot_payload(jpg_raw.view_of()) else { assert false; return }
+    assert jpg.format == "jpeg" && jpg.image_bytes.len() == 4u64
+
+    let webp_body: Vec<u8> = ['R', 'I', 'F', 'F', 0x04u8, 0x00u8, 0x00u8, 0x00u8, 'W', 'E', 'B', 'P']
+    let webp_raw = make_test_snap_bytes(10u32, 20u32, HYD1_SNAP_FMT_WEBP, 0u8, webp_body.view_of())
+    let .Ok(webp) = parse_mux_snapshot_payload(webp_raw.view_of()) else { assert false; return }
+    assert webp.format == "webp" && webp.image_bytes.len() == 12u64
+
+    // Rejections: truncated, reserved != 0, bad magic, RGBA.
+    let short_raw: Vec<u8> = [0u8, 0u8, 0u8, 1u8]
+    assert parse_mux_snapshot_payload(short_raw.view_of()).is_err()
+    assert parse_mux_snapshot_payload(make_test_snap_bytes(10u32, 10u32, HYD1_SNAP_FMT_PNG, 1u8, png_body.view_of()).view_of()).is_err()
+    let bad_magic: Vec<u8> = [0u8, 1u8, 2u8, 3u8]
+    assert parse_mux_snapshot_payload(make_test_snap_bytes(10u32, 10u32, HYD1_SNAP_FMT_PNG, 0u8, bad_magic.view_of()).view_of()).is_err()
+    assert parse_mux_snapshot_payload(make_test_snap_bytes(10u32, 10u32, HYD1_SNAP_FMT_JPEG, 0u8, bad_magic.view_of()).view_of()).is_err()
+    assert parse_mux_snapshot_payload(make_test_snap_bytes(10u32, 10u32, HYD1_SNAP_FMT_WEBP, 0u8, bad_magic.view_of()).view_of()).is_err()
+    assert parse_mux_snapshot_payload(make_test_snap_bytes(1u32, 1u32, HYD1_SNAP_FMT_RGBA, 0u8, bad_magic.view_of()).view_of()).is_err()
+
+    assert validate_mux_json_object_payload("{\"ok\":true}").is_ok()
+    assert validate_mux_json_object_payload("{\"a\":1,\"a\":2}").is_err()
+    assert validate_mux_json_object_payload("{\"a\":{\"b\":1,\"b\":2}}").is_err()
+    assert validate_mux_json_object_payload("{\"a\":1} trailing").is_err()
+    assert validate_mux_json_object_payload("[]").is_err()
+
+    let shot_json = format_mux_shot_reply_json("/tmp/s.png", 1080u32, 2400u32, "png", 4096u64, 15u64, true)
+    assert shot_json == "{\"ok\":true,\"path\":\"/tmp/s.png\",\"width\":1080,\"height\":2400,\"format\":\"png\",\"bytes\":4096,\"elapsed_ms\":15,\"warm\":true}"
+
+    assert ui_json_is_compact("{\"compact\":true,\"nodes\":[]}")
+    assert ui_json_is_compact("{\"elements\":[{\"ref\":\"@e1\"}]}")
+    assert !ui_json_is_compact("{\"compact\":false,\"nodes\":[]}")
+    assert !ui_json_is_compact("[]")
+    assert !ui_json_is_compact("{\"compact\":true} trailing")
+}
+
+test "mux replay flow compilation and batch reply formatting" {
+    let flow = "{\"version\":1,\"name\":\"login\",\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Sign in\"}},{\"op\":\"fill\",\"selector\":{\"resource_id\":\"id/user\"},\"value\":\"m@example.com\"},{\"op\":\"key\",\"key\":\"back\"}]}"
+    let .Some(compiled) = compile_replay_flow_to_mux_batch(flow, false) else {
+        assert false
+        return
+    }
+    assert compiled.flow_name == "login"
+    assert compiled.step_ops.len() == 3u64
+    assert compiled.step_ops[0] == "tap" && compiled.step_ops[1] == "fill" && compiled.step_ops[2] == "key"
+    assert compiled.steps_json.contains("\"op\":\"semantic\",\"action\":\"tap\"")
+    assert compiled.steps_json.contains("\"op\":\"semantic\",\"action\":\"fill\",\"value\":\"m@example.com\",\"clear\":true")
+    assert compiled.steps_json.contains("\"op\":\"key\",\"keycode\":4")
+
+    // Default flow name when omitted.
+    let .Some(unnamed) = compile_replay_flow_to_mux_batch("{\"version\":1,\"steps\":[{\"op\":\"wait_idle\"}]}", false) else {
+        assert false
+        return
+    }
+    assert unnamed.flow_name == "flow"
+    assert unnamed.steps_json == "[{\"op\":\"wait\",\"mode\":\"idle\",\"quiet_ms\":150,\"timeout_ms\":5000}]"
+
+    // fallback_ratio rejected unless no_fallback_coords is true.
+    let fb_flow = "{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Go\"},\"fallback_ratio\":[0.5,0.5]}]}"
+    assert compile_replay_flow_to_mux_batch(fb_flow, false).is_none()
+    assert compile_replay_flow_to_mux_batch(fb_flow, true).is_some()
+
+    // >32 steps returns None.
+    let w33 = std.json.Writer.with_capacity(1024u64)
+    w33.begin_object()
+    w33.field_u64("version", 1u64)
+    w33.key("steps")
+    w33.begin_array()
+    let si: u64 = 0u64
+    while si < 33u64 {
+        w33.begin_object()
+        w33.field_str("op", "wait_change")
+        w33.end_object()
+        si += 1u64
+    }
+    w33.end_array()
+    w33.end_object()
+    assert compile_replay_flow_to_mux_batch(w33.finish(), true).is_none()
+
+    // Format ok batch reply.
+    let ops2: Vec<str> = ["tap", "fill"]
+    let .Ok((ok1, err1, out1)) = format_mux_batch_reply_as_replay(
+        "{\"ok\":true,\"dispatched\":true,\"steps\":[{\"ok\":true,\"elapsed_ms\":11,\"dispatched\":true},{\"ok\":true,\"elapsed_ms\":22,\"dispatched\":true}]}",
+        "login",
+        ops2.view_of(),
+        33u64,
+    ) else { assert false; return }
+    assert ok1 && err1.is_empty()
+    assert out1.contains("\"ok\":true")
+    assert out1.contains("\"flow\":\"login\"")
+    assert out1.contains("\"steps_total\":2")
+    assert out1.contains("\"steps_completed\":2")
+    assert out1.contains("\"op\":\"tap\"")
+    assert out1.contains("\"op\":\"fill\"")
+
+    // Format failed batch reply with error_ui and error_shot_b64.
+    let .Ok((ok2, err2, out2)) = format_mux_batch_reply_as_replay(
+        "{\"ok\":false,\"dispatched\":false,\"code\":\"not_found\",\"error\":\"missing submit\",\"failed_index\":1,\"steps\":[{\"ok\":true,\"elapsed_ms\":9,\"dispatched\":true},{\"ok\":false,\"elapsed_ms\":4,\"dispatched\":false}],\"error_ui\":{\"elements\":[]},\"error_shot_b64\":\"iVBORw==\"}",
+        "login",
+        ops2.view_of(),
+        13u64,
+    ) else { assert false; return }
+    assert !ok2 && err2 == "missing submit"
+    assert out2.contains("\"failed_step\":1")
+    assert out2.contains("\"code\":\"not_found\"")
+    assert out2.contains("\"error\":\"missing submit\"")
+    assert out2.contains("\"dispatched\":true")
+    assert out2.contains("\"steps_completed\":1")
+    assert out2.contains("\"error_ui\":{\"elements\":[]}")
+    assert out2.contains("\"error_shot_b64\":\"iVBORw==\"")
+
+    // Reject missing dispatched on error and nested dup keys.
+    let ops1: Vec<str> = ["tap"]
+    assert format_mux_batch_reply_as_replay("{\"ok\":false,\"code\":\"timeout\"}", "login", ops1.view_of(), 5u64).is_err()
+    assert format_mux_batch_reply_as_replay("{\"ok\":true,\"error_ui\":{\"a\":1,\"a\":2}}", "login", ops1.view_of(), 5u64).is_err()
+}
+
+test "B1/N3 mux envelope 32-key cap, embedded newlines, and strict base64 validation on ok=false and error_shot_b64" {
+    // 1. Top-level key cap: 32 keys accepted, 33 keys rejected on response and status.
+    let w32 = std.json.Writer.with_capacity(512u64)
+    w32.begin_object()
+    w32.field_bool("ok", true)
+    let k: u64 = 1u64
+    while k < 32u64 {
+        w32.field_u64("k$k", k)
+        k += 1u64
+    }
+    w32.end_object()
+    assert decode_mux_response(w32.finish()).is_ok()
+
+    let w33 = std.json.Writer.with_capacity(512u64)
+    w33.begin_object()
+    w33.field_bool("ok", true)
+    let k2: u64 = 1u64
+    while k2 < 33u64 {
+        w33.field_u64("k$k2", k2)
+        k2 += 1u64
+    }
+    w33.end_object()
+    assert decode_mux_response(w33.finish()).is_err()
+
+    let sw32 = std.json.Writer.with_capacity(512u64)
+    sw32.begin_object()
+    sw32.field_bool("ok", true)
+    sw32.field_bool("running", true)
+    let sk: u64 = 2u64
+    while sk < 32u64 {
+        sw32.field_u64("s$sk", sk)
+        sk += 1u64
+    }
+    sw32.end_object()
+    assert decode_mux_status(sw32.finish()).is_ok()
+
+    let sw33 = std.json.Writer.with_capacity(512u64)
+    sw33.begin_object()
+    sw33.field_bool("ok", true)
+    sw33.field_bool("running", true)
+    let sk2: u64 = 2u64
+    while sk2 < 33u64 {
+        sw33.field_u64("s$sk2", sk2)
+        sk2 += 1u64
+    }
+    sw33.end_object()
+    assert decode_mux_status(sw33.finish()).is_err()
+
+    // 2. Embedded newlines / contradictory 2-line envelopes rejected.
+    let two_lines = "{\"ok\":false,\"code\":\"worker_queue_full\",\"dispatched\":false}\n{\"ok\":true,\"dispatched\":true}\n"
+    assert decode_mux_response(two_lines).is_err()
+    assert decode_mux_status("{\"ok\":true,\"running\":true}\n{\"ok\":false}\n").is_err()
+
+    // 3. Strict standard base64 padding & canonical trailing-bit checks, including when ok == false.
+    assert is_valid_strict_standard_base64("")
+    assert is_valid_strict_standard_base64("YQ==")
+    assert is_valid_strict_standard_base64("YWI=")
+    assert is_valid_strict_standard_base64("YWJj")
+    assert !is_valid_strict_standard_base64("a")
+    assert !is_valid_strict_standard_base64("abc")
+    assert !is_valid_strict_standard_base64("AA=")
+    assert !is_valid_strict_standard_base64("A===")
+    assert !is_valid_strict_standard_base64("====")
+    assert !is_valid_strict_standard_base64("YQ=A")
+    assert !is_valid_strict_standard_base64("AB==") // non-zero trailing 4 bits
+    assert !is_valid_strict_standard_base64("AAB=") // non-zero trailing 2 bits
+    assert !is_valid_strict_standard_base64("YWJj\n")
+    assert !is_valid_strict_standard_base64("YW-j") // URL-safe not standard
+
+    // Malformed payload_b64 rejected even when ok == false and dispatched == false!
+    assert decode_mux_response("{\"ok\":false,\"code\":\"worker_queue_full\",\"dispatched\":false,\"payload_b64\":\"AA=\",\"error\":\"busy\"}").is_err()
+    assert decode_mux_response("{\"ok\":false,\"code\":\"worker_queue_full\",\"dispatched\":false,\"payload_b64\":\"AB==\",\"error\":\"busy\"}").is_err()
+    assert decode_mux_response("{\"ok\":false,\"code\":\"worker_queue_full\",\"dispatched\":false,\"payload_b64\":\"!!!\",\"error\":\"busy\"}").is_err()
+    assert decode_mux_response("{\"ok\":false,\"code\":\"worker_queue_full\",\"dispatched\":false,\"payload_b64\":\"\",\"error\":\"busy\"}").is_ok()
+    assert decode_mux_response_payload(MuxResponse { ok: true, payload_b64: "AA=" }).is_err()
+    assert decode_mux_response_payload(MuxResponse { ok: true, payload_b64: "AB==" }).is_err()
+
+    // Malformed error_shot_b64 rejected in replay batch formatting.
+    let ops1: Vec<str> = ["tap"]
+    assert format_mux_batch_reply_as_replay(
+        "{\"ok\":false,\"dispatched\":false,\"code\":\"not_found\",\"error\":\"x\",\"error_shot_b64\":\"AA=\"}",
+        "login",
+        ops1.view_of(),
+        5u64,
+    ).is_err()
+}
+
+test "B3 resolve_mux_adb_endpoint distinguishes default, valid explicit TCP, and unsupported explicit endpoints" {
+    assert resolve_mux_adb_endpoint(.None, .None, .None, .None) == .Default("127.0.0.1:5037")
+    assert resolve_mux_adb_endpoint(.Some("  "), .None, .None, .None) == .Default("127.0.0.1:5037")
+
+    assert resolve_mux_adb_endpoint(.Some("tcp:127.0.0.1:5038"), .None, .None, .None) == .Explicit("127.0.0.1:5038")
+    assert resolve_mux_adb_endpoint(.Some("tcp:5039"), .None, .None, .None) == .Explicit("127.0.0.1:5039")
+    assert resolve_mux_adb_endpoint(.Some("tcp:localhost:5040"), .None, .None, .None) == .Explicit("127.0.0.1:5040")
+    assert resolve_mux_adb_endpoint(.Some("tcp:[::1]:5041"), .None, .None, .None) == .Explicit("[::1]:5041")
+    assert resolve_mux_adb_endpoint(.None, .Some("tcp:127.0.0.1:5042"), .None, .None) == .Explicit("127.0.0.1:5042")
+    assert resolve_mux_adb_endpoint(.None, .None, .Some("127.0.0.1"), .Some("5043")) == .Explicit("127.0.0.1:5043")
+
+    // Named hosts, non-TCP schemes, bad ports, and control bytes MUST return .Unsupported (never .Default).
+    assert resolve_mux_adb_endpoint(.Some("tcp:custom-adb-host.lan:5037"), .None, .None, .None) == .Unsupported
+    assert resolve_mux_adb_endpoint(.Some("localfilesystem:/tmp/adb.sock"), .None, .None, .None) == .Unsupported
+    assert resolve_mux_adb_endpoint(.Some("tcp:127.0.0.1:0"), .None, .None, .None) == .Unsupported
+    assert resolve_mux_adb_endpoint(.Some("tcp:127.0.0.1:99999"), .None, .None, .None) == .Unsupported
+    assert resolve_mux_adb_endpoint(.None, .Some("tcp:adb.internal:5037"), .None, .None) == .Unsupported
+    assert resolve_mux_adb_endpoint(.None, .None, .Some("adb.internal"), .None) == .Unsupported
+    assert resolve_mux_adb_endpoint(.None, .None, .None, .Some("notaport")) == .Unsupported
+    assert resolve_mux_adb_endpoint(.Some("tcp:127.0.0.1:5037\n"), .None, .None, .None) == .Unsupported
+}
+
+test "M1 redact_url_for_log strips query tokens and fragments in direct replay error text" {
+    assert redact_url_for_log("") == ""
+    assert redact_url_for_log("https://example.com/path") == "https://example.com/path"
+    assert redact_url_for_log("https://example.com/auth?token=secret123&a=1") == "https://example.com/auth?<redacted>"
+    assert redact_url_for_log("https://example.com/page#secret=abc") == "https://example.com/page#<redacted>"
+    assert redact_url_for_log("open failed for https://example.com/cb?code=xyz") == "open failed for https://example.com/cb?<redacted>"
+
+    let ops1: Vec<str> = ["open"]
+    let .Ok((ok_v, err_v, out_v)) = format_mux_batch_reply_as_replay(
+        "{\"ok\":false,\"dispatched\":true,\"code\":\"rpc_failed\",\"error\":\"failed opening https://example.com/cb?token=topsecret\",\"failed_index\":0,\"steps\":[{\"ok\":false,\"elapsed_ms\":5,\"dispatched\":true}]}",
+        "auth",
+        ops1.view_of(),
+        5u64,
+    ) else { assert false; return }
+    assert !ok_v
+    assert !err_v.contains("topsecret")
+    assert err_v.contains("?<redacted>")
+    assert !out_v.contains("topsecret")
+    assert out_v.contains("?<redacted>")
+}
+
+test "M2 full Hydraulics-parity batch validation enforces 65536-byte cap and per-op field/type/range checks" {
+    // Valid examples across all 10 ops.
+    let valid_all = """
+[
+  {"op":"tap","x":10,"y":20},
+  {"op":"swipe","x1":0,"y1":1,"x2":2,"y2":3,"duration_ms":300},
+  {"op":"key","keycode":4},
+  {"op":"key","key":"enter"},
+  {"op":"text","text":"hello"},
+  {"op":"semantic","action":"tap","selector":{"ref":"@e1","snapshot_id":"s1"}},
+  {"op":"semantic","action":"fill","value":"abc","selector":{"resource_id":"id/email","clickable":true}},
+  {"op":"semantic","action":"long_press","duration_ms":600,"selector":{"text":"Hold"}},
+  {"op":"semantic","action":"scroll_to","direction":"down","max_scrolls":5,"selector":{"role":"button","index":2}},
+  {"op":"open","url":"https://example.com/app"},
+  {"op":"launch","package":"com.example.app"},
+  {"op":"wait","mode":"for","condition":"present","timeout_ms":5000,"selector":{"text":"Ready"}},
+  {"op":"wait","mode":"for","activity":".MainActivity","timeout_ms":3000},
+  {"op":"wait","mode":"idle","quiet_ms":150,"timeout_ms":2000},
+  {"op":"wait","mode":"change","timeout_ms":1000},
+  {"op":"ui","max_depth":48,"max_nodes":2000},
+  {"op":"shot","format":"png","quality":90,"max_size":1080}
+]
+"""
+    assert validate_mux_batch_steps_json(valid_all).is_ok()
+    assert build_mux_batch_body(5_000u32, false, valid_all).is_ok()
+
+    // M2 selector.ref boundary matching hydraulics/pkg/core/ui_tree.blood:75 (i32::MAX = 2_147_483_647).
+    let max_ref_batch = "[{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{\"ref\":\"@e2147483647\"}}]"
+    let over_ref_batch = "[{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{\"ref\":\"@e2147483648\"}}]"
+    assert validate_mux_batch_steps_json(max_ref_batch).is_ok()
+    assert build_mux_batch_body(5_000u32, false, max_ref_batch).is_ok()
+    assert validate_mux_batch_steps_json(over_ref_batch).is_err()
+    assert build_mux_batch_body(5_000u32, false, over_ref_batch).is_err()
+
+    // 65,536-byte input cap.
+    let big_pad = std.bytes.Bytes.with_capacity(65_600u64)
+    big_pad.push_bytes(b"[{\"op\":\"text\",\"text\":\"")
+    let bi: u64 = 0u64
+    while bi < 65_530u64 {
+        big_pad.push_byte('a')
+        bi += 1u64
+    }
+    big_pad.push_bytes(b"\"}]")
+    let big_json = big_pad.into_str_lossy()
+    assert big_json.len() > 65_536u64
+    assert validate_mux_batch_steps_json(big_json).is_err()
+
+    // Invalid cases across every op.
+    let bad_batches: Vec<str> = [
+        "[{\"op\":\"tap\",\"x\":10}]",
+        "[{\"op\":\"tap\",\"x\":-1,\"y\":10}]",
+        "[{\"op\":\"tap\",\"x\":1.5,\"y\":10}]",
+        "[{\"op\":\"swipe\",\"x1\":0,\"y1\":0,\"x2\":10}]",
+        "[{\"op\":\"swipe\",\"x1\":0,\"y1\":0,\"x2\":10,\"y2\":10,\"duration_ms\":0}]",
+        "[{\"op\":\"swipe\",\"x1\":0,\"y1\":0,\"x2\":10,\"y2\":10,\"duration_ms\":5001}]",
+        "[{\"op\":\"key\"}]",
+        "[{\"op\":\"key\",\"keycode\":4,\"key\":\"back\"}]",
+        "[{\"op\":\"key\",\"keycode\":-1}]",
+        "[{\"op\":\"key\",\"key\":\"\"}]",
+        "[{\"op\":\"text\",\"text\":\"\"}]",
+        "[{\"op\":\"semantic\",\"selector\":{\"text\":\"OK\"}}]",
+        "[{\"op\":\"semantic\",\"action\":\"bogus\",\"selector\":{\"text\":\"OK\"}}]",
+        "[{\"op\":\"semantic\",\"action\":\"fill\",\"selector\":{\"text\":\"OK\"}}]",
+        "[{\"op\":\"semantic\",\"action\":\"tap\",\"text\":\"Flat\"}]",
+        "[{\"op\":\"semantic\",\"action\":\"tap\"}]",
+        "[{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{}}]",
+        "[{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{\"ref\":\"@e0\"}}]",
+        "[{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{\"snapshot_id\":\"s1\",\"text\":\"OK\"}}]",
+        "[{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{\"ref\":\"@e1\",\"index\":1}}]",
+        "[{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{\"unknown\":1}}]",
+        "[{\"op\":\"semantic\",\"action\":\"long_press\",\"duration_ms\":50,\"selector\":{\"text\":\"OK\"}}]",
+        "[{\"op\":\"semantic\",\"action\":\"scroll_to\",\"max_scrolls\":21,\"selector\":{\"text\":\"OK\"}}]",
+        "[{\"op\":\"semantic\",\"action\":\"scroll_to\",\"direction\":\"diagonal\",\"selector\":{\"text\":\"OK\"}}]",
+        "[{\"op\":\"open\",\"url\":\"\"}]",
+        "[{\"op\":\"launch\",\"package\":\"..bad..\"}]",
+        "[{\"op\":\"wait\"}]",
+        "[{\"op\":\"wait\",\"mode\":\"for\"}]",
+        "[{\"op\":\"wait\",\"mode\":\"idle\",\"timeout_ms\":30001}]",
+        "[{\"op\":\"wait\",\"mode\":\"idle\",\"quiet_ms\":5}]",
+        "[{\"op\":\"wait\",\"mode\":\"for\",\"condition\":\"bogus\",\"activity\":\".A\"}]",
+        "[{\"op\":\"wait\",\"mode\":\"for\",\"text\":\"Flat\"}]",
+        "[{\"op\":\"ui\",\"max_depth\":61}]",
+        "[{\"op\":\"ui\",\"max_nodes\":10001}]",
+        "[{\"op\":\"shot\",\"format\":\"bmp\"}]",
+        "[{\"op\":\"shot\",\"quality\":101}]",
+        "[{\"op\":\"shot\",\"max_size\":65536}]",
+    ]
+    let ii: u64 = 0u64
+    while ii < bad_batches.len() {
+        assert validate_mux_batch_steps_json(bad_batches[ii]).is_err()
+        assert build_mux_batch_body(5_000u32, false, bad_batches[ii]).is_err()
+        ii += 1u64
+    }
+}
+
+test "M3 48-level deep Android UI tree passes check_no_dup_keys_with_depth(128) and validate_mux_json_object_payload while MCP stays at 32" {
+    // Build a 48-level nested Android UI tree (~98 JSON nesting levels: object + children array per level).
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    buf.push_bytes(b"{\"display_id\":0,\"roots\":[")
+    let lvl: u64 = 0u64
+    while lvl < 48u64 {
+        buf.push_bytes(b"{\"class\":\"android.widget.FrameLayout\",\"children\":[")
+        lvl += 1u64
+    }
+    buf.push_bytes(b"{\"class\":\"android.widget.TextView\",\"text\":\"Leaf\"}")
+    let close_i: u64 = 0u64
+    while close_i < 48u64 {
+        buf.push_bytes(b"]}")
+        close_i += 1u64
+    }
+    buf.push_bytes(b"]}")
+    let tree48 = buf.into_str_lossy()
+
+    assert !check_no_dup_keys_with_depth(tree48, 32u64)
+    assert check_no_dup_keys_with_depth(tree48, MUX_PAYLOAD_MAX_JSON_DEPTH)
+    assert validate_mux_json_object_payload(tree48).is_ok()
+
+    // Duplicate key buried at level 48 is STILL rejected!
+    let dup_buf = std.bytes.Bytes.with_capacity(4096u64)
+    dup_buf.push_bytes(b"{\"display_id\":0,\"roots\":[")
+    let dl: u64 = 0u64
+    while dl < 48u64 {
+        dup_buf.push_bytes(b"{\"class\":\"Frame\",\"children\":[")
+        dl += 1u64
+    }
+    dup_buf.push_bytes(b"{\"text\":\"a\",\"text\":\"b\"}")
+    let dc: u64 = 0u64
+    while dc < 48u64 {
+        dup_buf.push_bytes(b"]}")
+        dc += 1u64
+    }
+    dup_buf.push_bytes(b"]}")
+    let dup_tree48 = dup_buf.into_str_lossy()
+    assert !check_no_dup_keys_with_depth(dup_tree48, MUX_PAYLOAD_MAX_JSON_DEPTH)
+    assert validate_mux_json_object_payload(dup_tree48).is_err()
+
+    // Excessive nesting > 128 levels is still rejected.
+    let deep_buf = std.bytes.Bytes.with_capacity(1024u64)
+    let di: u64 = 0u64
+    while di < 132u64 {
+        deep_buf.push_bytes(b"{\"a\":")
+        di += 1u64
+    }
+    deep_buf.push_byte('1')
+    let dj: u64 = 0u64
+    while dj < 132u64 {
+        deep_buf.push_byte('}')
+        dj += 1u64
+    }
+    assert validate_mux_json_object_payload(deep_buf.into_str_lossy()).is_err()
+}
+
+test "M5/M6 compute_mux_deadline_wait_ms and resolve_mux_socket_path_detailed" {
+    let t0 = 1_000_000_000_000u64
+    let dl = t0 + 40_000_000_000u64 // 40s remaining
+    assert compute_mux_deadline_wait_ms(t0, dl, 35_000u64, 40_000u64) == .Some(40_000u64)
+    assert compute_mux_deadline_wait_ms(t0 + 10_000_000_000u64, dl, 35_000u64, 40_000u64) == .Some(30_000u64)
+    assert compute_mux_deadline_wait_ms(dl, dl, 5_000u64, 10_000u64).is_none()
+    assert compute_mux_deadline_wait_ms(dl + 1u64, dl, 5_000u64, 10_000u64).is_none()
+    // Capped at MUX_MAX_RPC_TIMEOUT_MS (75_000), never adds +3_000 slack.
+    assert compute_mux_deadline_wait_ms(t0, t0 + 120_000_000_000u64, 80_000u64, 90_000u64) == .Some(75_000u64)
+
+    assert resolve_mux_socket_path_detailed(.Some("/run/user/1000/hydraulics/sessions"), .None)
+        == .Default("/run/user/1000/hydraulics/sessions/mux.sock")
+    assert resolve_mux_socket_path_detailed(.Some("/run/user/1000/hydraulics/sessions"), .Some("/tmp/my.sock"))
+        == .Override("/tmp/my.sock")
+    assert resolve_mux_socket_path_detailed(.Some("/run/user/1000/hydraulics/sessions"), .Some("relative.sock")) is .InvalidOverride(_)
+    assert resolve_mux_socket_path_detailed(.Some("/run/user/1000/hydraulics/sessions"), .Some("/tmp/bad space.sock")) is .InvalidOverride(_)
+    assert resolve_mux_socket_path_detailed(.None, .None) == .Unavailable
 }

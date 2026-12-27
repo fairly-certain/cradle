@@ -14,6 +14,13 @@ pub struct AdbTcpEndpoint {
 }
 
 @derive(Eq, Show)
+pub enum MuxAdbEndpointResolution {
+    Default(str)
+    Explicit(str)
+    Unsupported
+}
+
+@derive(Eq, Show)
 pub enum AdbHostReply {
     Ok(str)
     Fail(str)
@@ -215,6 +222,64 @@ pub fn resolve_adb_tcp_endpoint(
     }
 
     .Some(AdbTcpEndpoint { host, port })
+}
+
+/// Resolves ADB server endpoint environment variables for direct `hydraulics-mux`
+/// dispatch, distinguishing default loopback (no env vars set), a valid explicit TCP
+/// endpoint, and an explicitly configured unsupported/non-TCP/named endpoint.
+pub fn resolve_mux_adb_endpoint(
+    adb_server_socket: Option<str>,
+    android_adb_server_socket: Option<str>,
+    server_address: Option<str>,
+    server_port: Option<str>,
+) -> MuxAdbEndpointResolution {
+    if adb_server_socket is .Some(raw) {
+        if has_ascii_ctl_byte(raw) {
+            return .Unsupported
+        }
+        if !raw.trim().is_empty() {
+            return match resolve_adb_tcp_endpoint(.Some(raw.clone()), .None, .None) {
+                .Some(ep) => .Explicit(format_mux_adb_endpoint(ep))
+                .None => .Unsupported
+            }
+        }
+    }
+    if android_adb_server_socket is .Some(raw) {
+        if has_ascii_ctl_byte(raw) {
+            return .Unsupported
+        }
+        if !raw.trim().is_empty() {
+            return match resolve_adb_tcp_endpoint(.Some(raw.clone()), .None, .None) {
+                .Some(ep) => .Explicit(format_mux_adb_endpoint(ep))
+                .None => .Unsupported
+            }
+        }
+    }
+    let has_addr = match server_address {
+        .Some(raw) => {
+            if has_ascii_ctl_byte(raw) {
+                return .Unsupported
+            }
+            !raw.trim().is_empty()
+        }
+        .None => false
+    }
+    let has_port = match server_port {
+        .Some(raw) => {
+            if has_ascii_ctl_byte(raw) {
+                return .Unsupported
+            }
+            !raw.trim().is_empty()
+        }
+        .None => false
+    }
+    if has_addr || has_port {
+        return match resolve_adb_tcp_endpoint(.None, server_address, server_port) {
+            .Some(ep) => .Explicit(format_mux_adb_endpoint(ep))
+            .None => .Unsupported
+        }
+    }
+    .Default("${ADB_DEFAULT_HOST}:${ADB_DEFAULT_PORT}")
 }
 
 pub fn format_adb_host_request(service_cmd: str) -> Option<str> {
