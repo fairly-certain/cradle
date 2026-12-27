@@ -7259,6 +7259,8 @@ test "Runner.Live unix_roundtrip_bounded handles >128KiB managed session reply a
                         match try std.sys.Unix.accept(lfd) {
                             .Ok(cfd) => {
                                 defer std.sys.Net.close_quiet(move cfd)
+                                // BSD/macOS accept() inherits O_NONBLOCK from lfd; restore blocking mode for test I/O.
+                                let _ = try std.sys.Net.set_nonblocking(cfd, false)
                                 let buf = std.bytes.Bytes.with_capacity(1024)
                                 let _ = try { std.sys.Net.recv_upto(cfd, mut buf, 1024)? }
                                 if idx == 0u64 || idx == 2u64 {
