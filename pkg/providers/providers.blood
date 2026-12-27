@@ -285,7 +285,7 @@ priv fn discover_all_with_prefetched_local_adb(config: cradle_core.CradleConfig,
 
     // 1. Local Android USB + wireless ADB + running emulators (reuse prefetched scan when available)
     let (raw_adb_opt, adb_warnings) = match prefetched {
-        .Some(p) => (p.targets, p.warnings)
+        .Some(p) => (p.targets.clone(), p.warnings.clone())
         .None => scan_local_adb_raw()
     }
     let aw: u64 = 0

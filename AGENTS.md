@@ -7,7 +7,6 @@
 - **Clean-room licence boundary:** Cradle is Apache-2.0. Never link, embed, or vendor GPL tools (such as `pymobiledevice3` or `ios-pilot`). Invoke them strictly as optional external subprocesses on `PATH` when present.
 - **Subprocess safety:** Never shell-interpolate untrusted serials, URLs, or peer names into `sh -c` strings. Pass remote SSH arguments through `posix_single_quote` / `join_ssh_argv` and check every subprocess exit code explicitly.
 - **Mandatory gate before committing:** Run `make check` (`blood check --all-errors`, `blood lint`, `blood test --release`). Keep `blood lint` at **0 findings**.
-  - On Linux, `Makefile` automatically sets `BLOOD_CC=./scripts/blood-cc-linux.sh` to work around upstream `anomalyco/blood#229` (`-fno-gnu-inline-asm` vs `pkg/ui`'s `UI_LINUX_DEP_LIB`). Remove that script once Blood fixes `#229`.
 
 ## Agent CLI contracts
 

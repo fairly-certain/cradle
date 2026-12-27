@@ -1087,8 +1087,8 @@ priv fn draw_portrait(mut v: ui.View<GuiMsg>, d: cradle_core.Device, is_live: bo
         .Tablet => (124.0, 164.0)
         .Foldable => (152.0, 160.0)
     }
-    let w = v.spring("pw", tw, ui.motion.SETTLE)
-    let h = v.spring("ph", th, ui.motion.SETTLE)
+    let w = v.spring("pw", tw, motion.SETTLE)
+    let h = v.spring("ph", th, motion.SETTLE)
     let edge = if is_live { c.live } else if d.health == .NeedsYou { c.warn } else if up { c.text } else { c.dim }
     v.col(
         "body",
@@ -1480,8 +1480,8 @@ pub fn draw_gui(state: GuiState, mut v: ui.View<GuiMsg>) {
                 } else {
                     v.stack("pile", ui.Box { w: .Fill, h: .Hug }, |mut v| {
                         let (top, tall, has_sel) = selected_geometry(state)
-                        let y = v.spring("sel-y", top, ui.motion.LEAD)
-                        let hh = v.spring("sel-h", tall, ui.motion.LEAD)
+                        let y = v.spring("sel-y", top, motion.LEAD)
+                        let hh = v.spring("sel-h", tall, motion.LEAD)
                         if has_sel {
                             v.col("under", ui.Box { w: .Fill, h: .Hug }, |mut v| {
                                 v.spacer("push", .Fill, .Fixed { pt: y })

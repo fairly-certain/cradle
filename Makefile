@@ -3,12 +3,6 @@ PREFIX ?= $(HOME)/.local/bin
 XDG_DATA_HOME ?= $(HOME)/.local/share
 UNAME_S := $(shell uname -s)
 
-ifeq ($(UNAME_S),Linux)
-GUI_ENV := BLOOD_CC=$(CURDIR)/scripts/blood-cc-linux.sh
-else
-GUI_ENV :=
-endif
-
 .PHONY: check typecheck lint test test-vm test-release build build-gui build-all install clean
 
 typecheck:
@@ -21,7 +15,7 @@ test-vm:
 	$(BLOOD) test --engine vm
 
 test-release:
-	$(GUI_ENV) $(BLOOD) test --release
+	$(BLOOD) test --release
 
 test: test-vm test-release
 
@@ -31,7 +25,7 @@ build:
 	$(BLOOD) build --release --opt 3 --lto thin cradle.main -o cradle
 
 build-gui:
-	$(GUI_ENV) $(BLOOD) build --release --opt 3 --lto thin cradle_gui.main -o cradle-gui
+	$(BLOOD) build --release --opt 3 --lto thin cradle_gui.main -o cradle-gui
 
 build-all: build build-gui
 
