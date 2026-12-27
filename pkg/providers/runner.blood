@@ -65,6 +65,7 @@ pub service Runner {
     fn list_dir(path: str) -> Vec<str>
     fn ensure_private_dir(path: str) -> bool
     fn write_file(path: str, content: str) fails { ProviderError }
+    fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError }
     fn random_bytes(count: u64) -> Vec<u8>
     fn now_ns() -> u64
     fn lstat_exists(path: str) -> bool
@@ -78,7 +79,7 @@ pub service Runner {
 }
 
 const UNIX_IPC_POLL_TOKEN: u64 = 1
-const UNIX_IPC_MAX_REPLY_BYTES: u64 = 4096
+const UNIX_IPC_MAX_REPLY_BYTES: u64 = 131_072
 const MAX_SYMLINK_HOPS: u32 = 32u32
 const MAX_CANON_STEPS: u32 = 1024u32
 const MCP_MAX_SCREENSHOT_BYTES: u64 = 134_217_728u64
@@ -500,6 +501,70 @@ priv fn create_sibling_pub_tmp(
     .None
 }
 
+priv fn fs_write_private_file_no_clobber(
+    path: str,
+    content: str,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { ProviderError } {
+    if path.is_empty() || !path.starts_with("/") || cradle_core.has_ascii_ctl_byte(path) {
+        fail err_exec_failed("fs", "destination path '$path' must be absolute without control characters")
+    }
+    let dest_dir = parent_dir_of_abs(path)
+    if dest_dir.is_empty() {
+        fail err_exec_failed("fs", "destination path '$path' has no parent directory")
+    }
+    let data: [u8] = content
+    let .Some((pub_tmp, fd)) = create_sibling_pub_tmp(dest_dir, data.len()) else {
+        fail err_exec_failed("fs", "could not create atomic staging file in '$dest_dir'")
+    }
+    let stage_err: Option<str> = .None
+    let chmod_res: Result<(), std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, 0o600u32)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let is_posix = std.os.target() is .Linux || std.os.target() is .MacOs
+    if chmod_res is .Err(_) && is_posix {
+        stage_err = .Some("could not set 0600 permissions on staging file")
+    } else if !data.is_empty() {
+        let wres: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write_all(fd, data)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if wres is .Err(_) {
+            stage_err = .Some("could not write bytes to staging file")
+        }
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if stage_err.is_none() && close_res is .Err(_) {
+        stage_err = .Some("could not close staging file before publication")
+    }
+    if stage_err is .Some(msg) {
+        fs_remove_file_quiet(pub_tmp)
+        fail err_exec_failed("fs", msg)
+    }
+    let link_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.link_os(
+            std.path.OsPath.from_str(pub_tmp),
+            std.path.OsPath.from_str(path),
+        )?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    fs_remove_file_quiet(pub_tmp)
+    if link_res is .Err(_) {
+        fail err_exec_failed("fs", "refusing to overwrite existing path or symlink '$path'")
+    }
+}
+
 priv fn fs_move_file_no_clobber(
     src_path: str,
     dest_path: str,
@@ -749,6 +814,10 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
         }
     }
 
+    fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError } {
+        fs_write_private_file_no_clobber(path, content)?
+    }
+
     fn random_bytes(count: u64) -> Vec<u8> {
         let opt: Option<Vec<u8>> = try { std.sys.Random.bytes(count)? }
         match opt {
@@ -952,6 +1021,10 @@ pub layer Runner.Worker(android_home: str, home_dir: str, xdg_runtime_dir: str):
         } catch {
             std.sys.IoError { .. } => fail err_exec_failed("fs", "could not write $path")
         }
+    }
+
+    fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError } {
+        fs_write_private_file_no_clobber(path, content)?
     }
 
     fn random_bytes(count: u64) -> Vec<u8> {

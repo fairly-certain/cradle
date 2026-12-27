@@ -182,6 +182,16 @@ USAGE:
                                               Send Android key name or numeric keycode
   cradle launch <target> <package> [--force-stop] [--route R] [--peer HOST] [--force] [--dry-run] [--json]
                                               Launch Android app package
+  cradle logcat <target> [--package PKG] [--pid N] [--tag T] [--level V|D|I|W|E|F] [--buffer main|system|crash|all] [--lines N] [--max-bytes N] [--since-ms N] [--timeout-ms N] [--route R] [--peer HOST] [--no-mux] [--json]
+                                              Read bounded structured logcat entries via hydraulics daemon
+  cradle app-state <target> [--package PKG] [--no-gfxinfo] [--no-notifications] [--timeout-ms N] [--route R] [--peer HOST] [--no-mux] [--json]
+                                              Inspect foreground app, screen, battery, thermal, gfxinfo, and notifications
+  cradle bundle-failure <target> --out DIR [--package PKG] [--route R] [--peer HOST] [--no-mux] [--json]
+                                              Collect atomic private (0700/0600, no-clobber) diagnostic bundle
+  cradle replay <target> (--file PATH | --flow JSON) [--capture-on-error] [--bundle-on-error DIR] [--no-fallback-coords] [--timeout-ms N] [--route R] [--peer HOST] [--force] [--dry-run] [--no-mux] [--json]
+                                              Replay a version 1 semantic flow (1..64 steps) via hydraulics daemon
+  cradle fleet <op> [--targets T1,T2 | --all] [--peer HOST ...] [--concurrency N] [--file PATH | --flow JSON] [--package PKG] [--lines N] [--level L] [--buffer B] [--compact] [--out-dir DIR] [--capture-on-error] [--no-fallback-coords] [--timeout-ms N] [--force] [--dry-run] [--no-mux] [--json]
+                                              Run device-info, ui, shot, app-state, logcat, or replay concurrently across multiple targets
 """)
 }
 
@@ -698,7 +708,7 @@ priv fn write_mcp_frame(mode: cradle_core.McpFrameMode, body: str) -> bool needs
     }
 }
 
-fn run_mcp_stdio_loop(srv: cradle_providers.McpServerConfig) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+priv fn run_mcp_stdio_loop(srv: cradle_providers.McpServerConfig) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
     if srv.auto_mux {
         if cradle_providers.ensure_hydraulics_mux_warm() is .Some(warn) {
             std.sys.Stdio.eprintln("cradle mcp: warn: $warn")
@@ -730,6 +740,64 @@ fn run_mcp_stdio_loop(srv: cradle_providers.McpServerConfig) -> u8 needs { cradl
                 .Incomplete => break
                 .Frame { mode, body } => {
                     if cradle_providers.handle_mcp_message(body, srv) is .Some(reply) {
+                        if !write_mcp_frame(mode, reply) {
+                            return 0
+                        }
+                    }
+                }
+                .ProtocolError { mode, fatal, message } => {
+                    std.sys.Stdio.eprintln("cradle mcp: $message")
+                    let err_json = cradle_core.format_jsonrpc_error(.Null, cradle_core.JSONRPC_PARSE_ERROR, message)
+                    if !write_mcp_frame(mode, err_json) {
+                        return 0
+                    }
+                    if fatal {
+                        return 1
+                    }
+                }
+            }
+        }
+        if buf.len() > max_buf {
+            std.sys.Stdio.eprintln("cradle mcp: buffered frame exceeded maximum allowed size")
+            return 1
+        }
+    }
+}
+
+priv fn run_mcp_stdio_loop_parallel(
+    srv: cradle_providers.McpServerConfig,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    if srv.auto_mux {
+        if cradle_providers.ensure_hydraulics_mux_warm() is .Some(warn) {
+            std.sys.Stdio.eprintln("cradle mcp: warn: $warn")
+        }
+    }
+    let max_buf = cradle_core.MCP_MAX_MESSAGE_BYTES + cradle_core.MCP_MAX_HEADER_BYTES
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let n_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Stdio.read_in_max(mut buf, 65536u64)?)
+        } catch {
+            e => .Err(e),
+        }
+        let n = match n_res {
+            .Ok(read_n) => read_n
+            .Err(_) => {
+                std.sys.Stdio.eprintln("cradle mcp: stdin read failed")
+                return 1
+            }
+        }
+        if n == 0u64 {
+            if buf.len() > 0u64 {
+                std.sys.Stdio.eprintln("cradle mcp: trailing incomplete input ignored at EOF")
+            }
+            return 0
+        }
+        loop {
+            match cradle_core.try_extract_mcp_frame(mut buf) {
+                .Incomplete => break
+                .Frame { mode, body } => {
+                    if cradle_providers.handle_mcp_message_parallel(body, srv) is .Some(reply) {
                         if !write_mcp_frame(mode, reply) {
                             return 0
                         }
@@ -1033,6 +1101,170 @@ priv fn cmd_launch(cfg: cradle_core.CradleConfig, target_q: str, package_name: s
     }
 }
 
+priv fn resolve_cli_abs_dir(raw: str, flag_name: str) -> Result<str, str> needs { std.sys.FsSys } {
+    if !cradle_core.is_safe_cli_dir_path(raw) {
+        return .Err("$flag_name must be a valid path without control characters or '..' segments")
+    }
+    let abs = if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        match try std.sys.cwd() {
+            .Ok(cwd) => std.path.join(cwd, raw)
+            .Err(_) => return .Err("could not resolve relative $flag_name against current directory"),
+        }
+    }
+    let clean = cradle_core.strip_trailing_slashes(abs)
+    if !cradle_core.is_safe_abs_dir_path(clean) {
+        return .Err("$flag_name resolved to an invalid directory path '$clean'")
+    }
+    .Ok(clean)
+}
+
+priv fn cmd_logcat(
+    cfg: cradle_core.CradleConfig,
+    target_q: str,
+    route_filter: str,
+    opts: cradle_core.LogcatOptions,
+    as_json: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let raw_json = cradle_providers.get_logcat(t, opts)?
+        write_line(raw_json)
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_app_state(
+    cfg: cradle_core.CradleConfig,
+    target_q: str,
+    route_filter: str,
+    opts: cradle_core.AppStateOptions,
+    as_json: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let raw_json = cradle_providers.get_app_state(t, opts)?
+        write_line(raw_json)
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_bundle_failure(
+    cfg: cradle_core.CradleConfig,
+    target_q: str,
+    route_filter: str,
+    opts: cradle_core.BundleFailureOptions,
+    as_json: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let manifest_json = cradle_providers.bundle_failure(t, opts)?
+        if as_json {
+            write_line(manifest_json)
+        } else {
+            write_line("wrote diagnostic bundle for ${t.name} to ${opts.out_dir}")
+        }
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_replay(
+    cfg: cradle_core.CradleConfig,
+    target_q: str,
+    route_filter: str,
+    opts: cradle_core.ReplayOptions,
+    as_json: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let (raw_json, out) = cradle_providers.replay_flow(t, opts)?
+        if as_json {
+            write_line(raw_json)
+        } else {
+            write_line(out.message)
+        }
+        if out.ok { 0 } else { 1 }
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn parse_csv_targets(raw: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = Vec.new<str>()
+    let parts = raw.split(",")
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            if cradle_core.has_ascii_ctl_byte(p) {
+                return .Err("--targets contains control characters")
+            }
+            out.push(p)
+        }
+        i += 1u64
+    }
+    if out.is_empty() {
+        return .Err("--targets must contain at least one target")
+    }
+    .Ok(out)
+}
+
+priv fn cmd_fleet(
+    cfg: cradle_core.CradleConfig,
+    queries: [str],
+    select_all: bool,
+    opts: cradle_core.FleetOptions,
+    as_json: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let targets = match try { cradle_providers.resolve_fleet_targets(cfg, queries, select_all)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let out = cradle_providers.run_fleet_parallel(targets.view_of(), opts)?
+        if as_json {
+            write_line(cradle_core.format_fleet_output_json(out))
+        } else {
+            write_line("fleet ${out.op}: ${out.succeeded}/${out.total} succeeded (${out.elapsed_ms}ms)")
+            let i: u64 = 0
+            while i < out.results.len() {
+                let r = out.results[i]
+                let st = if r.ok { "ok" } else { "fail" }
+                let tail = if !r.error.is_empty() { ": ${r.error}" } else { "" }
+                write_line("  [$st] ${r.target} (${r.elapsed_ms}ms)$tail")
+                i += 1u64
+            }
+        }
+        if out.ok { 0 } else { 1 }
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
 priv fn run_interactive(cfg: cradle_core.CradleConfig) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     loop (keep_going: bool = true) {
         if !keep_going {
@@ -1309,7 +1541,7 @@ pub fn main() -> u8 {
                 auto_mux: !has_flag(args.view_of(), "--no-mux"),
                 shot_dir,
             }
-            return run_mcp_stdio_loop(srv)
+            return run_mcp_stdio_loop_parallel(srv)
         }
         if sub == "ui" {
             let ui_skip: Vec<str> = ["--peer", "--route", "--diff"]
@@ -1531,6 +1763,298 @@ pub fn main() -> u8 {
             if pos.len() < 2 { emit_error("InvalidArgs", "usage: cradle launch <target> <package> [--force-stop] [--route R] [--peer HOST] [--force] [--dry-run] [--json]", as_json); return 2 }
             return cmd_launch(cfg, pos[0], pos[1], has_flag(args.view_of(), "--force-stop"), route_filter, opts, as_json)
         }
+        if sub == "logcat" {
+            let lc_skip: Vec<str> = [
+                "--peer", "--route", "--package", "--pid", "--tag", "--level",
+                "--buffer", "--lines", "--max-bytes", "--since-ms", "--timeout-ms",
+            ]
+            let pos = positional_args(args.view_of(), lc_skip.view_of())
+            if pos.len() < 1 {
+                emit_error("InvalidArgs", "usage: cradle logcat <target> [--package PKG] [--pid N] [--tag T] [--level V|D|I|W|E|F] [--buffer main|system|crash|all] [--lines N] [--max-bytes N] [--since-ms N] [--timeout-ms N] [--route R] [--peer HOST] [--no-mux] [--json]", as_json)
+                return 2
+            }
+            let package_name = match flag_value_strict(args.view_of(), "--package") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let (pid, has_pid) = match parse_u32_flag(args.view_of(), "--pid", 0u32, 1u64, std.i32.MAX.to_u64()) {
+                .Ok(p) => p
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let tag = match flag_value_strict(args.view_of(), "--tag") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let level = match flag_value_strict(args.view_of(), "--level") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let buffer = match flag_value_strict(args.view_of(), "--buffer") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => "main"
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let (lines, _) = match parse_u32_flag(args.view_of(), "--lines", cradle_core.LOGCAT_DEFAULT_LINES, 1u64, 2000u64) {
+                .Ok(p) => p
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let (max_bytes, _) = match parse_u32_flag(args.view_of(), "--max-bytes", cradle_core.LOGCAT_DEFAULT_MAX_BYTES, 1024u64, 524_288u64) {
+                .Ok(p) => p
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let (since_ms, has_since_ms): (u64, bool) = match flag_value_strict(args.view_of(), "--since-ms") {
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+                .Ok(.None) => (0u64, false)
+                .Ok(.Some(raw)) => {
+                    let parsed: Option<u64> = try { std.num.parse_u64(raw)? }
+                    let .Some(v) = parsed else {
+                        emit_error("InvalidArgs", "invalid --since-ms '$raw'", as_json)
+                        return 2
+                    }
+                    (v, true)
+                }
+            }
+            let (timeout_ms, _) = match parse_u32_flag(args.view_of(), "--timeout-ms", cradle_core.LOGCAT_DEFAULT_TIMEOUT_MS, 500u64, 5000u64) {
+                .Ok(p) => p
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let lc_opts = cradle_core.LogcatOptions {
+                package_name,
+                pid,
+                has_pid,
+                tag,
+                level,
+                buffer,
+                lines,
+                max_bytes,
+                since_ms,
+                has_since_ms,
+                timeout_ms,
+                no_mux,
+            }
+            if cradle_core.validate_logcat_options(lc_opts) is .Err(msg) {
+                emit_error("InvalidArgs", msg, as_json)
+                return 2
+            }
+            return cmd_logcat(cfg, pos[0], route_filter, lc_opts, as_json)
+        }
+        if sub == "app-state" {
+            let as_skip: Vec<str> = ["--peer", "--route", "--package", "--timeout-ms"]
+            let pos = positional_args(args.view_of(), as_skip.view_of())
+            if pos.len() < 1 {
+                emit_error("InvalidArgs", "usage: cradle app-state <target> [--package PKG] [--no-gfxinfo] [--no-notifications] [--timeout-ms N] [--route R] [--peer HOST] [--no-mux] [--json]", as_json)
+                return 2
+            }
+            let package_name = match flag_value_strict(args.view_of(), "--package") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let (timeout_ms, _) = match parse_u32_flag(args.view_of(), "--timeout-ms", cradle_core.APP_STATE_DEFAULT_TIMEOUT_MS, 500u64, 5_000u64) {
+                .Ok(p) => p
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let st_opts = cradle_core.AppStateOptions {
+                package_name,
+                no_gfxinfo: has_flag(args.view_of(), "--no-gfxinfo"),
+                no_notifications: has_flag(args.view_of(), "--no-notifications"),
+                timeout_ms,
+                no_mux,
+            }
+            if cradle_core.validate_app_state_options(st_opts) is .Err(msg) {
+                emit_error("InvalidArgs", msg, as_json)
+                return 2
+            }
+            return cmd_app_state(cfg, pos[0], route_filter, st_opts, as_json)
+        }
+        if sub == "bundle-failure" {
+            let bf_skip: Vec<str> = ["--peer", "--route", "--out", "--package"]
+            let pos = positional_args(args.view_of(), bf_skip.view_of())
+            if pos.len() < 1 {
+                emit_error("InvalidArgs", "usage: cradle bundle-failure <target> --out DIR [--package PKG] [--route R] [--peer HOST] [--no-mux] [--json]", as_json)
+                return 2
+            }
+            let out_raw = match flag_value_strict(args.view_of(), "--out") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => { emit_error("InvalidArgs", "missing required flag --out DIR", as_json); return 2 }
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let out_dir = match resolve_cli_abs_dir(out_raw, "--out") {
+                .Ok(d) => d
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let package_name = match flag_value_strict(args.view_of(), "--package") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            if !package_name.is_empty() && !cradle_core.is_valid_android_package(package_name) {
+                emit_error("InvalidArgs", "invalid --package '$package_name'", as_json)
+                return 2
+            }
+            return cmd_bundle_failure(
+                cfg,
+                pos[0],
+                route_filter,
+                cradle_core.BundleFailureOptions { out_dir, package_name, no_mux },
+                as_json,
+            )
+        }
+        if sub == "replay" {
+            let rp_skip: Vec<str> = ["--peer", "--route", "--file", "--flow", "--bundle-on-error", "--timeout-ms"]
+            let pos = positional_args(args.view_of(), rp_skip.view_of())
+            if pos.len() < 1 {
+                emit_error("InvalidArgs", "usage: cradle replay <target> (--file PATH | --flow JSON) [--capture-on-error] [--bundle-on-error DIR] [--no-fallback-coords] [--timeout-ms N] [--route R] [--peer HOST] [--force] [--dry-run] [--no-mux] [--json]", as_json)
+                return 2
+            }
+            let file_path = match flag_value_strict(args.view_of(), "--file") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let flow_json = match flag_value_strict(args.view_of(), "--flow") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            if file_path.is_empty() == flow_json.is_empty() {
+                emit_error("InvalidArgs", "specify exactly one of --file or --flow", as_json)
+                return 2
+            }
+            let bundle_on_error = match flag_value_strict(args.view_of(), "--bundle-on-error") {
+                .Ok(.None) => ""
+                .Ok(.Some(raw_dir)) => match resolve_cli_abs_dir(raw_dir, "--bundle-on-error") {
+                    .Ok(d) => d
+                    .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+                }
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let (timeout_ms, _) = match parse_u32_flag(args.view_of(), "--timeout-ms", cradle_core.REPLAY_DEFAULT_TIMEOUT_MS, 1u64, 60_000u64) {
+                .Ok(p) => p
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let rp_opts = cradle_core.ReplayOptions {
+                file_path,
+                flow_json,
+                capture_on_error: has_flag(args.view_of(), "--capture-on-error"),
+                bundle_on_error,
+                no_fallback_coords: has_flag(args.view_of(), "--no-fallback-coords"),
+                timeout_ms,
+                force,
+                dry_run,
+                no_mux,
+            }
+            return cmd_replay(cfg, pos[0], route_filter, rp_opts, as_json)
+        }
+        if sub == "fleet" {
+            let fl_skip: Vec<str> = [
+                "--peer", "--route", "--targets", "--concurrency", "--file", "--flow",
+                "--package", "--out-dir", "--lines", "--level", "--buffer", "--timeout-ms",
+            ]
+            let pos = positional_args(args.view_of(), fl_skip.view_of())
+            if pos.len() < 1 {
+                emit_error("InvalidArgs", "usage: cradle fleet <op> [--targets T1,T2 | --all] [--peer HOST ...] [--concurrency N] [--file PATH | --flow JSON] [--package PKG] [--compact] [--out-dir DIR] [--force] [--dry-run] [--no-mux] [--json]", as_json)
+                return 2
+            }
+            let op = pos[0].clone()
+            let select_all = has_flag(args.view_of(), "--all")
+            let targets_raw = match flag_value_strict(args.view_of(), "--targets") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            if select_all == !targets_raw.is_empty() {
+                emit_error("InvalidArgs", "specify either --targets T1,T2 or --all (not both)", as_json)
+                return 2
+            }
+            let queries = if !targets_raw.is_empty() {
+                match parse_csv_targets(targets_raw) {
+                    .Ok(qs) => qs
+                    .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+                }
+            } else {
+                Vec.new<str>()
+            }
+            let (concurrency, _) = match parse_u32_flag(args.view_of(), "--concurrency", cradle_core.FLEET_DEFAULT_CONCURRENCY, 1u64, cradle_core.FLEET_MAX_CONCURRENCY.to_u64()) {
+                .Ok(p) => p
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let package_name = match flag_value_strict(args.view_of(), "--package") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let out_dir = match flag_value_strict(args.view_of(), "--out-dir") {
+                .Ok(.None) => ""
+                .Ok(.Some(raw_dir)) => match resolve_cli_abs_dir(raw_dir, "--out-dir") {
+                    .Ok(d) => d
+                    .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+                }
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let file_path = match flag_value_strict(args.view_of(), "--file") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let flow_json = match flag_value_strict(args.view_of(), "--flow") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let (lines, _) = match parse_u32_flag(args.view_of(), "--lines", cradle_core.LOGCAT_DEFAULT_LINES, 1u64, 2000u64) {
+                .Ok(p) => p
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let level = match flag_value_strict(args.view_of(), "--level") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let buffer = match flag_value_strict(args.view_of(), "--buffer") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => "main"
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let (timeout_ms, _) = match parse_u32_flag(args.view_of(), "--timeout-ms", cradle_core.REPLAY_DEFAULT_TIMEOUT_MS, 1u64, 60_000u64) {
+                .Ok(p) => p
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
+            let fl_opts = cradle_core.FleetOptions {
+                op,
+                concurrency,
+                compact: has_flag(args.view_of(), "--compact"),
+                package_name: package_name.clone(),
+                out_dir,
+                file_path,
+                flow_json,
+                capture_on_error: has_flag(args.view_of(), "--capture-on-error"),
+                no_fallback_coords: has_flag(args.view_of(), "--no-fallback-coords"),
+                timeout_ms,
+                logcat: cradle_core.LogcatOptions {
+                    package_name: package_name.clone(),
+                    level,
+                    buffer,
+                    lines,
+                    no_mux,
+                },
+                app_state: cradle_core.AppStateOptions {
+                    package_name,
+                    no_mux,
+                },
+                force,
+                dry_run,
+                no_mux,
+            }
+            if cradle_core.validate_fleet_options(fl_opts) is .Err(msg) {
+                emit_error("InvalidArgs", msg, as_json)
+                return 2
+            }
+            return cmd_fleet(cfg, queries.view_of(), select_all, fl_opts, as_json)
+        }
 
         emit_error("InvalidArgs", "unknown command '$sub' (run 'cradle --help')", as_json)
         2
@@ -1588,6 +2112,7 @@ priv layer FakeCliMcpRunner(mux_exit: i32, move mux_calls: std.sync.Shared<std.s
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
@@ -1675,6 +2200,7 @@ priv layer FakeCliActFailRunner: cradle_providers.Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }

@@ -86,6 +86,7 @@ layer FakeGuiRunner: cradle_providers.Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
@@ -456,6 +457,7 @@ layer TargetCheckRunner: cradle_providers.Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
@@ -515,6 +517,7 @@ layer PairedQrRunner: cradle_providers.Runner {
     fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 42u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
@@ -902,6 +905,7 @@ layer MockSubSessionRunner(xdg_dir: str, sessions_dir: str, serial: str, pid: u3
     }
     fn ensure_private_dir(_path: str) -> bool { false }
     fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }
@@ -1404,6 +1408,7 @@ priv layer MockTwoSubSessionRunner(
     }
     fn ensure_private_dir(_path: str) -> bool { true }
     fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
     fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
     fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
     fn lstat_exists(_path: str) -> bool { false }

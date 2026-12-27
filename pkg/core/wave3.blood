@@ -1,0 +1,1585 @@
+namespace cradle_core
+
+pub const LOGCAT_DEFAULT_LINES: u32 = 200u32
+pub const LOGCAT_DEFAULT_MAX_BYTES: u32 = 65_536u32
+pub const LOGCAT_DEFAULT_TIMEOUT_MS: u32 = 3_000u32
+pub const APP_STATE_DEFAULT_TIMEOUT_MS: u32 = 3_000u32
+pub const REPLAY_DEFAULT_TIMEOUT_MS: u32 = 30_000u32
+pub const FLEET_DEFAULT_CONCURRENCY: u32 = 4u32
+pub const FLEET_MAX_CONCURRENCY: u32 = 8u32
+pub const BUNDLE_RING_TIMEOUT_MS: u64 = 3_000u64
+pub const BUNDLE_LOGCAT_LINES: u32 = 500u32
+pub const FLOW_MAX_STEPS: u64 = 64u64
+pub const FLOW_MAX_JSON_BYTES: u64 = 131_072u64
+pub const FLOW_MAX_NAME_BYTES: u64 = 128u64
+pub const FLOW_MAX_VALUE_BYTES: u64 = 4_096u64
+pub const FLOW_MAX_URL_BYTES: u64 = 4_096u64
+pub const FLOW_MAX_ACTIVITY_BYTES: u64 = 256u64
+pub const FLOW_MAX_SELECTOR_BYTES: u64 = 4_096u64
+
+@derive(Eq, Show)
+pub struct LogcatOptions {
+    pub package_name: str = ""
+    pub pid: u32 = 0u32
+    pub has_pid: bool = false
+    pub tag: str = ""
+    pub level: str = ""
+    pub buffer: str = "main"
+    pub lines: u32 = LOGCAT_DEFAULT_LINES
+    pub max_bytes: u32 = LOGCAT_DEFAULT_MAX_BYTES
+    pub since_ms: u64 = 0u64
+    pub has_since_ms: bool = false
+    pub timeout_ms: u32 = LOGCAT_DEFAULT_TIMEOUT_MS
+    pub no_mux: bool = false
+}
+
+@derive(Eq, Show)
+pub struct AppStateOptions {
+    pub package_name: str = ""
+    pub no_gfxinfo: bool = false
+    pub no_notifications: bool = false
+    pub timeout_ms: u32 = APP_STATE_DEFAULT_TIMEOUT_MS
+    pub no_mux: bool = false
+}
+
+@derive(Eq, Show)
+pub struct BundleFailureOptions {
+    pub out_dir: str
+    pub package_name: str = ""
+    pub no_mux: bool = false
+}
+
+@derive(Eq, Show)
+pub struct BundleCollectorStatus {
+    pub ok: bool = false
+    pub file: str = ""
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
+pub struct BundleRingStatus {
+    pub ok: bool = false
+    pub skipped: bool = false
+    pub status: str = "skipped"
+    pub file: str = ""
+    pub timeline_file: str = ""
+    pub packets: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
+pub struct BundleManifest {
+    pub ok: bool = true
+    pub target: str
+    pub serial: str
+    pub peer: str
+    pub out_dir: str
+    pub elapsed_ms: u64
+    pub files: Vec<str>
+    pub ui: BundleCollectorStatus
+    pub screenshot: BundleCollectorStatus
+    pub logcat: BundleCollectorStatus
+    pub app_state: BundleCollectorStatus
+    pub ring: BundleRingStatus
+}
+
+@derive(Eq, Show)
+pub struct ReplayOptions {
+    pub file_path: str = ""
+    pub flow_json: str = ""
+    pub capture_on_error: bool = false
+    pub bundle_on_error: str = ""
+    pub no_fallback_coords: bool = false
+    pub timeout_ms: u32 = REPLAY_DEFAULT_TIMEOUT_MS
+    pub force: bool = false
+    pub dry_run: bool = false
+    pub no_mux: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ReplayFlowSummary {
+    pub name: str = ""
+    pub steps_count: u64 = 0u64
+    pub has_mutations: bool = false
+}
+
+@derive(Eq, Show)
+pub struct FleetOptions {
+    pub op: str
+    pub concurrency: u32 = FLEET_DEFAULT_CONCURRENCY
+    pub compact: bool = false
+    pub package_name: str = ""
+    pub out_dir: str = ""
+    pub file_path: str = ""
+    pub flow_json: str = ""
+    pub capture_on_error: bool = false
+    pub no_fallback_coords: bool = false
+    pub timeout_ms: u32 = REPLAY_DEFAULT_TIMEOUT_MS
+    pub logcat: LogcatOptions = LogcatOptions {}
+    pub app_state: AppStateOptions = AppStateOptions {}
+    pub force: bool = false
+    pub dry_run: bool = false
+    pub no_mux: bool = false
+}
+
+@derive(Eq, Show)
+pub struct FleetTargetResult {
+    pub target: str
+    pub peer: str
+    pub serial: str
+    pub ok: bool
+    pub elapsed_ms: u64
+    pub dispatched: bool
+    pub error: str = ""
+    pub data_json: str = "null"
+}
+
+@derive(Eq, Show)
+pub struct FleetOutput {
+    pub ok: bool
+    pub op: str
+    pub total: u64
+    pub succeeded: u64
+    pub failed: u64
+    pub elapsed_ms: u64
+    pub results: Vec<FleetTargetResult>
+    pub ui_diff_summary_json: str = ""
+    pub visual_diff_summary_json: str = ""
+}
+
+pub fn is_valid_logcat_level(level: str) -> bool {
+    level == "V" || level == "D" || level == "I" || level == "W" || level == "E" || level == "F"
+}
+
+pub fn is_valid_logcat_buffer(buf: str) -> bool {
+    buf == "main" || buf == "system" || buf == "crash" || buf == "all"
+}
+
+pub fn is_valid_logcat_tag(tag: str) -> bool {
+    if tag.is_empty() || tag.len() > 128u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < tag.len() {
+        let b = tag.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '.'
+            || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn validate_logcat_options(options: LogcatOptions) -> Result<(), str> {
+    if !options.package_name.is_empty() && !is_valid_android_package(options.package_name) {
+        return .Err("argument 'package' must be a valid Android package name")
+    }
+    if options.has_pid || options.pid != 0u32 {
+        if options.pid < 1u32 || options.pid > std.i32.MAX.to_u32() {
+            return .Err("argument 'pid' must be in 1..=${std.i32.MAX} (got ${options.pid})")
+        }
+    }
+    if !options.tag.is_empty() && !is_valid_logcat_tag(options.tag) {
+        return .Err("argument 'tag' must be 1..=128 chars matching [A-Za-z0-9_.-]")
+    }
+    if !options.level.is_empty() && !is_valid_logcat_level(options.level) {
+        return .Err("argument 'level' must be one of V, D, I, W, E, F (got '${options.level}')")
+    }
+    if !is_valid_logcat_buffer(options.buffer) {
+        return .Err("argument 'buffer' must be one of main, system, crash, all (got '${options.buffer}')")
+    }
+    if options.lines < 1u32 || options.lines > 2000u32 {
+        return .Err("argument 'lines' must be in 1..=2000 (got ${options.lines})")
+    }
+    if options.max_bytes < 1024u32 || options.max_bytes > 524_288u32 {
+        return .Err("argument 'max_bytes' must be in 1024..=524288 (got ${options.max_bytes})")
+    }
+    if options.timeout_ms < 500u32 || options.timeout_ms > 5000u32 {
+        return .Err("argument 'timeout_ms' must be in 500..=5000 (got ${options.timeout_ms})")
+    }
+    .Ok(())
+}
+
+pub fn validate_app_state_options(options: AppStateOptions) -> Result<(), str> {
+    if !options.package_name.is_empty() && !is_valid_android_package(options.package_name) {
+        return .Err("argument 'package' must be a valid Android package name")
+    }
+    if options.timeout_ms < 500u32 || options.timeout_ms > 5_000u32 {
+        return .Err("argument 'timeout_ms' must be in 500..=5000 (got ${options.timeout_ms})")
+    }
+    .Ok(())
+}
+
+pub fn is_safe_cli_dir_path(path: str) -> bool {
+    if path.is_empty() || has_ascii_ctl_byte(path) {
+        return false
+    }
+    let parts = path.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        if parts[i] == ".." {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_safe_abs_dir_path(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") || has_ascii_ctl_byte(path) {
+        return false
+    }
+    let parts = path.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg == "." || seg == ".." {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn strip_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    path[0..end].clone()
+}
+
+pub fn sanitize_filename_segment(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let limit = if raw.len() > 64u64 { 64u64 } else { raw.len() }
+    let i: u64 = 0
+    while i < limit {
+        let b = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        out.push_byte(if ok { b } else { '_' })
+        i += 1u64
+    }
+    let s = out.to_str() ?? ""
+    if s.is_empty() { "device" } else { s }
+}
+
+pub fn format_mcp_default_bundle_dirname(target_name: str, timestamp_ns: u64, rand_hex: str) -> str {
+    "bundle-${sanitize_filename_segment(target_name)}-${timestamp_ns}-${rand_hex}"
+}
+
+pub fn is_valid_replay_op(op: str) -> bool {
+    op == "tap"
+        || op == "long_press"
+        || op == "fill"
+        || op == "scroll_to"
+        || op == "key"
+        || op == "open"
+        || op == "launch"
+        || op == "wait_for"
+        || op == "wait_idle"
+        || op == "wait_change"
+        || op == "assert_present"
+        || op == "assert_gone"
+}
+
+pub fn is_replay_op_mutating(op: str) -> bool {
+    !(op == "wait_for"
+        || op == "wait_idle"
+        || op == "wait_change"
+        || op == "assert_present"
+        || op == "assert_gone")
+}
+
+priv fn ascii_lower_str(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+        i += 1u64
+    }
+    out.to_str() ?? raw.clone()
+}
+
+/// Resolves an Android keycode matching `hydraulics/pkg/core/cli.blood:resolve_android_keycode`:
+/// non-negative decimal integer `0..=2147483647` or case-insensitive name with optional `KEYCODE_`.
+pub fn resolve_android_keycode_for_flow(spec: str) -> Option<i32> {
+    if spec.is_empty() {
+        return .None
+    }
+    let all_digits = true
+    let i: u64 = 0
+    while i < spec.len() {
+        let b = spec.byte(i)
+        if b < '0' || b > '9' {
+            all_digits = false
+            break
+        }
+        i += 1u64
+    }
+    if all_digits {
+        let acc: u64 = 0u64
+        let j: u64 = 0
+        while j < spec.len() {
+            let d = (spec.byte(j) - '0').to_u64()
+            if acc > (0x7FFF_FFFFu64 - d) / 10u64 {
+                return .None
+            }
+            acc = acc * 10u64 + d
+            j += 1u64
+        }
+        return .Some(acc.to_i32())
+    }
+    let lower = ascii_lower_str(spec)
+    let name: view str = if lower.starts_with("keycode_") {
+        lower[8..lower.len()]
+    } else {
+        lower[0..lower.len()]
+    }
+    match name {
+        "home" => .Some(3)
+        "back" => .Some(4)
+        "call" => .Some(5)
+        "endcall" => .Some(6)
+        "up" | "dpad_up" => .Some(19)
+        "down" | "dpad_down" => .Some(20)
+        "left" | "dpad_left" => .Some(21)
+        "right" | "dpad_right" => .Some(22)
+        "center" | "dpad_center" => .Some(23)
+        "vol_up" | "volume_up" => .Some(24)
+        "vol_down" | "volume_down" => .Some(25)
+        "power" => .Some(26)
+        "camera" => .Some(27)
+        "clear" => .Some(28)
+        "tab" => .Some(61)
+        "space" => .Some(62)
+        "enter" => .Some(66)
+        "del" | "backspace" => .Some(67)
+        "menu" => .Some(82)
+        "search" => .Some(84)
+        "play_pause" => .Some(85)
+        "media_next" => .Some(87)
+        "media_prev" => .Some(88)
+        "page_up" => .Some(92)
+        "page_down" => .Some(93)
+        "esc" | "escape" => .Some(111)
+        "forward_del" => .Some(112)
+        "move_home" => .Some(122)
+        "move_end" => .Some(123)
+        "mute" | "volume_mute" => .Some(164)
+        "recent" | "app_switch" | "overview" => .Some(187)
+        "sleep" => .Some(223)
+        "wakeup" => .Some(224)
+        _ => .None
+    }
+}
+
+priv fn validate_flow_fallback_ratio(mut c: std.json.Cursor, step_idx: u64) -> Result<(), str> {
+    let k_opt: Option<std.json.Kind> = try { c.kind()? }
+    if k_opt != .Some(.Array) {
+        return .Err("flow step $step_idx fallback_ratio must be a 2-element array")
+    }
+    let count: u64 = 0u64
+    loop {
+        let eo: Option<std.json.Cursor> = try { c.next_elem()? } catch {
+            _ => return .Err("flow step $step_idx malformed fallback_ratio array"),
+        }
+        let .Some(ec) = eo else { break }
+        if count >= 2u64 {
+            return .Err("flow step $step_idx fallback_ratio must have exactly 2 numbers")
+        }
+        let .Some(v) = cursor_strict_f64(ec) else {
+            return .Err("flow step $step_idx fallback_ratio entries must be numbers")
+        }
+        if !(v >= 0.0 && v <= 1.0) {
+            return .Err("flow step $step_idx fallback_ratio values must be finite floats in [0.0, 1.0]")
+        }
+        count += 1u64
+    }
+    if count != 2u64 {
+        return .Err("flow step $step_idx fallback_ratio must have exactly 2 numbers")
+    }
+    .Ok(())
+}
+
+priv fn validate_flow_selector(mut c: std.json.Cursor, step_idx: u64) -> Result<bool, str> {
+    let k_opt: Option<std.json.Kind> = try { c.kind()? }
+    if k_opt != .Some(.Object) {
+        return .Err("flow step $step_idx selector must be a JSON object")
+    }
+    let has_predicate = false
+    loop {
+        let fo: Option<std.json.Field> = try { c.next_field()? } catch {
+            _ => return .Err("flow step $step_idx malformed selector object"),
+        }
+        let .Some(f) = fo else { break }
+        let key: str = try { f.key_str()? } catch {
+            _ => return .Err("flow step $step_idx malformed selector key"),
+        }
+        match key {
+            "resource_id" => {
+                let .Some(s) = cursor_strict_str(f.value) else {
+                    return .Err("flow step $step_idx selector.resource_id must be a string")
+                }
+                if s.is_empty() || s.len() > FLOW_MAX_SELECTOR_BYTES || has_ascii_ctl_byte(s) {
+                    return .Err("flow step $step_idx selector.resource_id must be non-empty (<= $FLOW_MAX_SELECTOR_BYTES bytes, no control bytes)")
+                }
+                has_predicate = true
+            }
+            "text" => {
+                let .Some(s) = cursor_strict_str(f.value) else {
+                    return .Err("flow step $step_idx selector.text must be a string")
+                }
+                if s.len() > FLOW_MAX_SELECTOR_BYTES || has_ascii_ctl_byte(s) {
+                    return .Err("flow step $step_idx selector.text exceeds $FLOW_MAX_SELECTOR_BYTES bytes or contains control bytes")
+                }
+                has_predicate = true
+            }
+            "text_contains" => {
+                let .Some(s) = cursor_strict_str(f.value) else {
+                    return .Err("flow step $step_idx selector.text_contains must be a string")
+                }
+                if s.len() > FLOW_MAX_SELECTOR_BYTES || has_ascii_ctl_byte(s) {
+                    return .Err("flow step $step_idx selector.text_contains exceeds $FLOW_MAX_SELECTOR_BYTES bytes or contains control bytes")
+                }
+                has_predicate = true
+            }
+            "content_desc" => {
+                let .Some(s) = cursor_strict_str(f.value) else {
+                    return .Err("flow step $step_idx selector.content_desc must be a string")
+                }
+                if s.len() > FLOW_MAX_SELECTOR_BYTES || has_ascii_ctl_byte(s) {
+                    return .Err("flow step $step_idx selector.content_desc exceeds $FLOW_MAX_SELECTOR_BYTES bytes or contains control bytes")
+                }
+                has_predicate = true
+            }
+            "class_name" => {
+                let .Some(s) = cursor_strict_str(f.value) else {
+                    return .Err("flow step $step_idx selector.class_name must be a string")
+                }
+                if s.is_empty() || s.len() > FLOW_MAX_SELECTOR_BYTES || has_ascii_ctl_byte(s) {
+                    return .Err("flow step $step_idx selector.class_name must be non-empty (<= $FLOW_MAX_SELECTOR_BYTES bytes, no control bytes)")
+                }
+                has_predicate = true
+            }
+            "role" => {
+                let .Some(s) = cursor_strict_str(f.value) else {
+                    return .Err("flow step $step_idx selector.role must be a string")
+                }
+                if s.trim().is_empty() || s.len() > FLOW_MAX_SELECTOR_BYTES || has_ascii_ctl_byte(s) {
+                    return .Err("flow step $step_idx selector.role must be non-empty (<= $FLOW_MAX_SELECTOR_BYTES bytes, no control bytes)")
+                }
+                has_predicate = true
+            }
+            "index" => {
+                let .Some(iv) = cursor_strict_i64(f.value) else {
+                    return .Err("flow step $step_idx selector.index must be an integer")
+                }
+                if iv < 0i64 || iv > 10_000i64 {
+                    return .Err("flow step $step_idx selector.index must be in 0..=10000")
+                }
+            }
+            "clickable" => {
+                if cursor_strict_bool(f.value).is_none() {
+                    return .Err("flow step $step_idx selector.clickable must be a boolean")
+                }
+                has_predicate = true
+            }
+            "enabled" => {
+                if cursor_strict_bool(f.value).is_none() {
+                    return .Err("flow step $step_idx selector.enabled must be a boolean")
+                }
+                has_predicate = true
+            }
+            _ => return .Err("flow step $step_idx unknown selector field '$key'"),
+        }
+    }
+    .Ok(has_predicate)
+}
+
+priv fn is_wait_or_assert_replay_op(op: str) -> bool {
+    op == "wait_for"
+        || op == "wait_idle"
+        || op == "wait_change"
+        || op == "assert_present"
+        || op == "assert_gone"
+}
+
+priv fn validate_flow_step(mut elem: std.json.Cursor, step_idx: u64) -> Result<str, str> {
+    let ek_opt: Option<std.json.Kind> = try { elem.kind()? }
+    if ek_opt != .Some(.Object) {
+        return .Err("replay flow step $step_idx must be a JSON object")
+    }
+    let op = ""
+    let has_op = false
+    let has_selector = false
+    let selector_has_pred = false
+    let has_fallback = false
+    let has_value = false
+    let has_clear = false
+    let has_duration = false
+    let has_direction = false
+    let has_max_scrolls = false
+    let key_str = ""
+    let has_key = false
+    let has_url = false
+    let has_pkg = false
+    let has_force_stop = false
+    let has_condition = false
+    let has_activity = false
+    let has_quiet = false
+    let has_timeout = false
+
+    loop {
+        let fo: Option<std.json.Field> = try { elem.next_field()? } catch {
+            _ => return .Err("flow step $step_idx malformed JSON object"),
+        }
+        let .Some(f) = fo else { break }
+        let key: str = try { f.key_str()? } catch {
+            _ => return .Err("flow step $step_idx malformed JSON key"),
+        }
+        match key {
+            "op" => {
+                let .Some(s) = cursor_strict_str(f.value) else {
+                    return .Err("'op' in replay flow step $step_idx must be a string")
+                }
+                op = s
+                has_op = true
+            }
+            "selector" => {
+                selector_has_pred = validate_flow_selector(mut f.value, step_idx)?
+                has_selector = true
+            }
+            "fallback_ratio" => {
+                validate_flow_fallback_ratio(mut f.value, step_idx)?
+                has_fallback = true
+            }
+            "value" => {
+                let .Some(s) = cursor_strict_str(f.value) else {
+                    return .Err("flow step $step_idx field value must be a string")
+                }
+                if s.len() > FLOW_MAX_VALUE_BYTES || has_nul_byte(s) {
+                    return .Err("flow step $step_idx field value exceeds $FLOW_MAX_VALUE_BYTES bytes or contains NUL")
+                }
+                has_value = true
+            }
+            "clear" => {
+                if cursor_strict_bool(f.value).is_none() {
+                    return .Err("flow step $step_idx field clear must be a boolean")
+                }
+                has_clear = true
+            }
+            "duration_ms" => {
+                let .Some(iv) = cursor_strict_i64(f.value) else {
+                    return .Err("flow step $step_idx field duration_ms must be an integer")
+                }
+                if iv < 100i64 || iv > 5_000i64 {
+                    return .Err("flow step $step_idx field duration_ms must be in 100..=5000")
+                }
+                has_duration = true
+            }
+            "direction" => {
+                let .Some(d) = cursor_strict_str(f.value) else {
+                    return .Err("flow step $step_idx field direction must be a string")
+                }
+                if d != "down" && d != "up" && d != "left" && d != "right" {
+                    return .Err("flow step $step_idx field direction must be down, up, left, or right")
+                }
+                has_direction = true
+            }
+            "max_scrolls" => {
+                let .Some(iv) = cursor_strict_i64(f.value) else {
+                    return .Err("flow step $step_idx field max_scrolls must be an integer")
+                }
+                if iv < 1i64 || iv > 20i64 {
+                    return .Err("flow step $step_idx field max_scrolls must be in 1..=20")
+                }
+                has_max_scrolls = true
+            }
+            "key" => {
+                let .Some(s) = cursor_strict_str(f.value) else {
+                    return .Err("flow step $step_idx field key must be a string")
+                }
+                if s.is_empty() || has_ascii_ctl_byte(s) {
+                    return .Err("flow step $step_idx field key must be non-empty without control bytes")
+                }
+                key_str = s
+                has_key = true
+            }
+            "url" => {
+                let .Some(s) = cursor_strict_str(f.value) else {
+                    return .Err("flow step $step_idx field url must be a string")
+                }
+                if s.is_empty() || s.len() > FLOW_MAX_URL_BYTES || has_ascii_ctl_byte(s) {
+                    return .Err("flow step $step_idx field url must be non-empty (<= $FLOW_MAX_URL_BYTES bytes, no control bytes)")
+                }
+                has_url = true
+            }
+            "package" => {
+                let .Some(s) = cursor_strict_str(f.value) else {
+                    return .Err("flow step $step_idx field package must be a string")
+                }
+                if s.len() > 255u64 || !is_valid_android_package(s) {
+                    return .Err("flow step $step_idx has invalid Android package name '$s'")
+                }
+                has_pkg = true
+            }
+            "force_stop" => {
+                if cursor_strict_bool(f.value).is_none() {
+                    return .Err("flow step $step_idx field force_stop must be a boolean")
+                }
+                has_force_stop = true
+            }
+            "condition" => {
+                let .Some(s) = cursor_strict_str(f.value) else {
+                    return .Err("flow step $step_idx field condition must be a string")
+                }
+                if s != "present" && s != "gone" && s != "enabled" && s != "focused" {
+                    return .Err("flow step $step_idx field condition must be present, gone, enabled, or focused")
+                }
+                has_condition = true
+            }
+            "activity" => {
+                let .Some(s) = cursor_strict_str(f.value) else {
+                    return .Err("flow step $step_idx field activity must be a string")
+                }
+                if s.is_empty() || s.len() > FLOW_MAX_ACTIVITY_BYTES || has_ascii_ctl_byte(s) {
+                    return .Err("flow step $step_idx field activity must be non-empty (<= $FLOW_MAX_ACTIVITY_BYTES bytes, no control bytes)")
+                }
+                has_activity = true
+            }
+            "quiet_ms" => {
+                let .Some(iv) = cursor_strict_i64(f.value) else {
+                    return .Err("flow step $step_idx field quiet_ms must be an integer")
+                }
+                if iv < 10i64 || iv > 10_000i64 {
+                    return .Err("flow step $step_idx field quiet_ms must be in 10..=10000")
+                }
+                has_quiet = true
+            }
+            "timeout_ms" => {
+                let .Some(iv) = cursor_strict_i64(f.value) else {
+                    return .Err("flow step $step_idx field timeout_ms must be an integer")
+                }
+                if iv < 1i64 || iv > 30_000i64 {
+                    return .Err("flow step $step_idx field timeout_ms must be in 1..=30000")
+                }
+                has_timeout = true
+            }
+            _ => return .Err("flow step $step_idx unknown field '$key'"),
+        }
+    }
+
+    if !has_op || op.is_empty() {
+        return .Err("missing 'op' field in replay flow step $step_idx")
+    }
+    if !is_valid_replay_op(op) {
+        return .Err("unknown replay op '$op' in step $step_idx")
+    }
+    if has_fallback && op != "tap" && op != "long_press" {
+        return .Err("flow step $step_idx fallback_ratio is only allowed on tap and long_press")
+    }
+    if has_clear && op != "fill" {
+        return .Err("flow step $step_idx field clear is only allowed on fill")
+    }
+    if has_duration && op != "long_press" {
+        return .Err("flow step $step_idx field duration_ms is only allowed on long_press")
+    }
+    if (has_direction || has_max_scrolls) && op != "scroll_to" {
+        return .Err("flow step $step_idx direction/max_scrolls are only allowed on scroll_to")
+    }
+    if has_force_stop && op != "launch" {
+        return .Err("flow step $step_idx field force_stop is only allowed on launch")
+    }
+    if (has_condition || has_activity) && op != "wait_for" {
+        return .Err("flow step $step_idx condition/activity are only allowed on wait_for")
+    }
+    if has_quiet && op != "wait_idle" {
+        return .Err("flow step $step_idx field quiet_ms is only allowed on wait_idle")
+    }
+    if has_timeout && !is_wait_or_assert_replay_op(op) {
+        return .Err("flow step $step_idx field timeout_ms is only allowed on wait/assert ops")
+    }
+
+    if op == "tap" || op == "long_press" {
+        if !has_selector {
+            return .Err("flow step $step_idx ($op) requires selector")
+        }
+        if !selector_has_pred {
+            return .Err("flow step $step_idx ($op) selector requires at least one predicate")
+        }
+        if has_value || has_key || has_url || has_pkg {
+            return .Err("flow step $step_idx ($op) has unexpected field")
+        }
+    } else if op == "fill" {
+        if !has_selector {
+            return .Err("flow step $step_idx (fill) requires selector")
+        }
+        if !selector_has_pred {
+            return .Err("flow step $step_idx (fill) selector requires at least one predicate")
+        }
+        if !has_value {
+            return .Err("flow step $step_idx (fill) requires string field 'value'")
+        }
+        if has_key || has_url || has_pkg {
+            return .Err("flow step $step_idx (fill) has unexpected field")
+        }
+    } else if op == "scroll_to" {
+        if !has_selector {
+            return .Err("flow step $step_idx (scroll_to) requires selector")
+        }
+        if !selector_has_pred {
+            return .Err("flow step $step_idx (scroll_to) selector requires at least one predicate")
+        }
+        if has_value || has_key || has_url || has_pkg {
+            return .Err("flow step $step_idx (scroll_to) has unexpected field")
+        }
+    } else if op == "key" {
+        if !has_key {
+            return .Err("flow step $step_idx (key) requires string field 'key'")
+        }
+        if resolve_android_keycode_for_flow(key_str).is_none() {
+            return .Err("flow step $step_idx (key) invalid Android key '$key_str'")
+        }
+        if has_selector || has_value || has_url || has_pkg {
+            return .Err("flow step $step_idx (key) has unexpected field")
+        }
+    } else if op == "open" {
+        if !has_url {
+            return .Err("flow step $step_idx (open) requires string field 'url'")
+        }
+        if has_selector || has_value || has_key || has_pkg {
+            return .Err("flow step $step_idx (open) has unexpected field")
+        }
+    } else if op == "launch" {
+        if !has_pkg {
+            return .Err("flow step $step_idx (launch) requires string field 'package'")
+        }
+        if has_selector || has_value || has_key || has_url {
+            return .Err("flow step $step_idx (launch) has unexpected field")
+        }
+    } else if op == "wait_for" {
+        if has_selector {
+            if !selector_has_pred {
+                return .Err("flow step $step_idx (wait_for) selector requires at least one predicate")
+            }
+        } else if !has_activity {
+            return .Err("flow step $step_idx (wait_for) requires selector or activity")
+        }
+        if has_value || has_key || has_url || has_pkg {
+            return .Err("flow step $step_idx (wait_for) has unexpected field")
+        }
+    } else if op == "wait_idle" || op == "wait_change" {
+        if has_selector || has_value || has_key || has_url || has_pkg {
+            return .Err("flow step $step_idx ($op) has unexpected field")
+        }
+    } else {
+        if !has_selector {
+            return .Err("flow step $step_idx ($op) requires selector")
+        }
+        if !selector_has_pred {
+            return .Err("flow step $step_idx ($op) selector requires at least one predicate")
+        }
+        if has_value || has_key || has_url || has_pkg {
+            return .Err("flow step $step_idx ($op) has unexpected field")
+        }
+    }
+    .Ok(op)
+}
+
+/// Validates a Hydraulics v3 replay flow JSON document:
+/// - Single valid JSON object, no duplicate keys anywhere (including Unicode escapes).
+/// - Top-level keys strictly limited to `version`, `name`, `steps` (matching `hydraulics` `flow.blood`).
+/// - `version` must be integer `1`.
+/// - `steps` must be an array of `1..=64` step objects with strict per-op argument validation.
+/// - Optional `name` must be a non-empty string (`<= 128` bytes) without control characters.
+/// - Rejects `timeout_ms` on non-wait/assert ops.
+/// Computes `has_mutations` across all steps.
+pub fn validate_replay_flow_json(raw: str) -> Result<ReplayFlowSummary, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("replay flow JSON must not be empty")
+    }
+    if trimmed.len() > FLOW_MAX_JSON_BYTES {
+        return .Err("replay flow JSON exceeds $FLOW_MAX_JSON_BYTES bytes")
+    }
+    let syntax_res: Result<bool, std.json.Bad> = try {
+        let c = std.json.Cursor.new(trimmed)
+        if c.kind()? != .Object {
+            return .Err("replay flow must be a JSON object")
+        }
+        c.skip_value()?
+        .Ok(c.at_end())
+    } catch {
+        _ => return .Err("replay flow contains invalid JSON"),
+    }
+    if syntax_res != .Ok(true) {
+        return .Err("replay flow contains trailing data after JSON object")
+    }
+    let root = std.json.Cursor.new(trimmed)
+    if !check_no_dup_keys(root, 0u64) {
+        return .Err("replay flow contains duplicate JSON keys or excessive nesting")
+    }
+    let key_iter = std.json.Cursor.new(trimmed)
+    loop {
+        let f_opt: Option<std.json.Field> = try { key_iter.next_field()? } catch {
+            _ => return .Err("replay flow contains invalid JSON field"),
+        }
+        let .Some(f) = f_opt else { break }
+        let k: str = try { f.key_str()? } catch {
+            _ => return .Err("replay flow contains invalid JSON key"),
+        }
+        if k != "version" && k != "name" && k != "steps" {
+            return .Err("replay flow contains unknown top-level field '$k'")
+        }
+    }
+    let ver_opt: Option<std.json.Cursor> = try { root.get_field("version")? } catch {
+        _ => return .Err("replay flow contains invalid 'version' field"),
+    }
+    let .Some(ver_c) = ver_opt else {
+        return .Err("replay flow missing required 'version' field")
+    }
+    if cursor_strict_i64(ver_c) != .Some(1i64) {
+        return .Err("replay flow 'version' must be integer 1")
+    }
+    let name_opt: Option<std.json.Cursor> = try { root.get_field("name")? } catch {
+        _ => return .Err("replay flow contains invalid 'name' field"),
+    }
+    let flow_name = match name_opt {
+        .None => ""
+        .Some(nc) => {
+            let .Some(ns) = cursor_strict_str(nc) else {
+                return .Err("replay flow 'name' must be a string")
+            }
+            if ns.is_empty() || ns.len() > FLOW_MAX_NAME_BYTES || has_ascii_ctl_byte(ns) {
+                return .Err("replay flow 'name' must be 1..=$FLOW_MAX_NAME_BYTES bytes without control characters")
+            }
+            ns
+        }
+    }
+    let steps_opt: Option<std.json.Cursor> = try { root.get_field("steps")? } catch {
+        _ => return .Err("replay flow contains invalid 'steps' field"),
+    }
+    let .Some(sc) = steps_opt else {
+        return .Err("replay flow missing required 'steps' array")
+    }
+    let sk_opt: Option<std.json.Kind> = try { sc.kind()? }
+    if sk_opt != .Some(.Array) {
+        return .Err("replay flow 'steps' must be a JSON array")
+    }
+    let iter = sc
+    let count: u64 = 0u64
+    let has_mutations = false
+    loop {
+        let elem_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+            .Ok(iter.next_elem()?)
+        } catch {
+            _ => return .Err("malformed replay flow 'steps' array"),
+        }
+        let .Ok(elem_opt) = elem_res else { return .Err("malformed replay flow 'steps' array") }
+        let .Some(elem) = elem_opt else { break }
+        if count >= FLOW_MAX_STEPS {
+            return .Err("replay flow must contain between 1 and $FLOW_MAX_STEPS steps (exceeded $FLOW_MAX_STEPS)")
+        }
+        let op = validate_flow_step(mut elem, count)?
+        if is_replay_op_mutating(op) {
+            has_mutations = true
+        }
+        count += 1u64
+    }
+    if count < 1u64 || count > FLOW_MAX_STEPS {
+        return .Err("replay flow must contain between 1 and $FLOW_MAX_STEPS steps (got $count)")
+    }
+    .Ok(ReplayFlowSummary { name: flow_name, steps_count: count, has_mutations })
+}
+
+pub fn validate_replay_timeout_ms(timeout_ms: u32) -> Result<(), str> {
+    if timeout_ms < 1u32 || timeout_ms > 60_000u32 {
+        return .Err("argument 'timeout_ms' must be in 1..=60000 (got $timeout_ms)")
+    }
+    .Ok(())
+}
+
+pub fn is_valid_fleet_op(op: str) -> bool {
+    op == "device-info"
+        || op == "ui"
+        || op == "shot"
+        || op == "app-state"
+        || op == "logcat"
+        || op == "replay"
+}
+
+pub fn is_mutating_fleet_op(op: str) -> bool {
+    op == "replay"
+}
+
+pub fn validate_fleet_options(options: FleetOptions) -> Result<Option<ReplayFlowSummary>, str> {
+    if !is_valid_fleet_op(options.op) {
+        return .Err("invalid fleet op '${options.op}' (expected device-info, ui, shot, app-state, logcat, or replay)")
+    }
+    if options.concurrency < 1u32 || options.concurrency > FLEET_MAX_CONCURRENCY {
+        return .Err("argument 'concurrency' must be in 1..=$FLEET_MAX_CONCURRENCY (got ${options.concurrency})")
+    }
+    if !options.package_name.is_empty() && !is_valid_android_package(options.package_name) {
+        return .Err("argument 'package' must be a valid Android package name")
+    }
+    if options.op == "shot" && !options.out_dir.is_empty() && !is_safe_cli_dir_path(options.out_dir) {
+        return .Err("argument 'out_dir' must not contain control characters or '..' segments")
+    }
+    if options.op == "logcat" {
+        validate_logcat_options(options.logcat)?
+    }
+    if options.op == "app-state" {
+        validate_app_state_options(options.app_state)?
+    }
+    if options.op == "replay" {
+        validate_replay_timeout_ms(options.timeout_ms)?
+        let has_file = !options.file_path.is_empty()
+        let has_flow = !options.flow_json.is_empty()
+        if has_file == has_flow {
+            return .Err("fleet replay requires exactly one of file_path or flow_json")
+        }
+        if has_file {
+            if has_ascii_ctl_byte(options.file_path) {
+                return .Err("replay file path must not contain control characters")
+            }
+            return .Ok(.None)
+        }
+        let summary = validate_replay_flow_json(options.flow_json)?
+        return .Ok(.Some(summary))
+    }
+    .Ok(.None)
+}
+
+priv fn write_collector_status(mut w: std.json.Writer, key: str, st: BundleCollectorStatus) {
+    w.field_object(key) { mut w =>
+        w.field_bool("ok", st.ok)
+        if !st.file.is_empty() {
+            w.field_str("file", st.file)
+        }
+        if !st.error.is_empty() {
+            w.field_str("error", st.error)
+        }
+    }
+}
+
+pub fn format_bundle_manifest_json(m: BundleManifest) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", m.ok)
+        w.field_str("target", m.target)
+        w.field_str("serial", m.serial)
+        w.field_str("peer", m.peer)
+        w.field_str("out_dir", m.out_dir)
+        w.field_u64("elapsed_ms", m.elapsed_ms)
+        w.field_array("files") { mut w =>
+            let i: u64 = 0
+            while i < m.files.len() {
+                w.str(m.files[i])
+                i += 1u64
+            }
+        }
+        w.field_object("collectors") { mut w =>
+            write_collector_status(mut w, "ui", m.ui)
+            write_collector_status(mut w, "screenshot", m.screenshot)
+            write_collector_status(mut w, "logcat", m.logcat)
+            write_collector_status(mut w, "app_state", m.app_state)
+            w.field_object("ring") { mut w =>
+                w.field_bool("ok", m.ring.ok)
+                if m.ring.skipped {
+                    w.field_bool("skipped", true)
+                }
+                w.field_str("status", m.ring.status)
+                if !m.ring.file.is_empty() {
+                    w.field_str("file", m.ring.file)
+                }
+                if !m.ring.timeline_file.is_empty() {
+                    w.field_str("timeline_file", m.ring.timeline_file)
+                }
+                if m.ring.ok {
+                    w.field_u64("packets", m.ring.packets)
+                    w.field_u64("duration_ms", m.ring.duration_ms)
+                }
+                if !m.ring.error.is_empty() {
+                    w.field_str("error", m.ring.error)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Inserts `bundle_dir`, `bundle_ok`, and either `bundle_manifest` (raw JSON) or `bundle_error`
+/// into an existing JSON object string without rewriting or losing any original fields.
+pub fn attach_bundle_to_json(
+    raw_json: str,
+    bundle_dir: str,
+    bundle_ok: bool,
+    bundle_manifest_json: str,
+    bundle_error: str,
+) -> str {
+    let trimmed = raw_json.trim()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        return raw_json.clone()
+    }
+    let inner = trimmed[0..trimmed.len() - 1u64].trim()
+    let has_fields = inner.len() > 1u64
+    let extra = std.json.Writer.new()
+    extra.object { mut w =>
+        w.field_str("bundle_dir", bundle_dir)
+        w.field_bool("bundle_ok", bundle_ok)
+        if bundle_ok && !bundle_manifest_json.is_empty() {
+            try {
+                w.field_raw("bundle_manifest", bundle_manifest_json)?
+            } catch {
+                std.json.Bad { .. } => w.field_str("bundle_manifest_raw", bundle_manifest_json),
+            }
+        } else if !bundle_error.is_empty() {
+            w.field_str("bundle_error", bundle_error)
+        }
+    }
+    let extra_str = extra.finish()
+    let extra_inner = if extra_str.len() >= 2u64 {
+        extra_str[1..extra_str.len() - 1u64]
+    } else {
+        ""
+    }
+    if extra_inner.is_empty() {
+        return trimmed
+    }
+    if has_fields {
+        "$inner,$extra_inner}"
+    } else {
+        "{$extra_inner}"
+    }
+}
+
+priv fn hash_json_bytes_canonical(start: u64, vb: [u8], prime: u64) -> u64 {
+    let acc = start
+    let in_string = false
+    let escaped = false
+    let vi: u64 = 0
+    while vi < vb.len() {
+        let b = vb[vi]
+        if in_string {
+            acc = (acc ^ b.to_u64()).wrapping_mul(prime)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+        } else if b == '"' {
+            in_string = true
+            acc = (acc ^ b.to_u64()).wrapping_mul(prime)
+        } else if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            acc = (acc ^ b.to_u64()).wrapping_mul(prime)
+        }
+        vi += 1u64
+    }
+    acc
+}
+
+priv fn u64_to_hex16(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    for k in 0..16 {
+        let shift = (15 - k) * 4
+        let nib = ((v >> shift) & 0x0f).to_u8()
+        out.push_byte(if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) })
+    }
+    out.into_str_lossy()
+}
+
+/// Computes a 64-bit FNV-1a lowercase hex digest over raw bytes.
+pub fn fnv1a_64_bytes_hex(bytes: [u8]) -> str {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let prime: u64 = 0x0000_0100_0000_01b3
+    let i: u64 = 0
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(prime)
+        i += 1u64
+    }
+    u64_to_hex16(h)
+}
+
+/// Parses `(width, height)` from a PNG IHDR chunk (bytes 16..24, big-endian u32).
+pub fn parse_png_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24u64 {
+        return .None
+    }
+    if bytes[0] != 0x89u8 || bytes[1] != 0x50u8 || bytes[2] != 0x4eu8 || bytes[3] != 0x47u8
+        || bytes[4] != 0x0du8 || bytes[5] != 0x0au8 || bytes[6] != 0x1au8 || bytes[7] != 0x0au8
+    {
+        return .None
+    }
+    if bytes[12] != 'I' || bytes[13] != 'H' || bytes[14] != 'D' || bytes[15] != 'R' {
+        return .None
+    }
+    let w = (bytes[16].to_u32() << 24)
+        | (bytes[17].to_u32() << 16)
+        | (bytes[18].to_u32() << 8)
+        | bytes[19].to_u32()
+    let h = (bytes[20].to_u32() << 24)
+        | (bytes[21].to_u32() << 16)
+        | (bytes[22].to_u32() << 8)
+        | bytes[23].to_u32()
+    if w == 0u32 || h == 0u32 {
+        return .None
+    }
+    .Some((w, h))
+}
+
+/// Formats normalized `fleet shot` per-target metadata JSON.
+pub fn format_fleet_shot_data_json(
+    path: str,
+    width: u32,
+    height: u32,
+    bytes_len: u64,
+    digest: str,
+) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", true)
+        w.field_str("path", path)
+        if width > 0u32 {
+            w.field_u64("width", width.to_u64())
+        }
+        if height > 0u32 {
+            w.field_u64("height", height.to_u64())
+        }
+        if bytes_len > 0u64 {
+            w.field_u64("bytes", bytes_len)
+        }
+        if !digest.is_empty() {
+            w.field_str("digest", digest)
+        }
+    }
+    w.finish()
+}
+
+priv fn ui_node_count_and_sig(raw_json: str) -> (u64, str) {
+    let trimmed = raw_json.trim()
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let prime: u64 = 0x0000_0100_0000_01b3
+    let nodes_count: u64 = 0u64
+    let parsed: Option<(u64, u64)> = try {
+        let c = std.json.Cursor.new(trimmed)
+        if c.kind()? != .Object {
+            return (0u64, "invalid")
+        }
+        let iter = c
+        let acc = h
+        let count: u64 = 0u64
+        loop {
+            let .Some(f) = iter.next_field()? else { break }
+            let key = f.key_str()?
+            // Exclude volatile timing/snapshot metadata so identical UI trees share one signature.
+            if key == "elapsed_ms" || key == "timestamp_ms" || key == "snapshot_id" || key == "captured_at_ms" {
+                continue
+            }
+            if key == "nodes" || key == "elements" {
+                if f.value.kind()? == .Array {
+                    let arr_iter = f.value
+                    loop {
+                        let .Some(_el) = arr_iter.next_elem()? else { break }
+                        count += 1u64
+                    }
+                }
+            }
+            let kb: [u8] = key
+            let ki: u64 = 0
+            while ki < kb.len() {
+                acc = (acc ^ kb[ki].to_u64()).wrapping_mul(prime)
+                ki += 1u64
+            }
+            let eq_b: u8 = '='
+            acc = (acc ^ eq_b.to_u64()).wrapping_mul(prime)
+            let vb = f.value.raw()?
+            acc = hash_json_bytes_canonical(acc, vb, prime)
+            let semi_b: u8 = ';'
+            acc = (acc ^ semi_b.to_u64()).wrapping_mul(prime)
+        }
+        (count, acc)
+    }
+    match parsed {
+        .Some((cnt, digest)) => {
+            nodes_count = cnt
+            (nodes_count, u64_to_hex16(digest))
+        }
+        .None => (0u64, "invalid")
+    }
+}
+
+/// Returns a deterministic structural signature for a UI JSON document, stripping
+/// formatting whitespace only outside double-quoted JSON strings and ignoring volatile timing keys.
+pub fn canonicalize_ui_signature(raw_json: str) -> str {
+    ui_node_count_and_sig(raw_json).1
+}
+
+/// Computes a pure structural diff summary comparing compact UI outputs across fleet targets.
+pub fn compute_ui_diff_summary_json(results: [FleetTargetResult]) -> str {
+    let baseline_target = ""
+    let baseline_sig = ""
+    let matching: Vec<str> = Vec.new<str>()
+    let differing: Vec<str> = Vec.new<str>()
+    let skipped: Vec<str> = Vec.new<str>()
+    let names: Vec<str> = Vec.new<str>()
+    let sigs: Vec<str> = Vec.new<str>()
+    let counts: Vec<u64> = Vec.new<u64>()
+    let matches_flag: Vec<bool> = Vec.new<bool>()
+
+    let i: u64 = 0
+    while i < results.len() {
+        let r = results[i]
+        if !r.ok {
+            skipped.push(r.target.clone())
+        } else {
+            let (cnt, sig) = ui_node_count_and_sig(r.data_json)
+            if baseline_target.is_empty() {
+                baseline_target = r.target.clone()
+                baseline_sig = sig.clone()
+            }
+            let same = sig == baseline_sig
+            if same {
+                matching.push(r.target.clone())
+            } else {
+                differing.push(r.target.clone())
+            }
+            names.push(r.target.clone())
+            sigs.push(sig)
+            counts.push(cnt)
+            matches_flag.push(same)
+        }
+        i += 1u64
+    }
+
+    let compared = names.len()
+    let all_match = compared > 0u64 && differing.is_empty()
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("baseline", baseline_target)
+        w.field_bool("all_match", all_match)
+        w.field_u64("compared", compared)
+        w.field_array("matching") { mut w =>
+            let m: u64 = 0
+            while m < matching.len() {
+                w.str(matching[m])
+                m += 1u64
+            }
+        }
+        w.field_array("differing") { mut w =>
+            let d: u64 = 0
+            while d < differing.len() {
+                w.str(differing[d])
+                d += 1u64
+            }
+        }
+        w.field_array("skipped") { mut w =>
+            let s: u64 = 0
+            while s < skipped.len() {
+                w.str(skipped[s])
+                s += 1u64
+            }
+        }
+        w.field_array("targets") { mut w =>
+            let t: u64 = 0
+            while t < compared {
+                w.object { mut w =>
+                    w.field_str("target", names[t])
+                    w.field_str("signature", sigs[t])
+                    w.field_u64("nodes", counts[t])
+                    w.field_bool("matches_baseline", matches_flag[t])
+                }
+                t += 1u64
+            }
+        }
+    }
+    w.finish()
+}
+
+priv struct ParsedShotMeta {
+    pub dry_run: bool = false
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub digest: str = ""
+}
+
+priv fn parse_fleet_shot_meta(raw_json: str) -> ParsedShotMeta {
+    let parsed: Option<ParsedShotMeta> = try {
+        let c = std.json.Cursor.new(raw_json.trim())
+        if c.kind()? != .Object {
+            return ParsedShotMeta {}
+        }
+        let dry_run = c.opt_bool("dry_run")? ?? false
+        let width = c.opt_u64("width")? ?? 0u64
+        let height = c.opt_u64("height")? ?? 0u64
+        let bytes = c.opt_u64("bytes")? ?? 0u64
+        let d1 = c.opt_str("digest")? ?? ""
+        let digest = if !d1.is_empty() { d1 } else { c.opt_str("sha256")? ?? "" }
+        ParsedShotMeta { dry_run, width, height, bytes, digest }
+    }
+    parsed ?? ParsedShotMeta {}
+}
+
+/// Computes a visual comparison summary across `>= 2` captured `fleet shot` targets.
+/// Always compares all present byte digests and all `(width, height, bytes)` metadata so
+/// known mismatches are never hidden by missing digests. Sets `identical: true` only when
+/// every target has a non-empty digest and all digests and metadata match. Returns `""` when
+/// `< 2` non-dry-run shots succeeded.
+pub fn compute_visual_diff_summary_json(results: [FleetTargetResult]) -> str {
+    let names: Vec<str> = Vec.new<str>()
+    let widths: Vec<u64> = Vec.new<u64>()
+    let heights: Vec<u64> = Vec.new<u64>()
+    let bytes_list: Vec<u64> = Vec.new<u64>()
+    let digests: Vec<str> = Vec.new<str>()
+    let skipped: Vec<str> = Vec.new<str>()
+    let missing_digests: u64 = 0u64
+
+    let i: u64 = 0
+    while i < results.len() {
+        let r = results[i]
+        if !r.ok {
+            skipped.push(r.target.clone())
+        } else {
+            let meta = parse_fleet_shot_meta(r.data_json)
+            if meta.dry_run {
+                skipped.push(r.target.clone())
+            } else {
+                let digest = if meta.digest.trim().is_empty() { "" } else { meta.digest }
+                if digest.is_empty() {
+                    missing_digests += 1u64
+                }
+                names.push(r.target.clone())
+                widths.push(meta.width)
+                heights.push(meta.height)
+                bytes_list.push(meta.bytes)
+                digests.push(digest)
+            }
+        }
+        i += 1u64
+    }
+
+    let compared = names.len()
+    if compared < 2u64 {
+        return ""
+    }
+
+    let complete = missing_digests == 0u64
+    let ref_target = names[0].clone()
+    let ref_w = widths[0]
+    let ref_h = heights[0]
+    let ref_b = bytes_list[0]
+    let ref_d = digests[0].clone()
+    let basis = if complete { "byte_digest" } else { "partial_digest" }
+
+    let first_digest = ""
+    let has_first_digest = false
+    let digest_mismatch = false
+    let meta_mismatch = false
+
+    let group_keys: Vec<str> = Vec.new<str>()
+    let group_members: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let g_idx: u64 = 0
+    while g_idx < compared {
+        if widths[g_idx] != ref_w || heights[g_idx] != ref_h || bytes_list[g_idx] != ref_b {
+            meta_mismatch = true
+        }
+        let d = digests[g_idx]
+        if !d.is_empty() {
+            if !has_first_digest {
+                first_digest = d.clone()
+                has_first_digest = true
+            } else if d != first_digest {
+                digest_mismatch = true
+            }
+        }
+        let gkey = if !d.is_empty() {
+            "digest:$d:${widths[g_idx]}x${heights[g_idx]}:${bytes_list[g_idx]}"
+        } else {
+            "meta:${widths[g_idx]}x${heights[g_idx]}:${bytes_list[g_idx]}"
+        }
+        let found = false
+        let k: u64 = 0
+        while k < group_keys.len() {
+            if group_keys[k] == gkey {
+                group_members[k].push(names[g_idx].clone())
+                found = true
+                break
+            }
+            k += 1u64
+        }
+        if !found {
+            group_keys.push(gkey)
+            let members: Vec<str> = [names[g_idx].clone()]
+            group_members.push(members)
+        }
+        g_idx += 1u64
+    }
+
+    let distinct_groups = group_keys.len()
+    let known_mismatch = digest_mismatch || meta_mismatch
+    let identical = complete && !known_mismatch && distinct_groups == 1u64
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("identical", identical)
+        w.field_bool("complete", complete)
+        w.field_u64("missing_digests", missing_digests)
+        w.field_bool("known_mismatch", known_mismatch)
+        w.field_u64("distinct_groups", distinct_groups)
+        w.field_str("reference_target", ref_target)
+        w.field_str("comparison_basis", basis)
+        w.field_u64("compared", compared)
+        w.field_array("groups") { mut w =>
+            let gi: u64 = 0
+            while gi < distinct_groups {
+                w.object { mut w =>
+                    w.field_str("key", group_keys[gi])
+                    w.field_array("targets") { mut w =>
+                        let mi: u64 = 0
+                        while mi < group_members[gi].len() {
+                            w.str(group_members[gi][mi])
+                            mi += 1u64
+                        }
+                    }
+                }
+                gi += 1u64
+            }
+        }
+        w.field_array("diffs") { mut w =>
+            let di: u64 = 1u64
+            while di < compared {
+                let dims_match = widths[di] == ref_w && heights[di] == ref_h
+                let bytes_delta = bytes_list[di].to_i64() - ref_b.to_i64()
+                let matches_ref = !ref_d.is_empty()
+                    && !digests[di].is_empty()
+                    && dims_match
+                    && bytes_list[di] == ref_b
+                    && digests[di] == ref_d
+                w.object { mut w =>
+                    w.field_str("target", names[di])
+                    w.field_bool("matches_reference", matches_ref)
+                    if !digests[di].is_empty() {
+                        w.field_str("digest", digests[di])
+                    }
+                    w.field_u64("bytes", bytes_list[di])
+                    w.field_i64("bytes_delta", bytes_delta)
+                    w.field_u64("width", widths[di])
+                    w.field_u64("height", heights[di])
+                    w.field_bool("dimensions_match", dims_match)
+                }
+                di += 1u64
+            }
+        }
+        w.field_array("skipped") { mut w =>
+            let si: u64 = 0
+            while si < skipped.len() {
+                w.str(skipped[si])
+                si += 1u64
+            }
+        }
+    }
+    w.finish()
+}
+
+pub fn aggregate_fleet_output(
+    op: str,
+    compact_ui: bool,
+    move results: Vec<FleetTargetResult>,
+    elapsed_ms: u64,
+) -> FleetOutput {
+    let total = results.len()
+    let succeeded: u64 = 0u64
+    let failed: u64 = 0u64
+    let i: u64 = 0
+    while i < total {
+        if results[i].ok {
+            succeeded += 1u64
+        } else {
+            failed += 1u64
+        }
+        i += 1u64
+    }
+    let ui_diff = if op == "ui" && compact_ui {
+        compute_ui_diff_summary_json(results.view_of())
+    } else {
+        ""
+    }
+    let visual_diff = if op == "shot" {
+        compute_visual_diff_summary_json(results.view_of())
+    } else {
+        ""
+    }
+    FleetOutput {
+        ok: failed == 0u64 && total > 0u64,
+        op: op.clone(),
+        total,
+        succeeded,
+        failed,
+        elapsed_ms,
+        results,
+        ui_diff_summary_json: ui_diff,
+        visual_diff_summary_json: visual_diff,
+    }
+}
+
+pub fn format_fleet_output_json(out: FleetOutput) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", out.ok)
+        w.field_str("op", out.op)
+        w.field_u64("total", out.total)
+        w.field_u64("succeeded", out.succeeded)
+        w.field_u64("failed", out.failed)
+        w.field_u64("elapsed_ms", out.elapsed_ms)
+        w.field_array("results") { mut w =>
+            let i: u64 = 0
+            while i < out.results.len() {
+                let r = out.results[i]
+                w.object { mut w =>
+                    w.field_str("target", r.target)
+                    w.field_str("peer", r.peer)
+                    w.field_str("serial", r.serial)
+                    w.field_bool("ok", r.ok)
+                    w.field_u64("elapsed_ms", r.elapsed_ms)
+                    w.field_bool("dispatched", r.dispatched)
+                    w.field_str("error", r.error)
+                    let data = if r.data_json.trim().is_empty() { "null" } else { r.data_json.trim() }
+                    try {
+                        w.field_raw("data", data)?
+                    } catch {
+                        std.json.Bad { .. } => w.field_str("data", data),
+                    }
+                }
+                i += 1u64
+            }
+        }
+        if !out.ui_diff_summary_json.is_empty() {
+            try {
+                w.field_raw("ui_diff_summary", out.ui_diff_summary_json)?
+            } catch {
+                std.json.Bad { .. } => w.field_str("ui_diff_summary", out.ui_diff_summary_json),
+            }
+        }
+        if !out.visual_diff_summary_json.is_empty() {
+            try {
+                w.field_raw("visual_diff_summary", out.visual_diff_summary_json)?
+            } catch {
+                std.json.Bad { .. } => w.field_str("visual_diff_summary", out.visual_diff_summary_json),
+            }
+        }
+    }
+    w.finish()
+}

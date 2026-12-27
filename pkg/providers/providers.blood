@@ -677,6 +677,7 @@ const HYDRAULICS_COMPOSITE_SHOT_TIMEOUT_MS: u64 = 35_000u64
 const HYDRAULICS_ACT_TIMEOUT_MS: u64 = 25_000u64
 const HYDRAULICS_ACT_SCROLL_PER_STEP_MS: u64 = 2_000u64
 const HYDRAULICS_COLD_OVERHEAD_MS: u64 = 20_000u64
+const HYDRAULICS_REPLAY_OVERHEAD_MS: u64 = 35_000u64
 const HYDRAULICS_SWIPE_BASE_TIMEOUT_MS: u64 = 15000u64
 const HYDRAULICS_LAUNCH_TIMEOUT_MS: u64 = 20_000u64
 
@@ -2167,6 +2168,7 @@ pub fn capture_screenshot_detailed(
         to_shelf: options.to_shelf,
         dry_run: options.dry_run,
         no_mux: options.no_mux,
+        no_adb_fallback: options.no_adb_fallback,
     }
     let custom = cradle_core.shot_uses_custom_options(norm_opts)
     let wave2_meta = norm_opts.annotate || !norm_opts.node.is_empty() || !norm_opts.diff_against.is_empty()
@@ -2231,6 +2233,34 @@ pub fn capture_screenshot_detailed(
             }
             fail err_command_failed("hydraulics", 1, "hydraulics shot did not produce output file")
         }
+        if norm_opts.no_adb_fallback {
+            if hres.missing {
+                fail err_not_installed("hydraulics")
+            }
+            if hres.timed_out {
+                fail err_timed_out("hydraulics")
+            }
+            if hres.exit_code != 0 {
+                let detail = if !hres.stderr.trim().is_empty() {
+                    hres.stderr.trim()
+                } else if !hres.stdout.trim().is_empty() {
+                    hres.stdout.trim()
+                } else {
+                    "hydraulics shot failed"
+                }
+                fail err_command_failed("hydraulics", hres.exit_code, detail)
+            }
+            if cradle_core.parse_hydraulics_daemon_shot_reply(hres.stdout) is .Some(reply) {
+                if reply.ok && reply.bytes > 0 && Runner.file_exists(out_path) {
+                    let msg = "saved screenshot of ${t.name} to $out_path (via hydraulics daemon in ${reply.elapsed_ms}ms)"
+                    let out = finish_screenshot(t, out_path, options.to_shelf, move daemon_preview, msg)?
+                    return (hres.stdout.trim(), out)
+                }
+                let reason = if !reply.error.is_empty() { reply.error } else { "hydraulics shot did not produce output file" }
+                fail err_command_failed("hydraulics", 1, reason)
+            }
+            fail err_command_failed("hydraulics", 1, "unreadable hydraulics shot reply")
+        }
         if !hydraulics_rpc_should_fallback(hres, false)? {
             if cradle_core.parse_hydraulics_daemon_shot_reply(hres.stdout) is .Some(reply) {
                 if reply.ok && reply.bytes > 0 && Runner.file_exists(out_path) {
@@ -2248,6 +2278,8 @@ pub fn capture_screenshot_detailed(
         } else if custom {
             fail err_command_failed("hydraulics", 1, "hydraulics daemon is required for --format/--max-size/--crop/--annotate/--node/--diff-against screenshots")
         }
+    } else if norm_opts.no_adb_fallback {
+        fail err_exec_failed("shot", "hydraulics-only screenshot is only supported on Android absolute paths")
     } else if custom {
         fail err_exec_failed("shot", "custom format/max-size/crop/annotate/node/diff-against is only supported on Android absolute paths via hydraulics")
     }
@@ -2965,11 +2997,1086 @@ pub fn launch_app(t: cradle_core.Target, package_name: str, force_stop: bool, op
         let detail = if !res.stdout.trim().is_empty() { res.stdout } else { res.stderr }
         fail err_command_failed("adb", 1, detail)
     }
-    cradle_core.ActionOutput {
+    let out = cradle_core.ActionOutput {
         ok: true,
         action: "launch",
         target: t.name.clone(),
         command: cmd_preview,
         message: "launched $pkg on ${t.name}",
     }
+    cradle_core.ActionOutput {
+        ok: out.ok,
+        action: out.action,
+        target: out.target,
+        command: out.command,
+        message: out.message,
+    }
+}
+
+priv fn join_abs_child(dir: str, name: str) -> str {
+    if dir == "/" {
+        "/$name"
+    } else {
+        "$dir/$name"
+    }
+}
+
+priv fn elapsed_ms_since(t0: u64, t1: u64) -> u64 {
+    (if t1 > t0 { t1 - t0 } else { 0u64 }) / 1_000_000u64
+}
+
+priv fn err_message_from_reply(reply: cradle_core.HydraulicsStructuredRpcReply, fallback: str) -> str {
+    if !reply.error.is_empty() {
+        reply.error.clone()
+    } else if !reply.code.is_empty() {
+        reply.code.clone()
+    } else {
+        fallback.clone()
+    }
+}
+
+/// Reads bounded structured logcat entries via the Hydraulics daemon (read-only; no ADB fallback).
+pub fn get_logcat(
+    t: cradle_core.Target,
+    options: cradle_core.LogcatOptions,
+) -> str needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    cradle_core.check_capability(t, "logcat")?
+    if cradle_core.validate_logcat_options(options) is .Err(msg) {
+        fail err_exec_failed("logcat", msg)
+    }
+    if !is_android_target(t) {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "logcat is only supported on Android targets via hydraulics",
+        }
+    }
+    let prefix: Vec<str> = ["logcat"]
+    if !options.package_name.is_empty() {
+        prefix.push("--package")
+        prefix.push(options.package_name.clone())
+    }
+    if options.has_pid || options.pid != 0u32 {
+        prefix.push("--pid")
+        prefix.push("${options.pid}")
+    }
+    if !options.tag.is_empty() {
+        prefix.push("--tag")
+        prefix.push(options.tag.clone())
+    }
+    if !options.level.is_empty() {
+        prefix.push("--level")
+        prefix.push(options.level.clone())
+    }
+    prefix.push("--buffer")
+    prefix.push(options.buffer.clone())
+    prefix.push("--lines")
+    prefix.push("${options.lines}")
+    prefix.push("--max-bytes")
+    prefix.push("${options.max_bytes}")
+    if options.has_since_ms {
+        prefix.push("--since-ms")
+        prefix.push("${options.since_ms}")
+    }
+    prefix.push("--timeout-ms")
+    prefix.push("${options.timeout_ms}")
+    let outer_timeout_ms = options.timeout_ms.to_u64() + HYDRAULICS_COLD_OVERHEAD_MS
+    let hres = run_hydraulics_rpc(t, move prefix, outer_timeout_ms, options.no_mux)
+    let reply = parse_hydraulics_wave2_reply(hres)?
+    if !reply.ok {
+        let code = if hres.exit_code != 0 { hres.exit_code } else { 1 }
+        fail err_command_failed("hydraulics", code, err_message_from_reply(reply, "hydraulics logcat returned ok=false"))
+    }
+    reply.raw_json
+}
+
+/// Reads foreground activity, screen/lock state, display, battery, thermal status,
+/// gfxinfo, and notifications via the Hydraulics daemon (read-only; no ADB fallback).
+pub fn get_app_state(
+    t: cradle_core.Target,
+    options: cradle_core.AppStateOptions,
+) -> str needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    cradle_core.check_capability(t, "app-state")?
+    if cradle_core.validate_app_state_options(options) is .Err(msg) {
+        fail err_exec_failed("app-state", msg)
+    }
+    if !is_android_target(t) {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "app-state is only supported on Android targets via hydraulics",
+        }
+    }
+    let prefix: Vec<str> = ["app-state"]
+    if !options.package_name.is_empty() {
+        prefix.push("--package")
+        prefix.push(options.package_name.clone())
+    }
+    if options.no_gfxinfo {
+        prefix.push("--no-gfxinfo")
+    }
+    if options.no_notifications {
+        prefix.push("--no-notifications")
+    }
+    prefix.push("--timeout-ms")
+    prefix.push("${options.timeout_ms}")
+    let outer_timeout_ms = options.timeout_ms.to_u64() + HYDRAULICS_COLD_OVERHEAD_MS
+    let hres = run_hydraulics_rpc(t, move prefix, outer_timeout_ms, options.no_mux)
+    let reply = parse_hydraulics_wave2_reply(hres)?
+    if !reply.ok {
+        let code = if hres.exit_code != 0 { hres.exit_code } else { 1 }
+        fail err_command_failed("hydraulics", code, err_message_from_reply(reply, "hydraulics app-state returned ok=false"))
+    }
+    reply.raw_json
+}
+
+priv fn collect_bundle_ring(
+    t: cradle_core.Target,
+    canon_dir: str,
+    mut files: Vec<str>,
+) -> cradle_core.BundleRingStatus needs { Runner } {
+    let .Some((_sess, sock_path)) = find_live_hydraulics_socket(t.serial, t.peer) else {
+        return cradle_core.BundleRingStatus {
+            ok: false,
+            skipped: true,
+            status: "skipped",
+            error: "no live mirror session",
+        }
+    }
+    let ring_path = join_abs_child(canon_dir, "ring.mp4")
+    if Runner.lstat_exists(ring_path) {
+        return cradle_core.BundleRingStatus {
+            ok: false,
+            skipped: false,
+            status: "error",
+            error: "refusing to overwrite existing path or symlink '$ring_path'",
+        }
+    }
+    let req = cradle_core.format_hydraulics_dump_ring_request(ring_path)
+    let .Some(raw_reply) = Runner.unix_roundtrip(sock_path, req, cradle_core.BUNDLE_RING_TIMEOUT_MS) else {
+        return cradle_core.BundleRingStatus {
+            ok: false,
+            skipped: false,
+            status: "error",
+            error: "dump_ring IPC timed out or failed",
+        }
+    }
+    let .Some(reply) = cradle_core.parse_hydraulics_dump_ring_reply(raw_reply) else {
+        return cradle_core.BundleRingStatus {
+            ok: false,
+            skipped: false,
+            status: "error",
+            error: "unreadable dump_ring IPC reply",
+        }
+    }
+    if !reply.ok {
+        if reply.code == "ring_disabled" || reply.code == "ring_empty" {
+            let reason = if !reply.error.is_empty() { "${reply.code}: ${reply.error}" } else { reply.code.clone() }
+            return cradle_core.BundleRingStatus {
+                ok: false,
+                skipped: true,
+                status: "skipped",
+                error: reason,
+            }
+        }
+        let reason = if !reply.error.is_empty() { reply.error.clone() } else if !reply.code.is_empty() { reply.code.clone() } else { "dump_ring failed" }
+        return cradle_core.BundleRingStatus {
+            ok: false,
+            skipped: false,
+            status: "error",
+            error: reason,
+        }
+    }
+    let ring_file = ""
+    if Runner.lstat_is_regular(ring_path) {
+        ring_file = "ring.mp4"
+        files.push("ring.mp4")
+    }
+    let timeline_path = join_abs_child(canon_dir, "timeline.json")
+    let timeline_file = ""
+    let timeline_err = ""
+    let tl_res: Result<(), ProviderError> = try {
+        Runner.write_private_file_no_clobber(timeline_path, reply.timeline_json)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match tl_res {
+        .Ok(()) => {
+            timeline_file = "timeline.json"
+            files.push("timeline.json")
+        }
+        .Err(ProviderError { message, .. }) => {
+            timeline_err = message
+        }
+    }
+    cradle_core.BundleRingStatus {
+        ok: true,
+        skipped: false,
+        status: "ok",
+        file: ring_file,
+        timeline_file,
+        packets: reply.packets,
+        duration_ms: reply.duration_ms,
+        error: timeline_err,
+    }
+}
+
+/// Collects an atomic private (0700 dir, 0600 files, no-clobber) diagnostic bundle
+/// for an Android target. Individual collector failures degrade gracefully into `manifest.json`.
+pub fn bundle_failure(
+    t: cradle_core.Target,
+    options: cradle_core.BundleFailureOptions,
+) -> str needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    cradle_core.check_capability(t, "bundle-failure")?
+    if !cradle_core.is_safe_abs_dir_path(options.out_dir) {
+        fail err_exec_failed("bundle-failure", "out_dir must be an absolute directory path without '.', '..', or control characters")
+    }
+    if !options.package_name.is_empty() && !is_valid_android_package(options.package_name) {
+        fail err_exec_failed("bundle-failure", "invalid Android package name '${options.package_name}'")
+    }
+    if !is_android_target(t) {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "bundle-failure is only supported on Android targets",
+        }
+    }
+    let clean_dir = cradle_core.strip_trailing_slashes(options.out_dir)
+    if !Runner.ensure_private_dir(clean_dir) {
+        fail err_exec_failed("bundle-failure", "could not create or verify private 0700 directory '$clean_dir' (must not be a symlink)")
+    }
+    let .Some(canon_dir) = Runner.canonicalize_dir(clean_dir) else {
+        fail err_exec_failed("bundle-failure", "could not canonicalize bundle directory '$clean_dir'")
+    }
+    let manifest_path = join_abs_child(canon_dir, "manifest.json")
+    if Runner.lstat_exists(manifest_path) {
+        fail err_exec_failed("bundle-failure", "refusing to overwrite existing path or symlink '$manifest_path'")
+    }
+
+    let t0 = Runner.now_ns()
+    let files: Vec<str> = Vec.new<str>()
+
+    // 1. Compact UI tree
+    let ui_status = try {
+        let (payload, _source) = dump_ui_tree_options(t, cradle_core.UiOptions { compact: true, no_mux: options.no_mux })?
+        let ui_path = join_abs_child(canon_dir, "ui_compact.json")
+        Runner.write_private_file_no_clobber(ui_path, payload)?
+        files.push("ui_compact.json")
+        cradle_core.BundleCollectorStatus { ok: true, file: "ui_compact.json" }
+    } catch {
+        cradle_core.TargetError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
+        ProviderError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
+    }
+
+    // 2. Screenshot (staged to private tmp file, then published atomically with no-clobber)
+    let ts = Runner.now_ns()
+    let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
+    let tmp_shot = join_abs_child(canon_dir, ".cradle-tmp-shot-${ts}-${rand_hex}.png")
+    let shot_path = join_abs_child(canon_dir, "screen.png")
+    let shot_status = try {
+        if Runner.lstat_exists(shot_path) {
+            fail err_exec_failed("bundle-failure", "refusing to overwrite existing path or symlink '$shot_path'")
+        }
+        let (_raw, _out) = capture_screenshot_detailed(t, tmp_shot, cradle_core.ShotOptions { no_mux: options.no_mux, no_adb_fallback: true })?
+        Runner.move_file_no_clobber(tmp_shot, shot_path)?
+        files.push("screen.png")
+        cradle_core.BundleCollectorStatus { ok: true, file: "screen.png" }
+    } catch {
+        cradle_core.TargetError { message, .. } => {
+            Runner.remove_file_quiet(tmp_shot)
+            cradle_core.BundleCollectorStatus { ok: false, error: message }
+        }
+        ProviderError { message, .. } => {
+            Runner.remove_file_quiet(tmp_shot)
+            cradle_core.BundleCollectorStatus { ok: false, error: message }
+        }
+    }
+
+    // 3. Logcat (buffer="all", lines=500)
+    let logcat_status = try {
+        let log_opts = cradle_core.LogcatOptions {
+            package_name: options.package_name.clone(),
+            buffer: "all",
+            lines: cradle_core.BUNDLE_LOGCAT_LINES,
+            no_mux: options.no_mux,
+        }
+        let payload = get_logcat(t, log_opts)?
+        let log_path = join_abs_child(canon_dir, "logcat.json")
+        Runner.write_private_file_no_clobber(log_path, payload)?
+        files.push("logcat.json")
+        cradle_core.BundleCollectorStatus { ok: true, file: "logcat.json" }
+    } catch {
+        cradle_core.TargetError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
+        ProviderError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
+    }
+
+    // 4. App state
+    let state_status = try {
+        let st_opts = cradle_core.AppStateOptions {
+            package_name: options.package_name.clone(),
+            no_mux: options.no_mux,
+        }
+        let payload = get_app_state(t, st_opts)?
+        let st_path = join_abs_child(canon_dir, "app_state.json")
+        Runner.write_private_file_no_clobber(st_path, payload)?
+        files.push("app_state.json")
+        cradle_core.BundleCollectorStatus { ok: true, file: "app_state.json" }
+    } catch {
+        cradle_core.TargetError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
+        ProviderError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
+    }
+
+    // 5. Optional live mirror flight-recorder ring dump
+    let ring_status = collect_bundle_ring(t, canon_dir, mut files)
+
+    let elapsed_ms = elapsed_ms_since(t0, Runner.now_ns())
+    let manifest = cradle_core.BundleManifest {
+        ok: true,
+        target: t.name.clone(),
+        serial: t.serial.clone(),
+        peer: t.peer.clone(),
+        out_dir: canon_dir,
+        elapsed_ms,
+        files,
+        ui: ui_status,
+        screenshot: shot_status,
+        logcat: logcat_status,
+        app_state: state_status,
+        ring: ring_status,
+    }
+    let manifest_json = cradle_core.format_bundle_manifest_json(manifest)
+    Runner.write_private_file_no_clobber(manifest_path, manifest_json)?
+    manifest_json
+}
+
+/// Reads and validates a replay flow from either `file_path` or `flow_json`.
+pub fn load_and_validate_replay_flow(
+    file_path: str,
+    flow_json: str,
+) -> (str, cradle_core.ReplayFlowSummary) needs { Runner } fails { ProviderError } {
+    let has_file = !file_path.is_empty()
+    let has_flow = !flow_json.is_empty()
+    if has_file == has_flow {
+        fail err_exec_failed("replay", "specify exactly one of file_path or flow_json")
+    }
+    let raw = if has_file {
+        if cradle_core.has_ascii_ctl_byte(file_path) {
+            fail err_exec_failed("replay", "replay file path must not contain control characters")
+        }
+        let .Some(content) = Runner.read_file(file_path) else {
+            fail err_exec_failed("replay", "cannot read replay flow file '$file_path'")
+        }
+        content
+    } else {
+        flow_json.clone()
+    }
+    match cradle_core.validate_replay_flow_json(raw) {
+        .Ok(summary) => (raw, summary)
+        .Err(msg) => fail err_exec_failed("replay", msg),
+    }
+}
+
+priv fn collect_replay_error_bundle(
+    t: cradle_core.Target,
+    bundle_dir: str,
+    no_mux: bool,
+) -> (bool, str, str) needs { Runner } {
+    let bundle_res: Result<str, str> = try {
+        let b_opts = cradle_core.BundleFailureOptions {
+            out_dir: bundle_dir.clone(),
+            no_mux,
+        }
+        .Ok(bundle_failure(t, b_opts)?)
+    } catch {
+        cradle_core.TargetError { message, .. } => .Err(message)
+        ProviderError { message, .. } => .Err(message)
+    }
+    match bundle_res {
+        .Ok(manifest_json) => (true, manifest_json, "")
+        .Err(err_msg) => (false, "", err_msg)
+    }
+}
+
+/// Replays a version 1 semantic flow via the Hydraulics daemon.
+/// Reads and validates `--file` once into a frozen inline JSON string passed as `--flow`,
+/// checks owner guard BEFORE step 0 whenever the flow contains mutating steps,
+/// never falls back to ADB, preserves structured failure JSON,
+/// and optionally collects a `bundle_failure` bundle on any replay failure (including `ProviderError`).
+pub fn replay_flow(
+    t: cradle_core.Target,
+    options: cradle_core.ReplayOptions,
+) -> (str, cradle_core.ActionOutput) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    if cradle_core.validate_replay_timeout_ms(options.timeout_ms) is .Err(msg) {
+        fail err_exec_failed("replay", msg)
+    }
+    if !options.bundle_on_error.is_empty() && !cradle_core.is_safe_abs_dir_path(options.bundle_on_error) {
+        fail err_exec_failed("replay", "bundle_on_error must be an absolute directory path without '.', '..', or control characters")
+    }
+    let (frozen_flow, summary) = load_and_validate_replay_flow(options.file_path, options.flow_json)?
+    if summary.has_mutations {
+        cradle_core.check_owner_guard(t, options.force)?
+    }
+    cradle_core.check_capability(t, "replay")?
+    if !is_android_target(t) {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "replay is only supported on Android targets via hydraulics",
+        }
+    }
+    let prefix: Vec<str> = ["replay", "--flow", frozen_flow.clone()]
+    if options.capture_on_error {
+        prefix.push("--capture-on-error")
+    }
+    if options.no_fallback_coords {
+        prefix.push("--no-fallback-coords")
+    }
+    if !summary.has_mutations {
+        prefix.push("--no-control")
+    }
+    prefix.push("--timeout-ms")
+    prefix.push("${options.timeout_ms}")
+    let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of(), options.no_mux).view_of())
+    if options.dry_run {
+        let out = cradle_core.ActionOutput {
+            ok: true,
+            action: "replay",
+            target: t.name.clone(),
+            command: daemon_preview,
+            message: "dry-run: would replay flow (${summary.steps_count} step(s), mutating=${summary.has_mutations}) on ${t.name}",
+        }
+        return (std.json.encode(out), out)
+    }
+    let outer_timeout_ms = options.timeout_ms.to_u64() + HYDRAULICS_REPLAY_OVERHEAD_MS
+    let hres = run_hydraulics_rpc(t, move prefix, outer_timeout_ms, options.no_mux)
+    let reply = try {
+        parse_hydraulics_wave2_reply(hres)?
+    } catch {
+        ProviderError { kind, message } => {
+            let final_msg = message.clone()
+            let uncertain = summary.has_mutations && !(kind == .NotInstalled || kind == .ExecFailed)
+            if uncertain {
+                final_msg = "$final_msg (dispatched=true, uncertain)"
+            }
+            if !options.bundle_on_error.is_empty() {
+                let (bundle_ok, _manifest_json, bundle_err) = collect_replay_error_bundle(t, options.bundle_on_error, options.no_mux)
+                if bundle_ok {
+                    final_msg = "$final_msg (bundle_dir=${options.bundle_on_error}, bundle_ok=true)"
+                } else {
+                    final_msg = "$final_msg (bundle_dir=${options.bundle_on_error}, bundle_ok=false, bundle_error=$bundle_err)"
+                }
+            }
+            fail ProviderError { kind, message: final_msg }
+        }
+    }
+    if !reply.ok {
+        let msg = err_message_from_reply(reply, "hydraulics replay failed")
+        let final_json = if !options.bundle_on_error.is_empty() {
+            let (bundle_ok, manifest_json, err_msg) = collect_replay_error_bundle(t, options.bundle_on_error, options.no_mux)
+            cradle_core.attach_bundle_to_json(reply.raw_json, options.bundle_on_error, bundle_ok, manifest_json, err_msg)
+        } else {
+            reply.raw_json
+        }
+        let out = cradle_core.ActionOutput {
+            ok: false,
+            action: "replay",
+            target: t.name.clone(),
+            command: daemon_preview,
+            message: msg,
+        }
+        return (final_json, out)
+    }
+    let out = cradle_core.ActionOutput {
+        ok: true,
+        action: "replay",
+        target: t.name.clone(),
+        command: daemon_preview,
+        message: "completed replay on ${t.name} (via hydraulics daemon)",
+    }
+    (reply.raw_json, out)
+}
+
+priv fn push_unique_target(mut out: Vec<cradle_core.Target>, candidate: cradle_core.Target) {
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i].serial == candidate.serial && out[i].peer == candidate.peer {
+            return ()
+        }
+        i += 1u64
+    }
+    out.push(candidate.clone())
+}
+
+pub fn resolve_fleet_targets(
+    config: cradle_core.CradleConfig,
+    queries: [str],
+    select_all: bool,
+) -> Vec<cradle_core.Target> needs { Runner } fails { cradle_core.TargetError } {
+    let list = discover_all_with(config)
+    let selected: Vec<cradle_core.Target> = Vec.new<cradle_core.Target>()
+    if select_all {
+        if !list.devices.is_empty() {
+            let i: u64 = 0
+            while i < list.devices.len() {
+                let d = list.devices[i]
+                if !d.routes.is_empty() {
+                    let t = list.targets[d.routes[0].target]
+                    if is_android_target(t) && t.state == "ready" {
+                        push_unique_target(mut selected, t)
+                    }
+                }
+                i += 1u64
+            }
+        } else {
+            let j: u64 = 0
+            while j < list.targets.len() {
+                let t = list.targets[j]
+                if is_android_target(t) && t.state == "ready" {
+                    push_unique_target(mut selected, t)
+                }
+                j += 1u64
+            }
+        }
+    } else {
+        let i: u64 = 0
+        while i < queries.len() {
+            let t = cradle_core.resolve_target_with_route(list, queries[i], "")?
+            push_unique_target(mut selected, t)
+            i += 1u64
+        }
+    }
+    if selected.is_empty() {
+        fail cradle_core.TargetError {
+            kind: .NotFound,
+            message: "no matching targets for fleet operation",
+        }
+    }
+    selected
+}
+
+priv fn fleet_op_required_cap(op: str) -> str {
+    if op == "ui" { return "ui" }
+    if op == "shot" { return "shot" }
+    if op == "app-state" { return "app-state" }
+    if op == "logcat" { return "logcat" }
+    if op == "replay" { return "replay" }
+    "fleet"
+}
+
+priv fn extract_dispatched_from_json(raw_json: str, default_val: bool) -> bool {
+    let parsed: Option<bool> = try {
+        let c = std.json.Cursor.new(raw_json)
+        match c.get_field("dispatched")? {
+            .Some(dc) => dc.as_bool()?
+            .None => default_val
+        }
+    }
+    parsed ?? default_val
+}
+
+priv fn resolve_fleet_shot_dir(raw_out_dir: str) -> str needs { Runner } fails { ProviderError } {
+    let target_dir = if !raw_out_dir.is_empty() {
+        if !cradle_core.is_safe_abs_dir_path(raw_out_dir) {
+            fail err_exec_failed("fleet", "out_dir must be an absolute directory path without '.', '..', or control characters")
+        }
+        cradle_core.strip_trailing_slashes(raw_out_dir)
+    } else {
+        let base = ""
+        if Runner.env_var("XDG_RUNTIME_DIR") is .Some(xdg) {
+            let trimmed = xdg.trim()
+            if !trimmed.is_empty() && trimmed.starts_with("/") {
+                base = std.path.join(std.path.join(trimmed, "cradle"), "shots")
+            }
+        }
+        if base.is_empty() {
+            if Runner.env_var("HOME") is .Some(home) {
+                let trimmed = home.trim()
+                if !trimmed.is_empty() && trimmed.starts_with("/") {
+                    base = std.path.join(std.path.join(std.path.join(trimmed, ".cache"), "cradle"), "shots")
+                }
+            }
+        }
+        if base.is_empty() {
+            fail err_exec_failed("fleet", "neither XDG_RUNTIME_DIR nor HOME is set; pass --out-dir for fleet shot")
+        }
+        let ts = Runner.now_ns()
+        let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
+        join_abs_child(base, "fleet-$ts-$rand_hex")
+    }
+    if !Runner.ensure_private_dir(target_dir) {
+        fail err_exec_failed("fleet", "could not create or verify private 0700 directory '$target_dir'")
+    }
+    let .Some(canon) = Runner.canonicalize_dir(target_dir) else {
+        fail err_exec_failed("fleet", "could not canonicalize output directory '$target_dir'")
+    }
+    canon
+}
+
+priv fn preflight_fleet(
+    targets: [cradle_core.Target],
+    opts: cradle_core.FleetOptions,
+) -> (cradle_core.FleetOptions, Option<cradle_core.ReplayFlowSummary>) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    if targets.is_empty() {
+        fail cradle_core.TargetError {
+            kind: .NotFound,
+            message: "no targets selected for fleet operation",
+        }
+    }
+    let summary_opt = match cradle_core.validate_fleet_options(opts) {
+        .Ok(s) => s
+        .Err(msg) => fail err_exec_failed("fleet", msg),
+    }
+    let frozen_flow_json = opts.flow_json.clone()
+    let resolved_flow_summary: Option<cradle_core.ReplayFlowSummary> = if opts.op == "replay" {
+        let (raw, s) = load_and_validate_replay_flow(opts.file_path, opts.flow_json)?
+        frozen_flow_json = raw
+        Option.Some(s)
+    } else {
+        summary_opt
+    }
+
+    let op_cap = fleet_op_required_cap(opts.op)
+    let is_mutating_replay = match resolved_flow_summary {
+        .Some(s) => opts.op == "replay" && s.has_mutations
+        .None => false
+    }
+
+    // Mutating fleet operations require --force FIRST, even on idle or human-owned fleets.
+    if is_mutating_replay && !opts.dry_run && !opts.force {
+        fail err_exec_failed("fleet", "mutating fleet operations require --force")
+    }
+
+    // Pre-flight gate: check capabilities and owner guard on EVERY target BEFORE any worker starts.
+    let i: u64 = 0
+    while i < targets.len() {
+        let t = targets[i]
+        cradle_core.check_capability(t, "fleet")?
+        if op_cap != "fleet" {
+            cradle_core.check_capability(t, op_cap)?
+        }
+        if is_mutating_replay {
+            cradle_core.check_owner_guard(t, opts.force)?
+        }
+        i += 1u64
+    }
+
+    let final_out_dir = if opts.op == "shot" && !opts.dry_run {
+        resolve_fleet_shot_dir(opts.out_dir)?
+    } else {
+        opts.out_dir.clone()
+    }
+    let effective_opts = cradle_core.FleetOptions {
+        op: opts.op.clone(),
+        concurrency: opts.concurrency,
+        compact: opts.compact,
+        package_name: opts.package_name.clone(),
+        out_dir: final_out_dir,
+        file_path: if opts.op == "replay" { "" } else { opts.file_path.clone() },
+        flow_json: frozen_flow_json,
+        capture_on_error: opts.capture_on_error,
+        no_fallback_coords: opts.no_fallback_coords,
+        timeout_ms: opts.timeout_ms,
+        logcat: opts.logcat.clone(),
+        app_state: opts.app_state.clone(),
+        force: opts.force,
+        dry_run: opts.dry_run,
+        no_mux: opts.no_mux,
+    }
+    (effective_opts, resolved_flow_summary)
+}
+
+priv fn build_fleet_dry_run_output(
+    targets: [cradle_core.Target],
+    opts: cradle_core.FleetOptions,
+    summary_opt: Option<cradle_core.ReplayFlowSummary>,
+    elapsed_ms: u64,
+) -> cradle_core.FleetOutput {
+    let results: Vec<cradle_core.FleetTargetResult> = Vec.with_capacity(targets.len())
+    let i: u64 = 0
+    while i < targets.len() {
+        let t = targets[i]
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("dry_run", true)
+            w.field_str("op", opts.op)
+            w.field_str("target", t.name)
+            if opts.op == "replay" {
+                if summary_opt is .Some(s) {
+                    w.field_u64("steps", s.steps_count)
+                    w.field_bool("mutating", s.has_mutations)
+                }
+            }
+            if opts.op == "shot" && !opts.out_dir.is_empty() {
+                let safe = cradle_core.sanitize_filename_segment(t.name)
+                w.field_str("path", join_abs_child(opts.out_dir, "$safe.png"))
+            }
+        }
+        results.push(cradle_core.FleetTargetResult {
+            target: t.name.clone(),
+            peer: t.peer.clone(),
+            serial: t.serial.clone(),
+            ok: true,
+            elapsed_ms: 0u64,
+            dispatched: false,
+            error: "",
+            data_json: w.finish(),
+        })
+        i += 1u64
+    }
+    cradle_core.aggregate_fleet_output(opts.op, false, move results, elapsed_ms)
+}
+
+priv fn extract_shot_digest_from_json(raw_json: str) -> str {
+    let parsed: Option<str> = try {
+        let c = std.json.Cursor.new(raw_json.trim())
+        let d = c.opt_str("digest")? ?? ""
+        if !d.is_empty() { d } else { c.opt_str("sha256")? ?? "" }
+    }
+    parsed ?? ""
+}
+
+priv fn enrich_fleet_shot_results_with_fs(mut results: Vec<cradle_core.FleetTargetResult>) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < results.len() {
+        let r = results[i]
+        if r.ok {
+            let path_opt: Option<str> = try {
+                let c = std.json.Cursor.new(r.data_json.trim())
+                c.opt_str("path")? ?? ""
+            }
+            if path_opt is .Some(path) && !path.is_empty() {
+                let st_opt: Option<std.sys.Stat> = try { std.sys.Fs.lstat(path)? }
+                if st_opt is .Some(st) && st.kind == .File && st.len <= 67_108_864u64 {
+                    let bytes_opt: Option<Vec<u8>> = try { std.sys.Fs.read(path)? }
+                    if bytes_opt is .Some(raw_bytes) {
+                        let w: u32 = 0u32
+                        let h: u32 = 0u32
+                        let prev_opt: Option<(u64, u64)> = try {
+                            let c = std.json.Cursor.new(r.data_json.trim())
+                            let pw = c.opt_u64("width")? ?? 0u64
+                            let ph = c.opt_u64("height")? ?? 0u64
+                            (pw, ph)
+                        }
+                        if prev_opt is .Some((pw, ph)) {
+                            w = pw.to_u32()
+                            h = ph.to_u32()
+                        }
+                        if w == 0u32 || h == 0u32 {
+                            if cradle_core.parse_png_dimensions(raw_bytes.view_of()) is .Some((pw, ph)) {
+                                w = pw
+                                h = ph
+                            }
+                        }
+                        let digest = cradle_core.fnv1a_64_bytes_hex(raw_bytes.view_of())
+                        let enriched = cradle_core.format_fleet_shot_data_json(path, w, h, raw_bytes.len(), digest)
+                        results[i] = cradle_core.FleetTargetResult {
+                            target: r.target.clone(),
+                            peer: r.peer.clone(),
+                            serial: r.serial.clone(),
+                            ok: r.ok,
+                            elapsed_ms: r.elapsed_ms,
+                            dispatched: r.dispatched,
+                            error: r.error.clone(),
+                            data_json: enriched,
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+pub fn execute_fleet_op_one(
+    t: cradle_core.Target,
+    options: cradle_core.FleetOptions,
+) -> cradle_core.FleetTargetResult needs { Runner } {
+    let t0 = Runner.now_ns()
+    let is_mutating_replay = if options.op == "replay" {
+        if options.flow_json.is_empty() {
+            true
+        } else {
+            match cradle_core.validate_replay_flow_json(options.flow_json) {
+                .Ok(s) => s.has_mutations
+                .Err(_) => true
+            }
+        }
+    } else {
+        false
+    }
+    let outcome: Result<(bool, str), (bool, str)> = try {
+        if options.op == "device-info" {
+            let (payload, _source) = get_device_info_with(t, options.no_mux)?
+            let data = if payload.trim().starts_with("{") { payload } else { std.json.encode(payload) }
+            .Ok((false, data))
+        } else if options.op == "ui" {
+            let (payload, source) = dump_ui_tree_options(t, cradle_core.UiOptions { compact: options.compact, no_mux: options.no_mux })?
+            let data = if source == "hydraulics-daemon" && payload.trim().starts_with("{") {
+                payload
+            } else {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_str("source", source)
+                    w.field_str("format", "xml")
+                    w.field_str("xml", payload)
+                }
+                w.finish()
+            }
+            .Ok((false, data))
+        } else if options.op == "shot" {
+            let safe = cradle_core.sanitize_filename_segment(t.name)
+            let dest = join_abs_child(options.out_dir, "$safe.png")
+            if Runner.lstat_exists(dest) {
+                fail err_exec_failed("fleet", "refusing to overwrite existing path or symlink '$dest'")
+            }
+            let ts = Runner.now_ns()
+            let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
+            let tmp_path = join_abs_child(options.out_dir, ".cradle-tmp-$safe-$ts-$rand_hex.png")
+            let cap_res: Result<(str, cradle_core.ActionOutput), ProviderError> = try {
+                .Ok(capture_screenshot_detailed(t, tmp_path, cradle_core.ShotOptions { no_mux: options.no_mux })?)
+            } catch {
+                cradle_core.TargetError { message, .. } => {
+                    Runner.remove_file_quiet(tmp_path)
+                    fail err_exec_failed("fleet", message)
+                }
+                e => {
+                    Runner.remove_file_quiet(tmp_path)
+                    .Err(e)
+                }
+            }
+            let (raw_shot, _out) = cap_res?
+            Runner.move_file_no_clobber(tmp_path, dest)?
+            let width: u32 = 0u32
+            let height: u32 = 0u32
+            let bytes_len: u64 = 0u64
+            if cradle_core.parse_hydraulics_snapshot_reply(raw_shot) is .Some(snap) {
+                width = snap.width
+                height = snap.height
+                bytes_len = snap.bytes
+            }
+            let digest = extract_shot_digest_from_json(raw_shot)
+            .Ok((false, cradle_core.format_fleet_shot_data_json(dest, width, height, bytes_len, digest)))
+        } else if options.op == "app-state" {
+            let st_opts = cradle_core.AppStateOptions {
+                package_name: if !options.package_name.is_empty() { options.package_name.clone() } else { options.app_state.package_name.clone() },
+                no_gfxinfo: options.app_state.no_gfxinfo,
+                no_notifications: options.app_state.no_notifications,
+                timeout_ms: options.app_state.timeout_ms,
+                no_mux: options.no_mux,
+            }
+            let payload = get_app_state(t, st_opts)?
+            .Ok((false, payload))
+        } else if options.op == "logcat" {
+            let lg_opts = cradle_core.LogcatOptions {
+                package_name: if !options.package_name.is_empty() { options.package_name.clone() } else { options.logcat.package_name.clone() },
+                pid: options.logcat.pid,
+                has_pid: options.logcat.has_pid,
+                tag: options.logcat.tag.clone(),
+                level: options.logcat.level.clone(),
+                buffer: options.logcat.buffer.clone(),
+                lines: options.logcat.lines,
+                max_bytes: options.logcat.max_bytes,
+                since_ms: options.logcat.since_ms,
+                has_since_ms: options.logcat.has_since_ms,
+                timeout_ms: options.logcat.timeout_ms,
+                no_mux: options.no_mux,
+            }
+            let payload = get_logcat(t, lg_opts)?
+            .Ok((false, payload))
+        } else {
+            let rp_opts = cradle_core.ReplayOptions {
+                file_path: options.file_path.clone(),
+                flow_json: options.flow_json.clone(),
+                capture_on_error: options.capture_on_error,
+                no_fallback_coords: options.no_fallback_coords,
+                timeout_ms: options.timeout_ms,
+                force: options.force,
+                dry_run: false,
+                no_mux: options.no_mux,
+            }
+            let (raw_json, out) = replay_flow(t, rp_opts)?
+            let dispatched = extract_dispatched_from_json(raw_json, is_mutating_replay)
+            if out.ok {
+                .Ok((dispatched, raw_json))
+            } else {
+                .Err((dispatched, raw_json))
+            }
+        }
+    } catch {
+        cradle_core.TargetError { message, .. } => .Err((false, message))
+        ProviderError { kind, message } => {
+            let dispatched = if is_mutating_replay {
+                match kind {
+                    .NotInstalled | .ExecFailed => false
+                    .TimedOut | .CommandFailed => true
+                }
+            } else {
+                false
+            }
+            .Err((dispatched, message))
+        }
+    }
+    let elapsed_ms = elapsed_ms_since(t0, Runner.now_ns())
+    match outcome {
+        .Ok((dispatched, data_json)) => cradle_core.FleetTargetResult {
+            target: t.name.clone(),
+            peer: t.peer.clone(),
+            serial: t.serial.clone(),
+            ok: true,
+            elapsed_ms,
+            dispatched,
+            error: "",
+            data_json,
+        }
+        .Err((dispatched, err_or_json)) => {
+            if err_or_json.trim().starts_with("{") {
+                cradle_core.FleetTargetResult {
+                    target: t.name.clone(),
+                    peer: t.peer.clone(),
+                    serial: t.serial.clone(),
+                    ok: false,
+                    elapsed_ms,
+                    dispatched,
+                    error: "replay failed",
+                    data_json: err_or_json,
+                }
+            } else {
+                cradle_core.FleetTargetResult {
+                    target: t.name.clone(),
+                    peer: t.peer.clone(),
+                    serial: t.serial.clone(),
+                    ok: false,
+                    elapsed_ms,
+                    dispatched,
+                    error: err_or_json,
+                    data_json: "null",
+                }
+            }
+        }
+    }
+}
+
+/// Runs a fleet operation sequentially through the ambient `Runner` (used by `FakeRunner` tests).
+pub fn run_fleet_with_runner(
+    targets: [cradle_core.Target],
+    options: cradle_core.FleetOptions,
+) -> cradle_core.FleetOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    let t0 = Runner.now_ns()
+    let (eff_opts, summary_opt) = preflight_fleet(targets, options)?
+    if eff_opts.dry_run {
+        return build_fleet_dry_run_output(targets, eff_opts, summary_opt, elapsed_ms_since(t0, Runner.now_ns()))
+    }
+    let results: Vec<cradle_core.FleetTargetResult> = Vec.with_capacity(targets.len())
+    let i: u64 = 0
+    while i < targets.len() {
+        results.push(execute_fleet_op_one(targets[i], eff_opts))
+        i += 1u64
+    }
+    cradle_core.aggregate_fleet_output(eff_opts.op, eff_opts.compact, move results, elapsed_ms_since(t0, Runner.now_ns()))
+}
+
+/// Runs a fleet operation with bounded parallelism (`1..=8`) via a scoped `fork` worker pool
+/// and worker-safe `Runner.Worker` (no `std.sys.Env` inside workers).
+pub fn run_fleet_parallel(
+    targets: [cradle_core.Target],
+    options: cradle_core.FleetOptions,
+) -> cradle_core.FleetOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { ProviderError, cradle_core.TargetError } {
+    let t0 = Runner.now_ns()
+    let (eff_opts, summary_opt) = preflight_fleet(targets, options)?
+    if eff_opts.dry_run {
+        return build_fleet_dry_run_output(targets, eff_opts, summary_opt, elapsed_ms_since(t0, Runner.now_ns()))
+    }
+    let android_home = Runner.env_var("ANDROID_HOME") ?? Runner.env_var("ANDROID_SDK_ROOT") ?? ""
+    let home_dir = Runner.env_var("HOME") ?? ""
+    let xdg_runtime_dir = Runner.env_var("XDG_RUNTIME_DIR") ?? ""
+    let conc_raw = eff_opts.concurrency.to_u64()
+    let conc = if conc_raw < 1u64 {
+        1u64
+    } else if conc_raw > cradle_core.FLEET_MAX_CONCURRENCY.to_u64() {
+        cradle_core.FLEET_MAX_CONCURRENCY.to_u64()
+    } else {
+        conc_raw
+    }
+    let worker_count = std.num.min(targets.len(), conc)
+    let n = targets.len()
+    let owned_targets: Vec<cradle_core.Target> = Vec.with_capacity(n)
+    let ti: u64 = 0
+    while ti < n {
+        owned_targets.push(targets[ti].clone())
+        ti += 1u64
+    }
+    let shared_targets = std.sync.Shared.new(move owned_targets)
+    let shared_opts = std.sync.Shared.new(eff_opts.clone())
+    let shared_env = std.sync.Shared.new((android_home, home_dir, xdg_runtime_dir))
+    let next_idx = std.sync.Shared.new_atomic(0u64)
+    let collected = std.sync.Shared.new_mutex(Vec.with_capacity<(u64, cradle_core.FleetTargetResult)>(n))
+    defer std.sync.Shared.release(move shared_targets)
+    defer std.sync.Shared.release(move shared_opts)
+    defer std.sync.Shared.release(move shared_env)
+    defer std.sync.Shared.release_atomic(move next_idx)
+    defer std.sync.Shared.release_mutex(move collected)
+    scope {
+        let handles = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let wi: u64 = 0
+        while wi < worker_count {
+            let h = fork {
+                let st = std.sync.Shared.share(shared_targets)
+                let so = std.sync.Shared.share(shared_opts)
+                let se = std.sync.Shared.share(shared_env)
+                let ni = std.sync.Shared.share(next_idx)
+                let cb = std.sync.Shared.share(collected)
+                defer std.sync.Shared.release(move st)
+                defer std.sync.Shared.release(move so)
+                defer std.sync.Shared.release(move se)
+                defer std.sync.Shared.release_atomic(move ni)
+                defer std.sync.Shared.release_mutex(move cb)
+                let (ah, hd, xdg) = std.sync.Shared.with(se, |e| (e.0.clone(), e.1.clone(), e.2.clone()))
+                provide { Runner.Worker(ah, hd, xdg) } {
+                    loop {
+                        let idx = std.sync.Shared.with(ni, |a| a.fetch_add(1u64, .SeqCst))
+                        if idx >= n {
+                            break
+                        }
+                        let t = std.sync.Shared.with(st, |ts| ts[idx].clone())
+                        let o = std.sync.Shared.with(so, |op| op.clone())
+                        let res = execute_fleet_op_one(t, o)
+                        std.sync.Shared.with_mutex(cb, |mut vec| { vec.push((idx, move res)) })
+                    }
+                }
+            }
+            handles.push_linear(move h)
+            wi += 1u64
+        }
+        handles.drain_with { move h => std.tasks.Task.join_ok(move h) }
+    }
+    let ordered: Vec<cradle_core.FleetTargetResult> = Vec.with_capacity(n)
+    let oi: u64 = 0
+    while oi < n {
+        let found: Option<cradle_core.FleetTargetResult> = std.sync.Shared.with_mutex(collected, |vec| {
+            let k: u64 = 0
+            while k < vec.len() {
+                if vec[k].0 == oi {
+                    return Option.Some(vec[k].1.clone())
+                }
+                k += 1u64
+            }
+            Option.None
+        })
+        if found is .Some(r) {
+            ordered.push(r)
+        } else {
+            ordered.push(cradle_core.FleetTargetResult {
+                target: targets[oi].name.clone(),
+                peer: targets[oi].peer.clone(),
+                serial: targets[oi].serial.clone(),
+                ok: false,
+                elapsed_ms: 0u64,
+                dispatched: false,
+                error: "worker did not produce result",
+                data_json: "null",
+            })
+        }
+        oi += 1u64
+    }
+    if eff_opts.op == "shot" {
+        enrich_fleet_shot_results_with_fs(mut ordered)
+    }
+    cradle_core.aggregate_fleet_output(eff_opts.op, eff_opts.compact, move ordered, elapsed_ms_since(t0, Runner.now_ns()))
 }

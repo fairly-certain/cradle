@@ -141,8 +141,39 @@ priv fn rewrite_command_paths(items: [str], from_path: str, to_path: str) -> Vec
     out
 }
 
+/// Resolves a directory path strictly inside `canonical_root` (rejecting '.', '..', control bytes,
+/// escaping parent symlinks, and any symlink at the final component).
+priv fn resolve_confined_mcp_dir(raw_path: str, field_name: str, canonical_root: str) -> Result<str, (str, str)> needs { Runner } {
+    if !cradle_core.is_safe_abs_dir_path(raw_path) {
+        return .Err(("InvalidPath", "$field_name must be an absolute directory path without '.', '..', or control characters"))
+    }
+    let clean = cradle_core.strip_trailing_slashes(raw_path)
+    if clean == canonical_root {
+        return .Ok(canonical_root.clone())
+    }
+    let resolved = resolve_confined_mcp_path(clean, field_name, canonical_root)?
+    if Runner.lstat_exists(resolved) {
+        if !Runner.ensure_private_dir(resolved) {
+            return .Err(("AccessDenied", "$field_name '$raw_path' must be a private 0700 directory (not a symlink or file)"))
+        }
+        let .Some(canon_existing) = Runner.canonicalize_dir(resolved) else {
+            return .Err(("AccessDenied", "$field_name '$raw_path' could not be canonicalized"))
+        }
+        if !cradle_core.is_path_strictly_within_dir(canon_existing, canonical_root) {
+            return .Err(("AccessDenied", "$field_name '$raw_path' resolves outside allowed MCP root '$canonical_root'"))
+        }
+        return .Ok(canon_existing)
+    }
+    .Ok(resolved)
+}
+
 priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, srv: McpServerConfig) -> str needs { Runner } {
-    if cradle_core.is_mutating_mcp_tool(call)
+    let skip_top_control_gate = match call {
+        .ReplayFlow { flow_file, dry_run, .. } => !flow_file.is_empty() && !dry_run
+        _ => false
+    }
+    if !skip_top_control_gate
+        && cradle_core.is_mutating_mcp_tool(call)
         && !srv.allow_control
         && !cradle_core.mcp_tool_dry_run(call)
     {
@@ -399,6 +430,168 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                     cradle_core.format_mcp_tool_error_raw(id, raw_json)
                 }
             }
+            .GetLogs { target, route, options } => {
+                let t = resolve_target_local_first(srv.config, target, route)?
+                let lg_opts = cradle_core.LogcatOptions {
+                    package_name: options.package_name,
+                    pid: options.pid,
+                    has_pid: options.has_pid,
+                    tag: options.tag,
+                    level: options.level,
+                    buffer: options.buffer,
+                    lines: options.lines,
+                    max_bytes: options.max_bytes,
+                    since_ms: options.since_ms,
+                    has_since_ms: options.has_since_ms,
+                    timeout_ms: options.timeout_ms,
+                    no_mux,
+                }
+                let payload = get_logcat(t, lg_opts)?
+                cradle_core.format_mcp_tool_ok(id, payload)
+            }
+            .AppState { target, route, options } => {
+                let t = resolve_target_local_first(srv.config, target, route)?
+                let st_opts = cradle_core.AppStateOptions {
+                    package_name: options.package_name,
+                    no_gfxinfo: options.no_gfxinfo,
+                    no_notifications: options.no_notifications,
+                    timeout_ms: options.timeout_ms,
+                    no_mux,
+                }
+                let payload = get_app_state(t, st_opts)?
+                cradle_core.format_mcp_tool_ok(id, payload)
+            }
+            .BundleFailure { target, route, out_dir, package_name } => {
+                let t = resolve_target_local_first(srv.config, target, route)?
+                let canonical_root = resolve_mcp_shot_dir(srv)?
+                let safe_dir = if out_dir.is_empty() {
+                    let ts = Runner.now_ns()
+                    let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
+                    join_canonical_child(canonical_root, cradle_core.format_mcp_default_bundle_dirname(t.name, ts, rand_hex))
+                } else {
+                    match resolve_confined_mcp_dir(out_dir, "out_dir", canonical_root) {
+                        .Ok(p) => p
+                        .Err((kind, msg)) => return cradle_core.format_mcp_tool_error(id, kind, msg)
+                    }
+                }
+                let manifest_json = bundle_failure(t, cradle_core.BundleFailureOptions { out_dir: safe_dir, package_name: package_name.clone(), no_mux })?
+                cradle_core.format_mcp_tool_ok(id, manifest_json)
+            }
+            .ReplayFlow { target, route, flow_file, flow_json, capture_on_error, bundle_on_error, no_fallback_coords, timeout_ms, force, dry_run, .. } => {
+                let safe_flow_file = ""
+                let effective_flow_json = flow_json.clone()
+                if !flow_file.is_empty() {
+                    let canonical_root = resolve_mcp_shot_dir(srv)?
+                    safe_flow_file = match resolve_confined_existing_mcp_file(flow_file, "flow_file", canonical_root) {
+                        .Ok(p) => p
+                        .Err((kind, msg)) => return cradle_core.format_mcp_tool_error(id, kind, msg)
+                    }
+                    let (raw_file_flow, summary) = load_and_validate_replay_flow(safe_flow_file, "")?
+                    if summary.has_mutations && !srv.allow_control && !dry_run {
+                        return cradle_core.format_mcp_tool_error(
+                            id,
+                            "ControlDisabled",
+                            "mutating tool 'replay_flow' requires --allow-control (or pass dry_run: true)",
+                        )
+                    }
+                    // Freeze the validated bytes inline so replay_flow never re-reads from disk.
+                    safe_flow_file = ""
+                    effective_flow_json = raw_file_flow
+                }
+                let safe_bundle_dir = if bundle_on_error.is_empty() {
+                    ""
+                } else {
+                    let canonical_root = resolve_mcp_shot_dir(srv)?
+                    match resolve_confined_mcp_dir(bundle_on_error, "bundle_on_error", canonical_root) {
+                        .Ok(p) => p
+                        .Err((kind, msg)) => return cradle_core.format_mcp_tool_error(id, kind, msg)
+                    }
+                }
+                let t = resolve_target_local_first(srv.config, target, route)?
+                let rp_opts = cradle_core.ReplayOptions {
+                    file_path: safe_flow_file,
+                    flow_json: effective_flow_json,
+                    capture_on_error,
+                    bundle_on_error: safe_bundle_dir,
+                    no_fallback_coords,
+                    timeout_ms,
+                    force,
+                    dry_run,
+                    no_mux,
+                }
+                let (raw_json, out) = replay_flow(t, rp_opts)?
+                if out.ok {
+                    cradle_core.format_mcp_tool_ok(id, raw_json)
+                } else {
+                    cradle_core.format_mcp_tool_error_raw(id, raw_json)
+                }
+            }
+            .FleetRun { op, targets, select_all, concurrency, compact, package_name, out_dir, flow_file, flow_json, logcat, capture_on_error, no_fallback_coords, timeout_ms, force, dry_run } => {
+                let effective_flow_json = flow_json.clone()
+                if op == "replay" {
+                    if !flow_file.is_empty() {
+                        let canonical_root = resolve_mcp_shot_dir(srv)?
+                        let safe_flow_file = match resolve_confined_existing_mcp_file(flow_file, "flow_file", canonical_root) {
+                            .Ok(p) => p
+                            .Err((kind, msg)) => return cradle_core.format_mcp_tool_error(id, kind, msg)
+                        }
+                        let (raw_file_flow, _summary) = load_and_validate_replay_flow(safe_flow_file, "")?
+                        effective_flow_json = raw_file_flow
+                    }
+                    if !dry_run {
+                        let summary = match cradle_core.validate_replay_flow_json(effective_flow_json) {
+                            .Ok(s) => s
+                            .Err(msg) => return cradle_core.format_mcp_tool_error(id, "ExecFailed", msg),
+                        }
+                        if summary.has_mutations && !force {
+                            return cradle_core.format_mcp_tool_error(
+                                id,
+                                "ControlDisabled",
+                                "mutating fleet operations require --force",
+                            )
+                        }
+                    }
+                }
+                let safe_out_dir = if op == "shot" {
+                    let canonical_root = resolve_mcp_shot_dir(srv)?
+                    if out_dir.is_empty() {
+                        let ts = Runner.now_ns()
+                        let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
+                        join_canonical_child(canonical_root, "fleet-shot-$ts-$rand_hex")
+                    } else {
+                        match resolve_confined_mcp_dir(out_dir, "out_dir", canonical_root) {
+                            .Ok(p) => p
+                            .Err((kind, msg)) => return cradle_core.format_mcp_tool_error(id, kind, msg)
+                        }
+                    }
+                } else {
+                    ""
+                }
+                let selected = resolve_fleet_targets(srv.config, targets.view_of(), select_all)?
+                let fleet_opts = cradle_core.FleetOptions {
+                    op: op.clone(),
+                    concurrency,
+                    compact,
+                    package_name: package_name.clone(),
+                    out_dir: safe_out_dir,
+                    file_path: "",
+                    flow_json: effective_flow_json,
+                    capture_on_error,
+                    no_fallback_coords,
+                    timeout_ms,
+                    logcat: logcat.clone(),
+                    force,
+                    dry_run,
+                    no_mux,
+                }
+                let fleet_out = run_fleet_with_runner(selected.view_of(), fleet_opts)?
+                let body = cradle_core.format_fleet_output_json(fleet_out)
+                if fleet_out.ok {
+                    cradle_core.format_mcp_tool_ok(id, body)
+                } else {
+                    cradle_core.format_mcp_tool_error_raw(id, body)
+                }
+            }
         }
     } catch {
         cradle_core.TargetError { kind, message } => cradle_core.format_mcp_tool_error(id, kind.code(), message)
@@ -414,5 +607,96 @@ pub fn handle_mcp_message(raw_json: str, srv: McpServerConfig) -> Option<str> ne
         .ToolsList { id } => .Some(cradle_core.format_mcp_tools_list_result(id))
         .ToolsCall { id, call } => .Some(run_mcp_tool(id, call, srv))
         .Error { id, code, message } => .Some(cradle_core.format_jsonrpc_error(id, code, message))
+    }
+}
+
+/// Live stdio variant of `handle_mcp_message` that executes `fleet_run` with bounded
+/// OS-thread parallelism via `run_fleet_parallel` while reusing `handle_mcp_message` for all other tools.
+pub fn handle_mcp_message_parallel(
+    raw_json: str,
+    srv: McpServerConfig,
+) -> Option<str> needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    match cradle_core.parse_mcp_request(raw_json) {
+        .ToolsCall { id, call: .FleetRun { op, targets, select_all, concurrency, compact, package_name, out_dir, flow_file, flow_json, logcat, capture_on_error, no_fallback_coords, timeout_ms, force, dry_run } } => {
+            if cradle_core.is_mutating_fleet_op(op) && !srv.allow_control && !dry_run {
+                return .Some(cradle_core.format_mcp_tool_error(
+                    id,
+                    "ControlDisabled",
+                    "mutating tool 'fleet_run' requires --allow-control (or pass dry_run: true)",
+                ))
+            }
+            let no_mux = !srv.auto_mux
+            let res: str = try {
+                let effective_flow_json = flow_json.clone()
+                if op == "replay" {
+                    if !flow_file.is_empty() {
+                        let canonical_root = resolve_mcp_shot_dir(srv)?
+                        let safe_flow_file = match resolve_confined_existing_mcp_file(flow_file, "flow_file", canonical_root) {
+                            .Ok(p) => p
+                            .Err((kind, msg)) => return .Some(cradle_core.format_mcp_tool_error(id, kind, msg))
+                        }
+                        let (raw_file_flow, _summary) = load_and_validate_replay_flow(safe_flow_file, "")?
+                        effective_flow_json = raw_file_flow
+                    }
+                    if !dry_run {
+                        let summary = match cradle_core.validate_replay_flow_json(effective_flow_json) {
+                            .Ok(s) => s
+                            .Err(msg) => return .Some(cradle_core.format_mcp_tool_error(id, "ExecFailed", msg)),
+                        }
+                        if summary.has_mutations && !force {
+                            return .Some(cradle_core.format_mcp_tool_error(
+                                id,
+                                "ControlDisabled",
+                                "mutating fleet operations require --force",
+                            ))
+                        }
+                    }
+                }
+                let safe_out_dir = if op == "shot" {
+                    let canonical_root = resolve_mcp_shot_dir(srv)?
+                    if out_dir.is_empty() {
+                        let ts = Runner.now_ns()
+                        let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
+                        join_canonical_child(canonical_root, "fleet-shot-$ts-$rand_hex")
+                    } else {
+                        match resolve_confined_mcp_dir(out_dir, "out_dir", canonical_root) {
+                            .Ok(p) => p
+                            .Err((kind, msg)) => return .Some(cradle_core.format_mcp_tool_error(id, kind, msg))
+                        }
+                    }
+                } else {
+                    ""
+                }
+                let selected = resolve_fleet_targets(srv.config, targets.view_of(), select_all)?
+                let fleet_opts = cradle_core.FleetOptions {
+                    op: op.clone(),
+                    concurrency,
+                    compact,
+                    package_name: package_name.clone(),
+                    out_dir: safe_out_dir,
+                    file_path: "",
+                    flow_json: effective_flow_json,
+                    capture_on_error,
+                    no_fallback_coords,
+                    timeout_ms,
+                    logcat: logcat.clone(),
+                    force,
+                    dry_run,
+                    no_mux,
+                }
+                let fleet_out = run_fleet_parallel(selected.view_of(), fleet_opts)?
+                let body = cradle_core.format_fleet_output_json(fleet_out)
+                if fleet_out.ok {
+                    cradle_core.format_mcp_tool_ok(id, body)
+                } else {
+                    cradle_core.format_mcp_tool_error_raw(id, body)
+                }
+            } catch {
+                cradle_core.TargetError { kind, message } => cradle_core.format_mcp_tool_error(id, kind.code(), message)
+                ProviderError { kind, message } => cradle_core.format_mcp_tool_error(id, kind.code(), message)
+            }
+            .Some(res)
+        }
+        _ => handle_mcp_message(raw_json, srv),
     }
 }

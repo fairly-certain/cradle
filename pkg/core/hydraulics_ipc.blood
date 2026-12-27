@@ -194,6 +194,20 @@ pub struct HydraulicsStructuredRpcReply {
     pub raw_json: str = ""
 }
 
+@derive(Eq, Show)
+pub struct HydraulicsDumpRingReply {
+    pub ok: bool = false
+    pub path: str = ""
+    pub bytes: u64 = 0u64
+    pub packets: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+    pub code: str = ""
+    pub dispatched: Option<bool> = .None
+    pub error: str = ""
+    pub timeline_json: str = "[]"
+}
+
 @derive(Eq, Show, std.Json)
 pub struct HydraulicsDoctorServerJar {
     pub found: bool = false
@@ -467,6 +481,83 @@ pub fn format_hydraulics_subscribe_request() -> str {
     }
     w.newline()
     w.finish()
+}
+
+/// Formats `{"op":"dump_ring","path":"..."}\n`.
+pub fn format_hydraulics_dump_ring_request(path: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("op", "dump_ring")
+        w.field_str("path", path)
+    }
+    w.newline()
+    w.finish()
+}
+
+/// Parses a JSON-lines reply to `{"op":"dump_ring","path":"..."}`.
+/// Rejects malformed JSON, duplicate top-level keys, wrong field types, and non-array timelines.
+pub fn parse_hydraulics_dump_ring_reply(raw: str) -> Option<HydraulicsDumpRingReply> {
+    let line = first_json_line(raw)
+    if !valid_single_json_object(line) {
+        return .None
+    }
+    let parsed: Option<Option<HydraulicsDumpRingReply>> = try {
+        let c = std.json.Cursor.new(line)
+        let .Some(ok_c) = c.get_field("ok")? else { return .None }
+        if ok_c.kind()? != .Bool {
+            return .None
+        }
+        let ok = ok_c.as_bool()?
+        let path = c.opt_str("path")? ?? ""
+        let bytes = c.opt_u64("bytes")? ?? 0u64
+        let packets = c.opt_u64("packets")? ?? 0u64
+        let duration_ms = c.opt_u64("duration_ms")? ?? 0u64
+        let elapsed_ms = c.opt_u64("elapsed_ms")? ?? 0u64
+        let code = c.opt_str("code")? ?? ""
+        let dispatched: Option<bool> = match c.get_field("dispatched")? {
+            .None => Option.None
+            .Some(dc) => {
+                if dc.kind()? != .Bool {
+                    return .None
+                }
+                Option.Some(dc.as_bool()?)
+            }
+        }
+        let error = c.opt_str("error")? ?? ""
+        let timeline_json = match c.get_field("timeline")? {
+            .None => "[]"
+            .Some(tc) => {
+                let tk = tc.kind()?
+                if tk == .Null {
+                    "[]"
+                } else if tk == .Array {
+                    let raw_bytes = tc.raw()?
+                    match try std.text.from_utf8_slice(raw_bytes) {
+                        .Ok(s) => s
+                        .Err(_) => return .None
+                    }
+                } else {
+                    return .None
+                }
+            }
+        }
+        .Some(HydraulicsDumpRingReply {
+            ok,
+            path,
+            bytes,
+            packets,
+            duration_ms,
+            elapsed_ms,
+            code,
+            dispatched,
+            error,
+            timeline_json,
+        })
+    }
+    match parsed {
+        .Some(inner) => inner
+        .None => .None
+    }
 }
 
 /// Parses a JSON-lines reply to `{"op":"stats"}`. Returns `.None` on error or malformed replies.

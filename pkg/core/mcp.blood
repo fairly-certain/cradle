@@ -34,6 +34,7 @@ pub struct ShotOptions {
     pub to_shelf: bool = false
     pub dry_run: bool = false
     pub no_mux: bool = false
+    pub no_adb_fallback: bool = false
 }
 
 @derive(Eq, Show)
@@ -1029,6 +1030,11 @@ pub enum McpToolCall {
     WaitIdle { target: str, route: str, timeout_ms: u32, quiet_ms: u32 }
     WaitChange { target: str, route: str, timeout_ms: u32 }
     RunBatch { target: str, route: str, steps_json: str, capture_on_error: bool, timeout_ms: u32, force: bool, dry_run: bool }
+    GetLogs { target: str, route: str, options: LogcatOptions }
+    AppState { target: str, route: str, options: AppStateOptions }
+    BundleFailure { target: str, route: str, out_dir: str, package_name: str }
+    ReplayFlow { target: str, route: str, flow_file: str, flow_json: str, has_mutations: bool, capture_on_error: bool, bundle_on_error: str, no_fallback_coords: bool, timeout_ms: u32, force: bool, dry_run: bool }
+    FleetRun { op: str, targets: Vec<str>, select_all: bool, concurrency: u32, compact: bool, package_name: str, out_dir: str, flow_file: str, flow_json: str, logcat: LogcatOptions, capture_on_error: bool, no_fallback_coords: bool, timeout_ms: u32, force: bool, dry_run: bool }
 }
 
 pub fn is_mutating_mcp_tool(call: McpToolCall) -> bool {
@@ -1040,6 +1046,9 @@ pub fn is_mutating_mcp_tool(call: McpToolCall) -> bool {
         .WaitFor { .. } => false
         .WaitIdle { .. } => false
         .WaitChange { .. } => false
+        .GetLogs { .. } => false
+        .AppState { .. } => false
+        .BundleFailure { .. } => false
         .Tap { .. } => true
         .Swipe { .. } => true
         .TypeText { .. } => true
@@ -1048,6 +1057,8 @@ pub fn is_mutating_mcp_tool(call: McpToolCall) -> bool {
         .LaunchApp { .. } => true
         .Act { .. } => true
         .RunBatch { .. } => true
+        .ReplayFlow { has_mutations, .. } => has_mutations
+        .FleetRun { op, .. } => is_mutating_fleet_op(op)
     }
 }
 
@@ -1068,6 +1079,11 @@ pub fn mcp_tool_name(call: McpToolCall) -> str {
         .WaitIdle { .. } => "wait_idle"
         .WaitChange { .. } => "wait_change"
         .RunBatch { .. } => "run_batch"
+        .GetLogs { .. } => "get_logs"
+        .AppState { .. } => "app_state"
+        .BundleFailure { .. } => "bundle_failure"
+        .ReplayFlow { .. } => "replay_flow"
+        .FleetRun { .. } => "fleet_run"
     }
 }
 
@@ -1082,6 +1098,8 @@ pub fn mcp_tool_dry_run(call: McpToolCall) -> bool {
         .Screenshot { options, .. } => options.dry_run
         .Act { options, .. } => options.dry_run
         .RunBatch { dry_run, .. } => dry_run
+        .ReplayFlow { dry_run, .. } => dry_run
+        .FleetRun { dry_run, .. } => dry_run
         _ => false
     }
 }
@@ -1096,7 +1114,7 @@ pub enum McpRequest {
     Error { id: JsonRpcId, code: i64, message: str }
 }
 
-priv fn check_no_dup_keys(c: std.json.Cursor, depth: u64) -> bool {
+fn check_no_dup_keys(c: std.json.Cursor, depth: u64) -> bool {
     if depth > MAX_JSON_NESTING_DEPTH {
         return false
     }
@@ -1149,7 +1167,7 @@ priv fn check_no_dup_keys(c: std.json.Cursor, depth: u64) -> bool {
     true
 }
 
-priv fn cursor_strict_i64(c: std.json.Cursor) -> Option<i64> {
+fn cursor_strict_i64(c: std.json.Cursor) -> Option<i64> {
     let k_opt: Option<std.json.Kind> = try { c.kind()? }
     let .Some(.Number) = k_opt else { return .None }
     let raw_opt: Option<[u8]> = try { c.raw()? }
@@ -1174,7 +1192,7 @@ priv fn cursor_strict_bool(c: std.json.Cursor) -> Option<bool> {
     try { c.as_bool()? }
 }
 
-priv fn cursor_strict_str(c: std.json.Cursor) -> Option<str> {
+fn cursor_strict_str(c: std.json.Cursor) -> Option<str> {
     let k_opt: Option<std.json.Kind> = try { c.kind()? }
     let .Some(.Str) = k_opt else { return .None }
     try { c.as_str()? }
@@ -1329,6 +1347,70 @@ priv fn parse_selector_args(args: std.json.Cursor, include_enabled: bool) -> Res
     }
     validate_semantic_selector(sel)?
     .Ok(sel)
+}
+
+priv fn opt_u64_arg(args: std.json.Cursor, key: str) -> Result<(u64, bool), str> {
+    let f_opt: Option<std.json.Cursor> = try { args.get_field(key)? } catch { _ => return .Err("invalid '$key' field") }
+    let .Some(fc) = f_opt else { return .Ok((0u64, false)) }
+    let .Some(v) = cursor_strict_i64(fc) else {
+        return .Err("argument '$key' must be a non-negative integer")
+    }
+    if v < 0i64 {
+        return .Err("argument '$key' must be >= 0")
+    }
+    .Ok((v.to_u64(), true))
+}
+
+priv fn opt_flow_json_arg(args: std.json.Cursor, key: str) -> Result<str, str> {
+    let f_opt: Option<std.json.Cursor> = try { args.get_field(key)? } catch { _ => return .Err("invalid '$key' field") }
+    let .Some(fc) = f_opt else { return .Ok("") }
+    let k_opt: Option<std.json.Kind> = try { fc.kind()? }
+    match k_opt {
+        .Some(.Str) => {
+            let .Some(s) = cursor_strict_str(fc) else { return .Err("argument '$key' must be a valid string") }
+            if has_nul_byte(s) {
+                return .Err("argument '$key' must not contain NUL bytes")
+            }
+            .Ok(s)
+        }
+        .Some(.Object) => {
+            let raw_opt: Option<[u8]> = try { fc.raw()? }
+            let .Some(raw_bytes) = raw_opt else { return .Err("could not read raw JSON for '$key'") }
+            let s_opt: Option<str> = try { std.text.from_utf8_slice(raw_bytes)? }
+            let .Some(s) = s_opt else { return .Err("argument '$key' must be valid UTF-8") }
+            .Ok(s)
+        }
+        _ => .Err("argument '$key' must be a JSON object or JSON string"),
+    }
+}
+
+priv fn opt_str_array_arg(args: std.json.Cursor, key: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = Vec.new<str>()
+    let f_opt: Option<std.json.Cursor> = try { args.get_field(key)? } catch { _ => return .Err("invalid '$key' field") }
+    let .Some(fc) = f_opt else { return .Ok(out) }
+    let k_opt: Option<std.json.Kind> = try { fc.kind()? }
+    if k_opt != .Some(.Array) {
+        return .Err("argument '$key' must be an array of strings")
+    }
+    let iter = fc
+    loop {
+        let elem_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+            .Ok(iter.next_elem()?)
+        } catch {
+            _ => return .Err("malformed '$key' array"),
+        }
+        let .Ok(elem_opt) = elem_res else { return .Err("malformed '$key' array") }
+        let .Some(elem) = elem_opt else { break }
+        let .Some(s) = cursor_strict_str(elem) else {
+            return .Err("elements of '$key' must be strings")
+        }
+        let trimmed = s.trim()
+        if trimmed.is_empty() || has_ascii_ctl_byte(trimmed) {
+            return .Err("elements of '$key' must be non-empty strings without control characters")
+        }
+        out.push(trimmed)
+    }
+    .Ok(out)
 }
 
 priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall, str> {
@@ -1644,6 +1726,217 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         let dry_run = opt_bool_arg(args, "dry_run", false)?
         return .Ok(.RunBatch { target, route, steps_json, capture_on_error, timeout_ms, force, dry_run })
     }
+    if name == "get_logs" {
+        let allowed: Vec<str> = [
+            "target", "route", "package", "pid", "tag", "level",
+            "buffer", "lines", "max_bytes", "since_ms", "timeout_ms",
+        ]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let package_name = opt_str_arg(args, "package", "")?
+        let (pid_u32, has_pid) = opt_u32_range(args, "pid", 0u32, 1i64, std.i32.MAX.to_i64())?
+        let tag = opt_str_arg(args, "tag", "")?
+        let level = opt_str_arg(args, "level", "")?
+        let buffer = opt_str_arg(args, "buffer", "main")?
+        let (lines, _) = opt_u32_range(args, "lines", LOGCAT_DEFAULT_LINES, 1i64, 2000i64)?
+        let (max_bytes, _) = opt_u32_range(args, "max_bytes", LOGCAT_DEFAULT_MAX_BYTES, 1024i64, 524_288i64)?
+        let (since_ms, has_since_ms) = opt_u64_arg(args, "since_ms")?
+        let (timeout_ms, _) = opt_u32_range(args, "timeout_ms", LOGCAT_DEFAULT_TIMEOUT_MS, 500i64, 5000i64)?
+        let options = LogcatOptions {
+            package_name,
+            pid: pid_u32,
+            has_pid,
+            tag,
+            level,
+            buffer,
+            lines,
+            max_bytes,
+            since_ms,
+            has_since_ms,
+            timeout_ms,
+            no_mux: false,
+        }
+        validate_logcat_options(options)?
+        return .Ok(.GetLogs { target, route, options })
+    }
+    if name == "app_state" {
+        let allowed: Vec<str> = [
+            "target", "route", "package", "include_gfxinfo", "include_notifications", "timeout_ms",
+        ]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let package_name = opt_str_arg(args, "package", "")?
+        let include_gfxinfo = opt_bool_arg(args, "include_gfxinfo", true)?
+        let include_notifications = opt_bool_arg(args, "include_notifications", true)?
+        let (timeout_ms, _) = opt_u32_range(args, "timeout_ms", APP_STATE_DEFAULT_TIMEOUT_MS, 500i64, 5_000i64)?
+        let options = AppStateOptions {
+            package_name,
+            no_gfxinfo: !include_gfxinfo,
+            no_notifications: !include_notifications,
+            timeout_ms,
+            no_mux: false,
+        }
+        validate_app_state_options(options)?
+        return .Ok(.AppState { target, route, options })
+    }
+    if name == "bundle_failure" {
+        let allowed: Vec<str> = ["target", "route", "out_dir", "package"]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let out_dir_raw = opt_str_arg(args, "out_dir", "")?
+        let out_dir = if out_dir_raw.is_empty() {
+            ""
+        } else {
+            if !is_safe_abs_dir_path(out_dir_raw) {
+                return .Err("argument 'out_dir' must be an absolute directory path without '.', '..', or control characters")
+            }
+            strip_trailing_slashes(out_dir_raw)
+        }
+        let package_name = opt_str_arg(args, "package", "")?
+        if !package_name.is_empty() && !is_valid_android_package(package_name) {
+            return .Err("argument 'package' must be a valid Android package name")
+        }
+        return .Ok(.BundleFailure { target, route, out_dir, package_name })
+    }
+    if name == "replay_flow" {
+        let allowed: Vec<str> = [
+            "target", "route", "flow_file", "flow_json", "capture_on_error",
+            "bundle_on_error", "no_fallback_coords", "timeout_ms", "force", "dry_run",
+        ]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let target = req_nonempty_target(args)?
+        let route = opt_route(args)?
+        let flow_file = opt_str_arg(args, "flow_file", "")?
+        let flow_json = opt_flow_json_arg(args, "flow_json")?
+        let has_file = !flow_file.is_empty()
+        let has_json = !flow_json.is_empty()
+        if has_file == has_json {
+            return .Err("specify exactly one of 'flow_file' or 'flow_json'")
+        }
+        let has_mutations = true
+        if has_file {
+            if !is_safe_mcp_out_path(flow_file) {
+                return .Err("argument 'flow_file' must be an absolute file path without '.', '..', or control characters")
+            }
+        } else {
+            let summary = validate_replay_flow_json(flow_json)?
+            has_mutations = summary.has_mutations
+        }
+        let bundle_raw = opt_str_arg(args, "bundle_on_error", "")?
+        let bundle_on_error = if bundle_raw.is_empty() {
+            ""
+        } else {
+            if !is_safe_abs_dir_path(bundle_raw) {
+                return .Err("argument 'bundle_on_error' must be an absolute directory path without '.', '..', or control characters")
+            }
+            strip_trailing_slashes(bundle_raw)
+        }
+        let capture_on_error = opt_bool_arg(args, "capture_on_error", false)?
+        let no_fallback_coords = opt_bool_arg(args, "no_fallback_coords", false)?
+        let (timeout_ms, _) = opt_u32_range(args, "timeout_ms", REPLAY_DEFAULT_TIMEOUT_MS, 1i64, 60_000i64)?
+        let force = opt_bool_arg(args, "force", false)?
+        let dry_run = opt_bool_arg(args, "dry_run", false)?
+        return .Ok(.ReplayFlow {
+            target,
+            route,
+            flow_file,
+            flow_json,
+            has_mutations,
+            capture_on_error,
+            bundle_on_error,
+            no_fallback_coords,
+            timeout_ms,
+            force,
+            dry_run,
+        })
+    }
+    if name == "fleet_run" {
+        let allowed: Vec<str> = [
+            "op", "targets", "all", "concurrency", "compact", "package", "out_dir",
+            "lines", "level", "buffer", "flow_file", "flow_json", "capture_on_error",
+            "no_fallback_coords", "timeout_ms", "force", "dry_run",
+        ]
+        ensure_allowed_keys(args, allowed.view_of())?
+        let op = req_str_arg(args, "op")?
+        if !is_valid_fleet_op(op) {
+            return .Err("invalid fleet op '$op' (expected device-info, ui, shot, app-state, logcat, or replay)")
+        }
+        let targets = opt_str_array_arg(args, "targets")?
+        let select_all = opt_bool_arg(args, "all", false)?
+        if select_all == !targets.is_empty() {
+            return .Err("fleet_run requires either non-empty 'targets' or 'all: true' (not both)")
+        }
+        let (concurrency, _) = opt_u32_range(args, "concurrency", FLEET_DEFAULT_CONCURRENCY, 1i64, FLEET_MAX_CONCURRENCY.to_i64())?
+        let compact = opt_bool_arg(args, "compact", false)?
+        let package_name = opt_str_arg(args, "package", "")?
+        if !package_name.is_empty() && !is_valid_android_package(package_name) {
+            return .Err("argument 'package' must be a valid Android package name")
+        }
+        let out_raw = opt_str_arg(args, "out_dir", "")?
+        let out_dir = if out_raw.is_empty() {
+            ""
+        } else {
+            if !is_safe_abs_dir_path(out_raw) {
+                return .Err("argument 'out_dir' must be an absolute directory path without '.', '..', or control characters")
+            }
+            strip_trailing_slashes(out_raw)
+        }
+        let (lines, _) = opt_u32_range(args, "lines", LOGCAT_DEFAULT_LINES, 1i64, 2000i64)?
+        let level = opt_str_arg(args, "level", "")?
+        let buffer = opt_str_arg(args, "buffer", "main")?
+        let logcat = LogcatOptions {
+            package_name: package_name.clone(),
+            level,
+            buffer,
+            lines,
+        }
+        if op == "logcat" {
+            validate_logcat_options(logcat)?
+        }
+        let flow_file = opt_str_arg(args, "flow_file", "")?
+        let flow_json = opt_flow_json_arg(args, "flow_json")?
+        let capture_on_error = opt_bool_arg(args, "capture_on_error", false)?
+        let no_fallback_coords = opt_bool_arg(args, "no_fallback_coords", false)?
+        let (timeout_ms, _) = opt_u32_range(args, "timeout_ms", REPLAY_DEFAULT_TIMEOUT_MS, 1i64, 60_000i64)?
+        if op == "replay" {
+            let has_file = !flow_file.is_empty()
+            let has_json = !flow_json.is_empty()
+            if has_file == has_json {
+                return .Err("fleet_run replay requires exactly one of 'flow_file' or 'flow_json'")
+            }
+            if has_file {
+                if !is_safe_mcp_out_path(flow_file) {
+                    return .Err("argument 'flow_file' must be an absolute file path without '.', '..', or control characters")
+                }
+            } else {
+                let _ = validate_replay_flow_json(flow_json)?
+            }
+        } else if !flow_file.is_empty() || !flow_json.is_empty() {
+            return .Err("'flow_file' and 'flow_json' are only valid when op is 'replay'")
+        }
+        let force = opt_bool_arg(args, "force", false)?
+        let dry_run = opt_bool_arg(args, "dry_run", false)?
+        return .Ok(.FleetRun {
+            op,
+            targets,
+            select_all,
+            concurrency,
+            compact,
+            package_name,
+            out_dir,
+            flow_file,
+            flow_json,
+            logcat,
+            capture_on_error,
+            no_fallback_coords,
+            timeout_ms,
+            force,
+            dry_run,
+        })
+    }
     .Err("unknown tool '$name'")
 }
 
@@ -1874,6 +2167,16 @@ priv fn write_prop_int_range(mut w: std.json.Writer, name: str, desc: str, min_v
     w.field_object(name) { mut w =>
         w.field_str("type", "integer")
         w.field_str("description", desc)
+        w.field_i64("minimum", min_v)
+        w.field_i64("maximum", max_v)
+    }
+}
+
+priv fn write_prop_int_range_default(mut w: std.json.Writer, name: str, desc: str, default_v: i64, min_v: i64, max_v: i64) {
+    w.field_object(name) { mut w =>
+        w.field_str("type", "integer")
+        w.field_str("description", desc)
+        w.field_i64("default", default_v)
         w.field_i64("minimum", min_v)
         w.field_i64("maximum", max_v)
     }
@@ -2212,6 +2515,132 @@ pub fn format_mcp_tools_list_result(id: JsonRpcId) -> str {
                             write_tool_common_mut_props(mut w)
                         }
                         let req: Vec<str> = ["target", "steps"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 16. get_logs
+                w.object { mut w =>
+                    w.field_str("name", "get_logs")
+                    w.field_str("description", "Read bounded structured logcat entries via hydraulics daemon")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_str(mut w, "route", "Optional transport route filter")
+                            write_prop_str(mut w, "package", "Optional Android package name filter")
+                            write_prop_int_range(mut w, "pid", "Optional process ID filter", 1i64, std.i32.MAX.to_i64())
+                            write_prop_str(mut w, "tag", "Optional logcat tag filter")
+                            let levels: Vec<str> = ["V", "D", "I", "W", "E", "F"]
+                            write_prop_str_enum(mut w, "level", "Minimum logcat severity level", levels.view_of())
+                            let buffers: Vec<str> = ["main", "system", "crash", "all"]
+                            write_prop_str_enum(mut w, "buffer", "Logcat ring buffer (default main)", buffers.view_of())
+                            write_prop_int_range(mut w, "lines", "Maximum log lines (default 200)", 1i64, 2000i64)
+                            write_prop_int_range(mut w, "max_bytes", "Maximum byte budget (default 65536)", 1024i64, 524_288i64)
+                            write_prop_int_range(mut w, "since_ms", "Optional lower bound timestamp in epoch ms", 0i64, std.i64.MAX)
+                            write_prop_int_range_default(mut w, "timeout_ms", "Daemon logcat timeout in ms (default 3000)", LOGCAT_DEFAULT_TIMEOUT_MS.to_i64(), 500i64, 5000i64)
+                        }
+                        let req: Vec<str> = ["target"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 17. app_state
+                w.object { mut w =>
+                    w.field_str("name", "app_state")
+                    w.field_str("description", "Inspect foreground activity, display, battery, thermal status, gfxinfo, and notifications via hydraulics daemon")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_str(mut w, "route", "Optional transport route filter")
+                            write_prop_str(mut w, "package", "Optional Android package name for gfxinfo/notification scoping")
+                            write_prop_bool(mut w, "include_gfxinfo", "Include gfxinfo frame statistics (default true)")
+                            write_prop_bool(mut w, "include_notifications", "Include active notifications (default true)")
+                            write_prop_int_range_default(mut w, "timeout_ms", "Daemon app-state timeout in ms (default 3000)", APP_STATE_DEFAULT_TIMEOUT_MS.to_i64(), 500i64, 5000i64)
+                        }
+                        let req: Vec<str> = ["target"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 18. bundle_failure
+                w.object { mut w =>
+                    w.field_str("name", "bundle_failure")
+                    w.field_str("description", "Collect an atomic private diagnostic bundle (UI, screenshot, logcat, app state, optional live mirror ring) inside the configured MCP root")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_str(mut w, "route", "Optional transport route filter")
+                            write_prop_str(mut w, "out_dir", "Optional bundle directory confined within MCP root (auto-generated if omitted)")
+                            write_prop_str(mut w, "package", "Optional Android package name filter")
+                        }
+                        let req: Vec<str> = ["target"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 19. replay_flow
+                w.object { mut w =>
+                    w.field_str("name", "replay_flow")
+                    w.field_str("description", "Replay a version 1 semantic flow (1..64 steps) via hydraulics daemon (mutating flows require --allow-control or dry_run)")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                            write_prop_str(mut w, "flow_file", "Absolute path to flow JSON regular file inside MCP root (mutually exclusive with flow_json)")
+                            w.field_object("flow_json") { mut w =>
+                                w.field_str("description", "Inline version 1 flow JSON object or JSON string (mutually exclusive with flow_file)")
+                            }
+                            write_prop_bool(mut w, "capture_on_error", "Capture UI tree and screenshot if a step fails")
+                            write_prop_str(mut w, "bundle_on_error", "Optional bundle directory inside MCP root to capture diagnostics on replay failure")
+                            write_prop_bool(mut w, "no_fallback_coords", "Fail instead of falling back to coordinates if semantic selector cannot resolve")
+                            write_prop_int_range(mut w, "timeout_ms", "Overall replay timeout in ms (default 30000)", 1i64, 60_000i64)
+                            write_tool_common_mut_props(mut w)
+                        }
+                        let req: Vec<str> = ["target"]
+                        write_required_array(mut w, req.view_of())
+                        w.field_bool("additionalProperties", false)
+                    }
+                }
+                // 20. fleet_run
+                w.object { mut w =>
+                    w.field_str("name", "fleet_run")
+                    w.field_str("description", "Run an operation concurrently across multiple ready Android targets (mutating replay requires --allow-control and force: true, or dry_run: true)")
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w =>
+                            let ops: Vec<str> = ["device-info", "ui", "shot", "app-state", "logcat", "replay"]
+                            write_prop_str_enum(mut w, "op", "Fleet operation to run on each target", ops.view_of())
+                            w.field_object("targets") { mut w =>
+                                w.field_str("type", "array")
+                                w.field_str("description", "Target names, slugs, serials, or aliases (mutually exclusive with all: true)")
+                                w.field_object("items") { mut w =>
+                                    w.field_str("type", "string")
+                                }
+                            }
+                            write_prop_bool(mut w, "all", "Select all ready Android targets (mutually exclusive with targets)")
+                            write_prop_int_range(mut w, "concurrency", "Maximum parallel workers (default 4)", 1i64, FLEET_MAX_CONCURRENCY.to_i64())
+                            write_prop_bool(mut w, "compact", "Use compact UI tree and include ui_diff_summary when op is 'ui'")
+                            write_prop_str(mut w, "package", "Optional Android package filter for app-state or logcat")
+                            write_prop_str(mut w, "out_dir", "Optional screenshot output directory confined inside MCP root (for op 'shot')")
+                            write_prop_int_range(mut w, "lines", "Maximum log lines when op is 'logcat' (default 200)", 1i64, 2000i64)
+                            let levels: Vec<str> = ["V", "D", "I", "W", "E", "F"]
+                            write_prop_str_enum(mut w, "level", "Minimum logcat severity level when op is 'logcat'", levels.view_of())
+                            let buffers: Vec<str> = ["main", "system", "crash", "all"]
+                            write_prop_str_enum(mut w, "buffer", "Logcat ring buffer when op is 'logcat' (default main)", buffers.view_of())
+                            write_prop_str(mut w, "flow_file", "Absolute path to flow JSON regular file inside MCP root (for op 'replay')")
+                            w.field_object("flow_json") { mut w =>
+                                w.field_str("description", "Inline version 1 flow JSON object or JSON string (for op 'replay')")
+                            }
+                            write_prop_bool(mut w, "capture_on_error", "Capture UI tree and screenshot if a replay step fails")
+                            write_prop_bool(mut w, "no_fallback_coords", "Disable coordinate fallback during replay")
+                            write_prop_int_range(mut w, "timeout_ms", "Overall replay timeout in ms (default 30000)", 1i64, 60_000i64)
+                            write_prop_bool(mut w, "force", "Required for mutating fleet operations (unless dry_run: true) and overrides owner guard on agent-owned targets (default false)")
+                            write_prop_bool(mut w, "dry_run", "Preview fleet plan without executing mutations (default false)")
+                        }
+                        let req: Vec<str> = ["op"]
                         write_required_array(mut w, req.view_of())
                         w.field_bool("additionalProperties", false)
                     }
