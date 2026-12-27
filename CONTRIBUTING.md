@@ -4,7 +4,7 @@ Contributions are welcome. Keep pull requests focused and tested.
 
 ## Development workflow
 
-1. Install [Blood](https://github.com/anomalyco/blood) `0.0.23`.
+1. Install [Blood](https://github.com/anomalyco/blood) `0.0.25`.
 2. Run the verification gate before opening a PR:
 
    ```bash

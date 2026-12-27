@@ -1,0 +1,22 @@
+{
+  "cmd/cradle/main.blood": 2916,
+  "cmd/cradle-gui/app.blood": 2327,
+  "cmd/cradle-gui/gui_phase3_tests.blood": 1025,
+  "cmd/cradle-gui/gui_tests.blood": 4396,
+  "cmd/cradle-gui/main.blood": 2294,
+  "pkg/core/core_tests.blood": 3919,
+  "pkg/core/hydraulics_ipc.blood": 831,
+  "pkg/core/hydraulics_mux.blood": 2558,
+  "pkg/core/mcp.blood": 3914,
+  "pkg/core/mcp_phase3_tests.blood": 1048,
+  "pkg/core/mcp_schemas.blood": 1157,
+  "pkg/core/phase3_core_tests.blood": 758,
+  "pkg/core/wave3.blood": 1585,
+  "pkg/providers/hydraulics_mux_client.blood": 779,
+  "pkg/providers/ios_phase3_tests.blood": 1661,
+  "pkg/providers/mcp_phase3_tests.blood": 1560,
+  "pkg/providers/mcp_server.blood": 1852,
+  "pkg/providers/providers.blood": 7198,
+  "pkg/providers/providers_tests.blood": 11516,
+  "pkg/providers/runner.blood": 2714
+}

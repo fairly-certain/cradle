@@ -1,0 +1,37 @@
+# Verified repo invariants for `cradle`, consumed locally by Offcut.
+
+[[artifacts]]
+ecosystem = "repo"
+name = "cradle"
+version = "local"
+knowledge_class = "private-org"
+
+[[notes]]
+target = "repo:cradle@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "pkg/core (cradle_core) must stay pure (needs {} only; zero filesystem, process, network, or clock calls). Route all host I/O through service Runner in pkg/providers and keep Runner.Live and worker-safe Runner.Worker (no std.sys.Env) in sync."
+fix = "Place pure models/parsing/guards in pkg/core and host execution behind service Runner."
+path_globs = ["pkg/core/**", "pkg/providers/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:cradle@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Apache-2.0 clean-room boundary: never link, embed, or vendor GPL tools (pymobiledevice3, ios-pilot). Never shell-interpolate untrusted serials, URLs, or peer names into sh -c; quote SSH argv via posix_single_quote / join_ssh_argv."
+fix = "Invoke external GPL tools strictly as optional subprocesses on PATH and quote SSH args explicitly."
+path_globs = ["pkg/**", "cmd/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:cradle@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Tag every (seed: u64) test with @tag(\"fuzz\") and every test using extern service, std.os.Libc, std.sys.Host, std.perf.now_ns, or fork { with @tag(\"uncached\"). Keep blood-lint.json allow empty and Blood files under 750 lines (or their shrinking ceiling in scripts/file-size-owed.json)."
+fix = "Run make hygiene and make check before committing."
+path_globs = ["pkg/**", "cmd/**", "scripts/file-size-owed.json", "blood-lint.json"]
+trust = "human-authored"

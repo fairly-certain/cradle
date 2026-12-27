@@ -20,6 +20,9 @@ RULE_NO_VM_ENGINE = "no-vm-engine-on-sim-pkgs"
 RULE_TAG_UNCACHEABLE = "tag-uncacheable-tests"
 RULE_NO_LINT_ALLOWLIST = "no-lint-allowlist-regressions"
 RULE_AGENTS_DOCS_SYNC = "agents-docs-sync"
+RULE_FILE_SIZE_RATCHET = "file-size-ratchet"
+FILE_SIZE_CAP = 750
+FILE_SIZE_OWED_REL = "scripts/file-size-owed.json"
 
 NO_FULL_LTO_TARGETS = frozenset(
     {
@@ -2764,6 +2767,80 @@ def check_lint_allowlist(root: Path, findings: List[Finding]) -> None:
             )
 
 
+def _load_strict_json_object(path: Path, relpath: str, rule: str, findings: List[Finding]) -> Optional[Dict[str, object]]:
+    import json
+
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        findings.append(Finding(relpath=relpath, line=1, rule=rule, message=f"failed to read {relpath}: {exc}"))
+        return None
+
+    def _reject_dup_keys(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
+        obj: Dict[str, object] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            obj[k] = v
+        return obj
+
+    def _reject_constant(tok: str) -> object:
+        raise ValueError(f"non-standard JSON constant {tok!r}")
+
+    try:
+        data = json.loads(
+            raw,
+            object_pairs_hook=_reject_dup_keys,
+            parse_constant=_reject_constant,
+        )
+    except json.JSONDecodeError as exc:
+        findings.append(Finding(relpath=relpath, line=exc.lineno or 1, rule=rule, message=f"invalid JSON: {exc.msg}"))
+        return None
+    except ValueError as exc:
+        findings.append(Finding(relpath=relpath, line=1, rule=rule, message=f"invalid JSON: {exc}"))
+        return None
+
+    if not isinstance(data, dict):
+        findings.append(Finding(relpath=relpath, line=1, rule=rule, message=f"{relpath} root must be a JSON object"))
+        return None
+    return data
+
+
+def check_file_size_ratchet(root: Path, findings: List[Finding]) -> None:
+    owed_path = root / FILE_SIZE_OWED_REL
+    owed: Dict[str, int] = {}
+    if owed_path.exists() or owed_path.is_symlink():
+        data = _load_strict_json_object(owed_path, FILE_SIZE_OWED_REL, RULE_FILE_SIZE_RATCHET, findings)
+        if data is None:
+            return
+        for key, val in data.items():
+            if not isinstance(val, int) or isinstance(val, bool) or val <= FILE_SIZE_CAP:
+                findings.append(
+                    Finding(
+                        relpath=FILE_SIZE_OWED_REL,
+                        line=1,
+                        rule=RULE_FILE_SIZE_RATCHET,
+                        message=f"ceiling for {key!r} must be an integer > {FILE_SIZE_CAP}, got {val!r}",
+                    )
+                )
+                continue
+            owed[key] = val
+
+    skip_dirs = {".git", "upstream", "build", ".cache", "target"}
+    for p in sorted(root.rglob("*.blood")):
+        if any(part in skip_dirs for part in p.parts):
+            continue
+        rel = p.relative_to(root).as_posix()
+        lines = p.read_bytes().count(b"\n")
+        cap = owed.get(rel, FILE_SIZE_CAP)
+        if lines > cap:
+            if rel in owed:
+                msg = f"{rel} has {lines} lines (owed ceiling {cap}; oversized files may only shrink)"
+            else:
+                msg = f"{rel} has {lines} lines (new file cap {FILE_SIZE_CAP})"
+            findings.append(Finding(relpath=rel, line=1, rule=RULE_FILE_SIZE_RATCHET, message=msg))
+
+
 def check_agents_docs(root: Path, findings: List[Finding]) -> None:
     path = root / "AGENTS.md"
     if not path.is_file():
@@ -2796,6 +2873,7 @@ def run_checks(root: Path) -> List[Finding]:
     check_workflows(root, findings)
     check_uncacheable_tests(root, findings)
     check_lint_allowlist(root, findings)
+    check_file_size_ratchet(root, findings)
     check_agents_docs(root, findings)
     return findings
 
@@ -3563,6 +3641,26 @@ def run_self_test() -> int:
                 ("pkg/core/attr_helper.blood", 7, RULE_TAG_UNCACHEABLE),
                 ("scripts/chained_wrap.sh", 13, RULE_NO_VM_ENGINE),
                 ("scripts/chained_wrap.sh", 14, RULE_NO_FILE_TEST),
+            ],
+            f"unexpected findings: {fs}",
+        ),
+    )
+
+    # 16b. File-size ratchet: new file > 750L fails, owed file growing past ceiling fails,
+    #      owed file at/below ceiling passes.
+    f_fs = _clean_fixture_files()
+    f_fs["scripts/file-size-owed.json"] = '{"pkg/core/big_ok.blood": 760, "pkg/core/big_grew.blood": 760}\n'
+    f_fs["pkg/core/big_ok.blood"] = "// line\n" * 760
+    f_fs["pkg/core/big_grew.blood"] = "// line\n" * 761
+    f_fs["pkg/core/new_big.blood"] = "// line\n" * 751
+    check_case(
+        "file-size-ratchet",
+        f_fs,
+        lambda fs: _assert(
+            sorted((f.relpath, f.rule) for f in fs)
+            == [
+                ("pkg/core/big_grew.blood", RULE_FILE_SIZE_RATCHET),
+                ("pkg/core/new_big.blood", RULE_FILE_SIZE_RATCHET),
             ],
             f"unexpected findings: {fs}",
         ),
