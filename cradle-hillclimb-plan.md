@@ -90,8 +90,23 @@ Live profiling on Linux (`actuallymaybe-linux`) and Apple Silicon Mac (`ssh mac`
    - Migrate hand-maintained JSON tool parameter schemas in `pkg/core/mcp.blood` to Blood `0.0.25`'s `std.JsonSchema` (evaluating `pkg/mcp` compatibility while preserving Cradle's strict duplicate-key rejection, managed-session scoping, and owner-guard policy layer).
    - Expose read-only MCP Resources (`device://<slug>/info`, `device://<slug>/ui`, `device://<slug>/screenshot`, `device://<slug>/logs`) and subscribe to Hydraulics v4 `HYD1_STREAM_EVENTS` to emit MCP `notifications/resources/updated` on activity/crash transitions (zero agent polling).
 2. **Unified Android + iOS Agent Experience in `cradle mcp`:**
-   - Extend `bundle_failure`, `screenshot --annotate/--diff-against` (reusing platform-agnostic RGBA diff / SoM pipeline), `get_logs`, `open_url`, and `launch_app` to iOS simulators (`xcrun simctl`) and physical iOS (`ios-pilot` external CLI, preserving Apache-2.0 clean-room boundary).
+   - Extend `bundle_failure`, `screenshot --diff-against` (reusing platform-agnostic RGBA RGB-only diff pipeline), `get_logs`, `open_url`, and `launch_app` across Android, iOS simulators (`xcrun simctl`), and physical iOS (`ios-pilot` external CLI, preserving Apache-2.0 clean-room boundary).
    - Return structured capability metadata per device in `list_devices` so coding agents know upfront which tools are available on each Android or iOS target without trial-and-error failures.
+
+| Capability | Android (`hydraulics` / `mux`) | iOS Simulator (`xcrun simctl`) | Physical iOS (`ios-pilot` CLI) |
+|---|---|---|---|
+| `device_info` | Yes (daemon / fallback) | Yes (`cradle-describe`) | Yes (`cradle-describe`; `ios-pilot info` via `logs`) |
+| `ui_tree` / `--compact` / `--diff` | Yes | No | No |
+| `screenshot` (PNG) | Yes | Yes (`simctl io screenshot -`) | Yes (`ios-pilot shot`, UDID verified; local `pymobiledevice3` fallback) |
+| `screenshot --diff-against` | Yes | Yes (RGB-only, pre-read baseline, atomic staging) | Yes (RGB-only, pre-read baseline, atomic staging) |
+| `screenshot --format`/`--max-size`/`--crop`/`--annotate`/`--node` | Yes | No (`Unsupported`) | No (`Unsupported`) |
+| `tap` / `type` / `key` | Yes | No | Yes (`ios-pilot`, UDID verified; printable ASCII + `--` separator for `type`) |
+| `open_url` | Yes | Yes (`simctl openurl`, RFC 3986 validated) | No (`Unsupported`) |
+| `launch_app` / `force_stop` | Yes | Yes (`simctl terminate` + `launch`; dry-run previews both) | Yes (`ios-pilot launch [--kill]`, UDID verified) |
+| `get_logs` | Yes (all buffers, level, pid, tag, since_ms) | Yes (`main` buffer only; `since_ms`, `pid`, `level`, compact filter, caller timeout) | No (`Unsupported`; `cradle logs` returns `ios-pilot info` / `devicectl` details) |
+| `bundle_failure` | Yes (atomic whole-dir staging; UI, shot, logcat, app_state, optional ring) | Yes (atomic whole-dir staging; shot, `simctl_logs.json`, `device_info.json`; UI degraded, ring skipped) | Yes (atomic whole-dir staging, UDID verified; shot, `device_info.json` with `info` + `telemetry --samples 1`; UI & logs degraded, ring skipped) |
+| MCP Resources (`resources/list` & `read`) | Yes (`info`, `ui`, `screenshot`, `logs`; managed mode: `info` & `logs` only via `device://managed/<encoded>/...`) | Yes (`info`, `screenshot`, `logs`) | Yes (`info`, `screenshot`) |
+| MCP `resources/subscribe` push | Yes (standalone Android with mux enabled; bounded exponential reconnect) | No (`Unsupported`) | No (`Unsupported`) |
 
 ### Testable Outcomes
 - All 20+ MCP tool schemas generated/verified via `std.JsonSchema` with zero manual schema drift and full round-trip contract tests.

@@ -1,0 +1,1048 @@
+namespace cradle_core
+
+priv fn p3_collect_str_array(arr_c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = Vec.new<str>()
+    let iter = arr_c
+    loop {
+        let .Some(el) = iter.next_elem()? else { break }
+        out.push(el.as_str()?)
+    }
+    out
+}
+
+priv fn p3_assert_str_vec_eq(got: [str], want: [str]) {
+    assert got.len() == want.len()
+    let i: u64 = 0u64
+    while i < want.len() {
+        assert got[i] == want[i]
+        i += 1u64
+    }
+}
+
+priv fn p3_assert_prop_enum(props_c: std.json.Cursor, prop_name: str, want: [str]) fails { std.json.Bad } {
+    let .Some(pc) = props_c.get_field(prop_name)? else {
+        assert false
+        return ()
+    }
+    assert pc.field("type")?.as_str()? == "string"
+    let .Some(ec) = pc.get_field("enum")? else {
+        assert false
+        return ()
+    }
+    let got = p3_collect_str_array(ec)?
+    p3_assert_str_vec_eq(got.view_of(), want)
+}
+
+priv fn p3_expected_required_keys(tool_name: str) -> Vec<str> {
+    if tool_name == "list_devices" { return [] }
+    if tool_name == "tap" { return ["target", "x", "y"] }
+    if tool_name == "swipe" { return ["target", "x1", "y1", "x2", "y2"] }
+    if tool_name == "type_text" { return ["target", "text"] }
+    if tool_name == "press_key" { return ["target", "key"] }
+    if tool_name == "open_url" { return ["target", "url"] }
+    if tool_name == "launch_app" { return ["target", "package"] }
+    if tool_name == "act" { return ["target", "action"] }
+    if tool_name == "run_batch" { return ["target", "steps"] }
+    if tool_name == "fleet_run" { return ["op"] }
+    ["target"]
+}
+
+test "phase3 std.JsonSchema emits complete Draft 2020-12 schemas for all 20 MCP tools" {
+    let registered = all_mcp_tool_names()
+    assert registered.len() == 20u64
+    assert mcp_tool_input_schema_json("no_such_tool").is_none()
+
+    let list_json = format_mcp_tools_list_result(.Int(42i64))
+    assert is_valid_json_object(list_json)
+
+    let root = std.json.Cursor.new(list_json)
+    let tools_c = root.field("result")?.field("tools")?
+    let seen: Vec<str> = Vec.new<str>()
+
+    loop {
+        let .Some(tool_c) = tools_c.next_elem()? else { break }
+        let name = tool_c.field("name")?.as_str()?
+        let desc = tool_c.field("description")?.as_str()?
+        assert !desc.is_empty()
+        seen.push(name.clone())
+
+        // Standalone helper matches embedded schema exactly.
+        let .Some(standalone_json) = mcp_tool_input_schema_json(name) else {
+            assert false
+            return ()
+        }
+        assert is_valid_json_object(standalone_json)
+        let standalone_c = std.json.Cursor.new(standalone_json)
+        assert standalone_c.field("type")?.as_str()? == "object"
+        assert standalone_c.field("additionalProperties")?.as_bool()? == false
+
+        let schema_c = tool_c.field("inputSchema")?
+        assert schema_c.field("type")?.as_str()? == "object"
+        assert schema_c.field("additionalProperties")?.as_bool()? == false
+
+        let props_c = schema_c.field("properties")?
+        let prop_count: u64 = 0u64
+        let iter = props_c
+        loop {
+            let .Some(f) = iter.next_field()? else { break }
+            let prop_desc = f.value.field("description")?.as_str()?
+            assert !prop_desc.is_empty()
+            prop_count += 1u64
+        }
+        assert prop_count > 0u64
+
+        // Exact required array check.
+        let want_req = p3_expected_required_keys(name)
+        let req_opt = schema_c.get_field("required")?
+        if want_req.is_empty() {
+            match req_opt {
+                .None => ()
+                .Some(rc) => {
+                    let got_req = p3_collect_str_array(rc)?
+                    assert got_req.is_empty()
+                }
+            }
+        } else {
+            let .Some(rc) = req_opt else {
+                assert false
+                return ()
+            }
+            let got_req = p3_collect_str_array(rc)?
+            p3_assert_str_vec_eq(got_req.view_of(), want_req.view_of())
+        }
+
+        // Tool-specific enum and bound constraints.
+        if name == "screenshot" {
+            let fmts: Vec<str> = ["png", "jpeg", "webp"]
+            p3_assert_prop_enum(props_c, "format", fmts.view_of())?
+            let dt = props_c.field("diff_threshold")?
+            assert dt.field("type")?.as_str()? == "number"
+            assert dt.opt_f64("minimum")? == .Some(0.0)
+            assert dt.opt_f64("maximum")? == .Some(1.0)
+            let ms = props_c.field("max_size")?
+            assert ms.opt_u64("minimum")? == .Some(0u64)
+            assert ms.opt_u64("maximum")? == .Some(65535u64)
+            let da_desc = props_c.field("diff_against")?.field("description")?.as_str()?
+            assert da_desc.contains("Android, iOS simulators, and physical iOS")
+            assert !da_desc.contains("(requires hydraulics)")
+        } else if name == "act" {
+            let actions: Vec<str> = ["tap", "long-press", "long_press", "fill", "scroll-to", "scroll_to"]
+            p3_assert_prop_enum(props_c, "action", actions.view_of())?
+            let dirs: Vec<str> = ["down", "up", "left", "right"]
+            p3_assert_prop_enum(props_c, "direction", dirs.view_of())?
+            assert props_c.get_field("enabled")?.is_some()
+            let ref_prop = props_c.field("ref")?
+            assert ref_prop.field("pattern")?.as_str()? == "^@e[1-9][0-9]*$"
+            assert props_c.get_field("id")?.is_some()
+            assert props_c.get_field("desc")?.is_some()
+            assert props_c.get_field("class")?.is_some()
+        } else if name == "wait_for" {
+            let conds: Vec<str> = ["present", "gone", "enabled", "focused"]
+            p3_assert_prop_enum(props_c, "condition", conds.view_of())?
+            assert props_c.get_field("enabled")?.is_none()
+            let ref_prop = props_c.field("ref")?
+            assert ref_prop.field("pattern")?.as_str()? == "^@e[1-9][0-9]*$"
+        } else if name == "run_batch" {
+            let steps = props_c.field("steps")?
+            assert steps.field("type")?.as_str()? == "array"
+            assert steps.opt_u64("minItems")? == .Some(1u64)
+            assert steps.opt_u64("maxItems")? == .Some(32u64)
+            assert steps.field("items")?.field("type")?.as_str()? == "object"
+        } else if name == "get_logs" {
+            let levels: Vec<str> = ["V", "D", "I", "W", "E", "F"]
+            p3_assert_prop_enum(props_c, "level", levels.view_of())?
+            let buffers: Vec<str> = ["main", "system", "crash", "all"]
+            p3_assert_prop_enum(props_c, "buffer", buffers.view_of())?
+            let to = props_c.field("timeout_ms")?
+            assert to.opt_u64("default")? == .Some(3000u64)
+            assert to.opt_u64("minimum")? == .Some(500u64)
+            assert to.opt_u64("maximum")? == .Some(5000u64)
+        } else if name == "app_state" {
+            let to = props_c.field("timeout_ms")?
+            assert to.opt_u64("default")? == .Some(3000u64)
+            assert to.opt_u64("minimum")? == .Some(500u64)
+            assert to.opt_u64("maximum")? == .Some(5000u64)
+        } else if name == "fleet_run" {
+            let ops: Vec<str> = ["device-info", "ui", "shot", "app-state", "logcat", "replay"]
+            p3_assert_prop_enum(props_c, "op", ops.view_of())?
+            let levels: Vec<str> = ["V", "D", "I", "W", "E", "F"]
+            p3_assert_prop_enum(props_c, "level", levels.view_of())?
+            let buffers: Vec<str> = ["main", "system", "crash", "all"]
+            p3_assert_prop_enum(props_c, "buffer", buffers.view_of())?
+            assert props_c.get_field("all")?.is_some()
+            assert props_c.field("targets")?.field("type")?.as_str()? == "array"
+        }
+    }
+
+    p3_assert_str_vec_eq(seen.view_of(), registered.view_of())
+}
+
+test "phase3 managed tools/list preserves filtering with std.JsonSchema" {
+    let info = ManagedSessionInfo {
+        device_id: "local:emulator-5554",
+        serial: "emulator-5554",
+        name: "Managed Android",
+        platform: "android",
+        boot_id: "boot-1",
+        fence: 1u64,
+        capabilities: ["observe", "control", "app_lifecycle", "open_action"],
+        allowed_packages: ["com.example.app"],
+        allowed_open_prefixes: ["https://example.test/"],
+    }
+
+    let rw_json = format_managed_mcp_tools_list_result(.Int(1i64), info, true)
+    assert is_valid_json_object(rw_json)
+    let rw_tools = std.json.Cursor.new(rw_json).field("result")?.field("tools")?
+    let rw_names: Vec<str> = Vec.new<str>()
+    loop {
+        let .Some(el) = rw_tools.next_elem()? else { break }
+        rw_names.push(el.field("name")?.as_str()?)
+        assert el.field("inputSchema")?.field("additionalProperties")?.as_bool()? == false
+    }
+    let want_rw: Vec<str> = [
+        "list_devices", "device_info", "tap", "swipe", "type_text",
+        "press_key", "open_url", "launch_app", "get_logs", "app_state",
+    ]
+    p3_assert_str_vec_eq(rw_names.view_of(), want_rw.view_of())
+
+    let ro_json = format_managed_mcp_tools_list_result(.Int(2i64), info, false)
+    assert is_valid_json_object(ro_json)
+    let ro_tools = std.json.Cursor.new(ro_json).field("result")?.field("tools")?
+    let ro_names: Vec<str> = Vec.new<str>()
+    loop {
+        let .Some(el) = ro_tools.next_elem()? else { break }
+        ro_names.push(el.field("name")?.as_str()?)
+    }
+    let want_ro: Vec<str> = ["list_devices", "device_info", "get_logs", "app_state"]
+    p3_assert_str_vec_eq(ro_names.view_of(), want_ro.view_of())
+}
+
+test "phase3 iOS bundle ID validation and tool call parsing" {
+    assert is_valid_android_package("com.example.app_1")
+    assert !is_valid_android_package("dev.example.my-app")
+    assert is_valid_ios_bundle_id("com.apple.mobilesafari")
+    assert is_valid_ios_bundle_id("dev.example.my-app")
+    assert !is_valid_ios_bundle_id("")
+    assert !is_valid_ios_bundle_id(".com.example")
+    assert !is_valid_ios_bundle_id("com.example.")
+    assert !is_valid_ios_bundle_id("-com.example")
+    assert !is_valid_ios_bundle_id("com.example-")
+    assert !is_valid_ios_bundle_id("com..example")
+    assert !is_valid_ios_bundle_id("com.example app")
+    assert is_valid_app_identifier("dev.example.my-app")
+    assert is_valid_app_identifier("com.example.android_app")
+
+    let launch_ios = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"launch_app","arguments":{"target":"sim-iphone","package":"dev.example.my-app","dry_run":true}}}"#
+    match parse_mcp_request(launch_ios) {
+        .ToolsCall { call: .LaunchApp { package_name, .. }, .. } => assert package_name == "dev.example.my-app"
+        _ => assert false,
+    }
+
+    let bundle_ios = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bundle_failure","arguments":{"target":"sim-iphone","package":"dev.example.my-app"}}}"#
+    match parse_mcp_request(bundle_ios) {
+        .ToolsCall { call: .BundleFailure { package_name, .. }, .. } => assert package_name == "dev.example.my-app"
+        _ => assert false,
+    }
+
+    let fleet_ios = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"app-state","all":true,"package":"dev.example.my-app"}}}"#
+    match parse_mcp_request(fleet_ios) {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_PARAMS
+        _ => assert false,
+    }
+}
+
+test "phase3 initialize advertises MCP resources capabilities conditionally" {
+    let init_json = format_mcp_initialize_result(.Int(1i64), MCP_PROTOCOL_VERSION_2025)
+    assert is_valid_json_object(init_json)
+    let res_caps = std.json.Cursor.new(init_json).field("result")?.field("capabilities")?.field("resources")?
+    assert res_caps.field("subscribe")?.as_bool()? == true
+    assert res_caps.field("listChanged")?.as_bool()? == false
+
+    let init_ro = format_mcp_initialize_result(.Int(10i64), MCP_PROTOCOL_VERSION_2025, .ReadOnly)
+    assert is_valid_json_object(init_ro)
+    let init_ro_caps = std.json.Cursor.new(init_ro).field("result")?.field("capabilities")?.field("resources")?
+    assert init_ro_caps.field("subscribe")?.as_bool()? == false
+    assert init_ro_caps.field("listChanged")?.as_bool()? == false
+
+    let init_dis = format_mcp_initialize_result(.Int(11i64), MCP_PROTOCOL_VERSION_2025, .Disabled)
+    assert is_valid_json_object(init_dis)
+    let init_dis_caps = std.json.Cursor.new(init_dis).field("result")?.field("capabilities")?
+    assert init_dis_caps.get_field("resources")?.is_none()
+
+    let managed_no_res = format_mcp_initialize_result_with_instructions(
+        .Int(2i64),
+        MCP_PROTOCOL_VERSION_2025,
+        "managed",
+        .Disabled,
+    )
+    assert is_valid_json_object(managed_no_res)
+    let caps_no = std.json.Cursor.new(managed_no_res).field("result")?.field("capabilities")?
+    assert caps_no.get_field("resources")?.is_none()
+
+    let managed_no_sub = format_mcp_initialize_result_with_instructions(
+        .Int(3i64),
+        MCP_PROTOCOL_VERSION_2025,
+        "managed",
+        .ReadOnly,
+    )
+    assert is_valid_json_object(managed_no_sub)
+    let res_no_sub = std.json.Cursor.new(managed_no_sub).field("result")?.field("capabilities")?.field("resources")?
+    assert res_no_sub.field("subscribe")?.as_bool()? == false
+    assert res_no_sub.field("listChanged")?.as_bool()? == false
+}
+
+test "phase3 parse_mcp_resource_uri validates device URIs strictly" {
+    assert encode_mcp_resource_segment("local:emulator-5554") == "local%3Aemulator-5554"
+    assert encode_mcp_resource_segment("a%b~c._-") == "a%25b~c._-"
+    assert format_managed_mcp_resource_uri("local:emulator-5554", .Info) == "device://managed/local%3Aemulator-5554/info"
+
+    match parse_mcp_resource_uri("device://pixel-9/info") {
+        .Ok(u) => {
+            assert u.slug == "pixel-9"
+            assert u.kind == .Info
+            assert u.uri == "device://pixel-9/info"
+            assert McpResourceKind.mime_type(u.kind) == "application/json"
+        }
+        .Err(_) => assert false,
+    }
+    // Standalone URIs strictly disallow ':' in host segment (RFC 3986).
+    assert parse_mcp_resource_uri("device://local:emulator-5554/screenshot").is_err()
+    assert parse_mcp_resource_uri("device://local:emulator-5554/info").is_err()
+
+    // Managed URIs round-trip all RFC 3986 unreserved characters (including `~`, e.g. `lab~1`)
+    // and valid percent-encoded non-control characters identically between list and read.
+    let rt_ids: Vec<str> = [
+        "lab~1",
+        "local:emulator-5554",
+        "a%b~c._-",
+        "user@host:5555",
+        "pool/emu 1",
+    ]
+    let ri: u64 = 0u64
+    while ri < rt_ids.len() {
+        let dev_id = rt_ids[ri]
+        let uri = format_managed_mcp_resource_uri(dev_id, .Info)
+        match parse_mcp_resource_uri(uri) {
+            .Ok(u) => {
+                assert u.slug == dev_id
+                assert u.kind == .Info
+                assert u.uri == uri
+            }
+            .Err(_) => assert false,
+        }
+        ri += 1u64
+    }
+    assert format_managed_mcp_resource_uri("lab~1", .Info) == "device://managed/lab~1/info"
+    assert format_managed_mcp_resource_uri("a%b~c._-", .Info) == "device://managed/a%25b~c._-/info"
+
+    // 40-char UTF-8 'é' (80 raw UTF-8 bytes -> 240 encoded bytes -> 262-byte /info URI) and
+    // 64-char UTF-8 'é' (128 raw UTF-8 bytes -> 384 encoded bytes -> 412-byte /screenshot URI)
+    // MUST round-trip cleanly; >128 decoded bytes (65 'é' = 130 bytes, or 129 ASCII) MUST reject.
+    let e40 = ""
+    let ei: u64 = 0u64
+    while ei < 40u64 {
+        e40.push("é")
+        ei += 1u64
+    }
+    assert e40.len() == 80u64
+    let e40_uri = format_managed_mcp_resource_uri(e40, .Info)
+    assert e40_uri.len() == 262u64
+    match parse_mcp_resource_uri(e40_uri) {
+        .Ok(u) => {
+            assert u.slug == e40
+            assert u.kind == .Info
+            assert u.uri == e40_uri
+        }
+        .Err(_) => assert false,
+    }
+    let e64 = ""
+    let ei64: u64 = 0u64
+    while ei64 < 64u64 {
+        e64.push("é")
+        ei64 += 1u64
+    }
+    assert e64.len() == 128u64
+    let e64_uri = format_managed_mcp_resource_uri(e64, .Screenshot)
+    assert e64_uri.len() == 412u64
+    match parse_mcp_resource_uri(e64_uri) {
+        .Ok(u) => {
+            assert u.slug == e64
+            assert u.kind == .Screenshot
+            assert u.uri == e64_uri
+        }
+        .Err(_) => assert false,
+    }
+    let e65 = e64.clone()
+    e65.push("é")
+    assert e65.len() == 130u64
+    assert parse_mcp_resource_uri(format_managed_mcp_resource_uri(e65, .Info)).is_err()
+    let ascii129 = ""
+    let ai129: u64 = 0u64
+    while ai129 < 129u64 {
+        ascii129.push("a")
+        ai129 += 1u64
+    }
+    assert parse_mcp_resource_uri(format_managed_mcp_resource_uri(ascii129, .Info)).is_err()
+
+    match parse_mcp_resource_uri("device://managed/local%3Aemulator-5554/screenshot") {
+        .Ok(u) => {
+            assert u.slug == "local:emulator-5554"
+            assert u.kind == .Screenshot
+            assert u.uri == "device://managed/local%3Aemulator-5554/screenshot"
+            assert McpResourceKind.mime_type(u.kind) == "image/png"
+        }
+        .Err(_) => assert false,
+    }
+    // Lowercase percent-encoding canonicalizes to uppercase %3A.
+    match parse_mcp_resource_uri("device://managed/local%3aemulator-5554/logs") {
+        .Ok(u) => {
+            assert u.slug == "local:emulator-5554"
+            assert u.kind == .Logs
+            assert u.uri == "device://managed/local%3Aemulator-5554/logs"
+        }
+        .Err(_) => assert false,
+    }
+    match parse_mcp_resource_uri("device://sim.ios_1/ui") {
+        .Ok(u) => {
+            assert u.kind == .Ui
+            assert McpResourceKind.as_str(u.kind) == "ui"
+        }
+        .Err(_) => assert false,
+    }
+    match parse_mcp_resource_uri("device://pixel-9/logs") {
+        .Ok(u) => {
+            assert u.kind == .Logs
+            assert McpResourceKind.as_str(u.kind) == "logs"
+        }
+        .Err(_) => assert false,
+    }
+
+    assert parse_mcp_resource_uri("").is_err()
+    assert parse_mcp_resource_uri("file:///etc/passwd").is_err()
+    assert parse_mcp_resource_uri("http://pixel-9/info").is_err()
+    assert parse_mcp_resource_uri("device://../info").is_err()
+    assert parse_mcp_resource_uri("device://a..b/info").is_err()
+    assert parse_mcp_resource_uri("device://./info").is_err()
+    assert parse_mcp_resource_uri("device://pixel-9/info/extra").is_err()
+    assert parse_mcp_resource_uri("device://other/pixel-9/info").is_err()
+    assert parse_mcp_resource_uri("device://managed/local:emulator-5554/info").is_err()
+    assert parse_mcp_resource_uri("device://managed/local%3/info").is_err()
+    assert parse_mcp_resource_uri("device://managed/local%ZZ/info").is_err()
+    assert parse_mcp_resource_uri("device://managed/local%00emu/info").is_err()
+    assert parse_mcp_resource_uri("device://managed/local%0Aemu/info").is_err()
+    assert parse_mcp_resource_uri("device://managed/local%7Femu/info").is_err()
+    assert parse_mcp_resource_uri("device://managed/local%FFemu/info").is_err()
+    assert parse_mcp_resource_uri("device://managed/%2E%2E/info").is_err()
+    assert parse_mcp_resource_uri("device://managed/a%2E.b/info").is_err()
+    assert parse_mcp_resource_uri("device://managed//info").is_err()
+    assert parse_mcp_resource_uri("device:///info").is_err()
+    assert parse_mcp_resource_uri("device://pixel-9/").is_err()
+    assert parse_mcp_resource_uri("device://pixel-9/info?x=1").is_err()
+    assert parse_mcp_resource_uri("device://pixel-9/info#frag").is_err()
+    assert parse_mcp_resource_uri("device://pixel\\9/info").is_err()
+    assert parse_mcp_resource_uri("device://pixel 9/info").is_err()
+    assert parse_mcp_resource_uri("device://pixel\n9/info").is_err()
+    assert parse_mcp_resource_uri("device://pixel-9/shell").is_err()
+}
+
+test "phase3 parse_mcp_request routes resources methods and rejects malformed inputs" {
+    assert parse_mcp_request(r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#) == .ResourcesList { id: .Int(1i64) }
+    assert parse_mcp_request(r#"{"jsonrpc":"2.0","id":2,"method":"resources/templates/list","params":{}}"#) == .ResourcesTemplatesList { id: .Int(2i64) }
+    assert parse_mcp_request(r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"device://pixel-9/ui"}}"#) == .ResourcesRead { id: .Int(3i64), uri: "device://pixel-9/ui" }
+    assert parse_mcp_request(r#"{"jsonrpc":"2.0","id":4,"method":"resources/subscribe","params":{"uri":"device://managed/local%3Aemulator-5554/logs"}}"#) == .ResourcesSubscribe { id: .Int(4i64), uri: "device://managed/local%3Aemulator-5554/logs" }
+    assert parse_mcp_request(r#"{"jsonrpc":"2.0","id":5,"method":"resources/unsubscribe","params":{"uri":"device://pixel-9/screenshot"}}"#) == .ResourcesUnsubscribe { id: .Int(5i64), uri: "device://pixel-9/screenshot" }
+
+    match parse_mcp_request(r#"{"jsonrpc":"2.0","id":6,"method":"resources/subscribe","params":{"uri":"device://local:emulator-5554/logs"}}"#) {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_PARAMS
+        _ => assert false,
+    }
+
+    match parse_mcp_request(r#"{"jsonrpc":"2.0","id":6,"method":"resources/list","params":[]}"#) {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_PARAMS
+        _ => assert false,
+    }
+    match parse_mcp_request(r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"device://../info"}}"#) {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_PARAMS
+        _ => assert false,
+    }
+    match parse_mcp_request(r#"{"jsonrpc":"2.0","id":8,"method":"resources/subscribe","params":{"uri":"device://pixel-9/info","extra":1}}"#) {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_PARAMS
+        _ => assert false,
+    }
+    match parse_mcp_request(r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"device://pixel-9/info","uri":"device://pixel-9/ui"}}"#) {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_REQUEST
+        _ => assert false,
+    }
+    match parse_mcp_request(r#"{"jsonrpc":"2.0","id":10,"method":"resources/read"}"#) {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_PARAMS
+        _ => assert false,
+    }
+}
+
+test "phase3 resource listing filters by capabilities and formatters emit valid JSON" {
+    let offline = Target {
+        name: "offline-phone",
+        serial: "SEROFF",
+        platform: "android",
+        location: "usb",
+        transport: "usb",
+        state: "offline",
+        owner: "",
+        model: "Pixel",
+        peer: "",
+        capabilities: ["ui", "shot", "logcat"],
+        limitations: [],
+    }
+    assert target_mcp_resources(offline).is_empty()
+
+    let partial = Target {
+        name: "sim-ios",
+        serial: "UDID-1",
+        platform: "ios",
+        location: "local",
+        transport: "simctl",
+        state: "ready",
+        owner: "",
+        model: "iPhone 17",
+        peer: "",
+        capabilities: ["shot"],
+        limitations: [],
+    }
+    let partial_res = target_mcp_resources(partial)
+    assert partial_res.len() == 2u64
+    assert partial_res[0].uri == "device://sim-ios/info"
+    assert partial_res[1].uri == "device://sim-ios/screenshot"
+    assert partial_res[1].mime_type == "image/png"
+
+    let full = Target {
+        name: "pixel-9",
+        serial: "SER1",
+        platform: "android",
+        location: "usb",
+        transport: "usb",
+        state: "ready",
+        owner: "",
+        model: "Pixel 9",
+        peer: "",
+        capabilities: ["ui", "shot", "logcat"],
+        limitations: [],
+    }
+    let full_res = target_mcp_resources(full)
+    assert full_res.len() == 4u64
+
+    let no_obs = ManagedSessionInfo {
+        device_id: "local:emulator-5554",
+        serial: "emulator-5554",
+        name: "Managed",
+        platform: "android",
+        boot_id: "b1",
+        fence: 1u64,
+        capabilities: ["control"],
+        allowed_packages: [],
+        allowed_open_prefixes: [],
+    }
+    assert managed_session_mcp_resources(no_obs).is_empty()
+
+    let obs = ManagedSessionInfo {
+        device_id: "local:emulator-5554",
+        serial: "emulator-5554",
+        name: "Managed",
+        platform: "android",
+        boot_id: "b1",
+        fence: 1u64,
+        capabilities: ["observe"],
+        allowed_packages: [],
+        allowed_open_prefixes: [],
+    }
+    let obs_res = managed_session_mcp_resources(obs)
+    assert obs_res.len() == 2u64
+    assert obs_res[0].uri == "device://managed/local%3Aemulator-5554/info"
+    assert obs_res[1].uri == "device://managed/local%3Aemulator-5554/logs"
+
+    let mtpl_on = format_managed_mcp_resource_templates_list_result(.Int(21i64), obs)
+    assert is_valid_json_object(mtpl_on)
+    let mtpl_arr = std.json.Cursor.new(mtpl_on).field("result")?.field("resourceTemplates")?
+    let mtpl_uris: Vec<str> = Vec.new<str>()
+    loop {
+        let .Some(el) = mtpl_arr.next_elem()? else { break }
+        mtpl_uris.push(el.field("uriTemplate")?.as_str()?)
+    }
+    let want_mtpl: Vec<str> = ["device://managed/{device_id}/info", "device://managed/{device_id}/logs"]
+    p3_assert_str_vec_eq(mtpl_uris.view_of(), want_mtpl.view_of())
+
+    let mtpl_off = format_managed_mcp_resource_templates_list_result(.Int(22i64), no_obs)
+    assert is_valid_json_object(mtpl_off)
+    let mtpl_off_arr = std.json.Cursor.new(mtpl_off).field("result")?.field("resourceTemplates")?
+    assert mtpl_off_arr.next_elem()?.is_none()
+
+    let list_json = format_mcp_resources_list_result(.Int(1i64), full_res.view_of())
+    assert is_valid_json_object(list_json)
+    let list_res = std.json.Cursor.new(list_json).field("result")?.field("resources")?
+    assert list_res.next_elem()?.is_some()
+
+    let tpl_on = format_mcp_resource_templates_list_result(.Int(2i64), true)
+    assert is_valid_json_object(tpl_on)
+    let tpl_arr = std.json.Cursor.new(tpl_on).field("result")?.field("resourceTemplates")?
+    let tpl_count: u64 = 0u64
+    loop {
+        let .Some(el) = tpl_arr.next_elem()? else { break }
+        assert el.field("uriTemplate")?.as_str()?.starts_with("device://{slug}/")
+        tpl_count += 1u64
+    }
+    assert tpl_count == 4u64
+
+    let tpl_off = format_mcp_resource_templates_list_result(.Int(3i64), false)
+    assert is_valid_json_object(tpl_off)
+    let tpl_off_arr = std.json.Cursor.new(tpl_off).field("result")?.field("resourceTemplates")?
+    assert tpl_off_arr.next_elem()?.is_none()
+
+    let text_json = format_mcp_resource_read_text_result(.Int(4i64), "device://pixel-9/info", "application/json", "{\"ok\":true}")
+    assert is_valid_json_object(text_json)
+    let tc = std.json.Cursor.new(text_json).field("result")?.field("contents")?.index(0u64)?
+    assert tc.field("uri")?.as_str()? == "device://pixel-9/info"
+    assert tc.field("mimeType")?.as_str()? == "application/json"
+    assert tc.field("text")?.as_str()? == "{\"ok\":true}"
+
+    let blob_json = format_mcp_resource_read_blob_result(.Int(5i64), "device://pixel-9/screenshot", "image/png", "iVBORw0KGgo=")
+    assert is_valid_json_object(blob_json)
+    let bc = std.json.Cursor.new(blob_json).field("result")?.field("contents")?.index(0u64)?
+    assert bc.field("uri")?.as_str()? == "device://pixel-9/screenshot"
+    assert bc.field("mimeType")?.as_str()? == "image/png"
+    assert bc.field("blob")?.as_str()? == "iVBORw0KGgo="
+
+    let notif_json = format_mcp_resource_updated_notification("device://pixel-9/ui")
+    assert is_valid_json_object(notif_json)
+    let nc = std.json.Cursor.new(notif_json)
+    assert nc.field("jsonrpc")?.as_str()? == "2.0"
+    assert nc.field("method")?.as_str()? == "notifications/resources/updated"
+    assert nc.field("params")?.field("uri")?.as_str()? == "device://pixel-9/ui"
+}
+
+priv fn p3_json_is_strict_int(c: std.json.Cursor) -> bool {
+    let k_opt: Option<std.json.Kind> = try { c.kind()? }
+    if k_opt != .Some(.Number) {
+        return false
+    }
+    let raw_opt: Option<[u8]> = try { c.raw()? }
+    let .Some(raw) = raw_opt else { return false }
+    if raw.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '.' || b == 'e' || b == 'E' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn p3_json_scalar_eq(a: std.json.Cursor, b: std.json.Cursor) -> bool {
+    let ka_opt: Option<std.json.Kind> = try { a.kind()? }
+    let kb_opt: Option<std.json.Kind> = try { b.kind()? }
+    let .Some(ka) = ka_opt else { return false }
+    let .Some(kb) = kb_opt else { return false }
+    if ka != kb {
+        return false
+    }
+    match ka {
+        .Null => true
+        .Bool => {
+            let va: Option<bool> = try { a.as_bool()? }
+            let vb: Option<bool> = try { b.as_bool()? }
+            va.is_some() && va == vb
+        }
+        .Str => {
+            let va: Option<str> = try { a.as_str()? }
+            let vb: Option<str> = try { b.as_str()? }
+            va.is_some() && va == vb
+        }
+        .Number => {
+            let va: Option<f64> = try { a.as_f64()? }
+            let vb: Option<f64> = try { b.as_f64()? }
+            va.is_some() && va == vb
+        }
+        _ => false
+    }
+}
+
+priv fn p3_json_matches_type(inst: std.json.Cursor, want: str) -> bool {
+    let k_opt: Option<std.json.Kind> = try { inst.kind()? }
+    let .Some(k) = k_opt else { return false }
+    if want == "object" { return k == .Object }
+    if want == "array" { return k == .Array }
+    if want == "string" { return k == .Str }
+    if want == "boolean" { return k == .Bool }
+    if want == "null" { return k == .Null }
+    if want == "number" { return k == .Number }
+    if want == "integer" { return p3_json_is_strict_int(inst) }
+    false
+}
+
+priv fn p3_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    match try c.get_field(key) {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+priv fn p3_next_elem_opt(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    match try c.next_elem() {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+priv fn p3_next_field_opt(mut c: std.json.Cursor) -> Option<std.json.Field> {
+    match try c.next_field() {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+priv fn p3_schema_valid(inst: std.json.Cursor, schema: std.json.Cursor) -> bool {
+    let sk_opt: Option<std.json.Kind> = try { schema.kind()? }
+    match sk_opt {
+        .Some(.Bool) => {
+            let b_opt: Option<bool> = try { schema.as_bool()? }
+            return b_opt == .Some(true)
+        }
+        .Some(.Object) => ()
+        _ => return false
+    }
+
+    if p3_opt_field(schema, "type") is .Some(tc) {
+        let t_opt: Option<str> = try { tc.as_str()? }
+        let .Some(want_t) = t_opt else { return false }
+        if !p3_json_matches_type(inst, want_t) {
+            return false
+        }
+    }
+
+    if p3_opt_field(schema, "const") is .Some(cc) {
+        if !p3_json_scalar_eq(inst, cc) {
+            return false
+        }
+    }
+
+    if p3_opt_field(schema, "enum") is .Some(ec) {
+        let iter = ec
+        let matched = false
+        loop {
+            let .Some(el) = p3_next_elem_opt(mut iter) else { break }
+            if p3_json_scalar_eq(inst, el) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+
+    let ik_opt: Option<std.json.Kind> = try { inst.kind()? }
+    let .Some(ik) = ik_opt else { return false }
+
+    if ik == .Str {
+        let s_opt: Option<str> = try { inst.as_str()? }
+        let .Some(s) = s_opt else { return false }
+        if p3_opt_field(schema, "minLength") is .Some(mlc) {
+            let ml_opt: Option<u64> = try { mlc.as_u64()? }
+            let .Some(ml) = ml_opt else { return false }
+            if s.len() < ml {
+                return false
+            }
+        }
+        if p3_opt_field(schema, "maxLength") is .Some(mxc) {
+            let mx_opt: Option<u64> = try { mxc.as_u64()? }
+            let .Some(mx) = mx_opt else { return false }
+            if s.len() > mx {
+                return false
+            }
+        }
+        if p3_opt_field(schema, "pattern") is .Some(pc) {
+            let pat_opt: Option<str> = try { pc.as_str()? }
+            let .Some(pat) = pat_opt else { return false }
+            if pat == "^@e[1-9][0-9]*$" {
+                if !is_valid_ui_ref(s) {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+    }
+
+    if ik == .Number {
+        let val_opt: Option<f64> = try { inst.as_f64()? }
+        let .Some(v) = val_opt else { return false }
+        if p3_opt_field(schema, "minimum") is .Some(mc) {
+            let mn_opt: Option<f64> = try { mc.as_f64()? }
+            if mn_opt is .Some(mn) {
+                if v < mn { return false }
+            }
+        }
+        if p3_opt_field(schema, "maximum") is .Some(mc) {
+            let mx_opt: Option<f64> = try { mc.as_f64()? }
+            if mx_opt is .Some(mx) {
+                if v > mx { return false }
+            }
+        }
+    }
+
+    if ik == .Array {
+        let count: u64 = 0u64
+        let items_opt = p3_opt_field(schema, "items")
+        let iter = inst
+        loop {
+            let .Some(el) = p3_next_elem_opt(mut iter) else { break }
+            if items_opt is .Some(ic) {
+                if !p3_schema_valid(el, ic) {
+                    return false
+                }
+            }
+            count += 1u64
+        }
+        if p3_opt_field(schema, "minItems") is .Some(mic) {
+            let mi_opt: Option<u64> = try { mic.as_u64()? }
+            if mi_opt is .Some(mi) {
+                if count < mi { return false }
+            }
+        }
+        if p3_opt_field(schema, "maxItems") is .Some(mxc) {
+            let mx_opt: Option<u64> = try { mxc.as_u64()? }
+            if mx_opt is .Some(mx) {
+                if count > mx { return false }
+            }
+        }
+    }
+
+    if ik == .Object {
+        if p3_opt_field(schema, "required") is .Some(rc) {
+            let riter = rc
+            loop {
+                let .Some(rel) = p3_next_elem_opt(mut riter) else { break }
+                let rname_opt: Option<str> = try { rel.as_str()? }
+                let .Some(rname) = rname_opt else { return false }
+                if p3_opt_field(inst, rname).is_none() {
+                    return false
+                }
+            }
+        }
+        let props_opt = p3_opt_field(schema, "properties")
+        let addl_opt = p3_opt_field(schema, "additionalProperties")
+        let forbid_addl = match addl_opt {
+            .Some(ac) => {
+                let b_opt: Option<bool> = try { ac.as_bool()? }
+                b_opt == .Some(false)
+            }
+            .None => false
+        }
+        if props_opt.is_some() || forbid_addl {
+            let fiter = inst
+            loop {
+                let .Some(f) = p3_next_field_opt(mut fiter) else { break }
+                let k_opt: Option<str> = try { f.key_str()? }
+                let .Some(k) = k_opt else { return false }
+                let ps_opt: Option<std.json.Cursor> = match props_opt {
+                    .Some(pc) => p3_opt_field(pc, k)
+                    .None => .None
+                }
+                match ps_opt {
+                    .Some(ps) => {
+                        if !p3_schema_valid(f.value, ps) {
+                            return false
+                        }
+                    }
+                    .None => {
+                        if forbid_addl {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if p3_opt_field(schema, "not") is .Some(nc) {
+        if p3_schema_valid(inst, nc) {
+            return false
+        }
+    }
+
+    if p3_opt_field(schema, "allOf") is .Some(ac) {
+        let aiter = ac
+        loop {
+            let .Some(sub) = p3_next_elem_opt(mut aiter) else { break }
+            if !p3_schema_valid(inst, sub) {
+                return false
+            }
+        }
+    }
+
+    if p3_opt_field(schema, "anyOf") is .Some(ac) {
+        let aiter = ac
+        let ok = false
+        loop {
+            let .Some(sub) = p3_next_elem_opt(mut aiter) else { break }
+            if p3_schema_valid(inst, sub) {
+                ok = true
+                break
+            }
+        }
+        if !ok {
+            return false
+        }
+    }
+
+    if p3_opt_field(schema, "oneOf") is .Some(oc) {
+        let oiter = oc
+        let matches: u64 = 0u64
+        loop {
+            let .Some(sub) = p3_next_elem_opt(mut oiter) else { break }
+            if p3_schema_valid(inst, sub) {
+                matches += 1u64
+            }
+        }
+        if matches != 1u64 {
+            return false
+        }
+    }
+
+    if p3_opt_field(schema, "if") is .Some(ic) {
+        if p3_opt_field(schema, "then") is .Some(tc) {
+            if p3_schema_valid(inst, ic) && !p3_schema_valid(inst, tc) {
+                return false
+            }
+        }
+    }
+
+    true
+}
+
+priv fn p3_assert_schema_matches_parser(tool_name: str, args_json: str, want_ok: bool) {
+    let .Some(schema_json) = mcp_tool_input_schema_json(tool_name) else {
+        assert false
+        return ()
+    }
+    let schema_ok = p3_schema_valid(
+        std.json.Cursor.new(args_json),
+        std.json.Cursor.new(schema_json),
+    )
+    let rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool_name\",\"arguments\":$args_json}}"
+    let runtime_ok = match parse_mcp_request(rpc) {
+        .ToolsCall { .. } => true
+        _ => false
+    }
+    assert schema_ok == want_ok
+    assert runtime_ok == want_ok
+}
+
+test "phase3 M9 tightened JSON schemas agree 100% with parse_mcp_request" {
+    // 1. run_batch
+    p3_assert_schema_matches_parser("run_batch", r#"{"target":"p","steps":[{"op":"tap","x":1,"y":2}]}"#, true)
+    p3_assert_schema_matches_parser("run_batch", r#"{"target":"p","steps":[{"op":"shot"}]}"#, true)
+    p3_assert_schema_matches_parser("run_batch", r#"{"target":"p","steps":[{"op":"shell"}]}"#, false)
+    p3_assert_schema_matches_parser("run_batch", r#"{"target":"p","steps":[{}]}"#, false)
+    p3_assert_schema_matches_parser("run_batch", r#"{"target":"p","steps":[]}"#, false)
+
+    // 2. replay_flow
+    p3_assert_schema_matches_parser("replay_flow", r#"{"target":"p","flow_file":"/tmp/flow.json"}"#, true)
+    p3_assert_schema_matches_parser("replay_flow", r#"{"target":"p","flow_json":{"version":1,"steps":[{"op":"wait_idle"}]}}"#, true)
+    p3_assert_schema_matches_parser("replay_flow", r#"{"target":"p","flow_json":"{\"version\":1,\"steps\":[{\"op\":\"wait_idle\"}]}"}"#, true)
+    p3_assert_schema_matches_parser("replay_flow", r#"{"target":"p"}"#, false)
+    p3_assert_schema_matches_parser("replay_flow", r#"{"target":"p","flow_file":""}"#, false)
+    p3_assert_schema_matches_parser("replay_flow", r#"{"target":"p","flow_json":""}"#, false)
+    p3_assert_schema_matches_parser("replay_flow", r#"{"target":"p","flow_json":{}}"#, false)
+    p3_assert_schema_matches_parser("replay_flow", r#"{"target":"p","flow_json":{"version":1,"steps":[]}}"#, false)
+    p3_assert_schema_matches_parser("replay_flow", r#"{"target":"p","flow_json":123}"#, false)
+    p3_assert_schema_matches_parser("replay_flow", r#"{"target":"p","flow_file":"/tmp/flow.json","flow_json":{"version":1,"steps":[{"op":"wait_idle"}]}}"#, false)
+
+    // 3. fleet_run
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"ui","targets":["p1"]}"#, true)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"ui","all":true}"#, true)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"ui","all":true,"targets":[]}"#, true)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"ui","targets":["p1"],"all":false}"#, true)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"ui","targets":["p1"],"all":true}"#, false)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"ui","all":false}"#, false)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"ui"}"#, false)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"ui","targets":[]}"#, false)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"ui","targets":[""]}"#, false)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"ui","all":true,"flow_file":"/tmp/f.json"}"#, false)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"ui","all":true,"flow_json":{"version":1,"steps":[{"op":"wait_idle"}]}}"#, false)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"replay","all":true}"#, false)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"replay","all":true,"flow_json":{}}"#, false)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"replay","all":true,"flow_json":{"version":1,"steps":[]}}"#, false)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"replay","all":true,"flow_file":"/tmp/f.json"}"#, true)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"replay","all":true,"flow_json":{"version":1,"steps":[{"op":"wait_idle"}]}}"#, true)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"replay","targets":["p1"],"flow_json":"{\"version\":1,\"steps\":[{\"op\":\"wait_idle\"}]}"}"#, true)
+    p3_assert_schema_matches_parser("fleet_run", r#"{"op":"replay","all":true,"flow_file":"/tmp/f.json","flow_json":{"version":1,"steps":[{"op":"wait_idle"}]}}"#, false)
+
+    // 4. act
+    p3_assert_schema_matches_parser("act", r#"{"target":"p","action":"tap","text":"OK"}"#, true)
+    p3_assert_schema_matches_parser("act", r#"{"target":"p","action":"tap","clickable":true}"#, true)
+    p3_assert_schema_matches_parser("act", r#"{"target":"p","action":"tap","enabled":true}"#, true)
+    p3_assert_schema_matches_parser("act", r#"{"target":"p","action":"tap","ref":"@e1"}"#, true)
+    p3_assert_schema_matches_parser("act", r#"{"target":"p","action":"tap","snapshot_id":"s1","ref":"@e1"}"#, true)
+    p3_assert_schema_matches_parser("act", r#"{"target":"p","action":"fill","text":"Email","value":""}"#, true)
+    p3_assert_schema_matches_parser("act", r#"{"target":"p","action":"tap"}"#, false)
+    p3_assert_schema_matches_parser("act", r#"{"target":"p","action":"tap","clickable":false}"#, false)
+    p3_assert_schema_matches_parser("act", r#"{"target":"p","action":"tap","ref":"@e"}"#, false)
+    p3_assert_schema_matches_parser("act", r#"{"target":"p","action":"tap","ref":"@e0"}"#, false)
+    p3_assert_schema_matches_parser("act", r#"{"target":"p","action":"tap","text":"OK","ref":"@e0"}"#, false)
+    p3_assert_schema_matches_parser("act", r#"{"target":"p","action":"tap","ref":"@e01"}"#, false)
+    p3_assert_schema_matches_parser("act", r#"{"target":"p","action":"fill","text":"Email"}"#, false)
+    p3_assert_schema_matches_parser("act", r#"{"target":"p","action":"tap","snapshot_id":"s1","text":"OK"}"#, false)
+
+    // 5. wait_for
+    p3_assert_schema_matches_parser("wait_for", r#"{"target":"p","activity":"MainActivity"}"#, true)
+    p3_assert_schema_matches_parser("wait_for", r#"{"target":"p","clickable":true}"#, true)
+    p3_assert_schema_matches_parser("wait_for", r#"{"target":"p","snapshot_id":"s1","ref":"@e1"}"#, true)
+    p3_assert_schema_matches_parser("wait_for", r#"{"target":"p"}"#, false)
+    p3_assert_schema_matches_parser("wait_for", r#"{"target":"p","enabled":true}"#, false)
+    p3_assert_schema_matches_parser("wait_for", r#"{"target":"p","ref":"@e"}"#, false)
+    p3_assert_schema_matches_parser("wait_for", r#"{"target":"p","ref":"@e0"}"#, false)
+    p3_assert_schema_matches_parser("wait_for", r#"{"target":"p","activity":"MainActivity","ref":"@e0"}"#, false)
+    p3_assert_schema_matches_parser("wait_for", r#"{"target":"p","snapshot_id":"s1","text":"OK"}"#, false)
+
+    // 6. screenshot node ref
+    p3_assert_schema_matches_parser("screenshot", r#"{"target":"p","node":"@e1"}"#, true)
+    p3_assert_schema_matches_parser("screenshot", r#"{"target":"p","node":"@e0"}"#, false)
+}
+
+test "phase3 M11 is_valid_open_url enforces RFC 3986 scheme without whitespace or controls" {
+    assert is_valid_open_url("myapp://home")
+    assert is_valid_open_url("https://example.com/a?x=1")
+    assert is_valid_open_url("mailto:user@example.com")
+    assert is_valid_open_url("tel:+1234")
+    assert is_valid_open_url("custom+v1.2-beta://open")
+
+    assert !is_valid_open_url("")
+    assert !is_valid_open_url("   ")
+    assert !is_valid_open_url("example.com")
+    assert !is_valid_open_url("://foo")
+    assert !is_valid_open_url("1abc://foo")
+    assert !is_valid_open_url("http_bad://foo")
+    assert !is_valid_open_url("https:")
+    assert !is_valid_open_url("https://x\ny")
+    assert !is_valid_open_url("https://a b")
+
+    match parse_mcp_request(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"open_url","arguments":{"target":"p","url":"custom+v1.2-beta://open"}}}"#) {
+        .ToolsCall { call: .OpenUrl { url, .. }, .. } => assert url == "custom+v1.2-beta://open"
+        _ => assert false,
+    }
+    match parse_mcp_request(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open_url","arguments":{"target":"p","url":"example.com"}}}"#) {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_PARAMS
+        _ => assert false,
+    }
+    match parse_mcp_request(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"open_url","arguments":{"target":"p","url":"https://a b"}}}"#) {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_PARAMS
+        _ => assert false,
+    }
+    match parse_mcp_request(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"open_url","arguments":{"target":"p","url":"https:"}}}"#) {
+        .Error { code, .. } => assert code == JSONRPC_INVALID_PARAMS
+        _ => assert false,
+    }
+}

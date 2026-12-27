@@ -1,0 +1,1554 @@
+namespace cradle_providers
+
+priv fn p3_sample_png_bytes() -> Vec<u8> {
+    [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8, 0x00u8, 0x01u8, 0x02u8, 0xffu8]
+}
+
+priv fn p3_send_all(fd: std.os.Fd, payload: str) -> bool needs { std.sys.Net } {
+    let data: [u8] = payload
+    let sent: u64 = 0u64
+    while sent < data.len() {
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_vectored2(fd, data[sent..data.len()], b"")?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0u64) => return false
+            .Ok(n) => sent += n
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .Other { code } && code == std.os.EINTR {
+                    continue
+                }
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn p3_read_line(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } {
+    loop {
+        let raw = rx.view_of()
+        let found: Option<u64> = loop (i: u64 = 0u64) {
+            if i >= raw.len() { break .None }
+            if raw[i] == '\n' { break .Some(i) }
+            continue(i + 1u64)
+        }
+        if found is .Some(pos) {
+            let line = try { std.text.from_utf8_slice(raw[0..pos])? } catch { std.Malformed { .. } => return .None }
+            let rem = raw.len() - (pos + 1u64)
+            let tail = std.bytes.Bytes.with_capacity(rem)
+            if rem > 0u64 {
+                tail.push_bytes(rx.view_range(pos + 1u64, raw.len()))
+            }
+            rx = move tail
+            return .Some(line)
+        }
+        if rx.len() > 65_536u64 {
+            return .None
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut rx, 4_096u64)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0u64) => return .None
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .Other { code } && code == std.os.EINTR {
+                    continue
+                }
+                return .None
+            }
+        }
+    }
+}
+
+priv fn p3_wait_eof(fd: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let _ = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let sink = std.bytes.Bytes.with_capacity(256u64)
+    let deadline_ns = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+    loop {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            return false
+        }
+        events.clear()
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000u64))
+        sink.clear()
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut sink, 256u64)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0u64) => return true
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock || (kind is .Other { code } && code == std.os.EINTR) {
+                    continue
+                }
+                return true
+            }
+        }
+    }
+}
+
+priv fn p3_extract_content_field(resp_json: str, field: str) -> Option<str> {
+    let root = std.json.Cursor.new(resp_json)
+    let res_c = match try root.get_field("result") {
+        .Ok(.Some(v)) => v
+        _ => return .None
+    }
+    let contents_c = match try res_c.get_field("contents") {
+        .Ok(.Some(v)) => v
+        _ => return .None
+    }
+    let first_c = match try contents_c.next_elem() {
+        .Ok(.Some(v)) => v
+        _ => return .None
+    }
+    match try first_c.opt_str(field) {
+        .Ok(v) => v
+        _ => .None
+    }
+}
+
+priv fn p3_extract_notif_uri(notif_json: str) -> Option<str> {
+    let root = std.json.Cursor.new(notif_json)
+    let method = match try root.opt_str("method") {
+        .Ok(.Some(m)) => m
+        _ => return .None
+    }
+    if method != "notifications/resources/updated" {
+        return .None
+    }
+    let params_c = match try root.get_field("params") {
+        .Ok(.Some(v)) => v
+        _ => return .None
+    }
+    match try params_c.opt_str("uri") {
+        .Ok(v) => v
+        _ => .None
+    }
+}
+
+priv layer Phase3McpRunner(
+    adb_devices_out: str,
+    simctl_json: str,
+    mux_sock_env: str,
+    no_mux_env: str,
+    cradle_no_mux_env: str,
+    move removed_files: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    move mux_connect_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 2 && args[0] == "devices" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: adb_devices_out.clone(),
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "ssh" && !simctl_json.is_empty() && args.len() > 0u64 {
+            let script = args[args.len() - 1u64]
+            if script.contains("xcrun devicectl") {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "__CRADLE_DEVICECTL__\n${simctl_json}\n__CRADLE_DEVICECTL_RC__\n0\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if script.contains("__CRADLE_ADB__") {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "__CRADLE_ADB__\nList of devices attached\n__CRADLE_MDNS__\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+        }
+        if program == "hydraulics" && args.contains("device-info") {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"model\":\"Pixel 9\",\"sdk\":35}\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.contains("ui") {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"snapshot_id\":\"s1\",\"nodes\":[{\"ref\":\"@e1\",\"text\":\"Sign in\"}]}\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.contains("logcat") {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"entries\":[{\"level\":\"I\",\"tag\":\"App\",\"message\":\"ready\"}]}\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.contains("snapshot") {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"bytes\":12,\"width\":10,\"height\":10,\"format\":\"png\"}\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0u32 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 1 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "HYDRAULICS_MUX_SOCKET" && !mux_sock_env.is_empty() {
+            return .Some(mux_sock_env.clone())
+        }
+        if key == "HYDRAULICS_NO_MUX" && !no_mux_env.is_empty() {
+            return .Some(no_mux_env.clone())
+        }
+        if key == "CRADLE_NO_MUX" && !cradle_no_mux_env.is_empty() {
+            return .Some(cradle_no_mux_env.clone())
+        }
+        .None
+    }
+    fn file_exists(path: str) -> bool {
+        path.contains(".cradle-res-") || path.ends_with(".png")
+    }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn read_file_bytes(path: str, _max_bytes: u64) -> Result<Vec<u8>, ProviderError> {
+        if path.ends_with(".png") {
+            .Ok(p3_sample_png_bytes())
+        } else {
+            .Err(err_exec_failed("fs", "unexpected read_file_bytes '$path'"))
+        }
+    }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { true }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0xabu8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(path: str) -> Option<str> {
+        if path.starts_with("/") { .Some(path.clone()) } else { .None }
+    }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(path: str) {
+        std.sync.Shared.with_mutex(removed_files, |mut v| { v.push(path.clone()) })
+    }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> {
+        .Err("Unavailable")
+    }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> {
+        std.sync.Shared.with(mux_connect_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        .Err("ConnectUnavailable")
+    }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> {
+        std.sync.Shared.with(mux_connect_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        .Err("ConnectUnavailable")
+    }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+priv layer Phase3ManagedResourceRunner(
+    session_info_reply: str,
+    shot_reply: str,
+): Runner {
+    fn run(_program: str, move _args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "blocked", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0u32 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 1 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "blocked", timed_out: false, missing: true }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> {
+        if payload.contains("\"op\":\"session_info\"") {
+            return .Ok(session_info_reply.clone())
+        }
+        if payload.contains("\"tool\":\"screenshot\"") {
+            return .Ok(shot_reply.clone())
+        }
+        .Ok("{\"ok\":true,\"data\":\"ok\"}")
+    }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> {
+        .Err("ConnectUnavailable")
+    }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> {
+        .Err("ConnectUnavailable")
+    }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+test "mcp phase3 resources/list and templates/list standalone and managed" {
+    let adb_out = "List of devices attached\nSERUSB01 device usb:1-2 model:Pixel_9 device:tokay transport_id:1\n"
+    let devicectl_table = """
+Name              Hostname   Identifier                                    State      Model                    Reality
+---------------   --------   -------------------------------------------   --------   ----------------------   ---------
+iPhone Ready                 11111111-2222-3333-4444-555555555555 (UDID)   booted     iPhone 17 (iPhone18,3)   simulated
+iPhone Stopped               99999999-2222-3333-4444-555555555555 (UDID)   shutdown   iPhone 17 (iPhone18,3)   simulated
+"""
+    let removed = std.sync.Shared.new_mutex(Vec.new<str>())
+    let mux_calls = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_mutex(move removed)
+    defer std.sync.Shared.release_atomic(move mux_calls)
+
+    let cfg = cradle_core.default_config()
+    cfg.peers = ["mac"]
+    let srv = McpServerConfig {
+        config: cfg,
+        allow_control: false,
+        auto_mux: false,
+        shot_dir: "/tmp/cradle-p3-shots",
+    }
+    provide { Phase3McpRunner(adb_out, devicectl_table, "", "", "", std.sync.Shared.share(removed), std.sync.Shared.share(mux_calls)) } {
+        let disc = discover_all_with(srv.config)
+        let android_slug = ""
+        let ready_ios_slug = ""
+        let stopped_ios_slug = ""
+        let i: u64 = 0u64
+        while i < disc.targets.len() {
+            let t = disc.targets[i]
+            if t.serial == "SERUSB01" { android_slug = t.name.clone() }
+            if t.serial == "11111111-2222-3333-4444-555555555555" { ready_ios_slug = t.name.clone() }
+            if t.serial == "99999999-2222-3333-4444-555555555555" { stopped_ios_slug = t.name.clone() }
+            i += 1u64
+        }
+        assert !android_slug.is_empty()
+        assert !ready_ios_slug.is_empty()
+        assert !stopped_ios_slug.is_empty()
+
+        let .Some(list_json) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}", srv) else { assert false; return }
+        assert list_json.contains("device://${android_slug}/info")
+        assert list_json.contains("device://${android_slug}/ui")
+        assert list_json.contains("device://${android_slug}/screenshot")
+        assert list_json.contains("device://${android_slug}/logs")
+        assert list_json.contains("device://${ready_ios_slug}/info")
+        assert list_json.contains("device://${ready_ios_slug}/screenshot")
+        assert list_json.contains("device://${ready_ios_slug}/logs")
+        assert !list_json.contains("device://${ready_ios_slug}/ui")
+        assert !list_json.contains("device://${stopped_ios_slug}/info")
+
+        let .Some(tmpl_json) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/templates/list\"}", srv) else { assert false; return }
+        assert tmpl_json.contains("device://{slug}/info")
+        assert tmpl_json.contains("device://{slug}/ui")
+        assert tmpl_json.contains("device://{slug}/screenshot")
+        assert tmpl_json.contains("device://{slug}/logs")
+    }
+
+    let managed_srv = McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control: false,
+        auto_mux: false,
+        managed_session_socket: "/run/user/1000/sw-mobile-p3.sock",
+    }
+    let obs_info = "{\"ok\":true,\"device_id\":\"local:emulator-5554\",\"serial\":\"emulator-5554\",\"name\":\"Managed\",\"platform\":\"android\",\"boot_id\":\"b1\",\"fence\":1,\"capabilities\":[\"observe\"],\"allowed_packages\":[],\"allowed_open_prefixes\":[]}"
+    let no_obs_info = "{\"ok\":true,\"device_id\":\"local:emulator-5554\",\"serial\":\"emulator-5554\",\"name\":\"Managed\",\"platform\":\"android\",\"boot_id\":\"b1\",\"fence\":1,\"capabilities\":[\"control\"],\"allowed_packages\":[],\"allowed_open_prefixes\":[]}"
+    let shot_b64 = std.enc.base64_str(p3_sample_png_bytes().view_of(), .Standard)
+    let shot_reply = "{\"ok\":true,\"blob\":\"$shot_b64\"}"
+
+    provide { Phase3ManagedResourceRunner(obs_info, shot_reply) } {
+        let .Some(init_obs) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", managed_srv) else { assert false; return }
+        assert init_obs.contains("\"resources\":{\"subscribe\":false,\"listChanged\":false}")
+        let .Some(list_obs) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"resources/list\"}", managed_srv) else { assert false; return }
+        assert list_obs.contains("device://managed/local%3Aemulator-5554/info")
+        assert list_obs.contains("device://managed/local%3Aemulator-5554/logs")
+        assert !list_obs.contains("/ui")
+        assert !list_obs.contains("/screenshot")
+        let .Some(tmpl_obs) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"resources/templates/list\"}", managed_srv) else { assert false; return }
+        assert tmpl_obs.contains("device://managed/{device_id}/info")
+        assert tmpl_obs.contains("device://managed/{device_id}/logs")
+        assert !tmpl_obs.contains("/ui")
+        assert !tmpl_obs.contains("/screenshot")
+    }
+
+    provide { Phase3ManagedResourceRunner(no_obs_info, shot_reply) } {
+        let .Some(init_no) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", managed_srv) else { assert false; return }
+        assert !init_no.contains("\"resources\"")
+        let .Some(list_no) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"resources/list\"}", managed_srv) else { assert false; return }
+        assert list_no.contains("\"resources\":[]")
+        let .Some(tmpl_no) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"resources/templates/list\"}", managed_srv) else { assert false; return }
+        assert tmpl_no.contains("\"resourceTemplates\":[]")
+    }
+}
+
+test "mcp phase3 resources/read covers all 4 kinds, base64 PNG roundtrip, managed isolation, and invalid URIs" {
+    let adb_out = "List of devices attached\nSERUSB01 device usb:1-2 model:Pixel_9 device:tokay transport_id:1\n"
+    let removed = std.sync.Shared.new_mutex(Vec.new<str>())
+    let mux_calls = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_mutex(move removed)
+    defer std.sync.Shared.release_atomic(move mux_calls)
+
+    let srv = McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control: false,
+        auto_mux: true,
+        shot_dir: "/tmp/cradle-p3-shots",
+    }
+    let expected_png = p3_sample_png_bytes()
+
+    provide { Phase3McpRunner(adb_out, "", "/tmp/cradle-cap-mux.sock", "", "", std.sync.Shared.share(removed), std.sync.Shared.share(mux_calls)) } {
+        let disc = discover_all_with(srv.config)
+        let slug = disc.targets[0].name.clone()
+
+        let .Some(info_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"device://$slug/info\"}}", srv) else { assert false; return }
+        assert info_r.contains("\"mimeType\":\"application/json\"")
+        assert info_r.contains("Pixel 9")
+
+        let .Some(ui_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"device://$slug/ui\"}}", srv) else { assert false; return }
+        assert ui_r.contains("\"mimeType\":\"application/json\"")
+        assert ui_r.contains("Sign in")
+
+        let .Some(logs_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"device://$slug/logs\"}}", srv) else { assert false; return }
+        assert logs_r.contains("\"mimeType\":\"application/json\"")
+        assert logs_r.contains("ready")
+
+        let .Some(shot_r) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"device://$slug/screenshot\"}}", srv) else { assert false; return }
+        assert shot_r.contains("\"mimeType\":\"image/png\"")
+        let .Some(b64) = p3_extract_content_field(shot_r, "blob") else { assert false; return }
+        let decoded_res: Result<Vec<u8>, std.Malformed> = try { .Ok(std.enc.base64_decode_vec(b64, .Standard)?) } catch { e => .Err(e) }
+        let .Ok(decoded) = decoded_res else { assert false; return }
+        assert decoded.view_of() == expected_png.view_of()
+
+        let .Some(bad_file) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"file:///etc/passwd\"}}", srv) else { assert false; return }
+        assert bad_file.contains("\"error\"")
+        let .Some(bad_trav) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/read\",\"params\":{\"uri\":\"device://../info\"}}", srv) else { assert false; return }
+        assert bad_trav.contains("\"error\"")
+        let .Some(bad_kind) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"resources/read\",\"params\":{\"uri\":\"device://$slug/unknown\"}}", srv) else { assert false; return }
+        assert bad_kind.contains("\"error\"")
+    }
+    let cleaned_count = std.sync.Shared.with_mutex(removed, |mut v| v.len())
+    assert cleaned_count == 1u64
+
+    let managed_srv = McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control: false,
+        auto_mux: false,
+        managed_session_socket: "/run/user/1000/sw-mobile-p3.sock",
+    }
+    let obs_info = "{\"ok\":true,\"device_id\":\"local:emulator-5554\",\"serial\":\"emulator-5554\",\"name\":\"Managed\",\"platform\":\"android\",\"boot_id\":\"b1\",\"fence\":1,\"capabilities\":[\"observe\"],\"allowed_packages\":[],\"allowed_open_prefixes\":[]}"
+    let no_obs_info = "{\"ok\":true,\"device_id\":\"local:emulator-5554\",\"serial\":\"emulator-5554\",\"name\":\"Managed\",\"platform\":\"android\",\"boot_id\":\"b1\",\"fence\":1,\"capabilities\":[\"control\"],\"allowed_packages\":[],\"allowed_open_prefixes\":[]}"
+    let shot_b64 = std.enc.base64_str(expected_png.view_of(), .Standard)
+    let shot_reply = "{\"ok\":true,\"png_b64\":\"$shot_b64\"}"
+
+    provide { Phase3ManagedResourceRunner(obs_info, shot_reply) } {
+        let .Some(m_info) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"resources/read\",\"params\":{\"uri\":\"device://managed/local%3Aemulator-5554/info\"}}", managed_srv) else { assert false; return }
+        assert m_info.contains("\"mimeType\":\"application/json\"")
+        let .Some(m_logs) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"resources/read\",\"params\":{\"uri\":\"device://managed/local%3Aemulator-5554/logs\"}}", managed_srv) else { assert false; return }
+        assert m_logs.contains("\"mimeType\":\"application/json\"")
+        let .Some(m_ui) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"resources/read\",\"params\":{\"uri\":\"device://managed/local%3Aemulator-5554/ui\"}}", managed_srv) else { assert false; return }
+        assert m_ui.contains("\"error\"") && m_ui.contains("Unsupported")
+        let .Some(m_shot) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"resources/read\",\"params\":{\"uri\":\"device://managed/local%3Aemulator-5554/screenshot\"}}", managed_srv) else { assert false; return }
+        assert m_shot.contains("\"error\"") && m_shot.contains("Unsupported")
+        let .Some(m_raw) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"resources/read\",\"params\":{\"uri\":\"device://local:emulator-5554/info\"}}", managed_srv) else { assert false; return }
+        assert m_raw.contains("\"error\"")
+        let .Some(m_unauth) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"resources/read\",\"params\":{\"uri\":\"device://managed/other-device/info\"}}", managed_srv) else { assert false; return }
+        assert m_unauth.contains("TargetNotAuthorized")
+    }
+    provide { Phase3ManagedResourceRunner(no_obs_info, shot_reply) } {
+        let .Some(m_denied) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"resources/read\",\"params\":{\"uri\":\"device://managed/local%3Aemulator-5554/info\"}}", managed_srv) else { assert false; return }
+        assert m_denied.contains("PolicyBlocked")
+    }
+}
+
+priv fn p3_recv_next_notif(
+    registry: view std.sync.Shared<std.sync.Mutex<McpSubRegistry>>,
+    notif_wake: std.sync.Channel<bool>,
+    timeout_ns: u64,
+) -> Option<str> needs { std.sys.Clock } {
+    if pop_next_pending_mcp_notification(registry) is .Some(n) {
+        return .Some(n)
+    }
+    let dl = std.sys.Clock.now().saturating_add(timeout_ns)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= dl {
+            return .None
+        }
+        match notif_wake.recv_timeout(dl - now) {
+            .Ok(_) => {
+                if pop_next_pending_mcp_notification(registry) is .Some(n) {
+                    return .Some(n)
+                }
+            }
+            .Err(_) => return .None
+        }
+    }
+}
+
+test "mcp phase3 loopback private mux.sock push bridge multiplexes, filters events, and closes cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    let proc_pid = std.os.current_pid()
+    let nonce = std.sys.Clock.now() & 0xffff_ffffu64
+    let sock_dir = "/tmp/cm3a-$proc_pid-$nonce"
+    let _ = try { std.sys.Fs.remove_tree(sock_dir)? }
+    let mk_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.create_dir_mode(sock_dir, 0o700u32)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert mk_res.is_ok()
+    defer { let _ = try { std.sys.Fs.remove_tree(sock_dir)? } }
+    let sock_path = std.path.join(sock_dir, "mux.sock")
+
+    let ready_ch = std.sync.Channel.new<bool>(1u64)
+    let sub_req_ch = std.sync.Channel.new<str>(4u64)
+    let trigger_ch = std.sync.Channel.new<u8>(4u64)
+    let eof_ch = std.sync.Channel.new<bool>(1u64)
+    let wake_ch = std.sync.Channel.new<bool>(16u64)
+    let notif_wake = std.sync.Channel.new<bool>(32u64)
+    let registry = std.sync.Shared.new_mutex(McpSubRegistry {})
+    let stop = std.sync.Shared.new_atomic(false)
+    let removed = std.sync.Shared.new_mutex(Vec.new<str>())
+    let mux_calls = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Channel.release(move ready_ch)
+    defer std.sync.Channel.release(move sub_req_ch)
+    defer std.sync.Channel.release(move trigger_ch)
+    defer std.sync.Channel.release(move eof_ch)
+    defer std.sync.Channel.release(move wake_ch)
+    defer std.sync.Channel.release(move notif_wake)
+    defer std.sync.Shared.release_mutex(move registry)
+    defer std.sync.Shared.release_atomic(move stop)
+    defer std.sync.Shared.release_mutex(move removed)
+    defer std.sync.Shared.release_atomic(move mux_calls)
+
+    let adb_out = "List of devices attached\nSERUSB01 device usb:1-2 model:Pixel_9 device:tokay transport_id:1\n"
+    let srv = McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control: false,
+        auto_mux: true,
+        shot_dir: sock_dir.clone(),
+    }
+
+    scope {
+        let mock_srv = fork {
+            let l_opt: Option<std.os.Fd> = try { std.sys.Unix.listen_with_mode(sock_path, 8, 0o600u32)? }
+            if move l_opt is .Some(lfd) {
+                defer std.sys.Net.close_quiet(move lfd)
+                let _ = ready_ch.try_send(true)
+                if (try std.sys.Unix.accept(lfd)) is .Ok(cfd) {
+                    defer std.sys.Net.close_quiet(move cfd)
+                    let rx = std.bytes.Bytes.with_capacity(2048u64)
+                    if p3_read_line(cfd, mut rx) is .Some(line) {
+                        let _ = sub_req_ch.try_send(line)
+                        let _ = p3_send_all(cfd, "{\"event\":\"subscribed\",\"ok\":true,\"serial\":\"SERUSB01\",\"peer\":\"\",\"kinds\":[\"activity\",\"toast\",\"focus\",\"crash\",\"display\"]}\n")
+                        loop {
+                            match trigger_ch.recv_timeout(3_000_000_000u64) {
+                                .Ok(1u8) => {
+                                    let _ = p3_send_all(cfd, "{\"event\":\"device_event\",\"seq\":1,\"ts_ms\":1000,\"serial\":\"SERUSB01\",\"peer\":\"\",\"kind\":\"activity\",\"package\":\"com.example.app\",\"activity\":\"MainActivity\",\"summary\":\"resumed\",\"dropped\":0}\n")
+                                }
+                                .Ok(2u8) => {
+                                    let _ = p3_send_all(cfd, "{\"event\":\"device_event\",\"seq\":2,\"ts_ms\":1010,\"serial\":\"SERUSB01\",\"peer\":\"\",\"kind\":\"crash\",\"package\":\"com.example.app\",\"activity\":\"\",\"summary\":\"boom\",\"dropped\":0}\n")
+                                }
+                                .Ok(3u8) => {
+                                    let _ = p3_send_all(cfd, "{\"event\":\"device_event\",\"seq\":3,\"ts_ms\":1020,\"serial\":\"SERUSB01\",\"peer\":\"\",\"kind\":\"heartbeat\",\"package\":\"\",\"activity\":\"\",\"summary\":\"\",\"dropped\":0}\n")
+                                    let _ = p3_send_all(cfd, "{\"event\":\"device_event\",\"seq\":4,\"ts_ms\":1030,\"serial\":\"SERUSB01\",\"peer\":\"\",\"kind\":\"unknown_kind\",\"package\":\"\",\"activity\":\"\",\"summary\":\"\",\"dropped\":0}\n")
+                                }
+                                _ => break
+                            }
+                        }
+                        let got_eof = p3_wait_eof(cfd)
+                        let _ = eof_ch.try_send(got_eof)
+                    }
+                }
+            }
+        }
+
+        assert ready_ch.recv_timeout(2_000_000_000u64) == .Ok(true)
+
+        let bridge = fork {
+            let b_reg = std.sync.Shared.share(registry)
+            let b_stop = std.sync.Shared.share(stop)
+            defer std.sync.Shared.release_mutex(move b_reg)
+            defer std.sync.Shared.release_atomic(move b_stop)
+            run_mcp_resource_bridge(.Some((sock_path.clone(), true)), b_reg, wake_ch, b_stop, notif_wake)
+        }
+
+        let slug = ""
+        provide { Phase3McpRunner(adb_out, "", sock_path.clone(), "", "", std.sync.Shared.share(removed), std.sync.Shared.share(mux_calls)) } {
+            let disc = discover_all_with(srv.config)
+            slug = disc.targets[0].name.clone()
+            let .Some(s1) = handle_mcp_message_with_subscriptions("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"device://$slug/info\"}}", srv, registry, wake_ch) else { assert false; return }
+            assert s1.contains("\"result\":{}")
+            let .Some(s2) = handle_mcp_message_with_subscriptions("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"device://$slug/ui\"}}", srv, registry, wake_ch) else { assert false; return }
+            assert s2.contains("\"result\":{}")
+            let .Some(s3) = handle_mcp_message_with_subscriptions("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"device://$slug/logs\"}}", srv, registry, wake_ch) else { assert false; return }
+            assert s3.contains("\"result\":{}")
+        }
+
+        // Mock server must receive ONLY ONE subscribe_events request with serial == SERUSB01.
+        let .Ok(sub_line) = sub_req_ch.recv_timeout(2_000_000_000u64) else { assert false; return }
+        assert sub_line.contains("\"op\":\"subscribe_events\"")
+        assert sub_line.contains("\"serial\":\"SERUSB01\"")
+        assert sub_req_ch.recv_timeout(120_000_000u64) == .Err(.Timeout)
+
+        // Activity invalidates info + ui (NOT logs or screenshot).
+        let _ = trigger_ch.try_send(1u8)
+        let .Some(a1) = p3_recv_next_notif(registry, notif_wake, 2_000_000_000u64) else { assert false; return }
+        let .Some(a2) = p3_recv_next_notif(registry, notif_wake, 2_000_000_000u64) else { assert false; return }
+        let .Some(au1) = p3_extract_notif_uri(a1) else { assert false; return }
+        let .Some(au2) = p3_extract_notif_uri(a2) else { assert false; return }
+        assert (au1 == "device://$slug/info" && au2 == "device://$slug/ui")
+            || (au1 == "device://$slug/ui" && au2 == "device://$slug/info")
+        assert p3_recv_next_notif(registry, notif_wake, 80_000_000u64).is_none()
+
+        // Crash invalidates logs + info.
+        let _ = trigger_ch.try_send(2u8)
+        let .Some(c1) = p3_recv_next_notif(registry, notif_wake, 2_000_000_000u64) else { assert false; return }
+        let .Some(c2) = p3_recv_next_notif(registry, notif_wake, 2_000_000_000u64) else { assert false; return }
+        let .Some(cu1) = p3_extract_notif_uri(c1) else { assert false; return }
+        let .Some(cu2) = p3_extract_notif_uri(c2) else { assert false; return }
+        assert (cu1 == "device://$slug/logs" && cu2 == "device://$slug/info")
+            || (cu1 == "device://$slug/info" && cu2 == "device://$slug/logs")
+        assert p3_recv_next_notif(registry, notif_wake, 80_000_000u64).is_none()
+
+        // Heartbeat & unknown_kind emit ZERO notifications.
+        let _ = trigger_ch.try_send(3u8)
+        assert p3_recv_next_notif(registry, notif_wake, 120_000_000u64).is_none()
+
+        // Release server trigger loop, then unsubscribe all 3 URIs -> socket closes cleanly (EOF).
+        trigger_ch.close()
+        provide { Phase3McpRunner(adb_out, "", sock_path.clone(), "", "", std.sync.Shared.share(removed), std.sync.Shared.share(mux_calls)) } {
+            let .Some(u1) = handle_mcp_message_with_subscriptions("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/unsubscribe\",\"params\":{\"uri\":\"device://$slug/info\"}}", srv, registry, wake_ch) else { assert false; return }
+            assert u1.contains("\"result\":{}")
+            let .Some(u2) = handle_mcp_message_with_subscriptions("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/unsubscribe\",\"params\":{\"uri\":\"device://$slug/ui\"}}", srv, registry, wake_ch) else { assert false; return }
+            assert u2.contains("\"result\":{}")
+            let .Some(u3) = handle_mcp_message_with_subscriptions("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/unsubscribe\",\"params\":{\"uri\":\"device://$slug/logs\"}}", srv, registry, wake_ch) else { assert false; return }
+            assert u3.contains("\"result\":{}")
+        }
+
+        assert eof_ch.recv_timeout(2_000_000_000u64) == .Ok(true)
+
+        std.sync.Shared.with(stop, |a| a.store(true, .Release))
+        wake_ch.close()
+        std.tasks.Task.join_ok(move bridge)
+        std.tasks.Task.join_ok(move mock_srv)
+    }
+    }
+}
+
+test "mcp phase3 subscription cap, CRADLE_NO_MUX=1, --no-mux, and insecure 0644 socket rejection" {
+    let lines = std.bytes.Bytes.with_capacity(2048u64)
+    lines.push_str("List of devices attached\n")
+    let di: u64 = 0u64
+    while di < 17u64 {
+        lines.push_str("SERCAP$di device usb:1-$di model:Pixel_$di device:p$di transport_id:${di + 1u64}\n")
+        di += 1u64
+    }
+    let adb_out = lines.to_str() ?? ""
+    let removed = std.sync.Shared.new_mutex(Vec.new<str>())
+    let mux_calls = std.sync.Shared.new_atomic(0u64)
+    let wake_ch = std.sync.Channel.new<bool>(80u64)
+    let registry = std.sync.Shared.new_mutex(McpSubRegistry {})
+    defer std.sync.Shared.release_mutex(move removed)
+    defer std.sync.Shared.release_atomic(move mux_calls)
+    defer std.sync.Channel.release(move wake_ch)
+    defer std.sync.Shared.release_mutex(move registry)
+
+    let srv = McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control: false,
+        auto_mux: true,
+        shot_dir: "/tmp/cradle-p3-shots",
+    }
+
+    provide { Phase3McpRunner(adb_out, "", "/tmp/cradle-cap-mux.sock", "", "", std.sync.Shared.share(removed), std.sync.Shared.share(mux_calls)) } {
+        let disc = discover_all_with(srv.config)
+        assert disc.targets.len() == 17u64
+        let kinds: Vec<str> = ["info", "ui", "screenshot", "logs"]
+        let count: u64 = 0u64
+        let ti: u64 = 0u64
+        while ti < 16u64 {
+            let slug = disc.targets[ti].name
+            let ki: u64 = 0u64
+            while ki < 4u64 {
+                let k = kinds[ki]
+                let req = "{\"jsonrpc\":\"2.0\",\"id\":${count + 1u64},\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"device://$slug/$k\"}}"
+                let .Some(resp) = handle_mcp_message_with_subscriptions(req, srv, registry, wake_ch) else { assert false; return }
+                assert resp.contains("\"result\":{}")
+                count += 1u64
+                ki += 1u64
+            }
+            ti += 1u64
+        }
+        assert count == 64u64
+
+        // Re-subscribing an existing URI is idempotent.
+        let first_slug = disc.targets[0].name
+        let .Some(dup_resp) = handle_mcp_message_with_subscriptions("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"device://$first_slug/info\"}}", srv, registry, wake_ch) else { assert false; return }
+        assert dup_resp.contains("\"result\":{}")
+
+        // 65th unique URI is rejected with subscription cap error.
+        let slug17 = disc.targets[16].name
+        let .Some(cap_resp) = handle_mcp_message_with_subscriptions("{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"device://$slug17/info\"}}", srv, registry, wake_ch) else { assert false; return }
+        assert cap_resp.contains("resource subscription limit exceeded (max 64)")
+    }
+
+    // CRADLE_NO_MUX=1 and no_mux=true both suppress mux.sock resolution and ping.
+    provide { Phase3McpRunner(adb_out, "", "/tmp/nonexistent-mux.sock", "", "1", std.sync.Shared.share(removed), std.sync.Shared.share(mux_calls)) } {
+        assert is_mux_disabled_by_env()
+        assert resolve_mux_socket_for_events(false) == .Ok(.None)
+        assert probe_hydraulics_mux_ping_checked() == .Ok(false)
+    }
+    provide { Phase3McpRunner(adb_out, "", "/tmp/nonexistent-mux.sock", "", "", std.sync.Shared.share(removed), std.sync.Shared.share(mux_calls)) } {
+        assert !is_mux_disabled_by_env()
+        assert resolve_mux_socket_for_events(true) == .Ok(.None)
+        assert resolve_mux_socket_for_events(false) == .Ok(.Some(("/tmp/nonexistent-mux.sock", false)))
+    }
+    assert std.sync.Shared.with(mux_calls, |a| a.load(.SeqCst)) == 0u64
+
+    // Insecure 0644 mux.sock is rejected with SecurityRejected.
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    let proc_pid = std.os.current_pid()
+    let nonce = std.sys.Clock.now() & 0xffff_ffffu64
+    let sock_dir = "/tmp/cm3b-$proc_pid-$nonce"
+    let _ = try { std.sys.Fs.remove_tree(sock_dir)? }
+    let mk_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.create_dir_mode(sock_dir, 0o700u32)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert mk_res.is_ok()
+    defer { let _ = try { std.sys.Fs.remove_tree(sock_dir)? } }
+    let bad_sock = std.path.join(sock_dir, "mux.sock")
+    let l_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Unix.listen_with_mode(bad_sock, 4, 0o644u32)?)
+    } catch {
+        e => .Err(e),
+    }
+    let .Ok(lfd) = l_res else { assert false; return }
+    defer std.sys.Net.close_quiet(move lfd)
+
+    let req = cradle_core.MuxSubscribeEventsRequest { serial: "SERUSB01" }
+    match open_mux_event_stream(bad_sock, true, req, 500u64) {
+        .Err(msg) => assert msg == "SecurityRejected"
+        .Ok((s, _)) => {
+            close_mux_event_stream(move s)
+            assert false
+        }
+    }
+    }
+}
+
+priv layer Phase3AdbEnvMcpRunner(
+    adb_devices_out: str,
+    adb_socket_env: str,
+    cradle_no_mux_env: str,
+    move hyd_args_log: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    move mux_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 2 && args[0] == "devices" {
+            return CmdResult { exit_code: 0, stdout: adb_devices_out.clone(), stderr: "", timed_out: false, missing: false }
+        }
+        if program == "hydraulics" {
+            std.sync.Shared.with_mutex(hyd_args_log, |mut v| { v.push(std.text.join(args, " ")) })
+            return CmdResult { exit_code: 0, stdout: "{\"ok\":true,\"model\":\"Pixel 9\"}\n", stderr: "", timed_out: false, missing: false }
+        }
+        if program == "ssh" {
+            return CmdResult { exit_code: 0, stdout: "__CRADLE_ADB__\nList of devices attached\n__CRADLE_MDNS__\n", stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0u32 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 1 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "ADB_SERVER_SOCKET" && !adb_socket_env.is_empty() {
+            return .Some(adb_socket_env.clone())
+        }
+        if key == "CRADLE_NO_MUX" && !cradle_no_mux_env.is_empty() {
+            return .Some(cradle_no_mux_env.clone())
+        }
+        if key == "XDG_RUNTIME_DIR" {
+            return .Some("/tmp/nonexistent-p3-xdg")
+        }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> {
+        std.sync.Shared.with(mux_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        .Err("ConnectUnavailable")
+    }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> {
+        std.sync.Shared.with(mux_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        .Err("ConnectUnavailable")
+    }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+test "B2 initialize capability and resources/subscribe rejection for managed, no-mux, and iOS targets" {
+    let adb_out = "List of devices attached\nSERUSB01 device usb:1-2 model:Pixel_9 device:tokay transport_id:1\n"
+    let ios_table = """
+Name           Hostname   Identifier                                    State    Model                    Reality
+------------   --------   -------------------------------------------   ------   ----------------------   ---------
+iPhone Sim                11111111-2222-3333-4444-555555555555 (UDID)   booted   iPhone 17 (iPhone18,3)   simulated
+iPhone Usb                00008030-0000000000000001 (UDID)              booted   iPhone 15 Pro            physical
+"""
+    let removed = std.sync.Shared.new_mutex(Vec.new<str>())
+    let mux_calls = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_mutex(move removed)
+    defer std.sync.Shared.release_atomic(move mux_calls)
+
+    let cfg = cradle_core.default_config()
+    cfg.peers = ["mac"]
+    let srv_no_mux = McpServerConfig { config: cfg.clone(), allow_control: false, auto_mux: false }
+    let srv_auto = McpServerConfig { config: cfg.clone(), allow_control: false, auto_mux: true }
+    let managed_srv = McpServerConfig { config: cfg.clone(), allow_control: false, auto_mux: false, managed_session_socket: "/run/user/1000/sw-mobile-p3.sock" }
+
+    // 1. Standalone --no-mux advertises subscribe: false; with resolvable mux socket, auto_mux advertises subscribe: true and rejects iOS/managed
+    provide { Phase3McpRunner(adb_out, ios_table, "/tmp/cradle-b2-mux.sock", "", "", std.sync.Shared.share(removed), std.sync.Shared.share(mux_calls)) } {
+        let .Some(init_nomux) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", srv_no_mux) else { assert false; return }
+        assert init_nomux.contains("\"resources\":{\"subscribe\":false,\"listChanged\":false}")
+
+        let .Some(init_auto) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", srv_auto) else { assert false; return }
+        assert init_auto.contains("\"resources\":{\"subscribe\":true,\"listChanged\":false}")
+
+        let disc = discover_all_with(srv_auto.config)
+        let android_slug = ""
+        let ios_sim_slug = ""
+        let ios_usb_slug = ""
+        let i: u64 = 0u64
+        while i < disc.targets.len() {
+            let t = disc.targets[i]
+            if t.serial == "SERUSB01" { android_slug = t.name.clone() }
+            if t.transport == "ios-sim" { ios_sim_slug = t.name.clone() }
+            if t.transport == "ios-usb" { ios_usb_slug = t.name.clone() }
+            i += 1u64
+        }
+        assert !android_slug.is_empty() && !ios_sim_slug.is_empty() && !ios_usb_slug.is_empty()
+
+        // --no-mux rejects resources/subscribe
+        let .Some(rej_nomux) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"device://$android_slug/info\"}}", srv_no_mux) else { assert false; return }
+        assert rej_nomux.contains("\"error\"") && rej_nomux.contains("Unsupported")
+
+        // iOS sim & usb reject resources/subscribe
+        let .Some(rej_sim) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"device://$ios_sim_slug/info\"}}", srv_auto) else { assert false; return }
+        assert rej_sim.contains("\"error\"") && rej_sim.contains("Unsupported")
+        let .Some(rej_usb) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"device://$ios_usb_slug/info\"}}", srv_auto) else { assert false; return }
+        assert rej_usb.contains("\"error\"") && rej_usb.contains("Unsupported")
+
+        // Managed mode rejects resources/subscribe
+        let .Some(rej_man) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"device://managed/local%3Aemulator-5554/info\"}}", managed_srv) else { assert false; return }
+        assert rej_man.contains("\"error\"") && rej_man.contains("Unsupported")
+    }
+
+    // 1b. B2: Unset XDG_RUNTIME_DIR/HOME/HYDRAULICS_MUX_SOCKET -> resolve_hydraulics_mux_socket() is None
+    // -> initialize advertises subscribe: false AND resources/subscribe rejects explicitly without registering a dead sub!
+    let dead_reg = std.sync.Shared.new_mutex(McpSubRegistry {})
+    let dead_wake = std.sync.Channel.new<bool>(4u64)
+    defer std.sync.Shared.release_mutex(move dead_reg)
+    defer std.sync.Channel.release(move dead_wake)
+    provide { Phase3McpRunner(adb_out, "", "", "", "", std.sync.Shared.share(removed), std.sync.Shared.share(mux_calls)) } {
+        assert resolve_hydraulics_mux_socket().is_none()
+        let .Some(init_unavail) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", srv_auto) else { assert false; return }
+        assert init_unavail.contains("\"resources\":{\"subscribe\":false,\"listChanged\":false}")
+        let .Some(rej_unavail) = handle_mcp_message_with_subscriptions("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"device://pixel-9/info\"}}", srv_auto, dead_reg, dead_wake) else { assert false; return }
+        assert rej_unavail.contains("\"error\"") && rej_unavail.contains("Unsupported") && rej_unavail.contains("unavailable")
+    }
+    assert std.sync.Shared.with_mutex(dead_reg, |reg| reg.entries.len()) == 0u64
+
+    // 2. CRADLE_NO_MUX=1 and HYDRAULICS_NO_MUX=1 advertise subscribe: false and reject subscribe
+    provide { Phase3McpRunner(adb_out, "", "", "", "1", std.sync.Shared.share(removed), std.sync.Shared.share(mux_calls)) } {
+        let .Some(init_c) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", srv_auto) else { assert false; return }
+        assert init_c.contains("\"resources\":{\"subscribe\":false,\"listChanged\":false}")
+        let .Some(rej_c) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"device://pixel-9/info\"}}", srv_auto) else { assert false; return }
+        assert rej_c.contains("\"error\"") && rej_c.contains("Unsupported")
+    }
+    provide { Phase3McpRunner(adb_out, "", "", "1", "", std.sync.Shared.share(removed), std.sync.Shared.share(mux_calls)) } {
+        let .Some(init_h) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", srv_auto) else { assert false; return }
+        assert init_h.contains("\"resources\":{\"subscribe\":false,\"listChanged\":false}")
+    }
+}
+
+test "B2 mcp_bridge_backoff_ms progression and reconnect recovery after more than 5 failures" {
+    assert mcp_bridge_backoff_ms(1u32) == 250u64
+    assert mcp_bridge_backoff_ms(2u32) == 500u64
+    assert mcp_bridge_backoff_ms(3u32) == 1_000u64
+    assert mcp_bridge_backoff_ms(4u32) == 2_000u64
+    assert mcp_bridge_backoff_ms(5u32) == 5_000u64
+    assert mcp_bridge_backoff_ms(6u32) == 5_000u64
+    assert mcp_bridge_backoff_ms(99u32) == 5_000u64
+
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let proc_pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffffu64
+        let sock_dir = "/tmp/cm3rc-$proc_pid-$nonce"
+        let _ = try { std.sys.Fs.remove_tree(sock_dir)? }
+        std.sys.Fs.create_dir_mode(sock_dir, 0o700u32) catch { std.sys.IoError { .. } => { assert false; return () } }
+        defer { let _ = try { std.sys.Fs.remove_tree(sock_dir)? } }
+        let sock_path = std.path.join(sock_dir, "mux.sock")
+
+        let wake_ch = std.sync.Channel.new<bool>(16u64)
+        let notif_wake = std.sync.Channel.new<bool>(16u64)
+        let stop = std.sync.Shared.new_atomic(false)
+        let registry = std.sync.Shared.new_mutex(McpSubRegistry {
+            entries: [McpSubscriptionEntry {
+                uri: "device://pixel-9/info",
+                slug: "pixel-9",
+                peer: "",
+                serial: "SERREC01",
+                adb_endpoint: "",
+                is_android_mux: true,
+            }],
+            generation: 1u64,
+        })
+        let ready = std.sync.Channel.new<bool>(1u64)
+        let attempts_seen = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Channel.release(move wake_ch)
+        defer std.sync.Channel.release(move notif_wake)
+        defer std.sync.Channel.release(move ready)
+        defer std.sync.Shared.release_atomic(move stop)
+        defer std.sync.Shared.release_mutex(move registry)
+        defer std.sync.Shared.release_atomic(move attempts_seen)
+
+        let fast_cfg = McpBridgeConfig {
+            base_backoff_ms: 5u64,
+            max_backoff_ms: 15u64,
+            poll_wait_ns: 10_000_000u64,
+            idle_wait_ns: 15_000_000u64,
+            open_timeout_ms: 200u64,
+        }
+
+        scope {
+            // Mock mux server rejects the first 7 connection attempts (>5!) by closing immediately,
+            // then accepts the 8th connection and emits a live activity event.
+            let mock_srv = fork {
+                let s_attempts = std.sync.Shared.share(attempts_seen)
+                let s_stop = std.sync.Shared.share(stop)
+                defer std.sync.Shared.release_atomic(move s_attempts)
+                defer std.sync.Shared.release_atomic(move s_stop)
+                let l_opt: Option<std.os.Fd> = try { std.sys.Unix.listen_with_mode(sock_path, 8, 0o600u32)? }
+                if move l_opt is .Some(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    let _ = ready.try_send(true)
+                    let n: u64 = 0u64
+                    while n < 8u64 && !std.sync.Shared.with(s_stop, |a| a.load(.Acquire)) {
+                        if (try std.sys.Unix.accept(lfd)) is .Ok(cfd) {
+                            n += 1u64
+                            std.sync.Shared.with(s_attempts, |a| a.store(n, .Release))
+                            if n <= 7u64 {
+                                // Simulate 7 consecutive mux restart/disconnect failures (>5 cutoff).
+                                std.sys.Net.close_quiet(move cfd)
+                            } else {
+                                defer std.sys.Net.close_quiet(move cfd)
+                                let rx = std.bytes.Bytes.with_capacity(2048u64)
+                                if p3_read_line(cfd, mut rx) is .Some(_) {
+                                    let _ = p3_send_all(cfd, "{\"event\":\"subscribed\",\"ok\":true,\"serial\":\"SERREC01\",\"peer\":\"\",\"kinds\":[\"activity\"]}\n")
+                                    let _ = p3_send_all(cfd, "{\"event\":\"device_event\",\"seq\":1,\"ts_ms\":1000,\"serial\":\"SERREC01\",\"peer\":\"\",\"kind\":\"activity\",\"package\":\"com.ex\",\"activity\":\"A\",\"summary\":\"\",\"dropped\":0}\n")
+                                    let _ = p3_wait_eof(cfd)
+                                }
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+
+            assert ready.recv_timeout(2_000_000_000u64) == .Ok(true)
+
+            let bridge = fork {
+                let b_reg = std.sync.Shared.share(registry)
+                let b_stop = std.sync.Shared.share(stop)
+                defer std.sync.Shared.release_mutex(move b_reg)
+                defer std.sync.Shared.release_atomic(move b_stop)
+                run_mcp_resource_bridge_with_config(.Some((sock_path.clone(), true)), b_reg, wake_ch, b_stop, notif_wake, fast_cfg)
+            }
+
+            let got = p3_recv_next_notif(registry, notif_wake, 3_000_000_000u64)
+            assert std.sync.Shared.with(attempts_seen, |a| a.load(.Acquire)) == 8u64
+            let .Some(notif) = got else { assert false; return }
+            assert p3_extract_notif_uri(notif) == .Some("device://pixel-9/info")
+
+            std.sync.Shared.with(stop, |a| a.store(true, .Release))
+            wake_ch.close()
+            std.tasks.Task.join_ok(move bridge)
+            std.tasks.Task.join_ok(move mock_srv)
+        }
+    }
+}
+
+test "M6 CRADLE_NO_MUX=1 and no_mux skip mux.sock on peer discovery and pass --no-mux to hydraulics" {
+    let adb_out = "List of devices attached\nSERM6 device usb:1-2 model:Pixel_9 device:tokay transport_id:1\n"
+    let hyd_args = std.sync.Shared.new_mutex(Vec.new<str>())
+    let mux_calls = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_mutex(move hyd_args)
+    defer std.sync.Shared.release_atomic(move mux_calls)
+
+    let cfg = cradle_core.default_config()
+    cfg.peers = ["mac"]
+
+    provide { Phase3AdbEnvMcpRunner(adb_out, "", "1", std.sync.Shared.share(hyd_args), std.sync.Shared.share(mux_calls)) } {
+        let disc = discover_all_with(cfg)
+        assert disc.targets.len() >= 1u64
+        let _ = get_device_info_with(disc.targets[0], false)?
+    }
+    assert std.sync.Shared.with(mux_calls, |a| a.load(.SeqCst)) == 0u64
+    std.sync.Shared.with_mutex(hyd_args, |v| {
+        assert v.len() == 1u64
+        assert v[0].contains("--no-mux")
+    })
+
+    // Explicit no_mux: true without env var skips mux.sock during peer discovery AND passes --no-mux to hydraulics!
+    std.sync.Shared.with_mutex(hyd_args, |mut v| v.clear())
+    std.sync.Shared.with(mux_calls, |a| a.store(0u64, .SeqCst))
+    let srv_no_mux = McpServerConfig { config: cfg.clone(), allow_control: false, auto_mux: false }
+    provide { Phase3AdbEnvMcpRunner(adb_out, "", "", std.sync.Shared.share(hyd_args), std.sync.Shared.share(mux_calls)) } {
+        let disc = discover_all_with(cfg, true)
+        assert disc.targets.len() >= 1u64
+        let disc_opt = discover_all_with_discovery_options(cfg, DiscoveryOptions { fresh: false, no_mux: true })
+        assert disc_opt.targets.len() >= 1u64
+        let _ = resolve_target_local_first(cfg, "SERM6", "", true)?
+        let .Some(res_list) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}", srv_no_mux) else { assert false; return }
+        assert res_list.contains("\"resources\"")
+        let .Some(dev_list) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\",\"arguments\":{}}}", srv_no_mux) else { assert false; return }
+        assert dev_list.contains("SERM6")
+        let _ = get_device_info_with(disc.targets[0], true)?
+    }
+    assert std.sync.Shared.with(mux_calls, |a| a.load(.SeqCst)) == 0u64
+    std.sync.Shared.with_mutex(hyd_args, |v| {
+        assert v.len() == 1u64
+        assert v[0].contains("--no-mux")
+    })
+    // Also verify parallel discovery with explicit no_mux: true + configured peer makes 0 mux calls!
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } {
+        let par_out = provide { Phase3AdbEnvMcpRunner(adb_out, "", "", std.sync.Shared.share(hyd_args), std.sync.Shared.share(mux_calls)) } {
+            discover_all_parallel(cfg, true)
+        }
+        let _ = par_out
+    }
+    assert std.sync.Shared.with(mux_calls, |a| a.load(.SeqCst)) == 0u64
+}
+
+priv layer Phase3DoctorSharedRunner(
+    hyd_args_log: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    mux_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): SharedRunner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "hydraulics" {
+            std.sync.Shared.with_mutex(hyd_args_log, |mut v| { v.push(std.text.join(args, " ")) })
+            if args.len() >= 1u64 && args[0] == "--version" {
+                return CmdResult { exit_code: 0, stdout: "hydraulics 0.1.0\n", stderr: "", timed_out: false, missing: false }
+            }
+            if args.len() >= 1u64 && args[0] == "doctor" {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "{\"ok\":true,\"direct_usb\":{\"ok\":false,\"libusb\":false,\"adb_devices\":0,\"error\":\"\"}}\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+        }
+        if program == "adb" && args.len() >= 1u64 && args[0] == "version" {
+            return CmdResult { exit_code: 0, stdout: "Android Debug Bridge version 1.0.41\n", stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0u32 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 1 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" {
+            return .Some("/tmp/nonexistent-p3-doc-xdg")
+        }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> {
+        std.sync.Shared.with(mux_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        .Err("ConnectUnavailable")
+    }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> {
+        std.sync.Shared.with(mux_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        .Err("ConnectUnavailable")
+    }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+priv layer Phase3DoctorProcessLayer(
+    hyd_args_log: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "hydraulics" {
+            std.sync.Shared.with_mutex(hyd_args_log, |mut v| { v.push(std.text.join(cmd.args, " ")) })
+            if cmd.args.len() >= 1u64 && cmd.args[0] == "--version" {
+                return std.sys.Output { status: .Code { code: 0u8 }, stdout: "hydraulics 0.1.0\n", stderr: "", timed_out: false }
+            }
+            if cmd.args.len() >= 1u64 && cmd.args[0] == "doctor" {
+                return std.sys.Output {
+                    status: .Code { code: 0u8 },
+                    stdout: "{\"ok\":true,\"direct_usb\":{\"ok\":false,\"libusb\":false,\"adb_devices\":0,\"error\":\"\"}}\n",
+                    stderr: "",
+                    timed_out: false,
+                }
+            }
+        }
+        if cmd.program == "adb" && cmd.args.len() >= 1u64 && cmd.args[0] == "version" {
+            return std.sys.Output { status: .Code { code: 0u8 }, stdout: "Android Debug Bridge version 1.0.41\n", stderr: "", timed_out: false }
+        }
+        fail std.sys.IoError { kind: .NotFound, path: cmd.program.clone() }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/bin/false" }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { () }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+test "M6 run_doctor and run_doctor_parallel forward --no-mux to hydraulics doctor and skip direct mux probes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } {
+        let hyd_args = std.sync.Shared.new_mutex(Vec.new<str>())
+        let mux_calls = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_mutex(move hyd_args)
+        defer std.sync.Shared.release_atomic(move mux_calls)
+
+        let cfg = cradle_core.default_config()
+        cfg.enable_sw = false
+
+        // 1. Sequential run_doctor(..., no_mux: true): 0 direct mux calls, `hydraulics doctor --no-mux --json`.
+        provide { Phase3DoctorSharedRunner(hyd_args, mux_calls) } {
+            provide { Runner.FromShared } {
+                let doc_seq_nomux = run_doctor(cfg, true)
+                assert doc_seq_nomux.ok
+            }
+        }
+        assert std.sync.Shared.with(mux_calls, |a| a.load(.SeqCst)) == 0u64
+        std.sync.Shared.with_mutex(hyd_args, |v| {
+            assert v.contains("doctor --no-mux --json")
+            assert !v.contains("doctor --json")
+        })
+
+        // 2. Parallel run_doctor_parallel_with_shared_runner(..., no_mux: true): 0 direct mux calls, `hydraulics doctor --no-mux --json`.
+        std.sync.Shared.with_mutex(hyd_args, |mut v| v.clear())
+        std.sync.Shared.with(mux_calls, |a| a.store(0u64, .SeqCst))
+        provide { Phase3DoctorSharedRunner(hyd_args, mux_calls) } {
+            let doc_par_nomux = run_doctor_parallel_with_shared_runner(cfg, true)
+            assert doc_par_nomux.ok
+        }
+        assert std.sync.Shared.with(mux_calls, |a| a.load(.SeqCst)) == 0u64
+        std.sync.Shared.with_mutex(hyd_args, |v| {
+            assert v.contains("doctor --no-mux --json")
+            assert !v.contains("doctor --json")
+        })
+
+        // 3. Sequential run_doctor(..., no_mux: false) & parallel(..., no_mux: false) omit `--no-mux` and probe mux.
+        std.sync.Shared.with_mutex(hyd_args, |mut v| v.clear())
+        std.sync.Shared.with(mux_calls, |a| a.store(0u64, .SeqCst))
+        provide { Phase3DoctorSharedRunner(hyd_args, mux_calls) } {
+            provide { Runner.FromShared } {
+                let doc_seq_mux = run_doctor(cfg, false)
+                assert doc_seq_mux.ok
+            }
+        }
+        assert std.sync.Shared.with(mux_calls, |a| a.load(.SeqCst)) >= 1u64
+        std.sync.Shared.with_mutex(hyd_args, |v| {
+            assert v.contains("doctor --json")
+            assert !v.contains("doctor --no-mux --json")
+        })
+
+        std.sync.Shared.with_mutex(hyd_args, |mut v| v.clear())
+        std.sync.Shared.with(mux_calls, |a| a.store(0u64, .SeqCst))
+        provide { Phase3DoctorSharedRunner(hyd_args, mux_calls) } {
+            let doc_par_mux = run_doctor_parallel_with_shared_runner(cfg, false)
+            assert doc_par_mux.ok
+        }
+        assert std.sync.Shared.with(mux_calls, |a| a.load(.SeqCst)) >= 1u64
+        std.sync.Shared.with_mutex(hyd_args, |v| {
+            assert v.contains("doctor --json")
+            assert !v.contains("doctor --no-mux --json")
+        })
+
+        // 4. Outer run_doctor_parallel(..., no_mux: true) AND no_mux: false capture real SharedRunner.Worker
+        //    hydraulics subprocess argv via Phase3DoctorProcessLayer and verify --no-mux forwarding!
+        let worker_hyd_args = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move worker_hyd_args)
+
+        std.sync.Shared.with(mux_calls, |a| a.store(0u64, .SeqCst))
+        provide { Phase3DoctorProcessLayer(worker_hyd_args), Phase3DoctorSharedRunner(hyd_args, mux_calls) } {
+            provide { Runner.FromShared } {
+                let doc_outer_nomux = run_doctor_parallel(cfg, true)
+                assert doc_outer_nomux.ok
+            }
+        }
+        assert std.sync.Shared.with(mux_calls, |a| a.load(.SeqCst)) == 0u64
+        std.sync.Shared.with_mutex(worker_hyd_args, |v| {
+            assert v.contains("doctor --no-mux --json")
+            assert !v.contains("doctor --json")
+        })
+
+        std.sync.Shared.with_mutex(worker_hyd_args, |mut v| v.clear())
+        std.sync.Shared.with(mux_calls, |a| a.store(0u64, .SeqCst))
+        provide { Phase3DoctorProcessLayer(worker_hyd_args), Phase3DoctorSharedRunner(hyd_args, mux_calls) } {
+            provide { Runner.FromShared } {
+                let doc_outer_mux = run_doctor_parallel(cfg, false)
+                assert doc_outer_mux.ok
+            }
+        }
+        assert std.sync.Shared.with(mux_calls, |a| a.load(.SeqCst)) >= 1u64
+        std.sync.Shared.with_mutex(worker_hyd_args, |v| {
+            assert v.contains("doctor --json")
+            assert !v.contains("doctor --no-mux --json")
+        })
+    }
+}
+
+test "B3 managed resources/list and resources/read round-trip lab~1, local:emulator-5554, percent-encoded, 40-é, and 64-é UTF-8 IDs" {
+    let managed_srv = McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control: false,
+        auto_mux: false,
+        managed_session_socket: "/run/user/1000/sw-mobile-b3.sock",
+    }
+    let e40 = ""
+    let ei: u64 = 0u64
+    while ei < 40u64 {
+        e40.push("é")
+        ei += 1u64
+    }
+    let e40_uri = cradle_core.format_managed_mcp_resource_uri(e40, .Info)
+    assert e40.len() == 80u64
+    assert e40_uri.len() == 262u64
+
+    let e64 = ""
+    let ei64: u64 = 0u64
+    while ei64 < 64u64 {
+        e64.push("é")
+        ei64 += 1u64
+    }
+    let e64_info_uri = cradle_core.format_managed_mcp_resource_uri(e64, .Info)
+    let e64_logs_uri = cradle_core.format_managed_mcp_resource_uri(e64, .Logs)
+    assert e64.len() == 128u64
+    assert e64_info_uri.len() == 406u64
+    assert e64_logs_uri.len() == 406u64
+
+    let test_ids: Vec<(str, str)> = [
+        ("lab~1", "device://managed/lab~1/info"),
+        ("local:emulator-5554", "device://managed/local%3Aemulator-5554/info"),
+        ("lab%25@1", "device://managed/lab%2525%401/info"),
+        (e40.clone(), e40_uri.clone()),
+        (e64.clone(), e64_info_uri.clone()),
+        (e64.clone(), e64_logs_uri.clone()),
+    ]
+    assert test_ids.len() == 6u64
+    let checked: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < test_ids.len() {
+        let dev_id = test_ids[ti].0
+        let expected_uri = test_ids[ti].1
+        let info_reply = "{\"ok\":true,\"device_id\":\"$dev_id\",\"serial\":\"emu-1\",\"name\":\"Managed\",\"platform\":\"android\",\"boot_id\":\"b1\",\"fence\":1,\"capabilities\":[\"observe\"],\"allowed_packages\":[],\"allowed_open_prefixes\":[]}"
+        provide { Phase3ManagedResourceRunner(info_reply, "{\"ok\":true,\"blob\":\"\"}") } {
+            let .Some(list_json) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}", managed_srv) else { assert false; return }
+            assert list_json.contains(expected_uri)
+            let read_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"$expected_uri\"}}"
+            let .Some(read_json) = handle_mcp_message(read_req, managed_srv) else { assert false; return }
+            assert !read_json.contains("\"error\"")
+            assert read_json.contains(expected_uri)
+            checked += 1u64
+        }
+        ti += 1u64
+    }
+    assert checked == 6u64
+
+    // Over-128-byte decoded managed ID is still rejected by resources/read.
+    let over_id = ""
+    let oi: u64 = 0u64
+    while oi < 129u64 {
+        over_id.push("a")
+        oi += 1u64
+    }
+    let over_uri = cradle_core.format_managed_mcp_resource_uri(over_id, .Info)
+    let over_info = "{\"ok\":true,\"device_id\":\"$over_id\",\"serial\":\"emu-1\",\"name\":\"Managed\",\"platform\":\"android\",\"boot_id\":\"b1\",\"fence\":1,\"capabilities\":[\"observe\"],\"allowed_packages\":[],\"allowed_open_prefixes\":[]}"
+    provide { Phase3ManagedResourceRunner(over_info, "{\"ok\":true,\"blob\":\"\"}") } {
+        let read_over = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"$over_uri\"}}"
+        let .Some(over_resp) = handle_mcp_message(read_over, managed_srv) else { assert false; return }
+        assert over_resp.contains("\"error\"")
+    }
+}
+
+test "M8 MCP subscribe preserves custom TCP ADB endpoint and rejects unsupported endpoint pre-dispatch" {
+    let adb_out = "List of devices attached\nSERM8 device usb:1-2 model:Pixel_9 device:tokay transport_id:1\n"
+    let hyd_args = std.sync.Shared.new_mutex(Vec.new<str>())
+    let mux_calls = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_mutex(move hyd_args)
+    defer std.sync.Shared.release_atomic(move mux_calls)
+
+    let srv = McpServerConfig { config: cradle_core.default_config(), allow_control: false, auto_mux: true }
+
+    provide { Phase3AdbEnvMcpRunner(adb_out, "tcp:127.0.0.1:5038", "", std.sync.Shared.share(hyd_args), std.sync.Shared.share(mux_calls)) } {
+        let disc = discover_all_with(srv.config)
+        let slug = disc.targets[0].name
+        let .Ok(entry) = authorize_mcp_resource_subscription("device://$slug/info", srv) else { assert false; return }
+        assert entry.adb_endpoint == "127.0.0.1:5038"
+    }
+
+    provide { Phase3AdbEnvMcpRunner(adb_out, "unix:/tmp/custom-adb.sock", "", std.sync.Shared.share(hyd_args), std.sync.Shared.share(mux_calls)) } {
+        let disc = discover_all_with(srv.config)
+        let slug = disc.targets[0].name
+        match authorize_mcp_resource_subscription("device://$slug/info", srv) {
+            .Err((code, msg)) => {
+                assert code == cradle_core.JSONRPC_INVALID_PARAMS
+                assert msg.contains("unsupported ADB server endpoint")
+            }
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "M10 pending MCP notifications coalesce under burst (preserving crash) and drop stale URIs on unsubscribe" {
+    let wake_ch = std.sync.Channel.new<bool>(16u64)
+    let notif_wake = std.sync.Channel.new<bool>(16u64)
+    let registry = std.sync.Shared.new_mutex(McpSubRegistry {
+        entries: [
+            McpSubscriptionEntry { uri: "device://pixel-9/info", slug: "pixel-9", peer: "", serial: "SERM10", adb_endpoint: "", is_android_mux: true },
+            McpSubscriptionEntry { uri: "device://pixel-9/ui", slug: "pixel-9", peer: "", serial: "SERM10", adb_endpoint: "", is_android_mux: true },
+            McpSubscriptionEntry { uri: "device://pixel-9/logs", slug: "pixel-9", peer: "", serial: "SERM10", adb_endpoint: "", is_android_mux: true },
+        ],
+        generation: 1u64,
+    })
+    defer std.sync.Channel.release(move wake_ch)
+    defer std.sync.Channel.release(move notif_wake)
+    defer std.sync.Shared.release_mutex(move registry)
+
+    // 1. Burst saturation: 120 rapid activity events + final crash without draining writer -> coalesced, crash logs NEVER dropped!
+    let bi: u64 = 0u64
+    while bi < 120u64 {
+        emit_invalidated_for_event(registry, "", "SERM10", "activity", notif_wake)
+        bi += 1u64
+    }
+    emit_invalidated_for_event(registry, "", "SERM10", "crash", notif_wake)
+    let pending_len = std.sync.Shared.with_mutex(registry, |reg| reg.pending_uris.len())
+    assert pending_len == 3u64
+
+    // 2. Unsubscribe ui BEFORE draining -> ui MUST NEVER be emitted, while info & logs ARE emitted!
+    let unsub_resp = apply_mcp_unsubscribe(.Int(1i64), "device://pixel-9/ui", registry, wake_ch)
+    assert unsub_resp.contains("\"result\":{}")
+
+    let emitted: Vec<str> = Vec.new<str>()
+    while pop_next_pending_mcp_notification(registry) is .Some(n) {
+        let .Some(u) = p3_extract_notif_uri(n) else { assert false; return }
+        emitted.push(u)
+    }
+    assert emitted.len() == 2u64
+    assert emitted.contains("device://pixel-9/info")
+    assert emitted.contains("device://pixel-9/logs")
+    assert !emitted.contains("device://pixel-9/ui")
+}
+
+test "M10 synchronized emit_next_mcp_notification_locked eliminates post-unsubscribe notification race" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let wake_ch = std.sync.Channel.new<bool>(16u64)
+        let notif_wake = std.sync.Channel.new<bool>(64u64)
+        let registry = std.sync.Shared.new_mutex(McpSubRegistry {})
+        let out_mu = std.sync.Shared.new_mutex(Vec.new<str>())
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Channel.release(move wake_ch)
+        defer std.sync.Channel.release(move notif_wake)
+        defer std.sync.Shared.release_mutex(move registry)
+        defer std.sync.Shared.release_mutex(move out_mu)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        // 1. Deterministic ordering check: even if a pending URI is queued when unsubscribe runs
+        // and writes its response under out_mu, the locked notification writer sees it removed
+        // and emits ZERO notifications for that URI after the unsubscribe response.
+        std.sync.Shared.with_mutex(registry, |mut reg| {
+            reg.entries.push(McpSubscriptionEntry {
+                uri: "device://pixel-9/ui",
+                slug: "pixel-9",
+                peer: "",
+                serial: "SERM10R",
+                adb_endpoint: "",
+                is_android_mux: true,
+            })
+            reg.pending_uris.push("device://pixel-9/ui")
+        })
+        let unsub_resp = apply_mcp_unsubscribe(.Int(10i64), "device://pixel-9/ui", registry, wake_ch)
+        std.sync.Shared.with_mutex(out_mu, |mut frames| {
+            frames.push(unsub_resp)
+        })
+        let wrote_stale = emit_next_mcp_notification_locked(out_mu, registry)
+        assert !wrote_stale
+        std.sync.Shared.with_mutex(out_mu, |frames| {
+            assert frames.len() == 1u64
+            assert frames[0].contains("\"id\":10")
+        })
+
+        // 2. Concurrent race stress: background notification writer drains continuously via
+        // emit_next_mcp_notification_locked while main thread subscribes, injects events,
+        // unsubscribes, and writes the unsubscribe response under out_mu for 150 rounds.
+        // Invariant: for EVERY round's unique URI, ZERO notifications ever appear AFTER its
+        // unsubscribe response frame in out_mu.
+        std.sync.Shared.with_mutex(out_mu, |mut frames| frames.clear())
+        let rounds: u64 = 150u64
+        scope {
+            let writer = fork {
+                let w_reg = std.sync.Shared.share(registry)
+                let w_out = std.sync.Shared.share(out_mu)
+                let w_stop = std.sync.Shared.share(stop)
+                defer std.sync.Shared.release_mutex(move w_reg)
+                defer std.sync.Shared.release_mutex(move w_out)
+                defer std.sync.Shared.release_atomic(move w_stop)
+                loop {
+                    while emit_next_mcp_notification_locked(w_out, w_reg) {
+                        ()
+                    }
+                    if std.sync.Shared.with(w_stop, |a| a.load(.Acquire)) {
+                        break
+                    }
+                    match notif_wake.recv_timeout(2_000_000u64) {
+                        .Ok(_) | .Err(.Timeout) => ()
+                        .Err(.Closed) => break
+                    }
+                }
+            }
+
+            let r: u64 = 0u64
+            while r < rounds {
+                let uri = "device://pixel-r$r/ui"
+                let slug = "pixel-r$r"
+                let serial = "SERR$r"
+                std.sync.Shared.with_mutex(registry, |mut reg| {
+                    reg.entries.push(McpSubscriptionEntry {
+                        uri: uri.clone(),
+                        slug: slug.clone(),
+                        peer: "",
+                        serial: serial.clone(),
+                        adb_endpoint: "",
+                        is_android_mux: true,
+                    })
+                })
+                emit_invalidated_for_event(registry, "", serial, "activity", notif_wake)
+                let resp = apply_mcp_unsubscribe(.Int((1000u64 + r).to_i64()), uri, registry, wake_ch)
+                std.sync.Shared.with_mutex(out_mu, |mut frames| {
+                    frames.push("UNSUB|$uri|$resp")
+                })
+                r += 1u64
+            }
+
+            std.sync.Shared.with(stop, |a| a.store(true, .Release))
+            notif_wake.close()
+            std.tasks.Task.join_ok(move writer)
+        }
+
+        std.sync.Shared.with_mutex(out_mu, |frames| {
+            let unsubbed: Vec<str> = Vec.new<str>()
+            let fi: u64 = 0u64
+            while fi < frames.len() {
+                let f = frames[fi]
+                if f.starts_with("UNSUB|") {
+                    let parts = f.split("|")
+                    assert parts.len() >= 2u64
+                    unsubbed.push(parts[1].clone())
+                } else {
+                    let .Some(n_uri) = p3_extract_notif_uri(f) else { assert false; return }
+                    assert !unsubbed.contains(n_uri)
+                }
+                fi += 1u64
+            }
+            assert unsubbed.len() == rounds
+        })
+    }
+}

@@ -198,6 +198,51 @@ pub fn split_abs_path(path: str) -> Option<(str, str)> {
     .Some((parent_dir, file_name))
 }
 
+/// Lexically normalizes an absolute file path by folding empty (`//`), `.`, and `..` segments
+/// (clamping `..` at `/`). Returns `.Some((parent_dir, file_name))` or `.None` if `path` is not
+/// a clean absolute file path.
+pub fn normalize_abs_file_path(path: str) -> Option<(str, str)> {
+    if path.is_empty() || !path.starts_with("/") || path.ends_with("/") || has_ascii_ctl_byte(path) {
+        return .None
+    }
+    let parts = path.split("/")
+    let segs: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." {
+            i += 1u64
+            continue
+        }
+        if seg == ".." {
+            if !segs.is_empty() {
+                segs.truncate(segs.len() - 1u64)
+            }
+            i += 1u64
+            continue
+        }
+        segs.push(seg.clone())
+        i += 1u64
+    }
+    if segs.is_empty() {
+        return .None
+    }
+    let last_idx = segs.len() - 1u64
+    let file_name = segs[last_idx].clone()
+    let parent_dir = if last_idx == 0u64 {
+        "/"
+    } else {
+        let parent_segs: Vec<str> = Vec.with_capacity(last_idx)
+        let j: u64 = 0u64
+        while j < last_idx {
+            parent_segs.push(segs[j].clone())
+            j += 1u64
+        }
+        "/${std.text.join(parent_segs, "/")}"
+    }
+    .Some((parent_dir, file_name))
+}
+
 pub fn is_safe_mcp_out_path(out_path: str) -> bool {
     if out_path.is_empty() {
         return true
@@ -234,6 +279,44 @@ pub fn format_mcp_default_shot_filename(target_name: str, timestamp_ns: u64, ran
     let sanitised = out.to_str() ?? ""
     let safe_name = if sanitised.is_empty() { "device" } else { sanitised }
     "shot-${safe_name}-${timestamp_ns}-${rand_hex}.$ext"
+}
+
+pub fn is_valid_open_url(raw: str) -> bool {
+    let n = raw.len()
+    if n < 2u64 {
+        return false
+    }
+    let first = raw.byte(0u64)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+        return false
+    }
+    let colon_pos: u64 = 0u64
+    let found_colon = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+        if !found_colon {
+            if b == ':' {
+                found_colon = true
+                colon_pos = i
+            } else if i > 0u64 {
+                let scheme_ok = (b >= 'a' && b <= 'z')
+                    || (b >= 'A' && b <= 'Z')
+                    || (b >= '0' && b <= '9')
+                    || b == '+'
+                    || b == '.'
+                    || b == '-'
+                if !scheme_ok {
+                    return false
+                }
+            }
+        }
+        i += 1u64
+    }
+    found_colon && colon_pos + 1u64 < n
 }
 
 pub fn is_valid_key_spec(s: str) -> bool {
@@ -276,6 +359,34 @@ pub fn is_valid_android_package(pkg: str) -> bool {
         i += 1
     }
     true
+}
+
+pub fn is_valid_ios_bundle_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 256 {
+        return false
+    }
+    if id.starts_with(".") || id.ends_with(".") || id.starts_with("-") || id.ends_with("-") || id.contains("..") {
+        return false
+    }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn is_valid_app_identifier(id: str) -> bool {
+    is_valid_android_package(id) || is_valid_ios_bundle_id(id)
 }
 
 priv fn lower_ascii_mcp(raw: str) -> str {
@@ -1104,6 +1215,222 @@ pub fn mcp_tool_dry_run(call: McpToolCall) -> bool {
     }
 }
 
+pub const MCP_MAX_RESOURCE_SUBSCRIPTIONS: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub enum McpResourceKind {
+    Info
+    Ui
+    Screenshot
+    Logs
+}
+
+pub fn McpResourceKind.as_str(k: McpResourceKind) -> str {
+    match k {
+        .Info => "info"
+        .Ui => "ui"
+        .Screenshot => "screenshot"
+        .Logs => "logs"
+    }
+}
+
+pub fn McpResourceKind.mime_type(k: McpResourceKind) -> str {
+    match k {
+        .Info => "application/json"
+        .Ui => "application/json"
+        .Screenshot => "image/png"
+        .Logs => "application/json"
+    }
+}
+
+@derive(Eq, Show)
+pub struct McpResourceUri {
+    pub slug: str
+    pub kind: McpResourceKind
+    pub uri: str
+}
+
+@derive(Eq, Show)
+pub struct McpResourceEntry {
+    pub uri: str
+    pub name: str
+    pub description: str
+    pub mime_type: str
+}
+
+priv fn is_rfc3986_unreserved(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '~'
+        || b == '-'
+}
+
+priv fn hex_upper_digit(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'A' + (v - 10u8) }
+}
+
+priv fn hex_digit_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'A' && b <= 'F' { return .Some(10u8 + (b - 'A')) }
+    if b >= 'a' && b <= 'f' { return .Some(10u8 + (b - 'a')) }
+    .None
+}
+
+pub fn encode_mcp_resource_segment(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if is_rfc3986_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper_digit((b >> 4) & 0x0fu8))
+            out.push_byte(hex_upper_digit(b & 0x0fu8))
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_managed_mcp_resource_uri(device_id: str, kind: McpResourceKind) -> str {
+    "device://managed/${encode_mcp_resource_segment(device_id)}/${McpResourceKind.as_str(kind)}"
+}
+
+priv fn is_valid_standalone_resource_slug_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+priv fn is_valid_managed_device_id(decoded: str) -> bool {
+    !decoded.is_empty()
+        && decoded.len() <= 128u64
+        && !has_ascii_ctl_byte(decoded)
+        && decoded != "."
+        && decoded != ".."
+        && !decoded.contains("..")
+}
+
+priv fn parse_mcp_resource_kind(resource_name: str) -> Result<McpResourceKind, str> {
+    if resource_name == "info" { return .Ok(.Info) }
+    if resource_name == "ui" { return .Ok(.Ui) }
+    if resource_name == "screenshot" { return .Ok(.Screenshot) }
+    if resource_name == "logs" { return .Ok(.Logs) }
+    .Err("unknown resource name '$resource_name' (expected info, ui, screenshot, or logs)")
+}
+
+priv fn percent_decode_managed_resource_id(encoded: str) -> Result<str, str> {
+    if encoded.is_empty() {
+        return .Err("managed resource URI device ID must not be empty")
+    }
+    let out = std.bytes.Bytes.with_capacity(encoded.len())
+    let i: u64 = 0u64
+    while i < encoded.len() {
+        let b = encoded.byte(i)
+        if b == '%' {
+            if i + 2u64 >= encoded.len() {
+                return .Err("managed resource URI contains truncated percent-encoding")
+            }
+            let .Some(hi) = hex_digit_value(encoded.byte(i + 1u64)) else {
+                return .Err("managed resource URI contains invalid percent-encoding")
+            }
+            let .Some(lo) = hex_digit_value(encoded.byte(i + 2u64)) else {
+                return .Err("managed resource URI contains invalid percent-encoding")
+            }
+            out.push_byte((hi << 4) | lo)
+            i += 3u64
+        } else {
+            if !is_rfc3986_unreserved(b) {
+                return .Err("managed resource URI segment contains invalid raw character")
+            }
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    let decoded_opt: Option<str> = try { out.to_str()? }
+    let .Some(decoded) = decoded_opt else {
+        return .Err("managed resource URI device ID is not valid UTF-8")
+    }
+    if decoded.is_empty() || decoded.len() > 128u64 {
+        return .Err("managed resource URI device ID must be between 1 and 128 bytes")
+    }
+    if decoded == "." || decoded == ".." || decoded.contains("..") {
+        return .Err("managed resource URI device ID must not contain '..' path traversal")
+    }
+    if !is_valid_managed_device_id(decoded) {
+        return .Err("managed resource URI device ID contains control characters")
+    }
+    .Ok(decoded)
+}
+
+pub fn parse_mcp_resource_uri(raw: str) -> Result<McpResourceUri, str> {
+    if raw.is_empty() || raw.len() > 512u64 {
+        return .Err("resource URI must be between 1 and 512 bytes")
+    }
+    if has_ascii_ctl_byte(raw) {
+        return .Err("resource URI must not contain control characters")
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == ' ' || b == '?' || b == '#' || b == '\\' {
+            return .Err("resource URI must not contain whitespace, query, fragment, or backslash")
+        }
+        i += 1u64
+    }
+    if !raw.starts_with("device://") {
+        return .Err("resource URI must start with 'device://'")
+    }
+    let rest = raw[9..raw.len()].clone()
+    let parts = rest.split("/")
+    if parts.len() == 2u64 {
+        let slug = parts[0]
+        let resource_name = parts[1]
+        if slug.is_empty() || slug.len() > 128u64 {
+            return .Err("resource URI slug must be between 1 and 128 bytes")
+        }
+        if slug == "." || slug == ".." || slug.contains("..") {
+            return .Err("resource URI slug must not contain '..' path traversal")
+        }
+        let si: u64 = 0u64
+        while si < slug.len() {
+            if !is_valid_standalone_resource_slug_byte(slug.byte(si)) {
+                return .Err("resource URI slug contains invalid character")
+            }
+            si += 1u64
+        }
+        let kind = parse_mcp_resource_kind(resource_name)?
+        let canonical_slug = slug.clone()
+        let uri = "device://${canonical_slug}/${McpResourceKind.as_str(kind)}"
+        return .Ok(McpResourceUri {
+            slug: canonical_slug,
+            kind,
+            uri,
+        })
+    }
+    if parts.len() == 3u64 {
+        if parts[0] != "managed" {
+            return .Err("resource URI must have form device://<slug>/<resource> or device://managed/<encoded-id>/<resource>")
+        }
+        let decoded = percent_decode_managed_resource_id(parts[1])?
+        let kind = parse_mcp_resource_kind(parts[2])?
+        let canonical_uri = format_managed_mcp_resource_uri(decoded, kind)
+        return .Ok(McpResourceUri {
+            slug: decoded,
+            kind,
+            uri: canonical_uri,
+        })
+    }
+    .Err("resource URI must have form device://<slug>/<resource> or device://managed/<encoded-id>/<resource>")
+}
+
 @derive(Eq, Show)
 pub enum McpRequest {
     Initialize { id: JsonRpcId, protocol_version: str }
@@ -1111,6 +1438,11 @@ pub enum McpRequest {
     Ping { id: JsonRpcId }
     ToolsList { id: JsonRpcId }
     ToolsCall { id: JsonRpcId, call: McpToolCall }
+    ResourcesList { id: JsonRpcId }
+    ResourcesTemplatesList { id: JsonRpcId }
+    ResourcesRead { id: JsonRpcId, uri: str }
+    ResourcesSubscribe { id: JsonRpcId, uri: str }
+    ResourcesUnsubscribe { id: JsonRpcId, uri: str }
     Error { id: JsonRpcId, code: i64, message: str }
 }
 
@@ -1600,8 +1932,8 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
         let url = req_str_arg(args, "url")?
-        if url.is_empty() || has_ascii_ctl_byte(url) {
-            return .Err("argument 'url' must be non-empty and contain no control characters")
+        if !is_valid_open_url(url) {
+            return .Err("argument 'url' must be a valid RFC 3986 URL with a scheme and no whitespace or control characters")
         }
         let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
@@ -1613,8 +1945,8 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
         let package_name = req_str_arg(args, "package")?
-        if !is_valid_android_package(package_name) {
-            return .Err("argument 'package' must be a valid Android package name")
+        if !is_valid_app_identifier(package_name) {
+            return .Err("argument 'package' must be a valid Android package name or iOS bundle ID")
         }
         let force_stop = opt_bool_arg(args, "force_stop", false)?
         let force = opt_bool_arg(args, "force", false)?
@@ -1811,8 +2143,8 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
             strip_trailing_slashes(out_dir_raw)
         }
         let package_name = opt_str_arg(args, "package", "")?
-        if !package_name.is_empty() && !is_valid_android_package(package_name) {
-            return .Err("argument 'package' must be a valid Android package name")
+        if !package_name.is_empty() && !is_valid_app_identifier(package_name) {
+            return .Err("argument 'package' must be a valid Android package name or iOS bundle ID")
         }
         return .Ok(.BundleFailure { target, route, out_dir, package_name })
     }
@@ -2110,6 +2442,73 @@ pub fn parse_mcp_request(raw: str) -> McpRequest {
         }
     }
 
+    if method == "resources/list" {
+        let params_opt: Option<std.json.Cursor> = match try root.get_field("params") {
+            .Ok(v) => v
+            .Err(_) => return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "invalid 'params' field" }
+        }
+        if params_opt is .Some(pc) {
+            let pk_opt: Option<std.json.Kind> = try { pc.kind()? }
+            if pk_opt != .Some(.Object) {
+                return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "'params' must be an object" }
+            }
+        }
+        return .ResourcesList { id }
+    }
+
+    if method == "resources/templates/list" {
+        let params_opt: Option<std.json.Cursor> = match try root.get_field("params") {
+            .Ok(v) => v
+            .Err(_) => return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "invalid 'params' field" }
+        }
+        if params_opt is .Some(pc) {
+            let pk_opt: Option<std.json.Kind> = try { pc.kind()? }
+            if pk_opt != .Some(.Object) {
+                return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "'params' must be an object" }
+            }
+        }
+        return .ResourcesTemplatesList { id }
+    }
+
+    if method == "resources/read" || method == "resources/subscribe" || method == "resources/unsubscribe" {
+        let params_opt: Option<std.json.Cursor> = match try root.get_field("params") {
+            .Ok(v) => v
+            .Err(_) => return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "invalid 'params' field" }
+        }
+        let .Some(pc) = params_opt else {
+            return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "missing 'params' object for $method" }
+        }
+        let pk_opt: Option<std.json.Kind> = try { pc.kind()? }
+        let .Some(.Object) = pk_opt else {
+            return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "'params' must be an object" }
+        }
+        let allowed_res_params: Vec<str> = ["uri", "_meta"]
+        if ensure_allowed_keys(pc, allowed_res_params.view_of()) is .Err(msg) {
+            return .Error { id, code: JSONRPC_INVALID_PARAMS, message: msg }
+        }
+        let uri_opt: Option<std.json.Cursor> = match try pc.get_field("uri") {
+            .Ok(v) => v
+            .Err(_) => return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "invalid 'uri' field" }
+        }
+        let .Some(uc) = uri_opt else {
+            return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "missing required param 'uri'" }
+        }
+        let .Some(raw_uri) = cursor_strict_str(uc) else {
+            return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "param 'uri' must be a string" }
+        }
+        let parsed = match parse_mcp_resource_uri(raw_uri) {
+            .Ok(p) => p
+            .Err(msg) => return .Error { id, code: JSONRPC_INVALID_PARAMS, message: msg }
+        }
+        if method == "resources/read" {
+            return .ResourcesRead { id, uri: parsed.uri }
+        }
+        if method == "resources/subscribe" {
+            return .ResourcesSubscribe { id, uri: parsed.uri }
+        }
+        return .ResourcesUnsubscribe { id, uri: parsed.uri }
+    }
+
     .Error { id, code: JSONRPC_METHOD_NOT_FOUND, message: "method not found: '$method'" }
 }
 
@@ -2135,7 +2534,18 @@ pub fn format_jsonrpc_error(id: JsonRpcId, code: i64, message: str) -> str {
     w.finish()
 }
 
-pub fn format_mcp_initialize_result(id: JsonRpcId, protocol_version: str) -> str {
+@derive(Copy, Eq, Show)
+pub enum McpResourceCapability {
+    Subscribe
+    ReadOnly
+    Disabled
+}
+
+pub fn format_mcp_initialize_result(
+    id: JsonRpcId,
+    protocol_version: str,
+    resources_cap: McpResourceCapability = .Subscribe,
+) -> str {
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_str("jsonrpc", "2.0")
@@ -2144,6 +2554,21 @@ pub fn format_mcp_initialize_result(id: JsonRpcId, protocol_version: str) -> str
             w.field_str("protocolVersion", protocol_version)
             w.field_object("capabilities") { mut w =>
                 w.field_object("tools") { _ => () }
+                match resources_cap {
+                    .Subscribe => {
+                        w.field_object("resources") { mut w =>
+                            w.field_bool("subscribe", true)
+                            w.field_bool("listChanged", false)
+                        }
+                    }
+                    .ReadOnly => {
+                        w.field_object("resources") { mut w =>
+                            w.field_bool("subscribe", false)
+                            w.field_bool("listChanged", false)
+                        }
+                    }
+                    .Disabled => ()
+                }
             }
             w.field_object("serverInfo") { mut w =>
                 w.field_str("name", "cradle")
@@ -2158,6 +2583,7 @@ pub fn format_mcp_initialize_result_with_instructions(
     id: JsonRpcId,
     protocol_version: str,
     instructions: str,
+    resources_cap: McpResourceCapability = .Subscribe,
 ) -> str {
     let w = std.json.Writer.new()
     w.object { mut w =>
@@ -2167,6 +2593,21 @@ pub fn format_mcp_initialize_result_with_instructions(
             w.field_str("protocolVersion", protocol_version)
             w.field_object("capabilities") { mut w =>
                 w.field_object("tools") { _ => () }
+                match resources_cap {
+                    .Subscribe => {
+                        w.field_object("resources") { mut w =>
+                            w.field_bool("subscribe", true)
+                            w.field_bool("listChanged", false)
+                        }
+                    }
+                    .ReadOnly => {
+                        w.field_object("resources") { mut w =>
+                            w.field_bool("subscribe", false)
+                            w.field_bool("listChanged", false)
+                        }
+                    }
+                    .Disabled => ()
+                }
             }
             w.field_object("serverInfo") { mut w =>
                 w.field_str("name", "cradle")
@@ -2191,288 +2632,199 @@ pub fn format_mcp_empty_result(id: JsonRpcId) -> str {
     w.finish()
 }
 
-priv fn write_prop_str(mut w: std.json.Writer, name: str, desc: str) {
-    w.field_object(name) { mut w =>
-        w.field_str("type", "string")
-        w.field_str("description", desc)
+priv fn append_mcp_resource_entry(mut out: Vec<McpResourceEntry>, slug: str, kind: McpResourceKind) {
+    let suffix = McpResourceKind.as_str(kind)
+    let uri = "device://${slug}/${suffix}"
+    let (name, description) = match kind {
+        .Info => ("${slug} info", "Device metadata and capabilities for '${slug}'")
+        .Ui => ("${slug} ui", "Current UI accessibility hierarchy for '${slug}'")
+        .Screenshot => ("${slug} screenshot", "Current PNG screenshot for '${slug}'")
+        .Logs => ("${slug} logs", "Recent bounded structured logs for '${slug}'")
     }
+    out.push(McpResourceEntry {
+        uri,
+        name,
+        description,
+        mime_type: McpResourceKind.mime_type(kind),
+    })
 }
 
-priv fn write_prop_bool(mut w: std.json.Writer, name: str, desc: str) {
-    w.field_object(name) { mut w =>
-        w.field_str("type", "boolean")
-        w.field_str("description", desc)
+pub fn target_mcp_resources(t: Target) -> Vec<McpResourceEntry> {
+    let out: Vec<McpResourceEntry> = Vec.new<McpResourceEntry>()
+    if t.state != "ready" {
+        return out
     }
+    let slug = t.name
+    append_mcp_resource_entry(mut out, slug, .Info)
+    if t.capabilities.contains("ui") {
+        append_mcp_resource_entry(mut out, slug, .Ui)
+    }
+    if t.capabilities.contains("shot") {
+        append_mcp_resource_entry(mut out, slug, .Screenshot)
+    }
+    if t.capabilities.contains("logcat") {
+        append_mcp_resource_entry(mut out, slug, .Logs)
+    }
+    out
 }
 
-priv fn write_prop_int_range(mut w: std.json.Writer, name: str, desc: str, min_v: i64, max_v: i64) {
-    w.field_object(name) { mut w =>
-        w.field_str("type", "integer")
-        w.field_str("description", desc)
-        w.field_i64("minimum", min_v)
-        w.field_i64("maximum", max_v)
+priv fn append_managed_mcp_resource_entry(mut out: Vec<McpResourceEntry>, device_id: str, kind: McpResourceKind) {
+    let uri = format_managed_mcp_resource_uri(device_id, kind)
+    let (name, description) = match kind {
+        .Info => ("${device_id} info", "Device metadata and capabilities for '${device_id}'")
+        .Ui => ("${device_id} ui", "Current UI accessibility hierarchy for '${device_id}'")
+        .Screenshot => ("${device_id} screenshot", "Current PNG screenshot for '${device_id}'")
+        .Logs => ("${device_id} logs", "Recent bounded structured logs for '${device_id}'")
     }
+    out.push(McpResourceEntry {
+        uri,
+        name,
+        description,
+        mime_type: McpResourceKind.mime_type(kind),
+    })
 }
 
-priv fn write_prop_int_range_default(mut w: std.json.Writer, name: str, desc: str, default_v: i64, min_v: i64, max_v: i64) {
-    w.field_object(name) { mut w =>
-        w.field_str("type", "integer")
-        w.field_str("description", desc)
-        w.field_i64("default", default_v)
-        w.field_i64("minimum", min_v)
-        w.field_i64("maximum", max_v)
+pub fn managed_session_mcp_resources(info: ManagedSessionInfo) -> Vec<McpResourceEntry> {
+    let out: Vec<McpResourceEntry> = Vec.new<McpResourceEntry>()
+    if !managed_session_has_cap(info, "observe") {
+        return out
     }
+    let device_id = info.device_id
+    append_managed_mcp_resource_entry(mut out, device_id, .Info)
+    append_managed_mcp_resource_entry(mut out, device_id, .Logs)
+    out
 }
 
-priv fn write_prop_num_range(mut w: std.json.Writer, name: str, desc: str, min_v: f64, max_v: f64) {
-    w.field_object(name) { mut w =>
-        w.field_str("type", "number")
-        w.field_str("description", desc)
-        w.field_f64("minimum", min_v)
-        w.field_f64("maximum", max_v)
-    }
-}
-
-priv fn write_prop_str_enum(mut w: std.json.Writer, name: str, desc: str, values: [str]) {
-    w.field_object(name) { mut w =>
-        w.field_str("type", "string")
-        w.field_str("description", desc)
-        w.field_array("enum") { mut w =>
-            let i: u64 = 0
-            while i < values.len() {
-                w.str(values[i])
-                i += 1
-            }
-        }
-    }
-}
-
-priv fn write_selector_props(mut w: std.json.Writer, include_enabled: bool) {
-    write_prop_str(mut w, "ref", "Element reference from ui_tree (e.g. @e1)")
-    write_prop_str(mut w, "snapshot_id", "Optional UI snapshot ID qualifying 'ref'")
-    write_prop_str(mut w, "text", "Exact text match")
-    write_prop_str(mut w, "text_contains", "Substring text match")
-    write_prop_str(mut w, "id", "Android resource-id match")
-    write_prop_str(mut w, "desc", "Content description match")
-    write_prop_str(mut w, "class", "Android widget class name match")
-    write_prop_int_range(mut w, "index", "Zero-based match index when multiple nodes match", 0i64, std.i32.MAX.to_i64())
-    write_prop_bool(mut w, "clickable", "Require clickable node")
-    if include_enabled {
-        write_prop_bool(mut w, "enabled", "Require enabled node")
-    }
-}
-
-priv fn write_required_array(mut w: std.json.Writer, keys: [str]) {
-    if keys.is_empty() {
-        return ()
-    }
-    w.field_array("required") { mut w =>
-        let i: u64 = 0
-        while i < keys.len() {
-            w.str(keys[i])
-            i += 1
-        }
-    }
-}
-
-priv fn write_tool_common_mut_props(mut w: std.json.Writer) {
-    write_prop_str(mut w, "route", "Optional transport route filter (usb, wifi, local, or SSH peer)")
-    write_prop_bool(mut w, "force", "Override owner guard on agent-owned targets (default false)")
-    write_prop_bool(mut w, "dry_run", "Preview the command without executing on device (default false)")
-}
-
-priv fn write_tool_list_devices(mut w: std.json.Writer) {
+pub fn format_mcp_resources_list_result(id: JsonRpcId, resources: [McpResourceEntry]) -> str {
+    let w = std.json.Writer.new()
     w.object { mut w =>
-        w.field_str("name", "list_devices")
-        w.field_str("description", "Discover deduplicated local, wireless, sw, and peer mobile devices")
-        w.field_object("inputSchema") { mut w =>
-            w.field_str("type", "object")
-            w.field_object("properties") { mut w =>
-                write_prop_bool(mut w, "raw", "Include raw ungrouped target entries alongside devices")
-                write_prop_bool(mut w, "fresh", "Bypass short-lived peer iOS discovery cache and force live remote probe")
+        w.field_str("jsonrpc", "2.0")
+        write_jsonrpc_id(mut w, id)
+        w.field_object("result") { mut w =>
+            w.field_array("resources") { mut w =>
+                let i: u64 = 0u64
+                while i < resources.len() {
+                    let r = resources[i]
+                    w.object { mut w =>
+                        w.field_str("uri", r.uri)
+                        w.field_str("name", r.name)
+                        w.field_str("description", r.description)
+                        w.field_str("mimeType", r.mime_type)
+                    }
+                    i += 1u64
+                }
             }
-            w.field_bool("additionalProperties", false)
         }
+    }
+    w.finish()
+}
+
+priv struct McpResourceTemplateSpec {
+    pub uri_template: str
+    pub name: str
+    pub description: str
+    pub mime_type: str
+}
+
+priv fn write_mcp_resource_template(mut w: std.json.Writer, spec: McpResourceTemplateSpec) {
+    w.object { mut w =>
+        w.field_str("uriTemplate", spec.uri_template)
+        w.field_str("name", spec.name)
+        w.field_str("description", spec.description)
+        w.field_str("mimeType", spec.mime_type)
     }
 }
 
-priv fn write_tool_device_info(mut w: std.json.Writer) {
+pub fn format_mcp_resource_templates_list_result(id: JsonRpcId, enabled: bool = true) -> str {
+    let w = std.json.Writer.new()
     w.object { mut w =>
-        w.field_str("name", "device_info")
-        w.field_str("description", "Read detailed device metadata via hydraulics daemon or cradle describe")
-        w.field_object("inputSchema") { mut w =>
-            w.field_str("type", "object")
-            w.field_object("properties") { mut w =>
-                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                write_prop_str(mut w, "route", "Optional transport route filter")
+        w.field_str("jsonrpc", "2.0")
+        write_jsonrpc_id(mut w, id)
+        w.field_object("result") { mut w =>
+            w.field_array("resourceTemplates") { mut w =>
+                if enabled {
+                    write_mcp_resource_template(mut w, McpResourceTemplateSpec { uri_template: "device://{slug}/info", name: "Device info", description: "Device metadata and capabilities", mime_type: "application/json" })
+                    write_mcp_resource_template(mut w, McpResourceTemplateSpec { uri_template: "device://{slug}/ui", name: "Device UI tree", description: "Current UI accessibility hierarchy", mime_type: "application/json" })
+                    write_mcp_resource_template(mut w, McpResourceTemplateSpec { uri_template: "device://{slug}/screenshot", name: "Device screenshot", description: "Current PNG screenshot", mime_type: "image/png" })
+                    write_mcp_resource_template(mut w, McpResourceTemplateSpec { uri_template: "device://{slug}/logs", name: "Device logs", description: "Recent bounded structured logs", mime_type: "application/json" })
+                }
             }
-            let req: Vec<str> = ["target"]
-            write_required_array(mut w, req.view_of())
-            w.field_bool("additionalProperties", false)
         }
     }
+    w.finish()
 }
 
-priv fn write_tool_tap(mut w: std.json.Writer) {
+pub fn format_managed_mcp_resource_templates_list_result(id: JsonRpcId, info: ManagedSessionInfo) -> str {
+    let has_observe = managed_session_has_cap(info, "observe")
+    let w = std.json.Writer.new()
     w.object { mut w =>
-        w.field_str("name", "tap")
-        w.field_str("description", "Tap screen coordinates (requires --allow-control or dry_run)")
-        w.field_object("inputSchema") { mut w =>
-            w.field_str("type", "object")
-            w.field_object("properties") { mut w =>
-                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                write_prop_int_range(mut w, "x", "Non-negative X coordinate", 0i64, std.i32.MAX.to_i64())
-                write_prop_int_range(mut w, "y", "Non-negative Y coordinate", 0i64, std.i32.MAX.to_i64())
-                write_tool_common_mut_props(mut w)
+        w.field_str("jsonrpc", "2.0")
+        write_jsonrpc_id(mut w, id)
+        w.field_object("result") { mut w =>
+            w.field_array("resourceTemplates") { mut w =>
+                if has_observe {
+                    write_mcp_resource_template(mut w, McpResourceTemplateSpec { uri_template: "device://managed/{device_id}/info", name: "Managed device info", description: "Device metadata and capabilities for the leased session", mime_type: "application/json" })
+                    write_mcp_resource_template(mut w, McpResourceTemplateSpec { uri_template: "device://managed/{device_id}/logs", name: "Managed device logs", description: "Recent bounded structured logs for the leased session", mime_type: "application/json" })
+                }
             }
-            let req: Vec<str> = ["target", "x", "y"]
-            write_required_array(mut w, req.view_of())
-            w.field_bool("additionalProperties", false)
         }
     }
+    w.finish()
 }
 
-priv fn write_tool_swipe(mut w: std.json.Writer) {
+pub fn format_mcp_resource_read_text_result(id: JsonRpcId, uri: str, mime_type: str, text: str) -> str {
+    let w = std.json.Writer.new()
     w.object { mut w =>
-        w.field_str("name", "swipe")
-        w.field_str("description", "Swipe between coordinates (requires --allow-control or dry_run)")
-        w.field_object("inputSchema") { mut w =>
-            w.field_str("type", "object")
-            w.field_object("properties") { mut w =>
-                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                write_prop_int_range(mut w, "x1", "Start X coordinate", 0i64, std.i32.MAX.to_i64())
-                write_prop_int_range(mut w, "y1", "Start Y coordinate", 0i64, std.i32.MAX.to_i64())
-                write_prop_int_range(mut w, "x2", "End X coordinate", 0i64, std.i32.MAX.to_i64())
-                write_prop_int_range(mut w, "y2", "End Y coordinate", 0i64, std.i32.MAX.to_i64())
-                write_prop_int_range(mut w, "duration_ms", "Swipe duration in milliseconds (default 300)", 1i64, 5000i64)
-                write_tool_common_mut_props(mut w)
+        w.field_str("jsonrpc", "2.0")
+        write_jsonrpc_id(mut w, id)
+        w.field_object("result") { mut w =>
+            w.field_array("contents") { mut w =>
+                w.object { mut w =>
+                    w.field_str("uri", uri)
+                    w.field_str("mimeType", mime_type)
+                    w.field_str("text", text)
+                }
             }
-            let req: Vec<str> = ["target", "x1", "y1", "x2", "y2"]
-            write_required_array(mut w, req.view_of())
-            w.field_bool("additionalProperties", false)
         }
     }
+    w.finish()
 }
 
-priv fn write_tool_type_text(mut w: std.json.Writer) {
+pub fn format_mcp_resource_read_blob_result(id: JsonRpcId, uri: str, mime_type: str, blob_b64: str) -> str {
+    let w = std.json.Writer.new()
     w.object { mut w =>
-        w.field_str("name", "type_text")
-        w.field_str("description", "Type text on target (requires --allow-control or dry_run)")
-        w.field_object("inputSchema") { mut w =>
-            w.field_str("type", "object")
-            w.field_object("properties") { mut w =>
-                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                write_prop_str(mut w, "text", "Non-empty text without NUL bytes")
-                write_tool_common_mut_props(mut w)
+        w.field_str("jsonrpc", "2.0")
+        write_jsonrpc_id(mut w, id)
+        w.field_object("result") { mut w =>
+            w.field_array("contents") { mut w =>
+                w.object { mut w =>
+                    w.field_str("uri", uri)
+                    w.field_str("mimeType", mime_type)
+                    w.field_str("blob", blob_b64)
+                }
             }
-            let req: Vec<str> = ["target", "text"]
-            write_required_array(mut w, req.view_of())
-            w.field_bool("additionalProperties", false)
         }
     }
+    w.finish()
 }
 
-priv fn write_tool_press_key(mut w: std.json.Writer) {
+pub fn format_mcp_resource_updated_notification(uri: str) -> str {
+    let w = std.json.Writer.new()
     w.object { mut w =>
-        w.field_str("name", "press_key")
-        w.field_str("description", "Send a key name or numeric keycode (requires --allow-control or dry_run)")
-        w.field_object("inputSchema") { mut w =>
-            w.field_str("type", "object")
-            w.field_object("properties") { mut w =>
-                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                write_prop_str(mut w, "key", "Android key name or numeric keycode")
-                write_tool_common_mut_props(mut w)
-            }
-            let req: Vec<str> = ["target", "key"]
-            write_required_array(mut w, req.view_of())
-            w.field_bool("additionalProperties", false)
+        w.field_str("jsonrpc", "2.0")
+        w.field_str("method", "notifications/resources/updated")
+        w.field_object("params") { mut w =>
+            w.field_str("uri", uri)
         }
     }
+    w.finish()
 }
 
-priv fn write_tool_open_url(mut w: std.json.Writer) {
+priv fn write_mcp_tool_def(mut w: std.json.Writer, name: str, description: str, schema: std.json.Value) {
     w.object { mut w =>
-        w.field_str("name", "open_url")
-        w.field_str("description", "Open a URL or deep link on target (requires --allow-control or dry_run)")
-        w.field_object("inputSchema") { mut w =>
-            w.field_str("type", "object")
-            w.field_object("properties") { mut w =>
-                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                write_prop_str(mut w, "url", "Non-empty URL without control characters")
-                write_tool_common_mut_props(mut w)
-            }
-            let req: Vec<str> = ["target", "url"]
-            write_required_array(mut w, req.view_of())
-            w.field_bool("additionalProperties", false)
-        }
-    }
-}
-
-priv fn write_tool_launch_app(mut w: std.json.Writer) {
-    w.object { mut w =>
-        w.field_str("name", "launch_app")
-        w.field_str("description", "Launch an Android app package (requires --allow-control or dry_run)")
-        w.field_object("inputSchema") { mut w =>
-            w.field_str("type", "object")
-            w.field_object("properties") { mut w =>
-                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                write_prop_str(mut w, "package", "Valid Android package name")
-                write_prop_bool(mut w, "force_stop", "Force-stop package before launching")
-                write_tool_common_mut_props(mut w)
-            }
-            let req: Vec<str> = ["target", "package"]
-            write_required_array(mut w, req.view_of())
-            w.field_bool("additionalProperties", false)
-        }
-    }
-}
-
-priv fn write_tool_get_logs(mut w: std.json.Writer) {
-    w.object { mut w =>
-        w.field_str("name", "get_logs")
-        w.field_str("description", "Read bounded structured logcat entries via hydraulics daemon")
-        w.field_object("inputSchema") { mut w =>
-            w.field_str("type", "object")
-            w.field_object("properties") { mut w =>
-                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                write_prop_str(mut w, "route", "Optional transport route filter")
-                write_prop_str(mut w, "package", "Optional Android package name filter")
-                write_prop_int_range(mut w, "pid", "Optional process ID filter", 1i64, std.i32.MAX.to_i64())
-                write_prop_str(mut w, "tag", "Optional logcat tag filter")
-                let levels: Vec<str> = ["V", "D", "I", "W", "E", "F"]
-                write_prop_str_enum(mut w, "level", "Minimum logcat severity level", levels.view_of())
-                let buffers: Vec<str> = ["main", "system", "crash", "all"]
-                write_prop_str_enum(mut w, "buffer", "Logcat ring buffer (default main)", buffers.view_of())
-                write_prop_int_range(mut w, "lines", "Maximum log lines (default 200)", 1i64, 2000i64)
-                write_prop_int_range(mut w, "max_bytes", "Maximum byte budget (default 65536)", 1024i64, 524_288i64)
-                write_prop_int_range(mut w, "since_ms", "Optional lower bound timestamp in epoch ms", 0i64, std.i64.MAX)
-                write_prop_int_range_default(mut w, "timeout_ms", "Daemon logcat timeout in ms (default 3000)", LOGCAT_DEFAULT_TIMEOUT_MS.to_i64(), 500i64, 5000i64)
-            }
-            let req: Vec<str> = ["target"]
-            write_required_array(mut w, req.view_of())
-            w.field_bool("additionalProperties", false)
-        }
-    }
-}
-
-priv fn write_tool_app_state(mut w: std.json.Writer) {
-    w.object { mut w =>
-        w.field_str("name", "app_state")
-        w.field_str("description", "Inspect foreground activity, display, battery, thermal status, gfxinfo, and notifications via hydraulics daemon")
-        w.field_object("inputSchema") { mut w =>
-            w.field_str("type", "object")
-            w.field_object("properties") { mut w =>
-                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                write_prop_str(mut w, "route", "Optional transport route filter")
-                write_prop_str(mut w, "package", "Optional Android package name for gfxinfo/notification scoping")
-                write_prop_bool(mut w, "include_gfxinfo", "Include gfxinfo frame statistics (default true)")
-                write_prop_bool(mut w, "include_notifications", "Include active notifications (default true)")
-                write_prop_int_range_default(mut w, "timeout_ms", "Daemon app-state timeout in ms (default 3000)", APP_STATE_DEFAULT_TIMEOUT_MS.to_i64(), 500i64, 5000i64)
-            }
-            let req: Vec<str> = ["target"]
-            write_required_array(mut w, req.view_of())
-            w.field_bool("additionalProperties", false)
-        }
+        w.field_str("name", name)
+        w.field_str("description", description)
+        w.field("inputSchema", schema)
     }
 }
 
@@ -2493,25 +2845,25 @@ pub fn format_managed_mcp_tools_list_result(
         w.field_object("result") { mut w =>
             w.field_array("tools") { mut w =>
                 // Always keep list_devices so the agent can discover its single leased target.
-                write_tool_list_devices(mut w)
+                write_mcp_tool_def(mut w, "list_devices", "Discover deduplicated local, wireless, sw, and peer mobile devices", ListDevicesSchema.json_schema())
                 if has_observe {
-                    write_tool_device_info(mut w)
+                    write_mcp_tool_def(mut w, "device_info", "Read detailed device metadata via hydraulics daemon or cradle describe", DeviceInfoSchema.json_schema())
                 }
                 if can_control {
-                    write_tool_tap(mut w)
-                    write_tool_swipe(mut w)
-                    write_tool_type_text(mut w)
-                    write_tool_press_key(mut w)
+                    write_mcp_tool_def(mut w, "tap", "Tap screen coordinates (requires --allow-control or dry_run)", TapSchema.json_schema())
+                    write_mcp_tool_def(mut w, "swipe", "Swipe between coordinates (requires --allow-control or dry_run)", SwipeSchema.json_schema())
+                    write_mcp_tool_def(mut w, "type_text", "Type text on target (requires --allow-control or dry_run)", TypeTextSchema.json_schema())
+                    write_mcp_tool_def(mut w, "press_key", "Send a key name or numeric keycode (requires --allow-control or dry_run)", PressKeySchema.json_schema())
                 }
                 if can_open {
-                    write_tool_open_url(mut w)
+                    write_mcp_tool_def(mut w, "open_url", "Open a URL or deep link on target (requires --allow-control or dry_run)", OpenUrlSchema.json_schema())
                 }
                 if can_launch {
-                    write_tool_launch_app(mut w)
+                    write_mcp_tool_def(mut w, "launch_app", "Launch an Android package or iOS bundle ID (requires --allow-control or dry_run)", LaunchAppSchema.json_schema())
                 }
                 if has_observe {
-                    write_tool_get_logs(mut w)
-                    write_tool_app_state(mut w)
+                    write_mcp_tool_def(mut w, "get_logs", "Read bounded structured logs via hydraulics daemon (Android) or simctl log show (iOS simulator)", GetLogsSchema.json_schema())
+                    write_mcp_tool_def(mut w, "app_state", "Inspect foreground activity, display, battery, thermal status, gfxinfo, and notifications via hydraulics daemon", AppStateSchema.json_schema())
                 }
             }
         }
@@ -2526,251 +2878,26 @@ pub fn format_mcp_tools_list_result(id: JsonRpcId) -> str {
         write_jsonrpc_id(mut w, id)
         w.field_object("result") { mut w =>
             w.field_array("tools") { mut w =>
-                // 1. list_devices
-                write_tool_list_devices(mut w)
-                // 2. device_info
-                write_tool_device_info(mut w)
-                // 3. ui_tree
-                w.object { mut w =>
-                    w.field_str("name", "ui_tree")
-                    w.field_str("description", "Dump the visible UI accessibility hierarchy (optional compact refs or diff)")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_str(mut w, "route", "Optional transport route filter")
-                            write_prop_bool(mut w, "compact", "Emit compact UI tree with @eN element references (requires hydraulics)")
-                            write_prop_str(mut w, "diff_against", "Previous UI JSON object or absolute path within shot root (requires hydraulics)")
-                        }
-                        let req: Vec<str> = ["target"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
-                // 4. screenshot
-                w.object { mut w =>
-                    w.field_str("name", "screenshot")
-                    w.field_str("description", "Capture a screenshot with optional format, max_size, crop, annotation, node crop, or visual diff")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_str(mut w, "route", "Optional transport route filter")
-                            write_prop_str(mut w, "out_path", "Optional destination path")
-                            let fmts: Vec<str> = ["png", "jpeg", "webp"]
-                            write_prop_str_enum(mut w, "format", "Image encoding format", fmts.view_of())
-                            write_prop_int_range(mut w, "max_size", "Optional maximum dimension in pixels (0 disables scaling)", 0i64, 65535i64)
-                            write_prop_str(mut w, "crop", "Optional crop rectangle formatted as X,Y,W,H")
-                            write_prop_bool(mut w, "annotate", "Overlay @eN element boxes onto screenshot (png/jpeg only; requires hydraulics)")
-                            write_prop_str(mut w, "node", "Crop to @eN element reference (cannot combine with crop; requires hydraulics)")
-                            write_prop_str(mut w, "diff_against", "Absolute path within shot root to previous screenshot for visual diff (requires hydraulics)")
-                            write_prop_num_range(mut w, "diff_threshold", "Visual diff threshold in 0.0..=1.0 (default 0.01)", 0.0, 1.0)
-                        }
-                        let req: Vec<str> = ["target"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
-                // 5. tap
-                write_tool_tap(mut w)
-                // 6. swipe
-                write_tool_swipe(mut w)
-                // 7. type_text
-                write_tool_type_text(mut w)
-                // 8. press_key
-                write_tool_press_key(mut w)
-                // 9. open_url
-                write_tool_open_url(mut w)
-                // 10. launch_app
-                write_tool_launch_app(mut w)
-                // 11. act
-                w.object { mut w =>
-                    w.field_str("name", "act")
-                    w.field_str("description", "Perform a semantic UI action (tap, long-press, fill, scroll-to) via hydraulics daemon (requires --allow-control or dry_run)")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            let actions: Vec<str> = ["tap", "long-press", "long_press", "fill", "scroll-to", "scroll_to"]
-                            write_prop_str_enum(mut w, "action", "Semantic action to perform", actions.view_of())
-                            write_selector_props(mut w, true)
-                            write_prop_str(mut w, "value", "Text value for fill action (required for fill; pass \"\" to clear; max 4096 bytes)")
-                            write_prop_bool(mut w, "no_clear", "Do not clear existing field contents before fill")
-                            write_prop_int_range(mut w, "max_scrolls", "Maximum scroll attempts for scroll-to (default 5)", 1i64, 20i64)
-                            let dirs: Vec<str> = ["down", "up", "left", "right"]
-                            write_prop_str_enum(mut w, "direction", "Scroll direction for scroll-to (default down)", dirs.view_of())
-                            write_prop_int_range(mut w, "duration_ms", "Duration in ms for long-press (default 600)", 100i64, 5000i64)
-                            write_tool_common_mut_props(mut w)
-                        }
-                        let req: Vec<str> = ["target", "action"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
-                // 12. wait_for
-                w.object { mut w =>
-                    w.field_str("name", "wait_for")
-                    w.field_str("description", "Wait for a UI selector condition or foreground activity via hydraulics daemon")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_str(mut w, "route", "Optional transport route filter")
-                            write_prop_int_range(mut w, "timeout_ms", "Timeout in milliseconds (default 5000)", 1i64, 30000i64)
-                            let conds: Vec<str> = ["present", "gone", "enabled", "focused"]
-                            write_prop_str_enum(mut w, "condition", "Wait condition (default present)", conds.view_of())
-                            write_prop_str(mut w, "activity", "Optional foreground activity name to match")
-                            write_selector_props(mut w, false)
-                        }
-                        let req: Vec<str> = ["target"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
-                // 13. wait_idle
-                w.object { mut w =>
-                    w.field_str("name", "wait_idle")
-                    w.field_str("description", "Wait for UI hierarchy to settle (quiet period) via hydraulics daemon")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_str(mut w, "route", "Optional transport route filter")
-                            write_prop_int_range(mut w, "timeout_ms", "Timeout in milliseconds (default 5000)", 1i64, 30000i64)
-                            write_prop_int_range(mut w, "quiet_ms", "Quiet period in milliseconds (default 150)", 10i64, 10000i64)
-                        }
-                        let req: Vec<str> = ["target"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
-                // 14. wait_change
-                w.object { mut w =>
-                    w.field_str("name", "wait_change")
-                    w.field_str("description", "Wait for the UI hierarchy to change via hydraulics daemon")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_str(mut w, "route", "Optional transport route filter")
-                            write_prop_int_range(mut w, "timeout_ms", "Timeout in milliseconds (default 5000)", 1i64, 30000i64)
-                        }
-                        let req: Vec<str> = ["target"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
-                // 15. run_batch
-                w.object { mut w =>
-                    w.field_str("name", "run_batch")
-                    w.field_str("description", "Execute a 1..32 step batch via hydraulics daemon (requires --allow-control or dry_run)")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            w.field_object("steps") { mut w =>
-                                w.field_str("type", "array")
-                                w.field_str("description", "Array of 1..32 step objects with 'op' in tap, swipe, key, text, semantic, open, launch, wait, ui, shot")
-                                w.field_i64("minItems", 1i64)
-                                w.field_i64("maxItems", 32i64)
-                                w.field_object("items") { mut w =>
-                                    w.field_str("type", "object")
-                                }
-                            }
-                            write_prop_bool(mut w, "capture_on_error", "Capture UI tree and screenshot if a step fails")
-                            write_prop_int_range(mut w, "timeout_ms", "Overall batch timeout in milliseconds (default 30000)", 1i64, 60000i64)
-                            write_tool_common_mut_props(mut w)
-                        }
-                        let req: Vec<str> = ["target", "steps"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
-                // 16. get_logs
-                write_tool_get_logs(mut w)
-                // 17. app_state
-                write_tool_app_state(mut w)
-                // 18. bundle_failure
-                w.object { mut w =>
-                    w.field_str("name", "bundle_failure")
-                    w.field_str("description", "Collect an atomic private diagnostic bundle (UI, screenshot, logcat, app state, optional live mirror ring) inside the configured MCP root")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_str(mut w, "route", "Optional transport route filter")
-                            write_prop_str(mut w, "out_dir", "Optional bundle directory confined within MCP root (auto-generated if omitted)")
-                            write_prop_str(mut w, "package", "Optional Android package name filter")
-                        }
-                        let req: Vec<str> = ["target"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
-                // 19. replay_flow
-                w.object { mut w =>
-                    w.field_str("name", "replay_flow")
-                    w.field_str("description", "Replay a version 1 semantic flow (1..64 steps) via hydraulics daemon (mutating flows require --allow-control or dry_run)")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_str(mut w, "flow_file", "Absolute path to flow JSON regular file inside MCP root (mutually exclusive with flow_json)")
-                            w.field_object("flow_json") { mut w =>
-                                w.field_str("description", "Inline version 1 flow JSON object or JSON string (mutually exclusive with flow_file)")
-                            }
-                            write_prop_bool(mut w, "capture_on_error", "Capture UI tree and screenshot if a step fails")
-                            write_prop_str(mut w, "bundle_on_error", "Optional bundle directory inside MCP root to capture diagnostics on replay failure")
-                            write_prop_bool(mut w, "no_fallback_coords", "Fail instead of falling back to coordinates if semantic selector cannot resolve")
-                            write_prop_int_range(mut w, "timeout_ms", "Overall replay timeout in ms (default 30000)", 1i64, 60_000i64)
-                            write_tool_common_mut_props(mut w)
-                        }
-                        let req: Vec<str> = ["target"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
-                // 20. fleet_run
-                w.object { mut w =>
-                    w.field_str("name", "fleet_run")
-                    w.field_str("description", "Run an operation concurrently across multiple ready Android targets (mutating replay requires --allow-control and force: true, or dry_run: true)")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            let ops: Vec<str> = ["device-info", "ui", "shot", "app-state", "logcat", "replay"]
-                            write_prop_str_enum(mut w, "op", "Fleet operation to run on each target", ops.view_of())
-                            w.field_object("targets") { mut w =>
-                                w.field_str("type", "array")
-                                w.field_str("description", "Target names, slugs, serials, or aliases (mutually exclusive with all: true)")
-                                w.field_object("items") { mut w =>
-                                    w.field_str("type", "string")
-                                }
-                            }
-                            write_prop_bool(mut w, "all", "Select all ready Android targets (mutually exclusive with targets)")
-                            write_prop_int_range(mut w, "concurrency", "Maximum parallel workers (default 4)", 1i64, FLEET_MAX_CONCURRENCY.to_i64())
-                            write_prop_bool(mut w, "compact", "Use compact UI tree and include ui_diff_summary when op is 'ui'")
-                            write_prop_str(mut w, "package", "Optional Android package filter for app-state or logcat")
-                            write_prop_str(mut w, "out_dir", "Optional screenshot output directory confined inside MCP root (for op 'shot')")
-                            write_prop_int_range(mut w, "lines", "Maximum log lines when op is 'logcat' (default 200)", 1i64, 2000i64)
-                            let levels: Vec<str> = ["V", "D", "I", "W", "E", "F"]
-                            write_prop_str_enum(mut w, "level", "Minimum logcat severity level when op is 'logcat'", levels.view_of())
-                            let buffers: Vec<str> = ["main", "system", "crash", "all"]
-                            write_prop_str_enum(mut w, "buffer", "Logcat ring buffer when op is 'logcat' (default main)", buffers.view_of())
-                            write_prop_str(mut w, "flow_file", "Absolute path to flow JSON regular file inside MCP root (for op 'replay')")
-                            w.field_object("flow_json") { mut w =>
-                                w.field_str("description", "Inline version 1 flow JSON object or JSON string (for op 'replay')")
-                            }
-                            write_prop_bool(mut w, "capture_on_error", "Capture UI tree and screenshot if a replay step fails")
-                            write_prop_bool(mut w, "no_fallback_coords", "Disable coordinate fallback during replay")
-                            write_prop_int_range(mut w, "timeout_ms", "Overall replay timeout in ms (default 30000)", 1i64, 60_000i64)
-                            write_prop_bool(mut w, "force", "Required for mutating fleet operations (unless dry_run: true) and overrides owner guard on agent-owned targets (default false)")
-                            write_prop_bool(mut w, "dry_run", "Preview fleet plan without executing mutations (default false)")
-                        }
-                        let req: Vec<str> = ["op"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
+                write_mcp_tool_def(mut w, "list_devices", "Discover deduplicated local, wireless, sw, and peer mobile devices", ListDevicesSchema.json_schema())
+                write_mcp_tool_def(mut w, "device_info", "Read detailed device metadata via hydraulics daemon or cradle describe", DeviceInfoSchema.json_schema())
+                write_mcp_tool_def(mut w, "ui_tree", "Dump the visible UI accessibility hierarchy (optional compact refs or diff)", UiTreeSchema.json_schema())
+                write_mcp_tool_def(mut w, "screenshot", "Capture a screenshot with optional format, max_size, crop, annotation, node crop, or visual diff", ScreenshotSchema.json_schema())
+                write_mcp_tool_def(mut w, "tap", "Tap screen coordinates (requires --allow-control or dry_run)", TapSchema.json_schema())
+                write_mcp_tool_def(mut w, "swipe", "Swipe between coordinates (requires --allow-control or dry_run)", SwipeSchema.json_schema())
+                write_mcp_tool_def(mut w, "type_text", "Type text on target (requires --allow-control or dry_run)", TypeTextSchema.json_schema())
+                write_mcp_tool_def(mut w, "press_key", "Send a key name or numeric keycode (requires --allow-control or dry_run)", PressKeySchema.json_schema())
+                write_mcp_tool_def(mut w, "open_url", "Open a URL or deep link on target (requires --allow-control or dry_run)", OpenUrlSchema.json_schema())
+                write_mcp_tool_def(mut w, "launch_app", "Launch an Android package or iOS bundle ID (requires --allow-control or dry_run)", LaunchAppSchema.json_schema())
+                write_mcp_tool_def(mut w, "act", "Perform a semantic UI action (tap, long-press, fill, scroll-to) via hydraulics daemon (requires --allow-control or dry_run)", act_input_schema())
+                write_mcp_tool_def(mut w, "wait_for", "Wait for a UI selector condition or foreground activity via hydraulics daemon", wait_for_input_schema())
+                write_mcp_tool_def(mut w, "wait_idle", "Wait for UI hierarchy to settle (quiet period) via hydraulics daemon", WaitIdleSchema.json_schema())
+                write_mcp_tool_def(mut w, "wait_change", "Wait for the UI hierarchy to change via hydraulics daemon", WaitChangeSchema.json_schema())
+                write_mcp_tool_def(mut w, "run_batch", "Execute a 1..32 step batch via hydraulics daemon (requires --allow-control or dry_run)", RunBatchSchema.json_schema())
+                write_mcp_tool_def(mut w, "get_logs", "Read bounded structured logs via hydraulics daemon (Android) or simctl log show (iOS simulator)", GetLogsSchema.json_schema())
+                write_mcp_tool_def(mut w, "app_state", "Inspect foreground activity, display, battery, thermal status, gfxinfo, and notifications via hydraulics daemon", AppStateSchema.json_schema())
+                write_mcp_tool_def(mut w, "bundle_failure", "Collect an atomic private diagnostic bundle on Android or iOS simulator inside the configured MCP root", BundleFailureSchema.json_schema())
+                write_mcp_tool_def(mut w, "replay_flow", "Replay a version 1 semantic flow (1..64 steps) via hydraulics daemon (mutating flows require --allow-control or dry_run)", replay_flow_input_schema())
+                write_mcp_tool_def(mut w, "fleet_run", "Run an operation concurrently across multiple ready Android targets (mutating replay requires --allow-control and force: true, or dry_run: true)", fleet_run_input_schema())
             }
         }
     }

@@ -165,6 +165,14 @@ pub fn parse_adb_devices(output: str, location: str, peer_host: str) -> Vec<Targ
                     caps.push("bundle-failure")
                     caps.push("replay")
                     caps.push("fleet")
+                    caps.push("screenshot")
+                    caps.push("screenshot_diff")
+                    caps.push("ui_tree")
+                    caps.push("open_url")
+                    caps.push("launch_app")
+                    caps.push("bundle_failure")
+                    caps.push("text")
+                    caps.push("events")
                 } else if state == "unauthorized" {
                     limits.push("accept USB debugging prompt on device")
                 } else if state == "offline" {

@@ -178,8 +178,8 @@ pub fn is_valid_logcat_tag(tag: str) -> bool {
 }
 
 pub fn validate_logcat_options(options: LogcatOptions) -> Result<(), str> {
-    if !options.package_name.is_empty() && !is_valid_android_package(options.package_name) {
-        return .Err("argument 'package' must be a valid Android package name")
+    if !options.package_name.is_empty() && !is_valid_app_identifier(options.package_name) {
+        return .Err("argument 'package' must be a valid Android package name or iOS bundle ID")
     }
     if options.has_pid || options.pid != 0u32 {
         if options.pid < 1u32 || options.pid > std.i32.MAX.to_u32() {

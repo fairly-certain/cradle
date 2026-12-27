@@ -1,0 +1,1157 @@
+namespace cradle_core
+
+// ============================================================================
+// Typed Draft 2020-12 JSON Schema definitions for all 20 Cradle MCP tools.
+// Generated directly via Blood 0.0.25 `std.JsonSchema` with zero hand-written
+// raw JSON schema strings.
+// ============================================================================
+
+priv fn schema_int_range(min_v: i64, max_v: i64) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "type")
+    std.buf.push(mut values, .Str { value: "integer" })
+    std.buf.push(mut keys, "minimum")
+    std.buf.push(mut values, std.json.Value.from_i64(min_v))
+    std.buf.push(mut keys, "maximum")
+    std.buf.push(mut values, std.json.Value.from_i64(max_v))
+    .Object { keys, values }
+}
+
+priv fn schema_int_range_default(default_v: i64, min_v: i64, max_v: i64) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "type")
+    std.buf.push(mut values, .Str { value: "integer" })
+    std.buf.push(mut keys, "default")
+    std.buf.push(mut values, std.json.Value.from_i64(default_v))
+    std.buf.push(mut keys, "minimum")
+    std.buf.push(mut values, std.json.Value.from_i64(min_v))
+    std.buf.push(mut keys, "maximum")
+    std.buf.push(mut values, std.json.Value.from_i64(max_v))
+    .Object { keys, values }
+}
+
+priv fn schema_num_range(min_v: f64, max_v: f64) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "type")
+    std.buf.push(mut values, .Str { value: "number" })
+    std.buf.push(mut keys, "minimum")
+    std.buf.push(mut values, std.json.Value.from_f64(min_v))
+    std.buf.push(mut keys, "maximum")
+    std.buf.push(mut values, std.json.Value.from_f64(max_v))
+    .Object { keys, values }
+}
+
+priv fn schema_list_push(mut items: buf<std.json.Value>, move v: std.json.Value) {
+    std.buf.push(mut items, move v)
+}
+
+priv fn schema_str_list(vals: [str]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        std.buf.push(mut items, .Str { value: vals[i].clone() })
+        i += 1u64
+    }
+    .List { items }
+}
+
+priv fn schema_str_minlen(min_len: i64) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "type")
+    std.buf.push(mut values, .Str { value: "string" })
+    std.buf.push(mut keys, "minLength")
+    std.buf.push(mut values, std.json.Value.from_i64(min_len))
+    .Object { keys, values }
+}
+
+priv fn schema_str_len_range(min_len: i64, max_len: i64) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "type")
+    std.buf.push(mut values, .Str { value: "string" })
+    std.buf.push(mut keys, "minLength")
+    std.buf.push(mut values, std.json.Value.from_i64(min_len))
+    std.buf.push(mut keys, "maxLength")
+    std.buf.push(mut values, std.json.Value.from_i64(max_len))
+    .Object { keys, values }
+}
+
+priv fn schema_ui_ref() -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "type")
+    std.buf.push(mut values, .Str { value: "string" })
+    std.buf.push(mut keys, "pattern")
+    std.buf.push(mut values, .Str { value: "^@e[1-9][0-9]*$" })
+    std.buf.push(mut keys, "maxLength")
+    std.buf.push(mut values, std.json.Value.from_i64(12i64))
+    .Object { keys, values }
+}
+
+priv fn schema_const_bool(b: bool) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "const")
+    std.buf.push(mut values, .Bool { value: b })
+    .Object { keys, values }
+}
+
+priv fn schema_const_str(s: str) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "const")
+    std.buf.push(mut values, .Str { value: s.clone() })
+    .Object { keys, values }
+}
+
+priv fn schema_required_only(req: [str]) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "required")
+    std.buf.push(mut values, schema_str_list(req))
+    .Object { keys, values }
+}
+
+priv fn schema_required_prop(prop: str, move prop_schema: std.json.Value) -> std.json.Value {
+    let pkeys = std.buf.new<str>()
+    let pvals = std.buf.new<std.json.Value>()
+    std.buf.push(mut pkeys, prop.clone())
+    std.buf.push(mut pvals, move prop_schema)
+    let req: Vec<str> = [prop.clone()]
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "required")
+    std.buf.push(mut values, schema_str_list(req.view_of()))
+    std.buf.push(mut keys, "properties")
+    std.buf.push(mut values, .Object { keys: pkeys, values: pvals })
+    .Object { keys, values }
+}
+
+priv fn schema_if_then(move cond: std.json.Value, move then_s: std.json.Value) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "if")
+    std.buf.push(mut values, move cond)
+    std.buf.push(mut keys, "then")
+    std.buf.push(mut values, move then_s)
+    .Object { keys, values }
+}
+
+priv fn schema_not(move inner: std.json.Value) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "not")
+    std.buf.push(mut values, move inner)
+    .Object { keys, values }
+}
+
+priv fn schema_one_of(move items: buf<std.json.Value>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "oneOf")
+    std.buf.push(mut values, .List { items: move items })
+    .Object { keys, values }
+}
+
+priv fn schema_any_of(move items: buf<std.json.Value>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "anyOf")
+    std.buf.push(mut values, .List { items: move items })
+    .Object { keys, values }
+}
+
+priv fn schema_selector_predicate_list(include_activity: bool, include_enabled: bool) -> buf<std.json.Value> {
+    let branches = std.buf.new<std.json.Value>()
+    if include_activity {
+        schema_list_push(mut branches, schema_required_prop("activity", schema_str_minlen(1i64)))
+    }
+    schema_list_push(mut branches, schema_required_prop("ref", schema_ui_ref()))
+    schema_list_push(mut branches, schema_required_prop("text", schema_str_minlen(1i64)))
+    schema_list_push(mut branches, schema_required_prop("text_contains", schema_str_minlen(1i64)))
+    schema_list_push(mut branches, schema_required_prop("id", schema_str_minlen(1i64)))
+    schema_list_push(mut branches, schema_required_prop("desc", schema_str_minlen(1i64)))
+    schema_list_push(mut branches, schema_required_prop("class", schema_str_minlen(1i64)))
+    schema_list_push(mut branches, schema_required_prop("clickable", schema_const_bool(true)))
+    if include_enabled {
+        schema_list_push(mut branches, schema_required_prop("enabled", schema_const_bool(true)))
+    }
+    branches
+}
+
+priv fn schema_extend_one(move base: std.json.Value, k0: str, move v0: std.json.Value) -> std.json.Value {
+    match move base {
+        .Object { keys, values } => {
+            let ks = move keys
+            let vs = move values
+            std.buf.push(mut ks, k0.clone())
+            std.buf.push(mut vs, move v0)
+            .Object { keys: ks, values: vs }
+        }
+        other => other
+    }
+}
+
+priv fn schema_extend_three(
+    move base: std.json.Value,
+    k0: str,
+    move v0: std.json.Value,
+    k1: str,
+    move v1: std.json.Value,
+    k2: str,
+    move v2: std.json.Value,
+) -> std.json.Value {
+    match move base {
+        .Object { keys, values } => {
+            let ks = move keys
+            let vs = move values
+            std.buf.push(mut ks, k0.clone())
+            std.buf.push(mut vs, move v0)
+            std.buf.push(mut ks, k1.clone())
+            std.buf.push(mut vs, move v1)
+            std.buf.push(mut ks, k2.clone())
+            std.buf.push(mut vs, move v2)
+            .Object { keys: ks, values: vs }
+        }
+        other => other
+    }
+}
+
+priv fn schema_batch_step_item() -> std.json.Value {
+    let ops: Vec<str> = ["tap", "swipe", "key", "text", "semantic", "open", "launch", "wait", "ui", "shot"]
+    let op_keys = std.buf.new<str>()
+    let op_vals = std.buf.new<std.json.Value>()
+    std.buf.push(mut op_keys, "type")
+    std.buf.push(mut op_vals, .Str { value: "string" })
+    std.buf.push(mut op_keys, "enum")
+    std.buf.push(mut op_vals, schema_str_list(ops.view_of()))
+
+    let pkeys = std.buf.new<str>()
+    let pvals = std.buf.new<std.json.Value>()
+    std.buf.push(mut pkeys, "op")
+    std.buf.push(mut pvals, .Object { keys: op_keys, values: op_vals })
+
+    let req: Vec<str> = ["op"]
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "type")
+    std.buf.push(mut values, .Str { value: "object" })
+    std.buf.push(mut keys, "properties")
+    std.buf.push(mut values, .Object { keys: pkeys, values: pvals })
+    std.buf.push(mut keys, "required")
+    std.buf.push(mut values, schema_str_list(req.view_of()))
+    .Object { keys, values }
+}
+
+priv fn schema_flow_source_one_of() -> std.json.Value {
+    let branches = std.buf.new<std.json.Value>()
+    schema_list_push(mut branches, schema_required_prop("flow_file", schema_str_minlen(1i64)))
+    let fj_req: Vec<str> = ["flow_json"]
+    schema_list_push(mut branches, schema_required_only(fj_req.view_of()))
+    schema_one_of(move branches)
+}
+
+priv fn schema_snapshot_requires_ref() -> std.json.Value {
+    schema_if_then(
+        schema_required_prop("snapshot_id", schema_str_minlen(1i64)),
+        schema_required_prop("ref", schema_ui_ref()),
+    )
+}
+
+priv fn schema_selector_predicates(include_activity: bool, include_enabled: bool) -> std.json.Value {
+    schema_any_of(schema_selector_predicate_list(include_activity, include_enabled))
+}
+
+priv fn schema_replay_flow_object() -> std.json.Value {
+    let ver_keys = std.buf.new<str>()
+    let ver_vals = std.buf.new<std.json.Value>()
+    std.buf.push(mut ver_keys, "type")
+    std.buf.push(mut ver_vals, .Str { value: "integer" })
+    std.buf.push(mut ver_keys, "const")
+    std.buf.push(mut ver_vals, std.json.Value.from_i64(1i64))
+
+    let step_pkeys = std.buf.new<str>()
+    let step_pvals = std.buf.new<std.json.Value>()
+    std.buf.push(mut step_pkeys, "op")
+    std.buf.push(mut step_pvals, schema_str_minlen(1i64))
+    let step_req: Vec<str> = ["op"]
+    let step_keys = std.buf.new<str>()
+    let step_vals = std.buf.new<std.json.Value>()
+    std.buf.push(mut step_keys, "type")
+    std.buf.push(mut step_vals, .Str { value: "object" })
+    std.buf.push(mut step_keys, "properties")
+    std.buf.push(mut step_vals, .Object { keys: step_pkeys, values: step_pvals })
+    std.buf.push(mut step_keys, "required")
+    std.buf.push(mut step_vals, schema_str_list(step_req.view_of()))
+
+    let steps_keys = std.buf.new<str>()
+    let steps_vals = std.buf.new<std.json.Value>()
+    std.buf.push(mut steps_keys, "type")
+    std.buf.push(mut steps_vals, .Str { value: "array" })
+    std.buf.push(mut steps_keys, "minItems")
+    std.buf.push(mut steps_vals, std.json.Value.from_i64(1i64))
+    std.buf.push(mut steps_keys, "maxItems")
+    std.buf.push(mut steps_vals, std.json.Value.from_i64(64i64))
+    std.buf.push(mut steps_keys, "items")
+    std.buf.push(mut steps_vals, .Object { keys: step_keys, values: step_vals })
+
+    let pkeys = std.buf.new<str>()
+    let pvals = std.buf.new<std.json.Value>()
+    std.buf.push(mut pkeys, "version")
+    std.buf.push(mut pvals, .Object { keys: ver_keys, values: ver_vals })
+    std.buf.push(mut pkeys, "name")
+    std.buf.push(mut pvals, schema_str_len_range(1i64, 128i64))
+    std.buf.push(mut pkeys, "steps")
+    std.buf.push(mut pvals, .Object { keys: steps_keys, values: steps_vals })
+
+    let req: Vec<str> = ["version", "steps"]
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    std.buf.push(mut keys, "type")
+    std.buf.push(mut values, .Str { value: "object" })
+    std.buf.push(mut keys, "additionalProperties")
+    std.buf.push(mut values, .Bool { value: false })
+    std.buf.push(mut keys, "properties")
+    std.buf.push(mut values, .Object { keys: pkeys, values: pvals })
+    std.buf.push(mut keys, "required")
+    std.buf.push(mut values, schema_str_list(req.view_of()))
+    .Object { keys, values }
+}
+
+// ----------------------------------------------------------------------------
+// Bounded newtype schema markers (composed inside @derive(std.JsonSchema))
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct IntRange0ToI32 {}
+impl std.JsonSchema for IntRange0ToI32 {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(0i64, std.i32.MAX.to_i64())
+    }
+}
+
+@derive(Copy)
+pub struct IntRange1ToI32 {}
+impl std.JsonSchema for IntRange1ToI32 {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(1i64, std.i32.MAX.to_i64())
+    }
+}
+
+@derive(Copy)
+pub struct IntRange0To65535 {}
+impl std.JsonSchema for IntRange0To65535 {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(0i64, 65535i64)
+    }
+}
+
+@derive(Copy)
+pub struct IntRange1To5000 {}
+impl std.JsonSchema for IntRange1To5000 {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(1i64, 5000i64)
+    }
+}
+
+@derive(Copy)
+pub struct IntRange100To5000 {}
+impl std.JsonSchema for IntRange100To5000 {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(100i64, 5000i64)
+    }
+}
+
+@derive(Copy)
+pub struct IntRange1To20 {}
+impl std.JsonSchema for IntRange1To20 {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(1i64, 20i64)
+    }
+}
+
+@derive(Copy)
+pub struct IntRange1To30000 {}
+impl std.JsonSchema for IntRange1To30000 {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(1i64, 30000i64)
+    }
+}
+
+@derive(Copy)
+pub struct IntRange10To10000 {}
+impl std.JsonSchema for IntRange10To10000 {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(10i64, 10000i64)
+    }
+}
+
+@derive(Copy)
+pub struct IntRange1To60000 {}
+impl std.JsonSchema for IntRange1To60000 {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(1i64, 60000i64)
+    }
+}
+
+@derive(Copy)
+pub struct IntRange1To2000 {}
+impl std.JsonSchema for IntRange1To2000 {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(1i64, 2000i64)
+    }
+}
+
+@derive(Copy)
+pub struct IntRange1024To524288 {}
+impl std.JsonSchema for IntRange1024To524288 {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(1024i64, 524_288i64)
+    }
+}
+
+@derive(Copy)
+pub struct IntRange0ToI64 {}
+impl std.JsonSchema for IntRange0ToI64 {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(0i64, std.i64.MAX)
+    }
+}
+
+@derive(Copy)
+pub struct IntRange1To8 {}
+impl std.JsonSchema for IntRange1To8 {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(1i64, FLEET_MAX_CONCURRENCY.to_i64())
+    }
+}
+
+@derive(Copy)
+pub struct TimeoutMs500To5000 {}
+impl std.JsonSchema for TimeoutMs500To5000 {
+    fn json_schema() -> std.json.Value {
+        schema_int_range_default(LOGCAT_DEFAULT_TIMEOUT_MS.to_i64(), 500i64, 5000i64)
+    }
+}
+
+@derive(Copy)
+pub struct DiffThreshold01 {}
+impl std.JsonSchema for DiffThreshold01 {
+    fn json_schema() -> std.json.Value {
+        schema_num_range(0.0, 1.0)
+    }
+}
+
+@derive(Copy)
+pub struct BatchStepsArray {}
+impl std.JsonSchema for BatchStepsArray {
+    fn json_schema() -> std.json.Value {
+        let keys = std.buf.new<str>()
+        let values = std.buf.new<std.json.Value>()
+        std.buf.push(mut keys, "type")
+        std.buf.push(mut values, .Str { value: "array" })
+        std.buf.push(mut keys, "minItems")
+        std.buf.push(mut values, std.json.Value.from_i64(1i64))
+        std.buf.push(mut keys, "maxItems")
+        std.buf.push(mut values, std.json.Value.from_i64(32i64))
+        std.buf.push(mut keys, "items")
+        std.buf.push(mut values, schema_batch_step_item())
+        .Object { keys, values }
+    }
+}
+
+@derive(Copy)
+pub struct UiRefSchema {}
+impl std.JsonSchema for UiRefSchema {
+    fn json_schema() -> std.json.Value {
+        schema_ui_ref()
+    }
+}
+
+@derive(Copy)
+pub struct FlowJsonAny {}
+impl std.JsonSchema for FlowJsonAny {
+    fn json_schema() -> std.json.Value {
+        let branches = std.buf.new<std.json.Value>()
+        schema_list_push(mut branches, schema_replay_flow_object())
+        schema_list_push(mut branches, schema_str_minlen(1i64))
+        schema_one_of(branches)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// String enum schemas
+// ----------------------------------------------------------------------------
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub enum ShotFormatSchema {
+    @std.Json(rename: "png")
+    Png
+    @std.Json(rename: "jpeg")
+    Jpeg
+    @std.Json(rename: "webp")
+    Webp
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub enum ActActionSchema {
+    @std.Json(rename: "tap")
+    Tap
+    @std.Json(rename: "long-press")
+    LongPressHyphen
+    @std.Json(rename: "long_press")
+    LongPressSnake
+    @std.Json(rename: "fill")
+    Fill
+    @std.Json(rename: "scroll-to")
+    ScrollToHyphen
+    @std.Json(rename: "scroll_to")
+    ScrollToSnake
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub enum ScrollDirectionSchema {
+    @std.Json(rename: "down")
+    Down
+    @std.Json(rename: "up")
+    Up
+    @std.Json(rename: "left")
+    Left
+    @std.Json(rename: "right")
+    Right
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub enum WaitConditionSchema {
+    @std.Json(rename: "present")
+    Present
+    @std.Json(rename: "gone")
+    Gone
+    @std.Json(rename: "enabled")
+    Enabled
+    @std.Json(rename: "focused")
+    Focused
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub enum LogLevelSchema {
+    @std.Json(rename: "V")
+    V
+    @std.Json(rename: "D")
+    D
+    @std.Json(rename: "I")
+    I
+    @std.Json(rename: "W")
+    W
+    @std.Json(rename: "E")
+    E
+    @std.Json(rename: "F")
+    F
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub enum LogBufferSchema {
+    @std.Json(rename: "main")
+    Main
+    @std.Json(rename: "system")
+    System
+    @std.Json(rename: "crash")
+    Crash
+    @std.Json(rename: "all")
+    All
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub enum FleetOpSchema {
+    @std.Json(rename: "device-info")
+    DeviceInfo
+    @std.Json(rename: "ui")
+    Ui
+    @std.Json(rename: "shot")
+    Shot
+    @std.Json(rename: "app-state")
+    AppState
+    @std.Json(rename: "logcat")
+    Logcat
+    @std.Json(rename: "replay")
+    Replay
+}
+
+// ----------------------------------------------------------------------------
+// Tool parameter structs (all 20 MCP tools)
+// ----------------------------------------------------------------------------
+
+@derive(Copy, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct ListDevicesSchema {
+    /// Include raw ungrouped target entries alongside devices
+    pub raw: bool = false
+    /// Bypass short-lived peer iOS discovery cache and force live remote probe
+    pub fresh: bool = false
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct DeviceInfoSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Optional transport route filter
+    pub route: str = ""
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct UiTreeSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Optional transport route filter
+    pub route: str = ""
+    /// Emit compact UI tree with @eN element references (requires hydraulics)
+    pub compact: bool = false
+    /// Previous UI JSON object or absolute path within shot root (requires hydraulics)
+    pub diff_against: str = ""
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct ScreenshotSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Optional transport route filter
+    pub route: str = ""
+    /// Optional destination path
+    pub out_path: str = ""
+    /// Image encoding format
+    pub format: ShotFormatSchema = .Png
+    /// Optional maximum dimension in pixels (0 disables scaling)
+    pub max_size: IntRange0To65535 = IntRange0To65535 {}
+    /// Optional crop rectangle formatted as X,Y,W,H
+    pub crop: str = ""
+    /// Overlay @eN element boxes onto screenshot (png/jpeg only; requires hydraulics)
+    pub annotate: bool = false
+    /// Crop to @eN element reference (cannot combine with crop; requires hydraulics)
+    pub node: UiRefSchema = UiRefSchema {}
+    /// Absolute path within shot root to previous screenshot for visual diff (Android, iOS simulators, and physical iOS)
+    pub diff_against: str = ""
+    /// Visual diff threshold in 0.0..=1.0 (default 0.01)
+    pub diff_threshold: DiffThreshold01 = DiffThreshold01 {}
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct TapSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Non-negative X coordinate
+    pub x: IntRange0ToI32
+    /// Non-negative Y coordinate
+    pub y: IntRange0ToI32
+    /// Optional transport route filter (usb, wifi, local, or SSH peer)
+    pub route: str = ""
+    /// Override owner guard on agent-owned targets (default false)
+    pub force: bool = false
+    /// Preview the command without executing on device (default false)
+    pub dry_run: bool = false
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct SwipeSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Start X coordinate
+    pub x1: IntRange0ToI32
+    /// Start Y coordinate
+    pub y1: IntRange0ToI32
+    /// End X coordinate
+    pub x2: IntRange0ToI32
+    /// End Y coordinate
+    pub y2: IntRange0ToI32
+    /// Swipe duration in milliseconds (default 300)
+    pub duration_ms: IntRange1To5000 = IntRange1To5000 {}
+    /// Optional transport route filter (usb, wifi, local, or SSH peer)
+    pub route: str = ""
+    /// Override owner guard on agent-owned targets (default false)
+    pub force: bool = false
+    /// Preview the command without executing on device (default false)
+    pub dry_run: bool = false
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct TypeTextSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Non-empty text without NUL bytes
+    pub text: str
+    /// Optional transport route filter (usb, wifi, local, or SSH peer)
+    pub route: str = ""
+    /// Override owner guard on agent-owned targets (default false)
+    pub force: bool = false
+    /// Preview the command without executing on device (default false)
+    pub dry_run: bool = false
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct PressKeySchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Android key name or numeric keycode
+    pub key: str
+    /// Optional transport route filter (usb, wifi, local, or SSH peer)
+    pub route: str = ""
+    /// Override owner guard on agent-owned targets (default false)
+    pub force: bool = false
+    /// Preview the command without executing on device (default false)
+    pub dry_run: bool = false
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct OpenUrlSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Non-empty URL without control characters
+    pub url: str
+    /// Optional transport route filter (usb, wifi, local, or SSH peer)
+    pub route: str = ""
+    /// Override owner guard on agent-owned targets (default false)
+    pub force: bool = false
+    /// Preview the command without executing on device (default false)
+    pub dry_run: bool = false
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct LaunchAppSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Valid Android package name or iOS bundle ID
+    @std.Json(rename: "package")
+    pub package_name: str
+    /// Force-stop package before launching
+    pub force_stop: bool = false
+    /// Optional transport route filter (usb, wifi, local, or SSH peer)
+    pub route: str = ""
+    /// Override owner guard on agent-owned targets (default false)
+    pub force: bool = false
+    /// Preview the command without executing on device (default false)
+    pub dry_run: bool = false
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct ActSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Semantic action to perform
+    pub action: ActActionSchema
+    /// Element reference from ui_tree (e.g. @e1)
+    @std.Json(rename: "ref")
+    pub ref_id: UiRefSchema = UiRefSchema {}
+    /// Optional UI snapshot ID qualifying 'ref'
+    pub snapshot_id: str = ""
+    /// Exact text match
+    pub text: str = ""
+    /// Substring text match
+    pub text_contains: str = ""
+    /// Android resource-id match
+    @std.Json(rename: "id")
+    pub resource_id: str = ""
+    /// Content description match
+    @std.Json(rename: "desc")
+    pub content_desc: str = ""
+    /// Android widget class name match
+    @std.Json(rename: "class")
+    pub class_name: str = ""
+    /// Zero-based match index when multiple nodes match
+    pub index: IntRange0ToI32 = IntRange0ToI32 {}
+    /// Require clickable node
+    pub clickable: bool = false
+    /// Require enabled node
+    pub enabled: bool = false
+    /// Text value for fill action (required for fill; pass "" to clear; max 4096 bytes)
+    pub value: str = ""
+    /// Do not clear existing field contents before fill
+    pub no_clear: bool = false
+    /// Maximum scroll attempts for scroll-to (default 5)
+    pub max_scrolls: IntRange1To20 = IntRange1To20 {}
+    /// Scroll direction for scroll-to (default down)
+    pub direction: ScrollDirectionSchema = .Down
+    /// Duration in ms for long-press (default 600)
+    pub duration_ms: IntRange100To5000 = IntRange100To5000 {}
+    /// Optional transport route filter (usb, wifi, local, or SSH peer)
+    pub route: str = ""
+    /// Override owner guard on agent-owned targets (default false)
+    pub force: bool = false
+    /// Preview the command without executing on device (default false)
+    pub dry_run: bool = false
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct WaitForSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Optional transport route filter
+    pub route: str = ""
+    /// Timeout in milliseconds (default 5000)
+    pub timeout_ms: IntRange1To30000 = IntRange1To30000 {}
+    /// Wait condition (default present)
+    pub condition: WaitConditionSchema = .Present
+    /// Optional foreground activity name to match
+    pub activity: str = ""
+    /// Element reference from ui_tree (e.g. @e1)
+    @std.Json(rename: "ref")
+    pub ref_id: UiRefSchema = UiRefSchema {}
+    /// Optional UI snapshot ID qualifying 'ref'
+    pub snapshot_id: str = ""
+    /// Exact text match
+    pub text: str = ""
+    /// Substring text match
+    pub text_contains: str = ""
+    /// Android resource-id match
+    @std.Json(rename: "id")
+    pub resource_id: str = ""
+    /// Content description match
+    @std.Json(rename: "desc")
+    pub content_desc: str = ""
+    /// Android widget class name match
+    @std.Json(rename: "class")
+    pub class_name: str = ""
+    /// Zero-based match index when multiple nodes match
+    pub index: IntRange0ToI32 = IntRange0ToI32 {}
+    /// Require clickable node
+    pub clickable: bool = false
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct WaitIdleSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Optional transport route filter
+    pub route: str = ""
+    /// Timeout in milliseconds (default 5000)
+    pub timeout_ms: IntRange1To30000 = IntRange1To30000 {}
+    /// Quiet period in milliseconds (default 150)
+    pub quiet_ms: IntRange10To10000 = IntRange10To10000 {}
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct WaitChangeSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Optional transport route filter
+    pub route: str = ""
+    /// Timeout in milliseconds (default 5000)
+    pub timeout_ms: IntRange1To30000 = IntRange1To30000 {}
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct RunBatchSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Array of 1..32 step objects with 'op' in tap, swipe, key, text, semantic, open, launch, wait, ui, shot
+    pub steps: BatchStepsArray
+    /// Capture UI tree and screenshot if a step fails
+    pub capture_on_error: bool = false
+    /// Overall batch timeout in milliseconds (default 30000)
+    pub timeout_ms: IntRange1To60000 = IntRange1To60000 {}
+    /// Optional transport route filter (usb, wifi, local, or SSH peer)
+    pub route: str = ""
+    /// Override owner guard on agent-owned targets (default false)
+    pub force: bool = false
+    /// Preview the command without executing on device (default false)
+    pub dry_run: bool = false
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct GetLogsSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Optional transport route filter
+    pub route: str = ""
+    /// Optional Android package name or iOS bundle ID filter
+    @std.Json(rename: "package")
+    pub package_name: str = ""
+    /// Optional process ID filter
+    pub pid: IntRange1ToI32 = IntRange1ToI32 {}
+    /// Optional log tag filter
+    pub tag: str = ""
+    /// Minimum log severity level
+    pub level: LogLevelSchema = .I
+    /// Logcat ring buffer (default main; Android only)
+    pub buffer: LogBufferSchema = .Main
+    /// Maximum log lines (default 200)
+    pub lines: IntRange1To2000 = IntRange1To2000 {}
+    /// Maximum byte budget (default 65536)
+    pub max_bytes: IntRange1024To524288 = IntRange1024To524288 {}
+    /// Optional lower bound timestamp in epoch ms
+    pub since_ms: IntRange0ToI64 = IntRange0ToI64 {}
+    /// Daemon log timeout in ms (default 3000)
+    pub timeout_ms: TimeoutMs500To5000 = TimeoutMs500To5000 {}
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct AppStateSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Optional transport route filter
+    pub route: str = ""
+    /// Optional Android package name for gfxinfo/notification scoping
+    @std.Json(rename: "package")
+    pub package_name: str = ""
+    /// Include gfxinfo frame statistics (default true)
+    pub include_gfxinfo: bool = true
+    /// Include active notifications (default true)
+    pub include_notifications: bool = true
+    /// Daemon app-state timeout in ms (default 3000)
+    pub timeout_ms: TimeoutMs500To5000 = TimeoutMs500To5000 {}
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct BundleFailureSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Optional transport route filter
+    pub route: str = ""
+    /// Optional bundle directory confined within MCP root (auto-generated if omitted)
+    pub out_dir: str = ""
+    /// Optional Android package name or iOS bundle ID filter
+    @std.Json(rename: "package")
+    pub package_name: str = ""
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct ReplayFlowSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Absolute path to flow JSON regular file inside MCP root (mutually exclusive with flow_json)
+    pub flow_file: str = ""
+    /// Inline version 1 flow JSON object or JSON string (mutually exclusive with flow_file)
+    pub flow_json: FlowJsonAny = FlowJsonAny {}
+    /// Capture UI tree and screenshot if a step fails
+    pub capture_on_error: bool = false
+    /// Optional bundle directory inside MCP root to capture diagnostics on replay failure
+    pub bundle_on_error: str = ""
+    /// Fail instead of falling back to coordinates if semantic selector cannot resolve
+    pub no_fallback_coords: bool = false
+    /// Overall replay timeout in ms (default 30000)
+    pub timeout_ms: IntRange1To60000 = IntRange1To60000 {}
+    /// Optional transport route filter (usb, wifi, local, or SSH peer)
+    pub route: str = ""
+    /// Override owner guard on agent-owned targets (default false)
+    pub force: bool = false
+    /// Preview the command without executing on device (default false)
+    pub dry_run: bool = false
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct FleetRunSchema {
+    /// Fleet operation to run on each target
+    pub op: FleetOpSchema
+    /// Target names, slugs, serials, or aliases (mutually exclusive with all: true)
+    pub targets: Vec<str> = []
+    /// Select all ready Android targets (mutually exclusive with targets)
+    @std.Json(rename: "all")
+    pub select_all: bool = false
+    /// Maximum parallel workers (default 4)
+    pub concurrency: IntRange1To8 = IntRange1To8 {}
+    /// Use compact UI tree and include ui_diff_summary when op is 'ui'
+    pub compact: bool = false
+    /// Optional Android package filter for app-state or logcat
+    @std.Json(rename: "package")
+    pub package_name: str = ""
+    /// Optional screenshot output directory confined inside MCP root (for op 'shot')
+    pub out_dir: str = ""
+    /// Maximum log lines when op is 'logcat' (default 200)
+    pub lines: IntRange1To2000 = IntRange1To2000 {}
+    /// Minimum logcat severity level when op is 'logcat'
+    pub level: LogLevelSchema = .I
+    /// Logcat ring buffer when op is 'logcat' (default main)
+    pub buffer: LogBufferSchema = .Main
+    /// Absolute path to flow JSON regular file inside MCP root (for op 'replay')
+    pub flow_file: str = ""
+    /// Inline version 1 flow JSON object or JSON string (for op 'replay')
+    pub flow_json: FlowJsonAny = FlowJsonAny {}
+    /// Capture UI tree and screenshot if a replay step fails
+    pub capture_on_error: bool = false
+    /// Disable coordinate fallback during replay
+    pub no_fallback_coords: bool = false
+    /// Overall replay timeout in ms (default 30000)
+    pub timeout_ms: IntRange1To60000 = IntRange1To60000 {}
+    /// Required for mutating fleet operations (unless dry_run: true) and overrides owner guard on agent-owned targets (default false)
+    pub force: bool = false
+    /// Preview fleet plan without executing mutations (default false)
+    pub dry_run: bool = false
+}
+
+pub fn all_mcp_tool_names() -> Vec<str> {
+    let names: Vec<str> = [
+        "list_devices",
+        "device_info",
+        "ui_tree",
+        "screenshot",
+        "tap",
+        "swipe",
+        "type_text",
+        "press_key",
+        "open_url",
+        "launch_app",
+        "act",
+        "wait_for",
+        "wait_idle",
+        "wait_change",
+        "run_batch",
+        "get_logs",
+        "app_state",
+        "bundle_failure",
+        "replay_flow",
+        "fleet_run",
+    ]
+    names
+}
+
+pub fn act_input_schema() -> std.json.Value {
+    let rules = std.buf.new<std.json.Value>()
+    schema_list_push(mut rules, schema_selector_predicates(false, true))
+    let val_req: Vec<str> = ["value"]
+    schema_list_push(
+        mut rules,
+        schema_if_then(
+            schema_required_prop("action", schema_const_str("fill")),
+            schema_required_only(val_req.view_of()),
+        ),
+    )
+    schema_list_push(mut rules, schema_snapshot_requires_ref())
+    schema_extend_one(ActSchema.json_schema(), "allOf", .List { items: rules })
+}
+
+pub fn wait_for_input_schema() -> std.json.Value {
+    schema_extend_three(
+        WaitForSchema.json_schema(),
+        "anyOf",
+        .List { items: schema_selector_predicate_list(true, false) },
+        "if",
+        schema_required_prop("snapshot_id", schema_str_minlen(1i64)),
+        "then",
+        schema_required_prop("ref", schema_ui_ref()),
+    )
+}
+
+pub fn replay_flow_input_schema() -> std.json.Value {
+    let branches = std.buf.new<std.json.Value>()
+    schema_list_push(mut branches, schema_required_prop("flow_file", schema_str_minlen(1i64)))
+    let fj_req: Vec<str> = ["flow_json"]
+    schema_list_push(mut branches, schema_required_only(fj_req.view_of()))
+    schema_extend_one(ReplayFlowSchema.json_schema(), "oneOf", .List { items: branches })
+}
+
+pub fn fleet_run_input_schema() -> std.json.Value {
+    // Target selection: non-empty targets (with all false/omitted) XOR all: true (with targets empty/omitted).
+    let t_keys = std.buf.new<str>()
+    let t_vals = std.buf.new<std.json.Value>()
+    std.buf.push(mut t_keys, "type")
+    std.buf.push(mut t_vals, .Str { value: "array" })
+    std.buf.push(mut t_keys, "minItems")
+    std.buf.push(mut t_vals, std.json.Value.from_i64(1i64))
+    std.buf.push(mut t_keys, "items")
+    std.buf.push(mut t_vals, schema_str_minlen(1i64))
+
+    let b1_pkeys = std.buf.new<str>()
+    let b1_pvals = std.buf.new<std.json.Value>()
+    std.buf.push(mut b1_pkeys, "targets")
+    std.buf.push(mut b1_pvals, .Object { keys: t_keys, values: t_vals })
+    std.buf.push(mut b1_pkeys, "all")
+    std.buf.push(mut b1_pvals, schema_const_bool(false))
+    let b1_req: Vec<str> = ["targets"]
+    let b1_keys = std.buf.new<str>()
+    let b1_vals = std.buf.new<std.json.Value>()
+    std.buf.push(mut b1_keys, "required")
+    std.buf.push(mut b1_vals, schema_str_list(b1_req.view_of()))
+    std.buf.push(mut b1_keys, "properties")
+    std.buf.push(mut b1_vals, .Object { keys: b1_pkeys, values: b1_pvals })
+
+    let te_keys = std.buf.new<str>()
+    let te_vals = std.buf.new<std.json.Value>()
+    std.buf.push(mut te_keys, "type")
+    std.buf.push(mut te_vals, .Str { value: "array" })
+    std.buf.push(mut te_keys, "maxItems")
+    std.buf.push(mut te_vals, std.json.Value.from_i64(0i64))
+
+    let b2_pkeys = std.buf.new<str>()
+    let b2_pvals = std.buf.new<std.json.Value>()
+    std.buf.push(mut b2_pkeys, "all")
+    std.buf.push(mut b2_pvals, schema_const_bool(true))
+    std.buf.push(mut b2_pkeys, "targets")
+    std.buf.push(mut b2_pvals, .Object { keys: te_keys, values: te_vals })
+    let b2_req: Vec<str> = ["all"]
+    let b2_keys = std.buf.new<str>()
+    let b2_vals = std.buf.new<std.json.Value>()
+    std.buf.push(mut b2_keys, "required")
+    std.buf.push(mut b2_vals, schema_str_list(b2_req.view_of()))
+    std.buf.push(mut b2_keys, "properties")
+    std.buf.push(mut b2_vals, .Object { keys: b2_pkeys, values: b2_pvals })
+
+    let target_branches = std.buf.new<std.json.Value>()
+    schema_list_push(mut target_branches, .Object { keys: b1_keys, values: b1_vals })
+    schema_list_push(mut target_branches, .Object { keys: b2_keys, values: b2_vals })
+
+    let is_replay = schema_required_prop("op", schema_const_str("replay"))
+    let ff_req: Vec<str> = ["flow_file"]
+    let fj_req: Vec<str> = ["flow_json"]
+    let any_flow = std.buf.new<std.json.Value>()
+    schema_list_push(mut any_flow, schema_required_only(ff_req.view_of()))
+    schema_list_push(mut any_flow, schema_required_only(fj_req.view_of()))
+
+    let rules = std.buf.new<std.json.Value>()
+    schema_list_push(mut rules, schema_one_of(move target_branches))
+    schema_list_push(mut rules, schema_if_then(schema_required_prop("op", schema_const_str("replay")), schema_flow_source_one_of()))
+    schema_list_push(mut rules, schema_if_then(schema_not(move is_replay), schema_not(schema_any_of(move any_flow))))
+
+    schema_extend_one(FleetRunSchema.json_schema(), "allOf", .List { items: rules })
+}
+
+pub fn mcp_tool_input_schema_value(tool_name: str) -> Option<std.json.Value> {
+    if tool_name == "list_devices" { return .Some(ListDevicesSchema.json_schema()) }
+    if tool_name == "device_info" { return .Some(DeviceInfoSchema.json_schema()) }
+    if tool_name == "ui_tree" { return .Some(UiTreeSchema.json_schema()) }
+    if tool_name == "screenshot" { return .Some(ScreenshotSchema.json_schema()) }
+    if tool_name == "tap" { return .Some(TapSchema.json_schema()) }
+    if tool_name == "swipe" { return .Some(SwipeSchema.json_schema()) }
+    if tool_name == "type_text" { return .Some(TypeTextSchema.json_schema()) }
+    if tool_name == "press_key" { return .Some(PressKeySchema.json_schema()) }
+    if tool_name == "open_url" { return .Some(OpenUrlSchema.json_schema()) }
+    if tool_name == "launch_app" { return .Some(LaunchAppSchema.json_schema()) }
+    if tool_name == "act" { return .Some(act_input_schema()) }
+    if tool_name == "wait_for" { return .Some(wait_for_input_schema()) }
+    if tool_name == "wait_idle" { return .Some(WaitIdleSchema.json_schema()) }
+    if tool_name == "wait_change" { return .Some(WaitChangeSchema.json_schema()) }
+    if tool_name == "run_batch" { return .Some(RunBatchSchema.json_schema()) }
+    if tool_name == "get_logs" { return .Some(GetLogsSchema.json_schema()) }
+    if tool_name == "app_state" { return .Some(AppStateSchema.json_schema()) }
+    if tool_name == "bundle_failure" { return .Some(BundleFailureSchema.json_schema()) }
+    if tool_name == "replay_flow" { return .Some(replay_flow_input_schema()) }
+    if tool_name == "fleet_run" { return .Some(fleet_run_input_schema()) }
+    .None
+}
+
+pub fn mcp_tool_input_schema_json(tool_name: str) -> Option<str> {
+    match mcp_tool_input_schema_value(tool_name) {
+        .Some(v) => .Some(v.encode())
+        .None => .None
+    }
+}

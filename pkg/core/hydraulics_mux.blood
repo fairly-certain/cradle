@@ -50,6 +50,10 @@ pub const HYD1_RPC_SEMANTIC_ACTION: u16 = 17u16
 pub const HYD1_RPC_BATCH: u16 = 18u16
 pub const HYD1_RPC_LOGCAT: u16 = 19u16
 pub const HYD1_RPC_APP_STATE: u16 = 20u16
+pub const HYD1_STREAM_EVENTS: u16 = 21u16
+
+/// Maximum allowed JSON-lines frame size for `subscribe_events` on `mux.sock` (64 KiB).
+pub const MUX_EVENTS_MAX_LINE_BYTES: u64 = 65_536u64
 
 pub const HYD1_SNAP_HEADER_LEN: u64 = 12u64
 pub const HYD1_SNAP_FMT_PNG: u8 = 1u8
@@ -2248,4 +2252,307 @@ pub fn format_mux_batch_reply_as_replay(
     }
     w.end_object()
     .Ok((ok_val, safe_err_msg, w.finish()))
+}
+
+const MUX_MAX_EVENT_KINDS: u64 = 32u64
+
+@derive(Eq, Show)
+pub struct MuxSubscribeEventsRequest {
+    pub serial: str
+    pub peer: str = ""
+    pub adb_endpoint: str = ""
+    pub select_usb: bool = false
+    pub select_tcpip: bool = false
+    pub direct_usb: bool = false
+    pub kinds: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub enum MuxEventFrame {
+    Subscribed {
+        ok: bool
+        serial: str
+        peer: str
+        kinds: Vec<str>
+    }
+    Error {
+        ok: bool
+        code: str
+        error: str
+    }
+    DeviceEvent {
+        seq: u64
+        ts_ms: u64
+        serial: str
+        peer: str
+        kind: str
+        package_name: str
+        activity: str
+        summary: str
+        dropped: u64
+    }
+    Closed {
+        serial: str
+        peer: str
+        reason: str
+    }
+}
+
+/// Encodes a `subscribe_events` request as a single `\n`-terminated JSON line
+/// (max `MUX_EVENTS_MAX_LINE_BYTES` bytes, zero embedded newlines or ASCII control bytes).
+pub fn encode_mux_subscribe_events_request(req: MuxSubscribeEventsRequest) -> Result<str, str> {
+    if req.serial.is_empty() || has_ascii_ctl_byte(req.serial) {
+        return .Err("mux subscribe_events serial must be non-empty without ASCII control bytes")
+    }
+    if has_ascii_ctl_byte(req.peer) {
+        return .Err("mux subscribe_events peer must not contain ASCII control bytes")
+    }
+    if has_ascii_ctl_byte(req.adb_endpoint) {
+        return .Err("mux subscribe_events adb_endpoint must not contain ASCII control bytes")
+    }
+    let ki: u64 = 0u64
+    while ki < req.kinds.len() {
+        if has_ascii_ctl_byte(req.kinds[ki]) {
+            return .Err("mux subscribe_events kind must not contain ASCII control bytes")
+        }
+        ki += 1u64
+    }
+
+    let w = std.json.Writer.with_capacity(
+        256u64 + req.serial.len() + req.peer.len() + req.adb_endpoint.len(),
+    )
+    w.begin_object()
+    w.field_str("op", "subscribe_events")
+    w.field_str("serial", req.serial)
+    w.field_str("peer", req.peer)
+    w.field_str("adb_endpoint", req.adb_endpoint)
+    w.field_bool("select_usb", req.select_usb)
+    w.field_bool("select_tcpip", req.select_tcpip)
+    w.field_bool("direct_usb", req.direct_usb)
+    w.key("kinds")
+    w.begin_array()
+    let j: u64 = 0u64
+    while j < req.kinds.len() {
+        w.str(req.kinds[j])
+        j += 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.newline()
+    let out = w.finish()
+    if out.len() > MUX_EVENTS_MAX_LINE_BYTES {
+        return .Err("mux subscribe_events request exceeds maximum length ($MUX_EVENTS_MAX_LINE_BYTES bytes)")
+    }
+    .Ok(out)
+}
+
+/// Decodes and strictly validates a single `subscribe_events` server frame JSON line
+/// from raw bytes. Rejects oversized lines (>65,536 bytes), embedded newlines, invalid UTF-8,
+/// trailing bytes, duplicate keys, >32 top-level keys, and wrong field types.
+/// Unknown extra fields and unknown `device_event.kind` values are safely accepted.
+pub fn decode_mux_event_line_bytes(raw: [u8]) -> Result<MuxEventFrame, str> {
+    let line = validate_mux_line_bytes(raw, MUX_EVENTS_MAX_LINE_BYTES)?
+    validate_mux_object_frame(line, "mux event", 16u64)?
+    let c = std.json.Cursor.new(line)
+    let key_count: u64 = 0u64
+    let event_name = ""
+    let has_event = false
+    let ok_val = false
+    let has_ok = false
+    let serial_val = ""
+    let has_serial = false
+    let peer_val = ""
+    let kinds_val: Vec<str> = []
+    let code_val = ""
+    let error_val = ""
+    let seq_val: u64 = 0u64
+    let has_seq = false
+    let ts_ms_val: u64 = 0u64
+    let has_ts_ms = false
+    let kind_val = ""
+    let has_kind = false
+    let package_name = ""
+    let activity_val = ""
+    let summary_val = ""
+    let dropped_val: u64 = 0u64
+    let reason_val = ""
+
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed mux event JSON"),
+        }
+        let .Some(f) = field_opt else { break }
+        key_count += 1u64
+        if key_count > MUX_MAX_TOP_LEVEL_KEYS {
+            return .Err("too many top-level JSON keys")
+        }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed mux event key"),
+        }
+        match key {
+            "event" => {
+                event_name = mux_cursor_str(f.value, "event must be a string")?
+                has_event = true
+            }
+            "ok" => {
+                ok_val = mux_cursor_bool(f.value, "ok must be a boolean")?
+                has_ok = true
+            }
+            "serial" => {
+                serial_val = mux_cursor_str(f.value, "serial must be a string")?
+                has_serial = true
+            }
+            "peer" => {
+                peer_val = mux_cursor_str(f.value, "peer must be a string")?
+            }
+            "kinds" => {
+                let ak = f.value.kind() catch {
+                    std.json.Bad { .. } => return .Err("malformed kinds array in mux event"),
+                }
+                if !(ak is .Array) {
+                    return .Err("kinds must be a JSON array")
+                }
+                loop {
+                    let elem_opt = f.value.next_elem() catch {
+                        std.json.Bad { .. } => return .Err("malformed kinds array in mux event"),
+                    }
+                    let .Some(elem) = elem_opt else { break }
+                    if kinds_val.len() >= MUX_MAX_EVENT_KINDS {
+                        return .Err("too many entries in mux event kinds")
+                    }
+                    let item = mux_cursor_str(elem, "kinds entries must be strings")?
+                    kinds_val.push(item)
+                }
+            }
+            "code" => {
+                code_val = mux_cursor_str(f.value, "code must be a string")?
+            }
+            "error" => {
+                error_val = mux_cursor_str(f.value, "error must be a string")?
+            }
+            "seq" => {
+                seq_val = mux_cursor_u64(f.value, "seq must be a non-negative integer")?
+                has_seq = true
+            }
+            "ts_ms" => {
+                ts_ms_val = mux_cursor_u64(f.value, "ts_ms must be a non-negative integer")?
+                has_ts_ms = true
+            }
+            "kind" => {
+                kind_val = mux_cursor_str(f.value, "kind must be a string")?
+                has_kind = true
+            }
+            "package" => {
+                package_name = mux_cursor_str(f.value, "package must be a string")?
+            }
+            "activity" => {
+                activity_val = mux_cursor_str(f.value, "activity must be a string")?
+            }
+            "summary" => {
+                summary_val = mux_cursor_str(f.value, "summary must be a string")?
+            }
+            "dropped" => {
+                dropped_val = mux_cursor_u64(f.value, "dropped must be a non-negative integer")?
+            }
+            "reason" => {
+                reason_val = mux_cursor_str(f.value, "reason must be a string")?
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed mux event JSON"),
+                }
+            }
+        }
+    }
+    if !c.at_end() {
+        return .Err("trailing data after mux event JSON object")
+    }
+    if !has_event {
+        return .Err("missing event field in mux event")
+    }
+
+    match event_name {
+        "subscribed" => {
+            if !has_ok || !ok_val {
+                return .Err("subscribed mux event requires ok=true")
+            }
+            if !has_serial {
+                return .Err("subscribed mux event requires serial")
+            }
+            .Ok(.Subscribed {
+                ok: ok_val
+                serial: serial_val
+                peer: peer_val
+                kinds: kinds_val
+            })
+        }
+        "error" => {
+            if !has_ok || ok_val {
+                return .Err("error mux event requires ok=false")
+            }
+            .Ok(.Error {
+                ok: ok_val
+                code: code_val
+                error: error_val
+            })
+        }
+        "device_event" => {
+            if !has_seq {
+                return .Err("device_event mux event requires seq")
+            }
+            if !has_ts_ms {
+                return .Err("device_event mux event requires ts_ms")
+            }
+            if !has_serial {
+                return .Err("device_event mux event requires serial")
+            }
+            if !has_kind {
+                return .Err("device_event mux event requires kind")
+            }
+            .Ok(.DeviceEvent {
+                seq: seq_val
+                ts_ms: ts_ms_val
+                serial: serial_val
+                peer: peer_val
+                kind: kind_val
+                package_name
+                activity: activity_val
+                summary: summary_val
+                dropped: dropped_val
+            })
+        }
+        "closed" => {
+            if !has_serial {
+                return .Err("closed mux event requires serial")
+            }
+            .Ok(.Closed {
+                serial: serial_val
+                peer: peer_val
+                reason: reason_val
+            })
+        }
+        _ => .Err("unknown mux event type '$event_name'"),
+    }
+}
+
+/// Decodes and strictly validates a single `subscribe_events` server frame JSON line from `str`.
+pub fn decode_mux_event_line(raw: str) -> Result<MuxEventFrame, str> {
+    decode_mux_event_line_bytes(raw)
+}
+
+/// Maps a device event kind to the MCP resource URIs invalidated by that event.
+pub fn mux_event_invalidated_resources(slug: str, kind: str) -> Vec<str> {
+    if slug.is_empty() {
+        return []
+    }
+    match kind {
+        "activity" | "display" => [
+            "device://$slug/info",
+            "device://$slug/ui",
+            "device://$slug/screenshot",
+        ]
+        "toast" | "focus" => ["device://$slug/ui"]
+        "crash" => ["device://$slug/logs", "device://$slug/info"]
+        _ => []
+    }
 }

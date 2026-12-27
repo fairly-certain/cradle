@@ -234,6 +234,11 @@ pub fn bench_parse_mcp_request(mut b: std.perf.Bencher) -> u64 {
                 .Ping { .. } => acc = bench_fold_u64(acc, 2u64)
                 .ToolsList { .. } => acc = bench_fold_u64(acc, 3u64)
                 .NoReply => acc = bench_fold_u64(acc, 4u64)
+                .ResourcesList { .. } => acc = bench_fold_u64(acc, 5u64)
+                .ResourcesTemplatesList { .. } => acc = bench_fold_u64(acc, 6u64)
+                .ResourcesRead { .. } => acc = bench_fold_u64(acc, 7u64)
+                .ResourcesSubscribe { .. } => acc = bench_fold_u64(acc, 8u64)
+                .ResourcesUnsubscribe { .. } => acc = bench_fold_u64(acc, 9u64)
                 .Error { .. } => ()
             }
             i += 1u64

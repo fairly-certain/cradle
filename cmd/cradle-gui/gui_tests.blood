@@ -1021,7 +1021,7 @@ priv fn stop_worker_and_measure_ms(live_req: std.sync.Channel<LiveIpcRequest>) -
 }
 
 test "run_live_ipc_worker happy path requires explicit ack before Subscribed, forwards Stats and Closing, and stops fast" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let proc_pid = std.os.current_pid()
         let xdg_dir = "/tmp/cg-h-$proc_pid"
         let sessions_dir = std.path.join(std.path.join(xdg_dir, "hydraulics"), "sessions")
@@ -1268,6 +1268,8 @@ priv fn run_disconnect_case(reject_reply: Option<str>, suffix: str, sess_pid: u3
                         }
                         .Stats { .. } => ()
                         .MuxStatus { .. } => ()
+                        .MuxStreamState { .. } => ()
+                        .DeviceEvent { .. } => ()
                     }
                 }
                 .Err { .. } => break
@@ -1290,14 +1292,14 @@ priv fn run_disconnect_case(reject_reply: Option<str>, suffix: str, sess_pid: u3
 }
 
 test "run_live_ipc_worker never emits Closing or Subscribed on rejected or legacy server disconnect" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         run_disconnect_case(.Some("{\"ok\":false,\"error\":\"too many subscribers\"}\n"), "rj", 4343u32)
         run_disconnect_case(.None, "lg", 4444u32)
     }
 }
 
 test "run_live_ipc_worker drops silent unacknowledged subscription after ack timeout without emitting Closing" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let proc_pid = std.os.current_pid()
         let xdg_dir = "/tmp/cg-to-$proc_pid"
         let sessions_dir = std.path.join(std.path.join(xdg_dir, "hydraulics"), "sessions")
@@ -1395,6 +1397,8 @@ test "run_live_ipc_worker drops silent unacknowledged subscription after ack tim
                             }
                             .Stats { .. } => ()
                             .MuxStatus { .. } => ()
+                            .MuxStreamState { .. } => ()
+                            .DeviceEvent { .. } => ()
                         }
                     }
                     .Err { .. } => break
@@ -1813,7 +1817,7 @@ test "cradle-gui production startup discovery reuses prefetched local ADB and st
     let b2_opt: Option<DiscoveryBatch> = .None
     let b3_opt: Option<DiscoveryBatch> = .None
 
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         provide { CountingProgressiveGuiSharedRunner(adb_calls, release_ios) } {
             scope {
                 let job = fork {
@@ -1992,7 +1996,7 @@ test "cradle-gui startup discovery final batch preserves live mirror serials via
     cfg.enable_sw = false
 
     let final_opt: Option<DiscoveryBatch> = .None
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         provide { CountingProgressiveGuiSharedRunner(adb_calls, release_ios) } {
             provide { FakeLivePingRunner("/fake-run", "/fake-run/hydraulics/sessions/SERUSB01.4242.sock", std.sync.Shared.share(ping_calls)) } {
                 run_startup_discovery_with_shared_runner(cfg, results)
@@ -2117,7 +2121,7 @@ test "cradle-gui Frame 1 paints local Android + AVD via zero-spawn ini, streams 
     let b2_opt: Option<DiscoveryBatch> = .None
     let b3_opt: Option<DiscoveryBatch> = .None
 
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         provide { FastLocalAvdSharedRunner(emu_calls, ini_calls, release_ios) } {
             scope {
                 let job = fork {
@@ -2277,7 +2281,7 @@ priv layer MuxTelemetryRunner(
 }
 
 test "run_live_ipc_worker refreshes hydraulics-mux status in-process with zero subprocess spawns and shuts down fast under long idle_wait" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let subproc_calls = std.sync.Shared.new_atomic(0u64)
         let mux_calls = std.sync.Shared.new_atomic(0u64)
         defer std.sync.Shared.release_atomic(move subproc_calls)
@@ -2620,7 +2624,7 @@ test "B1 slow ADB does not block local AVD ini batch 1 delivery" {
     let final_opt: Option<DiscoveryBatch> = .None
     let avd_ini_batch1_ms: u64 = 9999u64
 
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         provide { SlowAdbWithAvdSharedRunner(release_adb, adb_entered, ini_calls, emu_calls, tcp_calls) } {
             scope {
                 let t0 = std.sys.Clock.now()
@@ -2747,7 +2751,7 @@ test "N1 unavailable AVD ini directory is scanned only once before emulator fall
 
     let cfg = cradle_core.default_config()
     cfg.enable_sw = false
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         provide { NoAvdIniCountingSharedRunner(ini_calls, emu_calls) } {
             provide { cradle_providers.Runner.FromShared } {
                 run_startup_discovery_with_shared_runner(cfg, results)
@@ -2929,7 +2933,7 @@ priv layer EmptySessionsDetachedMirrorRunner(
 }
 
 test "B3 forced reconcile clears optimistic Mirroring badge when detached mirror exits without creating a session" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let scan_calls = std.sync.Shared.new_atomic(0u64)
         let stop_flag = std.sync.Shared.new_atomic(false)
         let wake_ok = std.sync.Shared.new_atomic(true)
@@ -3102,7 +3106,7 @@ priv layer RealBlockingPeerSubprocSharedRunner(
 }
 
 test "M1 active progressive discovery kills real 10s blocking subprocesses fast when stop flag is set" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let proc_pid = std.os.current_pid()
         let marker_path = "/tmp/cg-m1-disc-$proc_pid.ready"
         let _ = try { std.sys.Fs.remove(marker_path)? }
@@ -3157,7 +3161,7 @@ test "M1 active progressive discovery kills real 10s blocking subprocesses fast 
 }
 
 test "M1 Runner.Live run_cancel kills real blocking sh sleep 10 and preserves normal stdout stderr exit" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         provide { std.sys.Env.Snapshot, cradle_providers.Runner.Live } {
             let no_stop = std.sync.Shared.new_atomic(false)
             defer std.sync.Shared.release_atomic(move no_stop)
@@ -3277,7 +3281,7 @@ priv layer StalledSequentialIpcRunner(
 }
 
 test "M1 live IPC worker exits fast during stalled sequential session IPC" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let ipc_calls = std.sync.Shared.new_atomic(0u64)
         let stop_flag = std.sync.Shared.new_atomic(false)
         let wake_ok = std.sync.Shared.new_atomic(true)
@@ -3376,7 +3380,7 @@ priv layer ToggleMuxRunner(
 }
 
 test "M2 full live channel never loses latest mux None transition and delivers once drained" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let mux_up = std.sync.Shared.new_atomic(true)
         let mux_probes = std.sync.Shared.new_atomic(0u64)
         let stop_flag = std.sync.Shared.new_atomic(false)
@@ -3469,7 +3473,7 @@ test "M2 full discovery results channel never drops final batch" {
 
     let cfg = cradle_core.default_config()
     cfg.enable_sw = false
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         provide { CountingProgressiveGuiSharedRunner(adb_calls, release_ios) } {
             provide { cradle_providers.Runner.FromShared } {
                 run_startup_discovery_with_shared_runner(cfg, results, 1u64, true)
@@ -3492,7 +3496,7 @@ test "M2 full discovery results channel never drops final batch" {
 }
 
 test "M3 fallback live IPC worker emits initial, periodic, and forced snapshots without poller and stops cleanly" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let mux_up = std.sync.Shared.new_atomic(true)
         let mux_probes = std.sync.Shared.new_atomic(0u64)
         let stop_flag = std.sync.Shared.new_atomic(false)
@@ -3711,7 +3715,7 @@ test "B3 stale discovery batch after Reconcile does not overwrite authoritative 
 }
 
 test "M2 saturated 32-entry live channel queues Closing push event and delivers it once drained" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let proc_pid = std.os.current_pid()
         let xdg_dir = "/tmp/cg-m2-close-$proc_pid"
         let sessions_dir = std.path.join(std.path.join(xdg_dir, "hydraulics"), "sessions")
@@ -3884,7 +3888,7 @@ priv layer TogglePresenceSubRunner(
 }
 
 test "M2 saturated 32-entry live channel queues reconcile-disappeared Closing event and delivers it once drained" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let proc_pid = std.os.current_pid()
         let xdg_dir = "/tmp/cg-m2-rec-$proc_pid"
         let sessions_dir = std.path.join(std.path.join(xdg_dir, "hydraulics"), "sessions")
@@ -4238,7 +4242,7 @@ test "M2 queued Closing strips stale pending Reconcile so flush never resurrects
 }
 
 test "M1 cancellable ADB TCP probe aborts promptly on silent TCP blackhole" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         let port_ch = std.sync.Channel.new<u16>(1)
         defer std.sync.Channel.release(move port_ch)
         let accepted_ch = std.sync.Channel.new<bool>(1)

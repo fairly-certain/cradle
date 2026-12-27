@@ -167,6 +167,8 @@ const SUB_RECONCILE_IDLE_NS: u64 = 2_000_000_000u64
 const SUB_MAX_LINE_BYTES: u64 = 8192u64
 const SUB_READ_CHUNK_BYTES: u64 = 1024u64
 const SUB_PENDING_RETRY_WAIT_NS: u64 = 20_000_000u64
+const MUX_EVENTS_MAX_CONNS: u64 = 8u64
+const MUX_EVENTS_READ_CHUNK_BYTES: u64 = 4096u64
 const GUI_MAX_IDLE_WAIT_MS: u64 = 2000u64
 const GUI_FALLBACK_IDLE_WAIT_MS: u64 = 100u64
 
@@ -208,6 +210,24 @@ linear struct SubConn {
     acknowledged: bool
     opened_at_ns: u64
     last_event_ns: u64
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+}
+
+@derive(Eq, Show)
+priv struct MuxEventTarget {
+    key: str
+    serial: str
+    peer: str
+}
+
+linear struct MuxEventSubConn {
+    token: u64
+    key: str
+    serial: str
+    peer: str
+    acknowledged: bool
+    opened_at_ns: u64
     fd: std.os.Fd
     rx: std.bytes.Bytes
 }
@@ -301,6 +321,24 @@ priv fn close_sub_conn(mut poller: std.sys.Poller, move sub: SubConn) needs { st
 priv fn close_all_subs(mut poller: std.sys.Poller, move subs: Vec<SubConn>) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
     subs.drain_with { move sub =>
         close_sub_conn(mut poller, move sub)
+    }
+}
+
+priv fn close_mux_event_conn(mut poller: std.sys.Poller, move conn: MuxEventSubConn) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+    let MuxEventSubConn { fd, .. } = move conn
+    std.sys.Poll.deregister_fd(mut poller, fd.borrow()) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound {
+                std.sys.Stdio.eprintln("cradle-gui: mux event poll deregister failed")
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_all_mux_event_conns(mut poller: std.sys.Poller, move conns: Vec<MuxEventSubConn>) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+    conns.drain_with { move conn =>
+        close_mux_event_conn(mut poller, move conn)
     }
 }
 
@@ -795,11 +833,284 @@ priv fn has_pending_live_pushes(
         || pending_mux_push.is_some()
 }
 
+priv fn is_mux_disabled() -> bool needs { cradle_providers.Runner } {
+    cradle_providers.effective_mux_disabled(false)
+}
+
 priv fn probe_mux_telemetry_if_enabled() -> Option<cradle_core.MuxStatus> needs { cradle_providers.Runner } {
-    if cradle_providers.Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1") {
+    if is_mux_disabled() {
         return .None
     }
     cradle_providers.probe_hydraulics_mux_status()
+}
+
+priv fn resolve_mux_socket_for_events() -> Option<(str, bool)> needs { cradle_providers.Runner } {
+    match cradle_providers.resolve_hydraulics_mux_socket_detailed() {
+        .Default(p) => .Some((p, true))
+        .Override(p) => .Some((p, false))
+        .InvalidOverride(_) | .Unavailable => .None
+    }
+}
+
+priv fn flush_pending_mux_stream_push(
+    push_ch: std.sync.Channel<LiveIpcPush>,
+    wake_fd: i32,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut pending_mux_stream_push: Option<bool>,
+    mut last_sent_mux_stream_active: bool,
+) needs { std.os.Libc } {
+    if pending_mux_stream_push is .Some(active) {
+        if push_live_event(push_ch, .MuxStreamState { active }, wake_fd, wake_pipe_ok) {
+            last_sent_mux_stream_active = active
+            pending_mux_stream_push = .None
+        }
+    }
+}
+
+priv fn has_mux_target_key(targets: [MuxEventTarget], key: str) -> bool {
+    let i: u64 = 0u64
+    while i < targets.len() {
+        if targets[i].key == key {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn prune_mux_cooldown_map(mut retry_after_ns: Map<str, u64>, targets: [MuxEventTarget]) {
+    let next = Map.new<str, u64>()
+    let keys = retry_after_ns.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        if has_mux_target_key(targets, k) {
+            if retry_after_ns.lookup(k) is .Some(until_ns) {
+                next.insert(k.clone(), until_ns)
+            }
+        }
+        i += 1u64
+    }
+    retry_after_ns = next
+}
+
+priv fn collect_mux_event_targets(
+    discovered: [cradle_providers.LiveSessionSocket],
+    mux_opt: Option<cradle_core.MuxStatus>,
+) -> Vec<MuxEventTarget> {
+    let out = Vec.new<MuxEventTarget>()
+    let di: u64 = 0u64
+    while di < discovered.len() && out.len() < MUX_EVENTS_MAX_CONNS {
+        let sess = discovered[di].session
+        if !sess.serial.is_empty() {
+            let key = session_stats_key(sess.serial, sess.peer)
+            if !has_mux_target_key(out.view_of(), key) {
+                out.push(MuxEventTarget {
+                    key,
+                    serial: sess.serial.clone(),
+                    peer: sess.peer.clone(),
+                })
+            }
+        }
+        di += 1u64
+    }
+    if mux_opt is .Some(mux) {
+        if mux.running {
+            let ci: u64 = 0u64
+            while ci < mux.connections.len() && out.len() < MUX_EVENTS_MAX_CONNS {
+                let conn = mux.connections[ci]
+                if !conn.serial.is_empty() {
+                    let key = session_stats_key(conn.serial, conn.peer)
+                    if !has_mux_target_key(out.view_of(), key) {
+                        out.push(MuxEventTarget {
+                            key,
+                            serial: conn.serial.clone(),
+                            peer: conn.peer.clone(),
+                        })
+                    }
+                }
+                ci += 1u64
+            }
+        }
+    }
+    out
+}
+
+priv fn try_open_mux_event_conn(
+    mut poller: std.sys.Poller,
+    token: u64,
+    target: MuxEventTarget,
+    socket_path: str,
+    require_parent_0700: bool,
+    live_req: std.sync.Channel<LiveIpcRequest>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    send_timeout_ns: u64,
+    mut stop_out: bool,
+) -> Option<MuxEventSubConn> needs { cradle_providers.Runner, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if is_stop_set(stop) {
+        stop_out = true
+        return .None
+    }
+    let adb_endpoint = match cradle_providers.resolve_mux_event_adb_endpoint(target.peer) {
+        .Ok(ep) => ep
+        .Err(_) => return .None
+    }
+    let req = match cradle_core.encode_mux_subscribe_events_request(
+        cradle_core.MuxSubscribeEventsRequest {
+            serial: target.serial.clone(),
+            peer: target.peer.clone(),
+            adb_endpoint,
+            kinds: ["activity", "crash", "display"],
+        },
+    ) {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    let fd = match cradle_providers.open_private_unix_socket_stream_nonblocking(socket_path, require_parent_0700) {
+        .Ok(opened) => opened
+        .Err(_) => return .None
+    }
+    if !send_subscribe_req(fd, move req, live_req, stop, send_timeout_ns, mut stop_out) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, interest)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some(MuxEventSubConn {
+        token,
+        key: target.key.clone(),
+        serial: target.serial.clone(),
+        peer: target.peer.clone(),
+        acknowledged: false,
+        opened_at_ns: std.sys.Clock.now(),
+        fd,
+        rx: std.bytes.Bytes.with_capacity(512),
+    })
+}
+
+priv fn process_mux_event_lines(
+    mut conn: MuxEventSubConn,
+    push_ch: std.sync.Channel<LiveIpcPush>,
+    wake_fd: i32,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut pending_mux_stream_push: Option<bool>,
+    mut last_sent_mux_stream_active: bool,
+    mut alive: bool,
+    mut sent_any: bool,
+) needs { std.os.Libc } {
+    loop {
+        match cradle_providers.try_take_mux_event_line(mut conn.rx) {
+            .Err(_) => {
+                alive = false
+                break
+            }
+            .Ok(.None) => break
+            .Ok(.Some(line)) => {
+                match cradle_core.decode_mux_event_line_bytes(line.view_of()) {
+                    .Ok(.Subscribed { ok, .. }) => {
+                        if !ok || conn.acknowledged {
+                            alive = false
+                            break
+                        }
+                        conn.acknowledged = true
+                        if !last_sent_mux_stream_active {
+                            pending_mux_stream_push = .Some(true)
+                            flush_pending_mux_stream_push(
+                                push_ch,
+                                wake_fd,
+                                wake_pipe_ok,
+                                mut pending_mux_stream_push,
+                                mut last_sent_mux_stream_active,
+                            )
+                        }
+                    }
+                    .Ok(.DeviceEvent { serial, peer, kind, package_name, activity, summary, ts_ms, .. }) => {
+                        if !conn.acknowledged {
+                            alive = false
+                            break
+                        }
+                        if kind == "activity" || kind == "crash" || kind == "display" {
+                            let ev_serial = if serial.is_empty() { conn.serial.clone() } else { serial }
+                            let ev_peer = if peer.is_empty() { conn.peer.clone() } else { peer }
+                            let hint = MuxDeviceEventHint { kind, package_name, activity, summary, ts_ms }
+                            if push_ch.try_send(.DeviceEvent { serial: ev_serial, peer: ev_peer, hint }) is .Ok { .. } {
+                                sent_any = true
+                            }
+                        }
+                    }
+                    .Ok(.Closed { .. }) | .Ok(.Error { .. }) | .Err(_) => {
+                        alive = false
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn drain_mux_event_conn(
+    mut conn: MuxEventSubConn,
+    push_ch: std.sync.Channel<LiveIpcPush>,
+    wake_fd: i32,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut pending_mux_stream_push: Option<bool>,
+    mut last_sent_mux_stream_active: bool,
+) -> (bool, bool) needs { std.sys.Net, std.os.Libc } {
+    let alive = true
+    let sent_any = false
+    process_mux_event_lines(
+        mut conn,
+        push_ch,
+        wake_fd,
+        wake_pipe_ok,
+        mut pending_mux_stream_push,
+        mut last_sent_mux_stream_active,
+        mut alive,
+        mut sent_any,
+    )
+    while alive {
+        if conn.rx.len() > cradle_core.MUX_EVENTS_MAX_LINE_BYTES {
+            alive = false
+            break
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(conn.fd, mut conn.rx, MUX_EVENTS_READ_CHUNK_BYTES)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => {
+                alive = false
+                break
+            }
+            .Ok(_) => {
+                process_mux_event_lines(
+                    mut conn,
+                    push_ch,
+                    wake_fd,
+                    wake_pipe_ok,
+                    mut pending_mux_stream_push,
+                    mut last_sent_mux_stream_active,
+                    mut alive,
+                    mut sent_any,
+                )
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    break
+                }
+                alive = false
+                break
+            }
+        }
+    }
+    if conn.rx.len() > cradle_core.MUX_EVENTS_MAX_LINE_BYTES {
+        alive = false
+    }
+    (alive, sent_any)
 }
 
 priv fn mux_telemetry_changed(prev: Option<cradle_core.MuxStatus>, next: Option<cradle_core.MuxStatus>) -> bool {
@@ -954,9 +1265,8 @@ pub fn run_live_ipc_worker_with_config_cancel(
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { cradle_providers.Runner, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    // Future Wave 4 extension hook: when `HYD1_STREAM_EVENTS` is locked, register the mux
-    // event-stream fd in `poller` alongside per-session push sockets and emit `LiveIpcPush`
-    // transitions without altering the GUI channel or event loop.
+    // `HYD1_STREAM_EVENTS` is multiplexed in `poller` alongside per-session push sockets
+    // and emits `LiveIpcPush` transitions without altering the GUI channel or event loop.
     let poller = std.sys.Poll.open() catch {
         std.sys.IoError { .. } => {
             run_live_ipc_fallback_worker_with_config(live_req, push_ch, cfg, wake_fd, stop, wake_pipe_ok)
@@ -965,12 +1275,15 @@ pub fn run_live_ipc_worker_with_config_cancel(
     }
     let subs = Vec.new_linear<SubConn>()
     let retry_after_ns = Map.new<str, u64>()
+    let mux_subs = Vec.new_linear<MuxEventSubConn>()
+    let mux_retry_after_ns = Map.new<str, u64>()
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
     let next_token: u64 = 1u64
     let last_reconcile_ns: u64 = 0u64
     let last_discovered_count: u64 = 0u64
     let sub_coverage_active = false
     let last_sent_sub_active = false
+    let last_sent_mux_stream_active = false
     let pending_reconcile = false
     let last_sent_reconcile_keys = Vec.new<str>()
     let last_sent_mux_status: Option<cradle_core.MuxStatus> = .None
@@ -979,6 +1292,7 @@ pub fn run_live_ipc_worker_with_config_cancel(
     let pending_sub_push: Option<bool> = .None
     let pending_reconcile_push: Option<(Vec<str>, Vec<str>, Vec<cradle_core.HydraulicsLiveStats>)> = .None
     let pending_mux_push: Option<Option<cradle_core.MuxStatus>> = .None
+    let pending_mux_stream_push: Option<bool> = .None
 
     while !is_stop_set(stop) {
         if drain_live_req(live_req, mut pending_reconcile) {
@@ -996,6 +1310,13 @@ pub fn run_live_ipc_worker_with_config_cancel(
             mut had_delivered_reconcile,
             mut last_sent_reconcile_keys,
             mut last_sent_mux_status,
+        )
+        flush_pending_mux_stream_push(
+            push_ch,
+            wake_fd,
+            wake_pipe_ok,
+            mut pending_mux_stream_push,
+            mut last_sent_mux_stream_active,
         )
 
         let now_ns = std.sys.Clock.now()
@@ -1021,6 +1342,38 @@ pub fn run_live_ipc_worker_with_config_cancel(
         }
         let ttl_emptied = std.mem.replace(mut subs, move kept_after_ttl)
         close_all_subs(mut poller, move ttl_emptied)
+
+        let mux_ack_count: u64 = 0u64
+        let kept_mux_ttl = Vec.new_linear<MuxEventSubConn>()
+        let ttl_mux_subs = std.mem.replace(mut mux_subs, Vec.new_linear<MuxEventSubConn>())
+        ttl_mux_subs.drain_with { move msub =>
+            if !msub.acknowledged && now_ns >= msub.opened_at_ns.saturating_add(cfg.ack_timeout_ns) {
+                mux_retry_after_ns.insert(msub.key.clone(), now_ns.saturating_add(cfg.reconnect_cooldown_ns))
+                close_mux_event_conn(mut poller, move msub)
+            } else {
+                if msub.acknowledged {
+                    mux_ack_count += 1u64
+                } else {
+                    let rem = remaining_ns(msub.opened_at_ns.saturating_add(cfg.ack_timeout_ns), now_ns)
+                    min_deadline_ns = min_u64(min_deadline_ns, rem)
+                }
+                kept_mux_ttl.push_linear(move msub)
+            }
+        }
+        let emptied_mux_ttl = std.mem.replace(mut mux_subs, move kept_mux_ttl)
+        close_all_mux_event_conns(mut poller, move emptied_mux_ttl)
+        let ttl_mux_active = mux_ack_count > 0u64
+        if ttl_mux_active != last_sent_mux_stream_active || pending_mux_stream_push.is_some() {
+            pending_mux_stream_push = .Some(ttl_mux_active)
+            flush_pending_mux_stream_push(
+                push_ch,
+                wake_fd,
+                wake_pipe_ok,
+                mut pending_mux_stream_push,
+                mut last_sent_mux_stream_active,
+            )
+        }
+
         let ttl_sub_active = last_discovered_count > 0u64 && ack_count == last_discovered_count
         sub_coverage_active = ttl_sub_active
         if ttl_sub_active != last_sent_sub_active || pending_sub_push.is_some() {
@@ -1049,6 +1402,15 @@ pub fn run_live_ipc_worker_with_config_cancel(
             if is_stop_set(stop) {
                 break
             }
+            // Wave 2 in-process hydraulics-mux status telemetry (0 subprocess spawns; only pushes on change).
+            let next_mux = probe_mux_telemetry_if_enabled()
+            if is_stop_set(stop) {
+                break
+            }
+            if mux_telemetry_changed(last_sent_mux_status, next_mux) || pending_mux_push.is_some() {
+                pending_mux_push = .Some(next_mux.clone())
+            }
+
             last_discovered_count = discovered.len()
             prune_cooldown_map(mut retry_after_ns, discovered.view_of())
             let serials = Vec.new<str>()
@@ -1131,6 +1493,82 @@ pub fn run_live_ipc_worker_with_config_cancel(
                 break
             }
 
+            // Reconcile mux.sock HYD1_STREAM_EVENTS subscriptions (bounded, non-blocking).
+            let mux_disabled = is_mux_disabled()
+            let mux_targets = if mux_disabled {
+                Vec.new<MuxEventTarget>()
+            } else {
+                collect_mux_event_targets(discovered.view_of(), next_mux)
+            }
+            prune_mux_cooldown_map(mut mux_retry_after_ns, mux_targets.view_of())
+            let kept_mux = Vec.new_linear<MuxEventSubConn>()
+            let active_mux_keys = Vec.new<str>()
+            mux_ack_count = 0u64
+            let old_mux_subs = std.mem.replace(mut mux_subs, Vec.new_linear<MuxEventSubConn>())
+            old_mux_subs.drain_with { move msub =>
+                if has_mux_target_key(mux_targets.view_of(), msub.key) {
+                    active_mux_keys.push(msub.key.clone())
+                    if msub.acknowledged {
+                        mux_ack_count += 1u64
+                    }
+                    kept_mux.push_linear(move msub)
+                } else {
+                    let _ = mux_retry_after_ns.remove(msub.key)
+                    close_mux_event_conn(mut poller, move msub)
+                }
+            }
+            let emptied_mux = std.mem.replace(mut mux_subs, move kept_mux)
+            close_all_mux_event_conns(mut poller, move emptied_mux)
+
+            if !mux_disabled && !mux_targets.is_empty() {
+                if resolve_mux_socket_for_events() is .Some((mux_sock_path, require_parent_0700)) {
+                    let mi: u64 = 0u64
+                    while mi < mux_targets.len() {
+                        if is_stop_set(stop) || drain_live_req(live_req, mut pending_reconcile) {
+                            stop_during_open = true
+                            break
+                        }
+                        let mt = mux_targets[mi]
+                        if !active_mux_keys.contains(mt.key) {
+                            let in_cooldown = match mux_retry_after_ns.lookup(mt.key) {
+                                .Some(until_ns) => now_ns < until_ns
+                                .None => false
+                            }
+                            if !in_cooldown {
+                                let _ = mux_retry_after_ns.remove(mt.key)
+                                let tok = next_token
+                                next_token += 1u64
+                                if try_open_mux_event_conn(
+                                    mut poller,
+                                    tok,
+                                    mt,
+                                    mux_sock_path,
+                                    require_parent_0700,
+                                    live_req,
+                                    stop,
+                                    cfg.send_timeout_ns,
+                                    mut stop_during_open,
+                                ) is .Some(mconn) {
+                                    mux_subs.push_linear(move mconn)
+                                } else if stop_during_open {
+                                    break
+                                } else {
+                                    mux_retry_after_ns.insert(mt.key.clone(), now_ns.saturating_add(cfg.reconnect_cooldown_ns))
+                                }
+                            }
+                        }
+                        mi += 1u64
+                    }
+                    if stop_during_open || is_stop_set(stop) {
+                        break
+                    }
+                }
+            }
+            let mux_stream_active = mux_ack_count > 0u64
+            if mux_stream_active != last_sent_mux_stream_active || pending_mux_stream_push.is_some() {
+                pending_mux_stream_push = .Some(mux_stream_active)
+            }
+
             // Only relax polling cadence when EVERY discovered session has an acknowledged
             // push subscription; poll fallback stats individually for any uncovered session.
             let uncovered = Vec.new<cradle_providers.LiveSessionSocket>()
@@ -1155,13 +1593,6 @@ pub fn run_live_ipc_worker_with_config_cancel(
                 pending_reconcile_push = .Some((serials, session_keys, live_stats))
             }
 
-            // Wave 2 in-process hydraulics-mux status telemetry (0 subprocess spawns; only pushes on change).
-            if !is_stop_set(stop) {
-                let next_mux = probe_mux_telemetry_if_enabled()
-                if mux_telemetry_changed(last_sent_mux_status, next_mux) || pending_mux_push.is_some() {
-                    pending_mux_push = .Some(next_mux)
-                }
-            }
             flush_pending_live_pushes(
                 push_ch,
                 wake_fd,
@@ -1175,20 +1606,29 @@ pub fn run_live_ipc_worker_with_config_cancel(
                 mut last_sent_reconcile_keys,
                 mut last_sent_mux_status,
             )
+            flush_pending_mux_stream_push(
+                push_ch,
+                wake_fd,
+                wake_pipe_ok,
+                mut pending_mux_stream_push,
+                mut last_sent_mux_stream_active,
+            )
         }
 
         if is_stop_set(stop) {
             break
         }
 
-        if subs.len() == 0 {
+        if subs.len() == 0 && mux_subs.len() == 0 {
             if pending_reconcile {
                 continue
             }
             let after_ns = std.sys.Clock.now()
             let until_reconcile = remaining_ns(last_reconcile_ns.saturating_add(cfg.reconcile_idle_ns), after_ns)
             let base_wait = min_u64(cfg.idle_wait_ns, until_reconcile)
-            let wait_ns = if has_pending_live_pushes(pending_closing.view_of(), pending_sub_push, pending_reconcile_push, pending_mux_push) {
+            let any_pending = has_pending_live_pushes(pending_closing.view_of(), pending_sub_push, pending_reconcile_push, pending_mux_push)
+                || pending_mux_stream_push.is_some()
+            let wait_ns = if any_pending {
                 min_u64(if base_wait == 0u64 { SUB_PENDING_RETRY_WAIT_NS } else { base_wait }, SUB_PENDING_RETRY_WAIT_NS)
             } else {
                 base_wait
@@ -1215,7 +1655,9 @@ pub fn run_live_ipc_worker_with_config_cancel(
             continue
         }
 
-        let poll_wait_ns = if has_pending_live_pushes(pending_closing.view_of(), pending_sub_push, pending_reconcile_push, pending_mux_push) {
+        let any_pending = has_pending_live_pushes(pending_closing.view_of(), pending_sub_push, pending_reconcile_push, pending_mux_push)
+            || pending_mux_stream_push.is_some()
+        let poll_wait_ns = if any_pending {
             min_u64(min_deadline_ns, SUB_PENDING_RETRY_WAIT_NS)
         } else {
             min_deadline_ns
@@ -1271,11 +1713,72 @@ pub fn run_live_ipc_worker_with_config_cancel(
                 }
             }
         }
+        let emptied = std.mem.replace(mut subs, move next_subs)
+        close_all_subs(mut poller, move emptied)
+
+        let next_mux_subs = Vec.new_linear<MuxEventSubConn>()
+        mux_ack_count = 0u64
+        let old_mux_subs = std.mem.replace(mut mux_subs, Vec.new_linear<MuxEventSubConn>())
+        old_mux_subs.drain_with { move msub =>
+            let touched = false
+            let hung_up = false
+            let ei: u64 = 0u64
+            while ei < events.len() {
+                if events[ei].token.raw == msub.token {
+                    touched = true
+                    if events[ei].hangup || events[ei].error {
+                        hung_up = true
+                    }
+                }
+                ei += 1u64
+            }
+            if !touched {
+                if msub.acknowledged {
+                    mux_ack_count += 1u64
+                }
+                next_mux_subs.push_linear(move msub)
+            } else {
+                let (ok, sent_any) = drain_mux_event_conn(
+                    mut msub,
+                    push_ch,
+                    wake_fd,
+                    wake_pipe_ok,
+                    mut pending_mux_stream_push,
+                    mut last_sent_mux_stream_active,
+                )
+                if sent_any {
+                    sent_push = true
+                }
+                if ok && !hung_up {
+                    if msub.acknowledged {
+                        mux_ack_count += 1u64
+                    }
+                    next_mux_subs.push_linear(move msub)
+                } else {
+                    mux_retry_after_ns.insert(msub.key.clone(), drain_now_ns.saturating_add(cfg.reconnect_cooldown_ns))
+                    close_mux_event_conn(mut poller, move msub)
+                }
+            }
+        }
+        let emptied_mux = std.mem.replace(mut mux_subs, move next_mux_subs)
+        close_all_mux_event_conns(mut poller, move emptied_mux)
+
         if sent_push {
             let _ = signal_wake_fd_tracked(wake_fd, wake_pipe_ok)
         }
-        let emptied = std.mem.replace(mut subs, move next_subs)
-        close_all_subs(mut poller, move emptied)
+        let mux_stream_active = mux_ack_count > 0u64
+        if mux_stream_active != last_sent_mux_stream_active || pending_mux_stream_push.is_some() {
+            if mux_stream_active != last_sent_mux_stream_active {
+                pending_mux_stream_push = .Some(mux_stream_active)
+            }
+            flush_pending_mux_stream_push(
+                push_ch,
+                wake_fd,
+                wake_pipe_ok,
+                mut pending_mux_stream_push,
+                mut last_sent_mux_stream_active,
+            )
+        }
         let sub_active = last_discovered_count > 0u64 && ack_count == last_discovered_count
         sub_coverage_active = sub_active
         if sub_active != last_sent_sub_active || pending_sub_push.is_some() || !pending_closing.is_empty() {
@@ -1299,6 +1802,7 @@ pub fn run_live_ipc_worker_with_config_cancel(
     }
 
     close_all_subs(mut poller, move subs)
+    close_all_mux_event_conns(mut poller, move mux_subs)
     std.sys.Poll.close(mut poller) catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("cradle-gui: poll close failed")
     }
@@ -1580,7 +2084,7 @@ fn handle_gui_msg_with_workers(
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, std.os.Libc, cradle_providers.RenameNoClobberSys } {
         provide { std.sys.Env.Snapshot, cradle_providers.Runner.Live } {
         let args = std.os.args()
         if has_flag(args.view_of(), "--help") || has_flag(args.view_of(), "-h") {

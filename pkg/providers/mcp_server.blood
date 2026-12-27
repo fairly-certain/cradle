@@ -24,7 +24,7 @@ priv struct McpDevicesOnlyOutput {
 }
 
 pub fn ensure_hydraulics_mux_warm() -> Option<str> needs { Runner } {
-    if Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1") {
+    if effective_mux_disabled(false) {
         return .None
     }
     match probe_hydraulics_mux_ping_checked() {
@@ -279,7 +279,7 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
     try {
         match call {
             .ListDevices { raw, fresh } => {
-                let out = discover_all_with_options(srv.config, fresh)
+                let out = discover_all_with_discovery_options(srv.config, DiscoveryOptions { fresh, no_mux })
                 let body = if raw {
                     std.json.encode(out)
                 } else {
@@ -288,12 +288,12 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                 cradle_core.format_mcp_tool_ok(id, body)
             }
             .DeviceInfo { target, route } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let (payload, _source) = get_device_info_with(t, no_mux)?
                 cradle_core.format_mcp_tool_ok(id, payload)
             }
             .UiTree { target, route, compact, diff_against } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let tmp_diff = ""
                 let safe_diff = ""
                 if !diff_against.is_empty() {
@@ -336,7 +336,7 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                 cradle_core.format_mcp_tool_ok(id, text)
             }
             .Screenshot { target, route, out_path, options } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let canonical_root = resolve_mcp_shot_dir(srv)?
                 let ext = cradle_core.shot_extension(options.format)
                 let ts = Runner.now_ns()
@@ -414,37 +414,37 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                 cradle_core.format_mcp_tool_ok(id, text)
             }
             .Tap { target, route, x, y, force, dry_run } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let out = input_tap(t, x, y, cradle_core.ActionOptions { force, dry_run, no_mux })?
                 cradle_core.format_mcp_tool_ok(id, std.json.encode(out))
             }
             .Swipe { target, route, x1, y1, x2, y2, duration_ms, force, dry_run } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let out = input_swipe(t, x1, y1, x2, y2, duration_ms, cradle_core.ActionOptions { force, dry_run, no_mux })?
                 cradle_core.format_mcp_tool_ok(id, std.json.encode(out))
             }
             .TypeText { target, route, text, force, dry_run } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let out = input_text(t, text, cradle_core.ActionOptions { force, dry_run, no_mux })?
                 cradle_core.format_mcp_tool_ok(id, std.json.encode(out))
             }
             .PressKey { target, route, key, force, dry_run } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let out = input_key(t, key, cradle_core.ActionOptions { force, dry_run, no_mux })?
                 cradle_core.format_mcp_tool_ok(id, std.json.encode(out))
             }
             .OpenUrl { target, route, url, force, dry_run } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let out = open_deeplink(t, url, cradle_core.ActionOptions { force, dry_run, no_mux })?
                 cradle_core.format_mcp_tool_ok(id, std.json.encode(out))
             }
             .LaunchApp { target, route, package_name, force_stop, force, dry_run } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let out = launch_app(t, package_name, force_stop, cradle_core.ActionOptions { force, dry_run, no_mux })?
                 cradle_core.format_mcp_tool_ok(id, std.json.encode(out))
             }
             .Act { target, route, options } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let act_opts = cradle_core.ActOptions {
                     action: options.action.clone(),
                     selector: options.selector.clone(),
@@ -468,7 +468,7 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                 }
             }
             .WaitFor { target, route, options } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let wait_opts = cradle_core.WaitOptions {
                     mode: "for",
                     timeout_ms: options.timeout_ms,
@@ -482,7 +482,7 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                 cradle_core.format_mcp_tool_ok(id, raw_json)
             }
             .WaitIdle { target, route, timeout_ms, quiet_ms } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let wait_opts = cradle_core.WaitOptions {
                     mode: "idle",
                     timeout_ms,
@@ -493,7 +493,7 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                 cradle_core.format_mcp_tool_ok(id, raw_json)
             }
             .WaitChange { target, route, timeout_ms } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let wait_opts = cradle_core.WaitOptions {
                     mode: "change",
                     timeout_ms,
@@ -503,7 +503,7 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                 cradle_core.format_mcp_tool_ok(id, raw_json)
             }
             .RunBatch { target, route, steps_json, capture_on_error, timeout_ms, force, dry_run } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let batch_opts = cradle_core.BatchOptions {
                     steps_json: steps_json.clone(),
                     capture_on_error,
@@ -520,7 +520,7 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                 }
             }
             .GetLogs { target, route, options } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let lg_opts = cradle_core.LogcatOptions {
                     package_name: options.package_name.clone(),
                     pid: options.pid,
@@ -539,7 +539,7 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                 cradle_core.format_mcp_tool_ok(id, payload)
             }
             .AppState { target, route, options } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let st_opts = cradle_core.AppStateOptions {
                     package_name: options.package_name.clone(),
                     no_gfxinfo: options.no_gfxinfo,
@@ -551,7 +551,7 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                 cradle_core.format_mcp_tool_ok(id, payload)
             }
             .BundleFailure { target, route, out_dir, package_name } => {
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let canonical_root = resolve_mcp_shot_dir(srv)?
                 let safe_dir = if out_dir.is_empty() {
                     let ts = Runner.now_ns()
@@ -596,7 +596,7 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                         .Err((kind, msg)) => return cradle_core.format_mcp_tool_error(id, kind, msg)
                     }
                 }
-                let t = resolve_target_local_first(srv.config, target, route)?
+                let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let rp_opts = cradle_core.ReplayOptions {
                     file_path: safe_flow_file,
                     flow_json: effective_flow_json,
@@ -656,7 +656,7 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                 } else {
                     ""
                 }
-                let selected = resolve_fleet_targets(srv.config, targets.view_of(), select_all)?
+                let selected = resolve_fleet_targets_with_options(srv.config, targets.view_of(), FleetResolveOptions { select_all, no_mux })?
                 let fleet_opts = cradle_core.FleetOptions {
                     op: op.clone(),
                     concurrency,
@@ -693,12 +693,24 @@ pub fn handle_mcp_message(raw_json: str, srv: McpServerConfig) -> Option<str> ne
         .NoReply => .None
         .Initialize { id, protocol_version } => {
             if srv.managed_session_socket.is_empty() {
-                return .Some(cradle_core.format_mcp_initialize_result(id, protocol_version))
+                let can_subscribe = !effective_mux_disabled(!srv.auto_mux)
+                    && resolve_hydraulics_mux_socket().is_some()
+                let resources_cap: cradle_core.McpResourceCapability = if can_subscribe {
+                    .Subscribe
+                } else {
+                    .ReadOnly
+                }
+                return .Some(cradle_core.format_mcp_initialize_result(id, protocol_version, resources_cap))
             }
             match fetch_managed_session_info(srv.managed_session_socket) {
                 .Ok(info) => {
                     let instructions = cradle_core.format_managed_mcp_instructions(info, srv.allow_control)
-                    .Some(cradle_core.format_mcp_initialize_result_with_instructions(id, protocol_version, instructions))
+                    let resources_cap: cradle_core.McpResourceCapability = if cradle_core.managed_session_has_cap(info, "observe") {
+                        .ReadOnly
+                    } else {
+                        .Disabled
+                    }
+                    .Some(cradle_core.format_mcp_initialize_result_with_instructions(id, protocol_version, instructions, resources_cap))
                 }
                 .Err((kind, msg)) => .Some(cradle_core.format_jsonrpc_error(id, cradle_core.JSONRPC_INTERNAL_ERROR, "$kind: $msg")),
             }
@@ -714,23 +726,76 @@ pub fn handle_mcp_message(raw_json: str, srv: McpServerConfig) -> Option<str> ne
             }
         }
         .ToolsCall { id, call } => .Some(run_mcp_tool(id, call, srv))
+        .ResourcesList { id } => {
+            if !srv.managed_session_socket.is_empty() {
+                return match fetch_managed_session_info(srv.managed_session_socket) {
+                    .Ok(info) => {
+                        let entries = cradle_core.managed_session_mcp_resources(info)
+                        .Some(cradle_core.format_mcp_resources_list_result(id, entries.view_of()))
+                    }
+                    .Err((kind, msg)) => .Some(cradle_core.format_jsonrpc_error(id, cradle_core.JSONRPC_INTERNAL_ERROR, "$kind: $msg")),
+                }
+            }
+            let out = discover_all_with(srv.config, !srv.auto_mux)
+            .Some(format_deduped_target_resources(id, out.targets.view_of()))
+        }
+        .ResourcesTemplatesList { id } => {
+            if !srv.managed_session_socket.is_empty() {
+                return match fetch_managed_session_info(srv.managed_session_socket) {
+                    .Ok(info) => .Some(cradle_core.format_managed_mcp_resource_templates_list_result(id, info)),
+                    .Err((kind, msg)) => .Some(cradle_core.format_jsonrpc_error(id, cradle_core.JSONRPC_INTERNAL_ERROR, "$kind: $msg")),
+                }
+            }
+            .Some(cradle_core.format_mcp_resource_templates_list_result(id, true))
+        }
+        .ResourcesRead { id, uri } => .Some(run_mcp_resource_read(id, uri, srv))
+        .ResourcesSubscribe { id, uri } => {
+            match authorize_mcp_resource_subscription(uri, srv) {
+                .Ok(_) => .Some(cradle_core.format_mcp_empty_result(id))
+                .Err((code, msg)) => .Some(cradle_core.format_jsonrpc_error(id, code, msg))
+            }
+        }
+        .ResourcesUnsubscribe { id, uri } => {
+            match cradle_core.parse_mcp_resource_uri(uri) {
+                .Ok(_) => .Some(cradle_core.format_mcp_empty_result(id))
+                .Err(msg) => .Some(cradle_core.format_jsonrpc_error(id, cradle_core.JSONRPC_INVALID_PARAMS, msg))
+            }
+        }
         .Error { id, code, message } => .Some(cradle_core.format_jsonrpc_error(id, code, message))
     }
 }
 
 /// Live stdio variant of `handle_mcp_message` that executes `list_devices` (via
-/// `discover_all_parallel_fresh`) and `fleet_run` (via `run_fleet_parallel`) with bounded
-/// OS-thread parallelism while reusing `handle_mcp_message` for all other tools.
+/// `discover_all_parallel_fresh`), `resources/list` (via `discover_all_parallel`), and
+/// `fleet_run` (via `run_fleet_parallel`) with bounded OS-thread parallelism while reusing
+/// `handle_mcp_message` for all other tools.
 pub fn handle_mcp_message_parallel(
     raw_json: str,
     srv: McpServerConfig,
-) -> Option<str> needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
+) -> Option<str> needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, RenameNoClobberSys } {
     match cradle_core.parse_mcp_request(raw_json) {
+        .ResourcesList { id } => {
+            if !srv.managed_session_socket.is_empty() {
+                return match fetch_managed_session_info(srv.managed_session_socket) {
+                    .Ok(info) => {
+                        let entries = cradle_core.managed_session_mcp_resources(info)
+                        .Some(cradle_core.format_mcp_resources_list_result(id, entries.view_of()))
+                    }
+                    .Err((kind, msg)) => .Some(cradle_core.format_jsonrpc_error(id, cradle_core.JSONRPC_INTERNAL_ERROR, "$kind: $msg")),
+                }
+            }
+            let out = discover_all_parallel(srv.config, !srv.auto_mux)
+            .Some(format_deduped_target_resources(id, out.targets.view_of()))
+        }
         .ToolsCall { id, call: .ListDevices { raw, fresh } } => {
             if !srv.managed_session_socket.is_empty() {
                 return .Some(run_managed_mcp_tool(id, .ListDevices { raw, fresh }, srv))
             }
-            let out = discover_all_parallel_fresh(srv.config, fresh)
+            let out = discover_all_parallel_with_options(
+                srv.config,
+                .None,
+                ParallelDiscoveryOptions { fresh, emit_mid_batch: false, no_mux: !srv.auto_mux },
+            )
             let body = if raw {
                 std.json.encode(out)
             } else {
@@ -795,7 +860,7 @@ pub fn handle_mcp_message_parallel(
                 } else {
                     ""
                 }
-                let selected = resolve_fleet_targets(srv.config, targets.view_of(), select_all)?
+                let selected = resolve_fleet_targets_with_options(srv.config, targets.view_of(), FleetResolveOptions { select_all, no_mux })?
                 let fleet_opts = cradle_core.FleetOptions {
                     op: op.clone(),
                     concurrency,
@@ -827,4 +892,961 @@ pub fn handle_mcp_message_parallel(
         }
         _ => handle_mcp_message(raw_json, srv),
     }
+}
+
+@derive(Eq, Show)
+pub struct McpDeviceSubKey {
+    pub peer: str
+    pub serial: str
+    pub slug: str
+    pub adb_endpoint: str
+}
+
+pub struct McpSubscriptionEntry {
+    pub uri: str
+    pub slug: str
+    pub peer: str
+    pub serial: str
+    pub adb_endpoint: str
+    pub is_android_mux: bool
+}
+
+pub struct McpSubRegistry {
+    pub entries: Vec<McpSubscriptionEntry> = []
+    pub pending_uris: Vec<str> = []
+    pub generation: u64 = 0u64
+}
+
+priv fn is_uri_subscribed_in_entries(entries: [McpSubscriptionEntry], uri: str) -> bool {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].uri == uri {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Pops the next coalesced pending MCP resource update URI that is still actively subscribed
+/// and formats it as a `notifications/resources/updated` JSON-RPC notification.
+pub fn pop_next_pending_mcp_notification(
+    registry: view std.sync.Shared<std.sync.Mutex<McpSubRegistry>>,
+) -> Option<str> {
+    let next_uri: Option<str> = std.sync.Shared.with_mutex(registry, |mut reg| {
+        let found: Option<str> = .None
+        let idx: u64 = 0u64
+        while idx < reg.pending_uris.len() {
+            let cand = reg.pending_uris[idx].clone()
+            idx += 1u64
+            if is_uri_subscribed_in_entries(reg.entries.view_of(), cand) {
+                found = .Some(cand)
+                break
+            }
+        }
+        let rest: Vec<str> = Vec.with_capacity(reg.pending_uris.len() - idx)
+        let i = idx
+        while i < reg.pending_uris.len() {
+            rest.push(reg.pending_uris[i].clone())
+            i += 1u64
+        }
+        reg.pending_uris = rest
+        found
+    })
+    match next_uri {
+        .Some(uri) => .Some(cradle_core.format_mcp_resource_updated_notification(uri))
+        .None => .None
+    }
+}
+
+/// Holds `out_mu` across BOTH popping the next still-subscribed pending MCP notification from
+/// `registry` AND appending it to the sink, establishing a strict `out_mu -> registry` lock order.
+/// Because `resources/unsubscribe` removes the URI from `registry` before acquiring `out_mu`
+/// to emit its JSON-RPC response, zero notifications for an unsubscribed URI can ever be
+/// written after the unsubscribe response.
+pub fn emit_next_mcp_notification_locked(
+    out_mu: view std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    registry: view std.sync.Shared<std.sync.Mutex<McpSubRegistry>>,
+) -> bool {
+    std.sync.Shared.with_mutex(out_mu, |mut frames| {
+        match pop_next_pending_mcp_notification(registry) {
+            .Some(notif) => {
+                frames.push(notif)
+                true
+            }
+            .None => false
+        }
+    })
+}
+
+priv fn target_supports_mcp_resource(t: cradle_core.Target, kind: cradle_core.McpResourceKind) -> bool {
+    match kind {
+        .Info => true
+        .Ui => t.capabilities.contains("ui")
+        .Screenshot => t.capabilities.contains("shot")
+        .Logs => t.capabilities.contains("logcat")
+    }
+}
+
+priv fn format_deduped_target_resources(id: cradle_core.JsonRpcId, targets: [cradle_core.Target]) -> str {
+    let out: Vec<cradle_core.McpResourceEntry> = Vec.new<cradle_core.McpResourceEntry>()
+    let seen_uris: Vec<str> = Vec.new<str>()
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        let entries = cradle_core.target_mcp_resources(targets[ti])
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let entry = entries[ei].clone()
+            if !seen_uris.contains(entry.uri) {
+                seen_uris.push(entry.uri.clone())
+                out.push(entry)
+            }
+            ei += 1u64
+        }
+        ti += 1u64
+    }
+    cradle_core.format_mcp_resources_list_result(id, out.view_of())
+}
+
+priv fn extract_json_str_field(raw: str, key: str) -> Option<str> {
+    let c = std.json.Cursor.new(raw)
+    match try c.opt_str(key) {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+priv fn run_managed_mcp_resource_read(
+    id: cradle_core.JsonRpcId,
+    parsed: cradle_core.McpResourceUri,
+    srv: McpServerConfig,
+) -> str needs { Runner } {
+    if !(parsed.kind is .Info || parsed.kind is .Logs) {
+        return cradle_core.format_jsonrpc_error(
+            id,
+            cradle_core.JSONRPC_INVALID_PARAMS,
+            "Unsupported: managed session backend does not support '${cradle_core.McpResourceKind.as_str(parsed.kind)}' resource",
+        )
+    }
+    let info = match fetch_managed_session_info(srv.managed_session_socket) {
+        .Ok(v) => v
+        .Err((kind, msg)) => return cradle_core.format_jsonrpc_error(id, cradle_core.JSONRPC_INTERNAL_ERROR, "$kind: $msg"),
+    }
+    if !cradle_core.managed_session_has_cap(info, "observe") {
+        return cradle_core.format_jsonrpc_error(
+            id,
+            cradle_core.JSONRPC_INVALID_PARAMS,
+            "PolicyBlocked: resource read requires 'observe' capability in managed session",
+        )
+    }
+    if !cradle_core.managed_session_matches_target(info, parsed.slug) {
+        return cradle_core.format_jsonrpc_error(
+            id,
+            cradle_core.JSONRPC_INVALID_PARAMS,
+            "TargetNotAuthorized: resource target '${parsed.slug}' is not authorized by managed session",
+        )
+    }
+    let call: cradle_core.McpToolCall = match parsed.kind {
+        .Info => .DeviceInfo { target: parsed.slug.clone(), route: "" }
+        .Logs => .GetLogs { target: parsed.slug.clone(), route: "", options: cradle_core.LogcatOptions {} }
+        _ => return cradle_core.format_jsonrpc_error(
+            id,
+            cradle_core.JSONRPC_INVALID_PARAMS,
+            "Unsupported: managed session backend does not support '${cradle_core.McpResourceKind.as_str(parsed.kind)}' resource",
+        )
+    }
+    let req_json = cradle_core.format_managed_tool_call_request(info, call)
+    let timeout_ms = cradle_core.managed_tool_timeout_ms(call)
+    let reply_raw = match Runner.unix_roundtrip_bounded(
+        srv.managed_session_socket,
+        req_json,
+        timeout_ms,
+        cradle_core.MANAGED_SESSION_MAX_REPLY_BYTES,
+    ) {
+        .Ok(raw) => raw
+        .Err("ReplyTooLarge") => return cradle_core.format_jsonrpc_error(
+            id,
+            cradle_core.JSONRPC_INTERNAL_ERROR,
+            "SessionReplyTooLarge: managed session reply exceeded maximum allowed size",
+        )
+        .Err(_) => return cradle_core.format_jsonrpc_error(
+            id,
+            cradle_core.JSONRPC_INTERNAL_ERROR,
+            "SessionUnavailable: managed session socket disconnected during resource read",
+        )
+    }
+    match cradle_core.parse_managed_tool_reply(reply_raw) {
+        .OkJson(body) => cradle_core.format_mcp_resource_read_text_result(id, parsed.uri, "application/json", body)
+        .StructuredErrorJson(body) => cradle_core.format_jsonrpc_error(id, cradle_core.JSONRPC_INTERNAL_ERROR, body)
+        .Error { error_kind, message } => cradle_core.format_jsonrpc_error(id, cradle_core.JSONRPC_INTERNAL_ERROR, "$error_kind: $message")
+    }
+}
+
+priv fn read_standalone_screenshot_resource(
+    id: cradle_core.JsonRpcId,
+    parsed: cradle_core.McpResourceUri,
+    t: cradle_core.Target,
+    srv: McpServerConfig,
+    no_mux: bool,
+) -> str needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    if is_android_target(t) && !effective_mux_disabled(no_mux) {
+        let shot_body = cradle_core.build_mux_snapshot_body("png", 0u16, .None)
+        match call_hydraulics_mux_rpc(t, cradle_core.HYD1_RPC_SNAPSHOT, shot_body, 5_000u64, cradle_core.MUX_DEFAULT_COLD_TIMEOUT_MS, no_mux) {
+            .Ok { payload, .. } => {
+                let parsed_snap = cradle_core.parse_mux_snapshot_payload(payload.view_of())
+                match move parsed_snap {
+                    .Ok(cradle_core.MuxParsedSnapshot { image_bytes, .. }) => {
+                        let b64 = std.enc.base64_str(image_bytes.view_of(), .Standard)
+                        return cradle_core.format_mcp_resource_read_blob_result(id, parsed.uri, "image/png", b64)
+                    }
+                    .Err(msg) => fail err_command_failed("hydraulics", 1, msg)
+                }
+            }
+            .FallbackToSubprocess | .FallbackToAdb { .. } => ()
+            .PreDispatchErr { code, message } => fail mux_pre_dispatch_to_provider_error(code, message)
+            .PostDispatchErr { timed_out, message, .. } => fail mux_outcome_to_provider_error(timed_out, message)
+        }
+    }
+    let canonical_root = resolve_mcp_shot_dir(srv)?
+    let ts = Runner.now_ns()
+    let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
+    let tmp_path = join_canonical_child(canonical_root, ".cradle-res-${ts}-${rand_hex}.png")
+    defer Runner.remove_file_quiet(tmp_path)
+    let _ = capture_screenshot_detailed(t, tmp_path, cradle_core.ShotOptions { no_mux })?
+    let img_bytes = Runner.read_file_bytes(tmp_path, 67_108_864u64)?
+    let b64 = std.enc.base64_str(img_bytes.view_of(), .Standard)
+    cradle_core.format_mcp_resource_read_blob_result(id, parsed.uri, "image/png", b64)
+}
+
+priv fn run_mcp_resource_read(id: cradle_core.JsonRpcId, uri: str, srv: McpServerConfig) -> str needs { Runner } {
+    let parsed = match cradle_core.parse_mcp_resource_uri(uri) {
+        .Ok(p) => p
+        .Err(msg) => return cradle_core.format_jsonrpc_error(id, cradle_core.JSONRPC_INVALID_PARAMS, msg),
+    }
+    if !srv.managed_session_socket.is_empty() {
+        return run_managed_mcp_resource_read(id, parsed, srv)
+    }
+    let no_mux = !srv.auto_mux
+    try {
+        let t = resolve_target_local_first(srv.config, parsed.slug, "", no_mux)?
+        if t.state != "ready" {
+            return cradle_core.format_jsonrpc_error(
+                id,
+                cradle_core.JSONRPC_INVALID_PARAMS,
+                "TargetNotReady: target '${t.name}' is in state '${t.state}' (expected 'ready')",
+            )
+        }
+        if !target_supports_mcp_resource(t, parsed.kind) {
+            return cradle_core.format_jsonrpc_error(
+                id,
+                cradle_core.JSONRPC_INVALID_PARAMS,
+                "Unsupported: target '${t.name}' does not support '${cradle_core.McpResourceKind.as_str(parsed.kind)}' resource",
+            )
+        }
+        match parsed.kind {
+            .Info => {
+                let (payload, _source) = get_device_info_with(t, no_mux)?
+                cradle_core.format_mcp_resource_read_text_result(id, parsed.uri, "application/json", payload)
+            }
+            .Ui => {
+                let ui_compact = is_android_target(t) && !effective_mux_disabled(no_mux)
+                let (payload, source) = dump_ui_tree_options(t, cradle_core.UiOptions { compact: ui_compact, no_mux })?
+                let text = if source == "hydraulics-daemon" && payload.starts_with("{") {
+                    payload
+                } else {
+                    std.json.encode(McpUiXmlOutput { source, target: t.name.clone(), xml: payload })
+                }
+                cradle_core.format_mcp_resource_read_text_result(id, parsed.uri, "application/json", text)
+            }
+            .Logs => {
+                let payload = get_logcat(t, cradle_core.LogcatOptions { no_mux })?
+                cradle_core.format_mcp_resource_read_text_result(id, parsed.uri, "application/json", payload)
+            }
+            .Screenshot => read_standalone_screenshot_resource(id, parsed, t, srv, no_mux)?
+        }
+    } catch {
+        cradle_core.TargetError { kind, message } => cradle_core.format_jsonrpc_error(id, cradle_core.JSONRPC_INVALID_PARAMS, "${kind.code()}: $message")
+        ProviderError { kind, message } => cradle_core.format_jsonrpc_error(id, cradle_core.JSONRPC_INTERNAL_ERROR, "${kind.code()}: $message")
+    }
+}
+
+priv fn authorize_mcp_resource_subscription(
+    uri: str,
+    srv: McpServerConfig,
+) -> Result<McpSubscriptionEntry, (i64, str)> needs { Runner } {
+    let parsed = match cradle_core.parse_mcp_resource_uri(uri) {
+        .Ok(p) => p
+        .Err(msg) => return .Err((cradle_core.JSONRPC_INVALID_PARAMS, msg)),
+    }
+    if !srv.managed_session_socket.is_empty() {
+        return .Err((
+            cradle_core.JSONRPC_INVALID_PARAMS,
+            "Unsupported: resource push subscriptions are unavailable in managed session mode",
+        ))
+    }
+    if effective_mux_disabled(!srv.auto_mux) {
+        return .Err((
+            cradle_core.JSONRPC_INVALID_PARAMS,
+            "Unsupported: resource push subscriptions require hydraulics-mux (disabled via --no-mux, CRADLE_NO_MUX=1, or HYDRAULICS_NO_MUX=1)",
+        ))
+    }
+    match resolve_hydraulics_mux_socket_detailed() {
+        .InvalidOverride(msg) => return .Err((cradle_core.JSONRPC_INVALID_PARAMS, msg))
+        .Unavailable => return .Err((
+            cradle_core.JSONRPC_INVALID_PARAMS,
+            "Unsupported: hydraulics-mux socket path is unavailable (set XDG_RUNTIME_DIR, HOME, or HYDRAULICS_MUX_SOCKET to enable resource subscriptions)",
+        ))
+        .Default(_) | .Override(_) => ()
+    }
+    let t_res: Result<cradle_core.Target, (i64, str)> = try {
+        .Ok(resolve_target_local_first(srv.config, parsed.slug, "", !srv.auto_mux)?)
+    } catch {
+        cradle_core.TargetError { kind, message } => .Err((cradle_core.JSONRPC_INVALID_PARAMS, "${kind.code()}: $message")),
+    }
+    let t = t_res?
+    if t.state != "ready" {
+        return .Err((
+            cradle_core.JSONRPC_INVALID_PARAMS,
+            "TargetNotReady: target '${t.name}' is in state '${t.state}' (expected 'ready')",
+        ))
+    }
+    if !is_android_target(t) {
+        return .Err((
+            cradle_core.JSONRPC_INVALID_PARAMS,
+            "Unsupported: resource push subscriptions are only supported on Android targets via hydraulics-mux (not '${t.transport}')",
+        ))
+    }
+    if !target_supports_mcp_resource(t, parsed.kind) {
+        return .Err((
+            cradle_core.JSONRPC_INVALID_PARAMS,
+            "Unsupported: target '${t.name}' does not support '${cradle_core.McpResourceKind.as_str(parsed.kind)}' resource",
+        ))
+    }
+    let adb_endpoint = match resolve_mux_event_adb_endpoint(t.peer) {
+        .Ok(ep) => ep
+        .Err(msg) => return .Err((cradle_core.JSONRPC_INVALID_PARAMS, msg))
+    }
+    .Ok(McpSubscriptionEntry {
+        uri: parsed.uri,
+        slug: parsed.slug,
+        peer: t.peer,
+        serial: t.serial,
+        adb_endpoint,
+        is_android_mux: true,
+    })
+}
+
+priv fn apply_mcp_subscribe(
+    id: cradle_core.JsonRpcId,
+    uri: str,
+    srv: McpServerConfig,
+    registry: view std.sync.Shared<std.sync.Mutex<McpSubRegistry>>,
+    wake_ch: std.sync.Channel<bool>,
+) -> str needs { Runner } {
+    let entry = match authorize_mcp_resource_subscription(uri, srv) {
+        .Ok(e) => e
+        .Err((code, msg)) => return cradle_core.format_jsonrpc_error(id, code, msg),
+    }
+    let want_uri = entry.uri.clone()
+    let (added, over_limit) = std.sync.Shared.with_mutex(registry, |mut reg| {
+        let already = false
+        let i: u64 = 0u64
+        while i < reg.entries.len() {
+            if reg.entries[i].uri == want_uri {
+                already = true
+                break
+            }
+            i += 1u64
+        }
+        if already {
+            (false, false)
+        } else if reg.entries.len() >= cradle_core.MCP_MAX_RESOURCE_SUBSCRIPTIONS {
+            (false, true)
+        } else {
+            reg.entries.push(move entry)
+            reg.generation += 1u64
+            (true, false)
+        }
+    })
+    if over_limit {
+        return cradle_core.format_jsonrpc_error(
+            id,
+            cradle_core.JSONRPC_INVALID_PARAMS,
+            "resource subscription limit exceeded (max 64)",
+        )
+    }
+    if added {
+        let _ = wake_ch.try_send(true)
+    }
+    cradle_core.format_mcp_empty_result(id)
+}
+
+priv fn apply_mcp_unsubscribe(
+    id: cradle_core.JsonRpcId,
+    uri: str,
+    registry: view std.sync.Shared<std.sync.Mutex<McpSubRegistry>>,
+    wake_ch: std.sync.Channel<bool>,
+) -> str {
+    let parsed = match cradle_core.parse_mcp_resource_uri(uri) {
+        .Ok(p) => p
+        .Err(msg) => return cradle_core.format_jsonrpc_error(id, cradle_core.JSONRPC_INVALID_PARAMS, msg),
+    }
+    let removed = std.sync.Shared.with_mutex(registry, |mut reg| {
+        let kept: Vec<McpSubscriptionEntry> = Vec.with_capacity(reg.entries.len())
+        let did_remove = false
+        let i: u64 = 0u64
+        while i < reg.entries.len() {
+            let e = reg.entries[i].clone()
+            if e.uri == parsed.uri {
+                did_remove = true
+            } else {
+                kept.push(e)
+            }
+            i += 1u64
+        }
+        if did_remove {
+            reg.entries = kept
+            reg.generation += 1u64
+        }
+        let kept_pending: Vec<str> = Vec.with_capacity(reg.pending_uris.len())
+        let pi: u64 = 0u64
+        while pi < reg.pending_uris.len() {
+            if reg.pending_uris[pi] != parsed.uri {
+                kept_pending.push(reg.pending_uris[pi].clone())
+            }
+            pi += 1u64
+        }
+        reg.pending_uris = kept_pending
+        did_remove
+    })
+    if removed {
+        let _ = wake_ch.try_send(true)
+    }
+    cradle_core.format_mcp_empty_result(id)
+}
+
+pub fn handle_mcp_message_with_subscriptions(
+    raw_json: str,
+    srv: McpServerConfig,
+    registry: view std.sync.Shared<std.sync.Mutex<McpSubRegistry>>,
+    wake_ch: std.sync.Channel<bool>,
+) -> Option<str> needs { Runner } {
+    match cradle_core.parse_mcp_request(raw_json) {
+        .ResourcesSubscribe { id, uri } => .Some(apply_mcp_subscribe(id, uri, srv, registry, wake_ch))
+        .ResourcesUnsubscribe { id, uri } => .Some(apply_mcp_unsubscribe(id, uri, registry, wake_ch))
+        _ => handle_mcp_message(raw_json, srv),
+    }
+}
+
+pub fn handle_mcp_message_parallel_with_subscriptions(
+    raw_json: str,
+    srv: McpServerConfig,
+    registry: view std.sync.Shared<std.sync.Mutex<McpSubRegistry>>,
+    wake_ch: std.sync.Channel<bool>,
+) -> Option<str> needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, RenameNoClobberSys } {
+    match cradle_core.parse_mcp_request(raw_json) {
+        .ResourcesSubscribe { id, uri } => .Some(apply_mcp_subscribe(id, uri, srv, registry, wake_ch))
+        .ResourcesUnsubscribe { id, uri } => .Some(apply_mcp_unsubscribe(id, uri, registry, wake_ch))
+        _ => handle_mcp_message_parallel(raw_json, srv),
+    }
+}
+
+@derive(Copy)
+pub struct McpBridgeConfig {
+    pub base_backoff_ms: u64 = 250u64
+    pub max_backoff_ms: u64 = 5_000u64
+    pub poll_wait_ns: u64 = 25_000_000u64
+    pub idle_wait_ns: u64 = 100_000_000u64
+    pub open_timeout_ms: u64 = 1_500u64
+}
+
+priv const MCP_BRIDGE_MAX_EVENTS_PER_TICK: u64 = 64u64
+
+priv linear struct ActiveMuxEventConn {
+    pub device_key: str
+    pub serial: str
+    pub peer: str
+    pub token: u64
+    pub stream: MuxEventStream
+}
+
+priv struct MuxRetryState {
+    pub device_key: str
+    pub attempts: u32
+    pub retry_after_ns: u64
+}
+
+priv fn bridge_device_key(peer: str, serial: str) -> str {
+    "$peer\x1f$serial"
+}
+
+priv fn bridge_stop_requested(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop, |a| a.load(.Acquire))
+}
+
+pub fn mcp_bridge_backoff_ms(attempts: u32, base_ms: u64 = 250u64, max_ms: u64 = 5_000u64) -> u64 {
+    if attempts <= 1u32 {
+        return if base_ms > max_ms { max_ms } else { base_ms }
+    }
+    if attempts >= 5u32 {
+        return max_ms
+    }
+    let shift = attempts - 1u32
+    if shift >= 63u32 || base_ms > (max_ms >> shift) {
+        max_ms
+    } else {
+        base_ms << shift
+    }
+}
+
+priv fn find_retry_index(retries: [MuxRetryState], key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < retries.len() {
+        if retries[i].device_key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn record_retry_failure(mut retries: Vec<MuxRetryState>, key: str, now_ns: u64, cfg: McpBridgeConfig) {
+    match find_retry_index(retries.view_of(), key) {
+        .Some(idx) => {
+            let next_attempts = retries[idx].attempts.saturating_add(1u32)
+            let backoff_ns = mcp_bridge_backoff_ms(next_attempts, cfg.base_backoff_ms, cfg.max_backoff_ms).saturating_mul(1_000_000u64)
+            retries[idx] = MuxRetryState {
+                device_key: key.clone(),
+                attempts: next_attempts,
+                retry_after_ns: now_ns.saturating_add(backoff_ns),
+            }
+        }
+        .None => {
+            let backoff_ns = mcp_bridge_backoff_ms(1u32, cfg.base_backoff_ms, cfg.max_backoff_ms).saturating_mul(1_000_000u64)
+            retries.push(MuxRetryState {
+                device_key: key.clone(),
+                attempts: 1u32,
+                retry_after_ns: now_ns.saturating_add(backoff_ns),
+            })
+        }
+    }
+}
+
+priv fn str_slice_contains(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn clear_retry_state(mut retries: Vec<MuxRetryState>, key: str) {
+    let kept: Vec<MuxRetryState> = Vec.with_capacity(retries.len())
+    let i: u64 = 0u64
+    while i < retries.len() {
+        if retries[i].device_key != key {
+            kept.push(retries[i].clone())
+        }
+        i += 1u64
+    }
+    retries = kept
+}
+
+priv fn prune_retries(mut retries: Vec<MuxRetryState>, desired_keys: [str]) {
+    let kept: Vec<MuxRetryState> = Vec.with_capacity(retries.len())
+    let i: u64 = 0u64
+    while i < retries.len() {
+        if str_slice_contains(desired_keys, retries[i].device_key) {
+            kept.push(retries[i].clone())
+        }
+        i += 1u64
+    }
+    retries = kept
+}
+
+priv fn collect_desired_mux_devices(entries: [McpSubscriptionEntry]) -> Vec<McpDeviceSubKey> {
+    let out: Vec<McpDeviceSubKey> = Vec.new<McpDeviceSubKey>()
+    let seen_keys: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if e.is_android_mux && !e.serial.is_empty() {
+            let key = bridge_device_key(e.peer, e.serial)
+            if !seen_keys.contains(key) {
+                seen_keys.push(key)
+                out.push(McpDeviceSubKey {
+                    peer: e.peer.clone(),
+                    serial: e.serial.clone(),
+                    slug: e.slug.clone(),
+                    adb_endpoint: e.adb_endpoint.clone(),
+                })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn emit_invalidated_for_event(
+    registry: view std.sync.Shared<std.sync.Mutex<McpSubRegistry>>,
+    peer: str,
+    serial: str,
+    kind: str,
+    notif_wake: std.sync.Channel<bool>,
+) {
+    let added_any = std.sync.Shared.with_mutex(registry, |mut reg| {
+        let did_add = false
+        let slugs: Vec<str> = Vec.new<str>()
+        let i: u64 = 0u64
+        while i < reg.entries.len() {
+            let e = reg.entries[i]
+            if e.is_android_mux && e.peer == peer && e.serial == serial {
+                if !slugs.contains(e.slug) {
+                    slugs.push(e.slug.clone())
+                }
+            }
+            i += 1u64
+        }
+        let si: u64 = 0u64
+        while si < slugs.len() {
+            let invalidated = cradle_core.mux_event_invalidated_resources(slugs[si], kind)
+            let ui: u64 = 0u64
+            while ui < invalidated.len() {
+                let want_uri = invalidated[ui]
+                let subscribed = false
+                let ei: u64 = 0u64
+                while ei < reg.entries.len() {
+                    let e = reg.entries[ei]
+                    if e.is_android_mux && e.peer == peer && e.serial == serial && e.uri == want_uri {
+                        subscribed = true
+                        break
+                    }
+                    ei += 1u64
+                }
+                if subscribed && !reg.pending_uris.contains(want_uri) {
+                    reg.pending_uris.push(want_uri.clone())
+                    did_add = true
+                }
+                ui += 1u64
+            }
+            si += 1u64
+        }
+        did_add
+    })
+    if added_any {
+        let _ = notif_wake.try_send(true)
+    }
+}
+
+priv fn drain_conn_events(
+    mut conn: ActiveMuxEventConn,
+    registry: view std.sync.Shared<std.sync.Mutex<McpSubRegistry>>,
+    notif_wake: std.sync.Channel<bool>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let count: u64 = 0u64
+    while count < MCP_BRIDGE_MAX_EVENTS_PER_TICK {
+        match poll_next_mux_event(mut conn.stream, 0u64) {
+            .Ok(.None) => return true
+            .Ok(.Some(frame)) => {
+                match frame {
+                    .DeviceEvent { serial, peer, kind, .. } => {
+                        let ev_peer = if peer.is_empty() { conn.peer.clone() } else { peer }
+                        let ev_serial = if serial.is_empty() { conn.serial.clone() } else { serial }
+                        emit_invalidated_for_event(registry, ev_peer, ev_serial, kind, notif_wake)
+                    }
+                    .Closed { .. } => return false
+                    .Subscribed { .. } | .Error { .. } => return false
+                }
+            }
+            .Err(_) => return false
+        }
+        count += 1u64
+    }
+    true
+}
+
+priv fn event_token_ready(events: [std.sys.PollEvent], token: u64) -> bool {
+    let i: u64 = 0u64
+    while i < events.len() {
+        if events[i].token.raw == token {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn deregister_bridge_fd(mut poller: std.sys.Poller, fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll } {
+    match try std.sys.Poll.deregister_fd(mut poller, fd) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}
+
+priv fn close_all_bridge_conns(
+    move conns: Vec<ActiveMuxEventConn>,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    conns.drain_with { move c =>
+        let ActiveMuxEventConn { stream, .. } = move c
+        let _ = deregister_bridge_fd(mut poller, stream.fd.borrow())
+        close_mux_event_stream(move stream)
+    }
+}
+
+priv fn compute_bridge_wait_ns(has_conns: bool, next_retry_opt: Option<u64>, now_ns: u64, cfg: McpBridgeConfig) -> u64 {
+    let base = if has_conns { cfg.poll_wait_ns } else { cfg.idle_wait_ns }
+    match next_retry_opt {
+        .None => base
+        .Some(t_ns) => {
+            if t_ns <= now_ns {
+                1_000_000u64
+            } else {
+                let rem = t_ns - now_ns
+                if rem < base { rem } else { base }
+            }
+        }
+    }
+}
+
+/// Runs the single-poller background bridge with explicit retry/poll timings.
+pub fn run_mcp_resource_bridge_with_config(
+    mux_sock_opt: Option<(str, bool)>,
+    registry: view std.sync.Shared<std.sync.Mutex<McpSubRegistry>>,
+    wake_ch: std.sync.Channel<bool>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    notif_wake: std.sync.Channel<bool>,
+    config: McpBridgeConfig,
+) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return (),
+    }
+    let conns = Vec.new_linear<ActiveMuxEventConn>()
+    let retries: Vec<MuxRetryState> = Vec.new<MuxRetryState>()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16u64)
+    let seen_gen: u64 = 0u64
+    let first_pass = true
+    let next_token: u64 = 1u64
+    let read_interest = std.sys.Interest.of(.Readable)
+
+    loop {
+        if bridge_stop_requested(stop) {
+            break
+        }
+        // Drain any coalesced wake signals.
+        loop {
+            match wake_ch.try_recv() {
+                .Ok(_) => ()
+                .Err(_) => break
+            }
+        }
+
+        let now_ns = std.sys.Clock.now()
+        let need_all = first_pass || !retries.is_empty()
+        let (cur_gen, desired) = std.sync.Shared.with_mutex(registry, |mut reg| {
+            let g = reg.generation
+            let ds = if need_all || g != seen_gen {
+                collect_desired_mux_devices(reg.entries.view_of())
+            } else {
+                Vec.new<McpDeviceSubKey>()
+            }
+            (g, ds)
+        })
+
+        let next_retry_opt: Option<u64> = .None
+        if need_all || cur_gen != seen_gen {
+            first_pass = false
+            seen_gen = cur_gen
+            let desired_keys: Vec<str> = Vec.with_capacity(desired.len())
+            let dk_i: u64 = 0u64
+            while dk_i < desired.len() {
+                desired_keys.push(bridge_device_key(desired[dk_i].peer, desired[dk_i].serial))
+                dk_i += 1u64
+            }
+            prune_retries(mut retries, desired_keys.view_of())
+
+            // Close and deregister any connection whose device is no longer subscribed.
+            let active_keys: Vec<str> = Vec.new<str>()
+            let kept_conns = Vec.new_linear<ActiveMuxEventConn>()
+            let prev_conns = std.mem.replace(mut conns, Vec.new_linear<ActiveMuxEventConn>())
+            prev_conns.drain_with { move c =>
+                if desired_keys.contains(c.device_key) {
+                    active_keys.push(c.device_key.clone())
+                    kept_conns.push_linear(move c)
+                } else {
+                    let ActiveMuxEventConn { stream: old_stream, .. } = move c
+                    let _ = deregister_bridge_fd(mut poller, old_stream.fd.borrow())
+                    close_mux_event_stream(move old_stream)
+                }
+            }
+            let emptied = std.mem.replace(mut conns, move kept_conns)
+            close_all_bridge_conns(move emptied, mut poller)
+
+            // Open one shared event stream for each newly subscribed Android mux device.
+            if mux_sock_opt is .Some((sock_path, require_parent_0700)) {
+                let di: u64 = 0u64
+                while di < desired.len() {
+                    if bridge_stop_requested(stop) {
+                        break
+                    }
+                    let dev = desired[di]
+                    let key = bridge_device_key(dev.peer, dev.serial)
+                    if !active_keys.contains(key) {
+                        let allow_connect = true
+                        match find_retry_index(retries.view_of(), key) {
+                            .Some(ridx) => {
+                                let rs = retries[ridx]
+                                if now_ns < rs.retry_after_ns {
+                                    allow_connect = false
+                                    next_retry_opt = match next_retry_opt {
+                                        .None => .Some(rs.retry_after_ns)
+                                        .Some(prev) => .Some(if rs.retry_after_ns < prev { rs.retry_after_ns } else { prev })
+                                    }
+                                }
+                            }
+                            .None => ()
+                        }
+                        if allow_connect {
+                            let sub_req = cradle_core.MuxSubscribeEventsRequest {
+                                serial: dev.serial.clone(),
+                                peer: dev.peer.clone(),
+                                adb_endpoint: dev.adb_endpoint.clone(),
+                                select_usb: false,
+                                select_tcpip: false,
+                                direct_usb: false,
+                                kinds: ["activity", "toast", "focus", "crash", "display"],
+                            }
+                            match open_mux_event_stream(sock_path, require_parent_0700, sub_req, config.open_timeout_ms) {
+                                .Ok((stream, _sub_frame)) => {
+                                    clear_retry_state(mut retries, key)
+                                    let tok = next_token
+                                    next_token += 1u64
+                                    let reg_ok = (try std.sys.Poll.register_fd(mut poller, stream.fd.borrow(), std.sys.Token { raw: tok }, read_interest)).is_ok()
+                                    if reg_ok {
+                                        let conn = ActiveMuxEventConn {
+                                            device_key: key.clone(),
+                                            serial: dev.serial.clone(),
+                                            peer: dev.peer.clone(),
+                                            token: tok,
+                                            stream: move stream,
+                                        }
+                                        // Immediately drain any events bundled with the `subscribed` frame.
+                                        let alive = drain_conn_events(mut conn, registry, notif_wake)
+                                        if alive {
+                                            conns.push_linear(move conn)
+                                            active_keys.push(key)
+                                        } else {
+                                            let ActiveMuxEventConn { stream: dead_stream, .. } = move conn
+                                            let _ = deregister_bridge_fd(mut poller, dead_stream.fd.borrow())
+                                            close_mux_event_stream(move dead_stream)
+                                            record_retry_failure(mut retries, key, std.sys.Clock.now(), config)
+                                            match find_retry_index(retries.view_of(), key) {
+                                                .Some(ridx) => {
+                                                    let rt = retries[ridx].retry_after_ns
+                                                    next_retry_opt = match next_retry_opt {
+                                                        .None => .Some(rt)
+                                                        .Some(prev) => .Some(if rt < prev { rt } else { prev })
+                                                    }
+                                                }
+                                                .None => ()
+                                            }
+                                        }
+                                    } else {
+                                        close_mux_event_stream(move stream)
+                                        record_retry_failure(mut retries, key, std.sys.Clock.now(), config)
+                                        match find_retry_index(retries.view_of(), key) {
+                                            .Some(ridx) => {
+                                                let rt = retries[ridx].retry_after_ns
+                                                next_retry_opt = match next_retry_opt {
+                                                    .None => .Some(rt)
+                                                    .Some(prev) => .Some(if rt < prev { rt } else { prev })
+                                                }
+                                            }
+                                            .None => ()
+                                        }
+                                    }
+                                }
+                                .Err(_) => {
+                                    record_retry_failure(mut retries, key, std.sys.Clock.now(), config)
+                                    match find_retry_index(retries.view_of(), key) {
+                                        .Some(ridx) => {
+                                            let rt = retries[ridx].retry_after_ns
+                                            next_retry_opt = match next_retry_opt {
+                                                .None => .Some(rt)
+                                                .Some(prev) => .Some(if rt < prev { rt } else { prev })
+                                            }
+                                        }
+                                        .None => ()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    di += 1u64
+                }
+            }
+        }
+
+        if bridge_stop_requested(stop) {
+            break
+        }
+
+        let wait_ns = compute_bridge_wait_ns(!conns.is_empty_linear(), next_retry_opt, std.sys.Clock.now(), config)
+        if conns.is_empty_linear() {
+            match wake_ch.recv_timeout(wait_ns) {
+                .Ok(_) | .Err(.Timeout) => ()
+                .Err(.Closed) => {
+                    if bridge_stop_requested(stop) {
+                        break
+                    }
+                }
+            }
+            continue
+        }
+
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns)) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        let ready_conns = Vec.new_linear<ActiveMuxEventConn>()
+        let poll_conns = std.mem.replace(mut conns, Vec.new_linear<ActiveMuxEventConn>())
+        poll_conns.drain_with { move c =>
+            let should_drain = event_token_ready(events.view_of(), c.token) || c.stream.rx.len() > 0u64
+            if !should_drain {
+                ready_conns.push_linear(move c)
+            } else {
+                let alive = drain_conn_events(mut c, registry, notif_wake)
+                if alive {
+                    ready_conns.push_linear(move c)
+                } else {
+                    let ActiveMuxEventConn { device_key: drop_key, stream: dead_stream, .. } = move c
+                    let _ = deregister_bridge_fd(mut poller, dead_stream.fd.borrow())
+                    close_mux_event_stream(move dead_stream)
+                    record_retry_failure(mut retries, drop_key, std.sys.Clock.now(), config)
+                }
+            }
+        }
+        let emptied_poll = std.mem.replace(mut conns, move ready_conns)
+        close_all_bridge_conns(move emptied_poll, mut poller)
+    }
+    close_all_bridge_conns(move conns, mut poller)
+    let _closed = match try std.sys.Poll.close(mut poller) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}
+
+/// Runs the single-poller background bridge that maps subscribed Android MCP resources onto
+/// one shared private `mux.sock` `subscribe_events` stream per `(peer, serial)` device.
+pub fn run_mcp_resource_bridge(
+    mux_sock_opt: Option<(str, bool)>,
+    registry: view std.sync.Shared<std.sync.Mutex<McpSubRegistry>>,
+    wake_ch: std.sync.Channel<bool>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    notif_wake: std.sync.Channel<bool>,
+) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    run_mcp_resource_bridge_with_config(mux_sock_opt, registry, wake_ch, stop, notif_wake, McpBridgeConfig {})
 }

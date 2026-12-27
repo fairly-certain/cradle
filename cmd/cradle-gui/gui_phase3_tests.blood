@@ -1,0 +1,1021 @@
+namespace cradle_gui
+
+priv fn p3_read_line(cfd: std.os.Fd, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(cfd, true)
+    let cpoller = match try std.sys.Poll.open() {
+        .Ok(p) => p
+        .Err(_) => return ""
+    }
+    let reg_ok = (try std.sys.Poll.register_fd(mut cpoller, cfd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))).is_ok()
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut cpoller, cfd.borrow())
+        let _ = try std.sys.Poll.close(mut cpoller)
+    }
+    if !reg_ok {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let deadline_ns = std.sys.Clock.now().saturating_add(2_000_000_000u64)
+    while std.sys.Clock.now() < deadline_ns && !is_stop_set(stop) {
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(cfd, mut buf, 1024u64)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => break
+            .Ok(_) => {
+                let raw = buf.view_of()
+                let i: u64 = 0u64
+                while i < raw.len() {
+                    if raw[i] == '\n' {
+                        return match try std.text.from_utf8_slice(raw[0..i + 1u64]) {
+                            .Ok(line) => line
+                            .Err(_) => "<invalid-utf8>"
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    events.clear()
+                    let _ = try std.sys.Poll.wait(mut cpoller, mut events, .Some(25_000_000u64))
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn p3_stop_worker(live_req: std.sync.Channel<LiveIpcRequest>) -> u64 needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let _ = live_req.try_recv()
+    let _ = live_req.try_send(.Stop)
+    std.sync.Channel.close(live_req)
+    t0
+}
+
+priv fn p3_make_single_device_state(serial: str) -> GuiState {
+    let t = cradle_core.Target {
+        name: "pixel-9",
+        serial: serial.clone(),
+        platform: "android",
+        location: "local",
+        transport: "usb",
+        state: "ready",
+        owner: "idle",
+        model: "Pixel_9",
+        peer: "",
+        hardware_id: "",
+        capabilities: ["mirror", "open", "shot", "forward", "logs"],
+        limitations: Vec.new<str>(),
+    }
+    let targets: Vec<cradle_core.Target> = [t]
+    let cfg = cradle_core.default_config()
+    cradle_core.apply_aliases(mut targets, cfg.aliases)
+    cradle_core.assign_unique_slugs(mut targets)
+    let devices = cradle_core.group_devices(targets.view_of(), cfg.aliases)
+    new_gui_state(
+        move cfg,
+        cradle_core.ListOutput { devices, targets, warnings: Vec.new<str>() },
+        Vec.new<str>(),
+        false,
+    )
+}
+
+priv layer P3LoopbackMuxRunner(
+    xdg_dir: str,
+    no_mux: bool,
+): cradle_providers.Runner needs { cradle_providers.SharedRunner } {
+    fn run(_program: str, move _args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 1, stdout: "", stderr: "", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 1, stdout: "", stderr: "", timed_out: false, missing: true }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" {
+            return .Some(xdg_dir.clone())
+        }
+        if no_mux && key == "CRADLE_NO_MUX" {
+            return .Some("1")
+        }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { cradle_providers.ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> {
+        cradle_providers.SharedRunner.unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes)
+    }
+    fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> {
+        cradle_providers.SharedRunner.unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700)
+    }
+    fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> {
+        cradle_providers.SharedRunner.unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700)
+    }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+priv layer P3CountingNoMuxRunner(
+    xdg_dir: str,
+    calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): cradle_providers.Runner {
+    fn run(_program: str, move _args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 1, stdout: "", stderr: "", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 1, stdout: "", stderr: "", timed_out: false, missing: true }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" {
+            return .Some(xdg_dir.clone())
+        }
+        if key == "CRADLE_NO_MUX" {
+            return .Some("1")
+        }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { cradle_providers.ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> {
+        let _ = std.sync.Shared.with(calls, |a| a.fetch_add(1u64, .SeqCst))
+        .Err("ConnectUnavailable")
+    }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+test "phase3 apply_live_ipc_push toggles transport, updates event hints, ignores heartbeat, and draws cleanly" {
+    let state = p3_make_single_device_state("SERP3UI")
+    assert state.live_transport == .PerSessionPollAndPush
+    assert state.view_cache.devices_vm.len() == 1u64
+    assert state.view_cache.devices_vm[0].event_hint_label == ""
+
+    // Acknowledge mux event stream.
+    apply_live_ipc_push(mut state, .MuxStreamState { active: true })
+    assert state.live_transport == .MuxStreamReserved
+
+    // Activity transition populates event_hint_label.
+    apply_live_ipc_push(mut state, .DeviceEvent {
+        serial: "SERP3UI",
+        peer: "",
+        hint: MuxDeviceEventHint {
+            kind: "activity",
+            package_name: "com.example.demo",
+            activity: ".MainActivity",
+            summary: "",
+            ts_ms: 1000u64,
+        },
+    })
+    assert state.view_cache.devices_vm[0].event_hint_label == "com.example.demo"
+
+    // Draw with activity hint.
+    let scene = ui.Scene.open<GuiMsg>(1024, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+    assert shell.presented >= 1
+    assert shell.quads > 0
+    assert shell.runs > 0
+
+    // Heartbeat and unknown kinds must be safely ignored.
+    apply_live_ipc_push(mut state, .DeviceEvent {
+        serial: "SERP3UI",
+        peer: "",
+        hint: MuxDeviceEventHint {
+            kind: "heartbeat",
+            package_name: "",
+            activity: "",
+            summary: "tick",
+            ts_ms: 1500u64,
+        },
+    })
+    apply_live_ipc_push(mut state, .DeviceEvent {
+        serial: "SERP3UI",
+        peer: "",
+        hint: MuxDeviceEventHint {
+            kind: "future_sensor",
+            package_name: "ignored.pkg",
+            activity: "",
+            summary: "",
+            ts_ms: 1600u64,
+        },
+    })
+    assert state.view_cache.devices_vm[0].event_hint_label == "com.example.demo"
+
+    // Display transition updates label.
+    apply_live_ipc_push(mut state, .DeviceEvent {
+        serial: "SERP3UI",
+        peer: "",
+        hint: MuxDeviceEventHint {
+            kind: "display",
+            package_name: "",
+            activity: "",
+            summary: "1080x2400 @ 120Hz",
+            ts_ms: 2000u64,
+        },
+    })
+    assert state.view_cache.devices_vm[0].event_hint_label == "Display · 1080x2400 @ 120Hz"
+
+    // Crash transition formats with Crash prefix and renders cleanly.
+    apply_live_ipc_push(mut state, .DeviceEvent {
+        serial: "SERP3UI",
+        peer: "",
+        hint: MuxDeviceEventHint {
+            kind: "crash",
+            package_name: "com.example.demo",
+            activity: ".MainActivity",
+            summary: "NullPointerException",
+            ts_ms: 3000u64,
+        },
+    })
+    assert state.view_cache.devices_vm[0].event_hint_label == "Crash · com.example.demo"
+    scene.invalidate()
+    let shell_crash = ui.FakeShell {}
+    let _ = scene.step_with(state, mut shell_crash, text, |s, mut v| draw_gui(s, mut v))
+    assert shell_crash.presented >= 1
+    assert shell_crash.quads > 0
+    assert shell_crash.runs > 0
+
+    // Truncation keeps labels <= 48 bytes.
+    let long_label = format_mux_event_hint(MuxDeviceEventHint {
+        kind: "activity",
+        package_name: "com.example.super.long.package.name.exceeding.forty.eight.bytes",
+        activity: "",
+        summary: "",
+        ts_ms: 3500u64,
+    })
+    assert long_label.len() <= 48u64
+    assert long_label.ends_with("...")
+
+    // Disabling stream clears hints and falls back to PerSessionPollAndPush.
+    apply_live_ipc_push(mut state, .MuxStreamState { active: false })
+    assert state.live_transport == .PerSessionPollAndPush
+    assert state.live_device_events.len() == 0u64
+    assert state.view_cache.devices_vm[0].event_hint_label == ""
+}
+
+test "phase3 live worker subscribes to private mux.sock stream and delivers MuxStreamState and DeviceEvents" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
+        let worker_env = cradle_providers.WorkerEnv {}
+        let proc_pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffffu64
+        let xdg_dir = "/tmp/cgp3s-$proc_pid-$nonce"
+        let hyd_dir = std.path.join(xdg_dir, "hydraulics")
+        let sessions_dir = std.path.join(hyd_dir, "sessions")
+        let mux_sock = std.path.join(sessions_dir, "mux.sock")
+        let _ = try { std.sys.Fs.remove_tree(xdg_dir)? }
+        std.sys.Fs.create_dir_mode(xdg_dir, 0o700u32) catch {
+            std.sys.IoError { .. } => { assert false; return () }
+        }
+        std.sys.Fs.create_dir_mode(hyd_dir, 0o700u32) catch {
+            std.sys.IoError { .. } => { assert false; return () }
+        }
+        std.sys.Fs.create_dir_mode(sessions_dir, 0o700u32) catch {
+            std.sys.IoError { .. } => { assert false; return () }
+        }
+        defer { let _ = try { std.sys.Fs.remove_tree(xdg_dir)? } }
+
+        let ready = std.sync.Channel.new<bool>(1)
+        let done_ch = std.sync.Channel.new<bool>(1)
+        let live_req = std.sync.Channel.new<LiveIpcRequest>(2)
+        let push_ch = std.sync.Channel.new<LiveIpcPush>(32)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        let wake_ok = std.sync.Shared.new_atomic(true)
+        defer std.sync.Channel.release(move ready)
+        defer std.sync.Channel.release(move done_ch)
+        defer std.sync.Channel.release(move live_req)
+        defer std.sync.Channel.release(move push_ch)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        defer std.sync.Shared.release_atomic(move wake_ok)
+
+        let status_json = "{\"ok\":true,\"running\":true,\"pid\":9191,\"socket\":\"$mux_sock\",\"uptime_ms\":1000,\"idle_ttl_ms\":60000,\"connections\":[{\"peer\":\"\",\"serial\":\"SERGUI01\",\"rpc_count\":3,\"idle_ms\":50}],\"peer_tunnels\":[]}\n"
+        let cfg = LiveIpcConfig {
+            poll_timeout_ns: 50_000_000u64,
+            idle_wait_ns: 500_000_000u64,
+            reconcile_idle_ns: 5_000_000_000u64,
+            reconcile_subscribed_ns: 5_000_000_000u64,
+            ..default_live_ipc_config()
+        }
+
+        let saw_sub_req = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move saw_sub_req)
+        let saw_stream_active = false
+        let saw_activity = false
+        let saw_crash = false
+        let saw_heartbeat = false
+        let shutdown_ms: u64 = 9999u64
+
+        scope {
+            let srv = fork {
+                let stop_srv = std.sync.Shared.share(stop_flag)
+                let saw_sub_srv = std.sync.Shared.share(saw_sub_req)
+                defer std.sync.Shared.release_atomic(move stop_srv)
+                defer std.sync.Shared.release_atomic(move saw_sub_srv)
+                let l_opt: Option<std.os.Fd> = try { std.sys.Unix.listen_with_mode(mux_sock, 8, 0o600u32)? }
+                if move l_opt is .Some(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    let _ = try std.sys.Net.set_nonblocking(lfd, true)
+                    let spoller_res = try std.sys.Poll.open()
+                    if move spoller_res is .Ok(spoller) {
+                        let reg_ok = (try std.sys.Poll.register_fd(mut spoller, lfd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))).is_ok()
+                        defer {
+                            let _ = try std.sys.Poll.deregister_fd(mut spoller, lfd.borrow())
+                            let _ = try std.sys.Poll.close(mut spoller)
+                        }
+                        if reg_ok {
+                            let _ = ready.try_send(true)
+                            let sevents: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                            let held_stream: Option<std.os.Fd> = .None
+                            let dl = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+                            while std.sys.Clock.now() < dl && !is_stop_set(stop_srv) {
+                                if (try std.sys.Unix.accept(lfd)) is .Ok(cfd) {
+                                    let req_line = p3_read_line(cfd, stop_srv)
+                                    if req_line.contains("\"status\"") {
+                                        let _ = try { std.sys.Net.send(cfd, std.bytes.of_str(status_json).view_of())? }
+                                        std.sys.Net.close_quiet(move cfd)
+                                    } else if req_line.contains("\"subscribe_events\"") && req_line.contains("\"SERGUI01\"") {
+                                        std.sync.Shared.with(saw_sub_srv, |a| { a.store(true, .SeqCst) })
+                                        let _ = try { std.sys.Net.send(cfd, b"{\"event\":\"subscribed\",\"ok\":true,\"serial\":\"SERGUI01\",\"peer\":\"\",\"kinds\":[\"activity\",\"crash\",\"display\"]}\n")? }
+                                        let _ = try { std.sys.Net.send(cfd, b"{\"event\":\"device_event\",\"seq\":1,\"ts_ms\":1001,\"serial\":\"SERGUI01\",\"peer\":\"\",\"kind\":\"activity\",\"package\":\"com.example.app\",\"activity\":\".Home\",\"summary\":\"\",\"dropped\":0}\n")? }
+                                        let _ = try { std.sys.Net.send(cfd, b"{\"event\":\"device_event\",\"seq\":2,\"ts_ms\":1002,\"serial\":\"SERGUI01\",\"peer\":\"\",\"kind\":\"heartbeat\",\"package\":\"\",\"activity\":\"\",\"summary\":\"\",\"dropped\":0}\n")? }
+                                        let _ = try { std.sys.Net.send(cfd, b"{\"event\":\"device_event\",\"seq\":3,\"ts_ms\":1003,\"serial\":\"SERGUI01\",\"peer\":\"\",\"kind\":\"crash\",\"package\":\"com.example.app\",\"activity\":\".Home\",\"summary\":\"boom\",\"dropped\":0}\n")? }
+                                        if std.mem.replace(mut held_stream, .Some(move cfd)) is .Some(prev_fd) {
+                                            std.sys.Net.close_quiet(move prev_fd)
+                                        }
+                                    } else {
+                                        std.sys.Net.close_quiet(move cfd)
+                                    }
+                                    continue
+                                }
+                                sevents.clear()
+                                let _ = try std.sys.Poll.wait(mut spoller, mut sevents, .Some(25_000_000u64))
+                            }
+                            let _ = std.sync.Channel.recv_timeout(done_ch, 100_000_000u64)
+                            if move held_stream is .Some(sfd) {
+                                std.sys.Net.close_quiet(move sfd)
+                            }
+                        } else {
+                            let _ = ready.try_send(false)
+                        }
+                    } else {
+                        let _ = ready.try_send(false)
+                    }
+                } else {
+                    let _ = ready.try_send(false)
+                }
+            }
+            assert (try ready.recv()).unwrap_or(false)
+
+            let worker = fork {
+                let sf_w = std.sync.Shared.share(stop_flag)
+                let wk_w = std.sync.Shared.share(wake_ok)
+                defer std.sync.Shared.release_atomic(move sf_w)
+                defer std.sync.Shared.release_atomic(move wk_w)
+                provide { cradle_providers.SharedRunner.Worker(worker_env) } {
+                    provide { P3LoopbackMuxRunner(xdg_dir, false) } {
+                        run_live_ipc_worker_with_config_cancel(live_req, push_ch, cfg, -1i32, sf_w, wk_w)
+                    }
+                }
+            }
+
+            let wait_dl = std.sys.Clock.now().saturating_add(2_000_000_000u64)
+            while std.sys.Clock.now() < wait_dl && !(saw_stream_active && saw_activity && saw_crash) {
+                let now = std.sys.Clock.now()
+                if now >= wait_dl {
+                    break
+                }
+                match std.sync.Channel.recv_timeout(push_ch, wait_dl - now) {
+                    .Ok { value } => {
+                        match value {
+                            .MuxStreamState { active } => {
+                                if active { saw_stream_active = true }
+                            }
+                            .DeviceEvent { serial, hint, .. } => {
+                                if serial == "SERGUI01" && hint.kind == "activity" && hint.package_name == "com.example.app" {
+                                    saw_activity = true
+                                } else if serial == "SERGUI01" && hint.kind == "crash" && hint.summary == "boom" {
+                                    saw_crash = true
+                                } else if hint.kind == "heartbeat" {
+                                    saw_heartbeat = true
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                    .Err { .. } => break
+                }
+            }
+
+            std.sync.Shared.with(stop_flag, |a| { a.store(true, .SeqCst) })
+            let _ = done_ch.try_send(true)
+            let t0 = p3_stop_worker(live_req)
+            std.tasks.Task.join_ok(move worker)
+            let t1 = std.sys.Clock.now()
+            shutdown_ms = (if t1 > t0 { t1 - t0 } else { 0u64 }) / 1_000_000u64
+            std.tasks.Task.join_ok(move srv)
+        }
+
+        assert std.sync.Shared.with(saw_sub_req, |a| a.load(.SeqCst))
+        assert saw_stream_active
+        assert saw_activity
+        assert saw_crash
+        assert !saw_heartbeat
+        assert shutdown_ms < 500u64
+    }
+}
+
+test "phase3 live worker handles mux.sock unsupported_op cleanly and keeps PerSessionPollAndPush" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
+        let worker_env = cradle_providers.WorkerEnv {}
+        let proc_pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffffu64
+        let xdg_dir = "/tmp/cgp3e-$proc_pid-$nonce"
+        let hyd_dir = std.path.join(xdg_dir, "hydraulics")
+        let sessions_dir = std.path.join(hyd_dir, "sessions")
+        let mux_sock = std.path.join(sessions_dir, "mux.sock")
+        let _ = try { std.sys.Fs.remove_tree(xdg_dir)? }
+        std.sys.Fs.create_dir_mode(xdg_dir, 0o700u32) catch {
+            std.sys.IoError { .. } => { assert false; return () }
+        }
+        std.sys.Fs.create_dir_mode(hyd_dir, 0o700u32) catch {
+            std.sys.IoError { .. } => { assert false; return () }
+        }
+        std.sys.Fs.create_dir_mode(sessions_dir, 0o700u32) catch {
+            std.sys.IoError { .. } => { assert false; return () }
+        }
+        defer { let _ = try { std.sys.Fs.remove_tree(xdg_dir)? } }
+
+        let ready = std.sync.Channel.new<bool>(1)
+        let rejected_ch = std.sync.Channel.new<bool>(1)
+        let live_req = std.sync.Channel.new<LiveIpcRequest>(2)
+        let push_ch = std.sync.Channel.new<LiveIpcPush>(32)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        let wake_ok = std.sync.Shared.new_atomic(true)
+        defer std.sync.Channel.release(move ready)
+        defer std.sync.Channel.release(move rejected_ch)
+        defer std.sync.Channel.release(move live_req)
+        defer std.sync.Channel.release(move push_ch)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        defer std.sync.Shared.release_atomic(move wake_ok)
+
+        let status_json = "{\"ok\":true,\"running\":true,\"pid\":9292,\"socket\":\"$mux_sock\",\"uptime_ms\":1000,\"idle_ttl_ms\":60000,\"connections\":[{\"peer\":\"\",\"serial\":\"SERGUI02\",\"rpc_count\":1,\"idle_ms\":10}],\"peer_tunnels\":[]}\n"
+        let cfg = LiveIpcConfig {
+            poll_timeout_ns: 50_000_000u64,
+            idle_wait_ns: 500_000_000u64,
+            reconcile_idle_ns: 5_000_000_000u64,
+            reconcile_subscribed_ns: 5_000_000_000u64,
+            reconnect_cooldown_ns: 5_000_000_000u64,
+            ..default_live_ipc_config()
+        }
+
+        let saw_mux_status = false
+        let saw_stream_true = false
+        let saw_device_event = false
+        let saw_rejected = false
+
+        scope {
+            let srv = fork {
+                let stop_srv = std.sync.Shared.share(stop_flag)
+                defer std.sync.Shared.release_atomic(move stop_srv)
+                let l_opt: Option<std.os.Fd> = try { std.sys.Unix.listen_with_mode(mux_sock, 8, 0o600u32)? }
+                if move l_opt is .Some(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    let _ = try std.sys.Net.set_nonblocking(lfd, true)
+                    let spoller_res = try std.sys.Poll.open()
+                    if move spoller_res is .Ok(spoller) {
+                        let reg_ok = (try std.sys.Poll.register_fd(mut spoller, lfd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))).is_ok()
+                        defer {
+                            let _ = try std.sys.Poll.deregister_fd(mut spoller, lfd.borrow())
+                            let _ = try std.sys.Poll.close(mut spoller)
+                        }
+                        if reg_ok {
+                            let _ = ready.try_send(true)
+                            let sevents: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                            let dl = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+                            while std.sys.Clock.now() < dl && !is_stop_set(stop_srv) {
+                                if (try std.sys.Unix.accept(lfd)) is .Ok(cfd) {
+                                    let req_line = p3_read_line(cfd, stop_srv)
+                                    if req_line.contains("\"status\"") {
+                                        let _ = try { std.sys.Net.send(cfd, std.bytes.of_str(status_json).view_of())? }
+                                    } else if req_line.contains("\"subscribe_events\"") {
+                                        let _ = try { std.sys.Net.send(cfd, b"{\"event\":\"error\",\"ok\":false,\"code\":\"unsupported_op\",\"error\":\"not supported\"}\n")? }
+                                        let _ = rejected_ch.try_send(true)
+                                    }
+                                    std.sys.Net.close_quiet(move cfd)
+                                    continue
+                                }
+                                sevents.clear()
+                                let _ = try std.sys.Poll.wait(mut spoller, mut sevents, .Some(25_000_000u64))
+                            }
+                        } else {
+                            let _ = ready.try_send(false)
+                        }
+                    } else {
+                        let _ = ready.try_send(false)
+                    }
+                } else {
+                    let _ = ready.try_send(false)
+                }
+            }
+            assert (try ready.recv()).unwrap_or(false)
+
+            let worker = fork {
+                let sf_w = std.sync.Shared.share(stop_flag)
+                let wk_w = std.sync.Shared.share(wake_ok)
+                defer std.sync.Shared.release_atomic(move sf_w)
+                defer std.sync.Shared.release_atomic(move wk_w)
+                provide { cradle_providers.SharedRunner.Worker(worker_env) } {
+                    provide { P3LoopbackMuxRunner(xdg_dir, false) } {
+                        run_live_ipc_worker_with_config_cancel(live_req, push_ch, cfg, -1i32, sf_w, wk_w)
+                    }
+                }
+            }
+
+            saw_rejected = std.sync.Channel.recv_timeout(rejected_ch, 2_000_000_000u64) is .Ok { value: true }
+            let drain_dl = std.sys.Clock.now().saturating_add(150_000_000u64)
+            while std.sys.Clock.now() < drain_dl {
+                let now = std.sys.Clock.now()
+                if now >= drain_dl {
+                    break
+                }
+                match std.sync.Channel.recv_timeout(push_ch, drain_dl - now) {
+                    .Ok { value } => {
+                        match value {
+                            .MuxStatus { status: .Some(_) } => saw_mux_status = true
+                            .MuxStreamState { active: true } => saw_stream_true = true
+                            .DeviceEvent { .. } => saw_device_event = true
+                            _ => ()
+                        }
+                    }
+                    .Err { .. } => break
+                }
+            }
+
+            std.sync.Shared.with(stop_flag, |a| { a.store(true, .SeqCst) })
+            let _ = p3_stop_worker(live_req)
+            std.tasks.Task.join_ok(move worker)
+            std.tasks.Task.join_ok(move srv)
+        }
+
+        assert saw_rejected
+        assert saw_mux_status
+        assert !saw_stream_true
+        assert !saw_device_event
+    }
+}
+
+test "phase3 CRADLE_NO_MUX=1 disables mux status probe and event stream" {
+    let calls = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move calls)
+    let calls_ref = std.sync.Shared.share(calls)
+    defer std.sync.Shared.release_atomic(move calls_ref)
+    let got: Option<cradle_core.MuxStatus> = provide { P3CountingNoMuxRunner("/tmp/cgp3-nomux", calls_ref) } {
+        assert is_mux_disabled()
+        probe_mux_telemetry_if_enabled()
+    }
+    assert got.is_none()
+    assert std.sync.Shared.with(calls, |a| a.load(.SeqCst)) == 0u64
+}
+
+priv layer P3AdbEnvRunner(
+    xdg_dir: str,
+    adb_socket_env: str,
+): cradle_providers.Runner needs { cradle_providers.SharedRunner } {
+    fn run(_program: str, move _args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 1, stdout: "", stderr: "", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 1, stdout: "", stderr: "", timed_out: false, missing: true }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some(xdg_dir.clone()) }
+        if key == "ADB_SERVER_SOCKET" && !adb_socket_env.is_empty() { return .Some(adb_socket_env.clone()) }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { cradle_providers.ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> {
+        cradle_providers.SharedRunner.unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes)
+    }
+    fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> {
+        cradle_providers.SharedRunner.unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700)
+    }
+    fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> {
+        cradle_providers.SharedRunner.unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700)
+    }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+priv fn p3_send_all(cfd: std.os.Fd, data: [u8], stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p
+        .Err(_) => return false
+    }
+    let reg_ok = (try std.sys.Poll.register_fd(mut poller, cfd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))).is_ok()
+    defer {
+        let _d = (try std.sys.Poll.deregister_fd(mut poller, cfd.borrow())).is_ok()
+        let _c = (try std.sys.Poll.close(mut poller)).is_ok()
+    }
+    if !reg_ok {
+        return false
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let dl = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+    let off: u64 = 0u64
+    while off < data.len() && std.sys.Clock.now() < dl && !is_stop_set(stop) {
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_vectored2(cfd, data[off..data.len()], b"")?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0u64) => return false
+            .Ok(n) => off += n
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    evs.clear()
+                    let _w = (try std.sys.Poll.wait(mut poller, mut evs, .Some(25_000_000u64))).is_ok()
+                } else if kind is .Other { code } && code == std.os.EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    off == data.len()
+}
+
+test "M7 GUI mux event stream handles burst >64KiB and rejects pre-ack device_event" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
+        let worker_env = cradle_providers.WorkerEnv {}
+        let proc_pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffffu64
+        let xdg_dir = "/tmp/cgm7-$proc_pid-$nonce"
+        let hyd_dir = std.path.join(xdg_dir, "hydraulics")
+        let sessions_dir = std.path.join(hyd_dir, "sessions")
+        let mux_sock = std.path.join(sessions_dir, "mux.sock")
+        let _ = try { std.sys.Fs.remove_tree(xdg_dir)? }
+        std.sys.Fs.create_dir_mode(xdg_dir, 0o700u32) catch { std.sys.IoError { .. } => { assert false; return () } }
+        std.sys.Fs.create_dir_mode(hyd_dir, 0o700u32) catch { std.sys.IoError { .. } => { assert false; return () } }
+        std.sys.Fs.create_dir_mode(sessions_dir, 0o700u32) catch { std.sys.IoError { .. } => { assert false; return () } }
+        defer { let _ = try { std.sys.Fs.remove_tree(xdg_dir)? } }
+
+        let status_json = "{\"ok\":true,\"running\":true,\"pid\":9301,\"socket\":\"$mux_sock\",\"uptime_ms\":1000,\"idle_ttl_ms\":60000,\"connections\":[{\"peer\":\"\",\"serial\":\"SERM7A\",\"rpc_count\":1,\"idle_ms\":10}],\"peer_tunnels\":[]}\n"
+        // Build a burst exceeding 65,536 bytes aggregate across many valid small frames.
+        let pad_bytes = std.bytes.Bytes.with_capacity(200u64)
+        let pi: u64 = 0u64
+        while pi < 200u64 { pad_bytes.push_byte('a'); pi += 1u64 }
+        let pad = pad_bytes.to_str() ?? "a"
+        let burst = std.bytes.Bytes.with_capacity(80_000u64)
+        burst.push_str("{\"event\":\"subscribed\",\"ok\":true,\"serial\":\"SERM7A\",\"peer\":\"\",\"kinds\":[\"activity\",\"crash\"]}\n")
+        let bi: u64 = 0u64
+        while bi < 240u64 {
+            burst.push_str("{\"event\":\"device_event\",\"seq\":${bi + 1u64},\"ts_ms\":1000,\"serial\":\"SERM7A\",\"peer\":\"\",\"kind\":\"activity\",\"package\":\"com.ex.app\",\"activity\":\".Main\",\"summary\":\"$pad\",\"dropped\":0}\n")
+            bi += 1u64
+        }
+        burst.push_str("{\"event\":\"device_event\",\"seq\":999,\"ts_ms\":2000,\"serial\":\"SERM7A\",\"peer\":\"\",\"kind\":\"crash\",\"package\":\"com.ex.final\",\"activity\":\".End\",\"summary\":\"final\",\"dropped\":0}\n")
+        assert burst.len() > 65_536u64
+
+        let ready = std.sync.Channel.new<bool>(1)
+        let done_ch = std.sync.Channel.new<bool>(1)
+        let live_req = std.sync.Channel.new<LiveIpcRequest>(2)
+        let push_ch = std.sync.Channel.new<LiveIpcPush>(300)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        let wake_ok = std.sync.Shared.new_atomic(true)
+        defer std.sync.Channel.release(move ready)
+        defer std.sync.Channel.release(move done_ch)
+        defer std.sync.Channel.release(move live_req)
+        defer std.sync.Channel.release(move push_ch)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        defer std.sync.Shared.release_atomic(move wake_ok)
+
+        let cfg = LiveIpcConfig {
+            poll_timeout_ns: 50_000_000u64,
+            idle_wait_ns: 500_000_000u64,
+            reconcile_idle_ns: 5_000_000_000u64,
+            reconcile_subscribed_ns: 5_000_000_000u64,
+            ..default_live_ipc_config()
+        }
+        let saw_final_crash = false
+
+        scope {
+            let srv = fork {
+                let stop_srv = std.sync.Shared.share(stop_flag)
+                defer std.sync.Shared.release_atomic(move stop_srv)
+                let l_opt: Option<std.os.Fd> = try { std.sys.Unix.listen_with_mode(mux_sock, 8, 0o600u32)? }
+                if move l_opt is .Some(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    let _ = try std.sys.Net.set_nonblocking(lfd, true)
+                    let spoller_res = try std.sys.Poll.open()
+                    if move spoller_res is .Ok(spoller) {
+                        let _ = try std.sys.Poll.register_fd(mut spoller, lfd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+                        defer {
+                            let _ = try std.sys.Poll.deregister_fd(mut spoller, lfd.borrow())
+                            let _ = try std.sys.Poll.close(mut spoller)
+                        }
+                        let _ = ready.try_send(true)
+                        let sevents: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                        let held: Option<std.os.Fd> = .None
+                        let dl = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+                        while std.sys.Clock.now() < dl && !is_stop_set(stop_srv) {
+                            if (try std.sys.Unix.accept(lfd)) is .Ok(cfd) {
+                                let req_line = p3_read_line(cfd, stop_srv)
+                                if req_line.contains("\"status\"") {
+                                    let _ = try { std.sys.Net.send(cfd, std.bytes.of_str(status_json).view_of())? }
+                                    std.sys.Net.close_quiet(move cfd)
+                                } else if req_line.contains("\"subscribe_events\"") {
+                                    let _sent = p3_send_all(cfd, burst.view_of(), stop_srv)
+                                    if std.mem.replace(mut held, .Some(move cfd)) is .Some(prev) {
+                                        std.sys.Net.close_quiet(move prev)
+                                    }
+                                } else {
+                                    std.sys.Net.close_quiet(move cfd)
+                                }
+                                continue
+                            }
+                            sevents.clear()
+                            let _ = try std.sys.Poll.wait(mut spoller, mut sevents, .Some(25_000_000u64))
+                        }
+                        let _ = std.sync.Channel.recv_timeout(done_ch, 100_000_000u64)
+                        if move held is .Some(sfd) { std.sys.Net.close_quiet(move sfd) }
+                    }
+                }
+            }
+            assert (try ready.recv()).unwrap_or(false)
+            let worker = fork {
+                let sf_w = std.sync.Shared.share(stop_flag)
+                let wk_w = std.sync.Shared.share(wake_ok)
+                defer std.sync.Shared.release_atomic(move sf_w)
+                defer std.sync.Shared.release_atomic(move wk_w)
+                provide { cradle_providers.SharedRunner.Worker(worker_env) } {
+                    provide { P3LoopbackMuxRunner(xdg_dir, false) } {
+                        run_live_ipc_worker_with_config_cancel(live_req, push_ch, cfg, -1i32, sf_w, wk_w)
+                    }
+                }
+            }
+            let wait_dl = std.sys.Clock.now().saturating_add(2_000_000_000u64)
+            while std.sys.Clock.now() < wait_dl && !saw_final_crash {
+                let now = std.sys.Clock.now()
+                if now >= wait_dl { break }
+                match std.sync.Channel.recv_timeout(push_ch, wait_dl - now) {
+                    .Ok { value: .DeviceEvent { hint, .. } } => {
+                        if hint.kind == "crash" && hint.package_name == "com.ex.final" {
+                            saw_final_crash = true
+                        }
+                    }
+                    .Ok { .. } => ()
+                    .Err { .. } => break
+                }
+            }
+            std.sync.Shared.with(stop_flag, |a| { a.store(true, .SeqCst) })
+            let _ = done_ch.try_send(true)
+            let _ = p3_stop_worker(live_req)
+            std.tasks.Task.join_ok(move worker)
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert saw_final_crash
+
+        // Part 2: Pre-ack device_event closes connection and pushes ZERO events.
+        let _rm_sock = (try std.sys.Fs.remove(mux_sock)).is_ok()
+        let pre_ack_ready = std.sync.Channel.new<bool>(1)
+        let pre_ack_req = std.sync.Channel.new<LiveIpcRequest>(2)
+        let pre_ack_push = std.sync.Channel.new<LiveIpcPush>(32)
+        let pre_ack_stop = std.sync.Shared.new_atomic(false)
+        let pre_ack_wake = std.sync.Shared.new_atomic(true)
+        let saw_pre_ack_event = false
+        defer std.sync.Channel.release(move pre_ack_ready)
+        defer std.sync.Channel.release(move pre_ack_req)
+        defer std.sync.Channel.release(move pre_ack_push)
+        defer std.sync.Shared.release_atomic(move pre_ack_stop)
+        defer std.sync.Shared.release_atomic(move pre_ack_wake)
+        let pre_ack_cfg = LiveIpcConfig {
+            poll_timeout_ns: 50_000_000u64,
+            idle_wait_ns: 500_000_000u64,
+            reconcile_idle_ns: 5_000_000_000u64,
+            reconcile_subscribed_ns: 5_000_000_000u64,
+            reconnect_cooldown_ns: 5_000_000_000u64,
+            ..default_live_ipc_config()
+        }
+        scope {
+            let srv2 = fork {
+                let stop_srv = std.sync.Shared.share(pre_ack_stop)
+                defer std.sync.Shared.release_atomic(move stop_srv)
+                defer pre_ack_ready.close()
+                let l_opt: Option<std.os.Fd> = try { std.sys.Unix.listen_with_mode(mux_sock, 8, 0o600u32)? }
+                if move l_opt is .Some(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    let _ = try std.sys.Net.set_nonblocking(lfd, true)
+                    let spoller_res = try std.sys.Poll.open()
+                    if move spoller_res is .Ok(spoller) {
+                        let _ = try std.sys.Poll.register_fd(mut spoller, lfd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+                        defer {
+                            let _ = try std.sys.Poll.deregister_fd(mut spoller, lfd.borrow())
+                            let _ = try std.sys.Poll.close(mut spoller)
+                        }
+                        let _ = pre_ack_ready.try_send(true)
+                        let sevents: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                        let dl = std.sys.Clock.now().saturating_add(2_000_000_000u64)
+                        while std.sys.Clock.now() < dl && !is_stop_set(stop_srv) {
+                            if (try std.sys.Unix.accept(lfd)) is .Ok(cfd) {
+                                let req_line = p3_read_line(cfd, stop_srv)
+                                if req_line.contains("\"status\"") {
+                                    let _ = try { std.sys.Net.send(cfd, std.bytes.of_str(status_json).view_of())? }
+                                } else if req_line.contains("\"subscribe_events\"") {
+                                    let _ = try { std.sys.Net.send(cfd, b"{\"event\":\"device_event\",\"seq\":1,\"ts_ms\":1000,\"serial\":\"SERM7A\",\"peer\":\"\",\"kind\":\"crash\",\"package\":\"evil\",\"activity\":\"\",\"summary\":\"spoof\",\"dropped\":0}\n")? }
+                                }
+                                std.sys.Net.close_quiet(move cfd)
+                                continue
+                            }
+                            sevents.clear()
+                            let _ = try std.sys.Poll.wait(mut spoller, mut sevents, .Some(25_000_000u64))
+                        }
+                    }
+                }
+            }
+            assert (try pre_ack_ready.recv()).unwrap_or(false)
+            let worker2 = fork {
+                let sf_w = std.sync.Shared.share(pre_ack_stop)
+                let wk_w = std.sync.Shared.share(pre_ack_wake)
+                defer std.sync.Shared.release_atomic(move sf_w)
+                defer std.sync.Shared.release_atomic(move wk_w)
+                provide { cradle_providers.SharedRunner.Worker(worker_env) } {
+                    provide { P3LoopbackMuxRunner(xdg_dir, false) } {
+                        run_live_ipc_worker_with_config_cancel(pre_ack_req, pre_ack_push, pre_ack_cfg, -1i32, sf_w, wk_w)
+                    }
+                }
+            }
+            let dl2 = std.sys.Clock.now().saturating_add(200_000_000u64)
+            while std.sys.Clock.now() < dl2 {
+                let now = std.sys.Clock.now()
+                if now >= dl2 { break }
+                match std.sync.Channel.recv_timeout(pre_ack_push, dl2 - now) {
+                    .Ok { value: .DeviceEvent { .. } } => saw_pre_ack_event = true
+                    .Ok { .. } => ()
+                    .Err { .. } => break
+                }
+            }
+            std.sync.Shared.with(pre_ack_stop, |a| { a.store(true, .SeqCst) })
+            let _ = p3_stop_worker(pre_ack_req)
+            std.tasks.Task.join_ok(move worker2)
+            std.tasks.Task.join_ok(move srv2)
+        }
+        assert !saw_pre_ack_event
+    }
+}
+
+test "M8 GUI try_open_mux_event_conn preserves custom TCP endpoint and rejects unsupported endpoint" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
+        let worker_env = cradle_providers.WorkerEnv {}
+        let proc_pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffffu64
+        let xdg_dir = "/tmp/cgm8-$proc_pid-$nonce"
+        let hyd_dir = std.path.join(xdg_dir, "hydraulics")
+        let sessions_dir = std.path.join(hyd_dir, "sessions")
+        let mux_sock = std.path.join(sessions_dir, "mux.sock")
+        let _ = try { std.sys.Fs.remove_tree(xdg_dir)? }
+        std.sys.Fs.create_dir_mode(xdg_dir, 0o700u32) catch { std.sys.IoError { .. } => { assert false; return () } }
+        std.sys.Fs.create_dir_mode(hyd_dir, 0o700u32) catch { std.sys.IoError { .. } => { assert false; return () } }
+        std.sys.Fs.create_dir_mode(sessions_dir, 0o700u32) catch { std.sys.IoError { .. } => { assert false; return () } }
+        defer { let _ = try { std.sys.Fs.remove_tree(xdg_dir)? } }
+
+        let ready = std.sync.Channel.new<bool>(1)
+        let received = std.sync.Channel.new<bool>(2)
+        let captured = std.sync.Channel.new<str>(2)
+        let live_req = std.sync.Channel.new<LiveIpcRequest>(2)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        defer std.sync.Channel.release(move ready)
+        defer std.sync.Channel.release(move received)
+        defer std.sync.Channel.release(move captured)
+        defer std.sync.Channel.release(move live_req)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+
+        scope {
+            let srv = fork {
+                let stop_srv = std.sync.Shared.share(stop_flag)
+                defer std.sync.Shared.release_atomic(move stop_srv)
+                let l_opt: Option<std.os.Fd> = try { std.sys.Unix.listen_with_mode(mux_sock, 4, 0o600u32)? }
+                if move l_opt is .Some(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    let _ = try std.sys.Net.set_nonblocking(lfd, true)
+                    let spoller_res = try std.sys.Poll.open()
+                    if move spoller_res is .Ok(spoller) {
+                        let _ = try std.sys.Poll.register_fd(mut spoller, lfd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+                        defer {
+                            let _ = try std.sys.Poll.deregister_fd(mut spoller, lfd.borrow())
+                            let _ = try std.sys.Poll.close(mut spoller)
+                        }
+                        let _ = ready.try_send(true)
+                        let sevents: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                        let dl = std.sys.Clock.now().saturating_add(2_000_000_000u64)
+                        while std.sys.Clock.now() < dl && !is_stop_set(stop_srv) {
+                            if (try std.sys.Unix.accept(lfd)) is .Ok(cfd) {
+                                let line = p3_read_line(cfd, stop_srv)
+                                let _ = captured.try_send(line)
+                                let _ = received.try_send(true)
+                                std.sys.Net.close_quiet(move cfd)
+                                continue
+                            }
+                            sevents.clear()
+                            let _ = try std.sys.Poll.wait(mut spoller, mut sevents, .Some(25_000_000u64))
+                        }
+                    }
+                }
+            }
+            assert (try ready.recv()).unwrap_or(false)
+            let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => { assert false; return () } }
+            let target = MuxEventTarget { key: "SERM8", serial: "SERM8", peer: "" }
+            let stop_out = false
+            provide { cradle_providers.SharedRunner.Worker(worker_env) } {
+                provide { P3AdbEnvRunner(xdg_dir, "unix:/tmp/bad-adb.sock") } {
+                    let bad_opt = try_open_mux_event_conn(mut poller, 1u64, target, mux_sock, true, live_req, stop_flag, 200_000_000u64, mut stop_out)
+                    if move bad_opt is .Some(conn) {
+                        close_mux_event_conn(mut poller, move conn)
+                        assert false
+                    }
+                }
+                provide { P3AdbEnvRunner(xdg_dir, "tcp:127.0.0.1:5038") } {
+                    let ok_opt = try_open_mux_event_conn(mut poller, 2u64, target, mux_sock, true, live_req, stop_flag, 200_000_000u64, mut stop_out)
+                    if move ok_opt is .Some(conn) {
+                        assert std.sync.Channel.recv_timeout(received, 1_500_000_000u64) == .Ok(true)
+                        close_mux_event_conn(mut poller, move conn)
+                    } else {
+                        assert false
+                    }
+                }
+            }
+            let _ = try std.sys.Poll.close(mut poller)
+            std.sync.Shared.with(stop_flag, |a| { a.store(true, .SeqCst) })
+            std.tasks.Task.join_ok(move srv)
+        }
+        let .Ok(req_line) = std.sync.Channel.recv_timeout(captured, 500_000_000u64) else { assert false; return }
+        assert req_line.contains("\"adb_endpoint\":\"127.0.0.1:5038\"")
+        assert std.sync.Channel.recv_timeout(captured, 80_000_000u64) is .Err { .. }
+    }
+}

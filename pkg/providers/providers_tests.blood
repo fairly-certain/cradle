@@ -1334,7 +1334,7 @@ test "ssh_control_dir rejects paths of length 46..=55, whitespace, and percent" 
 }
 
 test "fs_ensure_private_dir validates mode, type, and symlink refusal on live filesystem" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let pid = std.os.current_pid()
         let root = "/tmp/cradle-priv-dir-test-$pid"
         let _ = try { std.sys.Fs.remove_tree(root)? }
@@ -1550,7 +1550,7 @@ test "list_hydraulics_sessions retries transient macOS ping failure once at 250m
 }
 
 test "Runner.Live pid_alive returns false for pid 0" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         assert !Runner.pid_alive(0u32)
     } }
 }
@@ -1948,7 +1948,7 @@ test "mirror_target uses direct Unix IPC for ok/ok_fallback/err, forwards activa
 }
 
 test "Runner.Live unix_roundtrip completes loopback exchange and enforces bounded timeout" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let pid = std.os.current_pid()
         let sock_ok = "/tmp/cradle-ipc-ok-$pid.sock"
         let sock_hang = "/tmp/cradle-ipc-hang-$pid.sock"
@@ -2397,7 +2397,7 @@ test "resolve_target_local_first fallback calls adb devices -l once while still 
 }
 
 test "Runner.Live unix_roundtrip returns None within bounded deadline when listener backlog is saturated" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let pid = std.os.current_pid()
         let sock_full = "/tmp/cradle-ipc-full-$pid.sock"
         let _ = try { std.sys.Fs.remove(sock_full)? }
@@ -5420,7 +5420,7 @@ test "B6: MCP screenshot enforces private root, rejects symlink/sibling/existing
 }
 
 test "B6 Runner.Live: canonicalize_dir, lstat_exists, and move_file_no_clobber reject symlinks, loops, and overwrites" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let ts = Runner.now_ns()
         let base = "/tmp/cradle-b6-test-$ts"
         let _ = try std.sys.Fs.remove_tree(base)
@@ -6440,6 +6440,7 @@ priv layer FakeWave3Runner(
     fn ensure_private_dir(path: str) -> bool {
         path == "/w3/xdg/cradle/shots"
             || path == "/w3/bundle"
+            || path.starts_with("/w3/.cradle-bundle-tmp-")
             || path.starts_with("/w3/xdg/cradle/shots/")
     }
     fn write_file(path: str, content: str) fails { ProviderError } {
@@ -6464,13 +6465,39 @@ priv layer FakeWave3Runner(
     }
     fn canonicalize_dir(path: str) -> Option<str> {
         if path == "/w3/xdg/cradle/shots" { return .Some("/w3/xdg/cradle/shots") }
+        if path == "/w3" { return .Some("/w3") }
         if path == "/w3/bundle" { return .Some("/w3/bundle") }
+        if path.starts_with("/w3/.cradle-bundle-tmp-") { return .Some(path.clone()) }
         if path == "/w3/xdg/cradle/shots/escape_dir" { return .Some("/etc") }
         if path.starts_with("/w3/xdg/cradle/shots/") { return .Some(path.clone()) }
         .None
     }
     fn move_file_no_clobber(src_path: str, dest_path: str) fails { ProviderError } {
         std.sync.Shared.with_mutex(moved, |mut v| { v.push((src_path.clone(), dest_path.clone())) })
+    }
+    fn rename_dir_no_clobber(src_dir: str, dest_dir: str) fails { ProviderError } {
+        let prefix = "$src_dir/"
+        let dest_prefix = "$dest_dir/"
+        std.sync.Shared.with_mutex(written, |mut v| {
+            let i: u64 = 0u64
+            while i < v.len() {
+                if v[i].0.starts_with(prefix) {
+                    let rest = v[i].0[prefix.len()..v[i].0.len()].clone()
+                    v[i] = ("${dest_prefix}${rest}", v[i].1.clone())
+                }
+                i += 1u64
+            }
+        })
+        std.sync.Shared.with_mutex(moved, |mut v| {
+            let i: u64 = 0u64
+            while i < v.len() {
+                if v[i].1.starts_with(prefix) {
+                    let rest = v[i].1[prefix.len()..v[i].1.len()].clone()
+                    v[i] = (v[i].0.clone(), "${dest_prefix}${rest}")
+                }
+                i += 1u64
+            }
+        })
     }
     fn remove_file_quiet(path: str) {
         std.sync.Shared.with_mutex(removed, |mut v| { v.push(path.clone()) })
@@ -6682,7 +6709,8 @@ test "bundle_failure handles live mirror dump_ring ok, ring_disabled, absent ses
     std.sync.Shared.with_mutex(ipc_calls, |v| {
         assert v.len() == 2u64
         assert v[0].contains("\"op\":\"snapshot\"")
-        assert v[1] == "{\"op\":\"dump_ring\",\"path\":\"/w3/bundle/ring.mp4\"}\n"
+        assert v[1].starts_with("{\"op\":\"dump_ring\",\"path\":\"/w3/.cradle-bundle-tmp-")
+        assert v[1].ends_with("/ring.mp4\"}\n")
     })
 
     // 2. ring_disabled -> skipped cleanly without failing bundle.
@@ -6708,7 +6736,7 @@ test "bundle_failure handles live mirror dump_ring ok, ring_disabled, absent ses
 }
 
 test "Runner.Live write_private_file_no_clobber and bundle_failure enforce 0700/0600, reject symlinks, and never clobber" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let tmp = std.r#test.TempDir.with_prefix("cradle-bundle-w3-")?
         defer { let _ = try tmp.close() }
         let base = tmp.path().clone()
@@ -6886,7 +6914,7 @@ test "fleet pre-flight blocks ALL targets on BusyOwner and aggregates ui_diff_su
 }
 
 test "Runner.Live run_fleet_parallel runs bounded fork workers with Runner.Worker and enforces pre-flight BusyOwner" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let t1 = wave3_target("pixel-9", "NONEXISTENT_F1", "idle")
         let t2 = wave3_target("pixel-8a", "NONEXISTENT_F2", "agent")
         let mixed: Vec<cradle_core.Target> = [t1.clone(), t2]
@@ -7544,7 +7572,7 @@ test "managed session mode enforces isolation, caps, allowlists, forwarding, tim
 }
 
 test "Runner.Live unix_roundtrip_bounded handles >128KiB managed session reply and detects oversized replies" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let pid = std.os.current_pid()
         let sock = "/tmp/cradle-sw-large-$pid.sock"
         let _ = try { std.sys.Fs.remove(sock)? }
@@ -7657,7 +7685,7 @@ test "handle_mcp_message_parallel blocks fleet_run in managed session mode" {
         auto_mux: false,
         managed_session_socket: "/run/user/1000/sw-mobile-session.sock",
     }
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, FakeManagedSessionRunner(.None, .Err("Unavailable"), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys, FakeManagedSessionRunner(.None, .Err("Unavailable"), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
         let .Some(res) = handle_mcp_message_parallel("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet_run\",\"arguments\":{\"op\":\"ui\",\"all\":true}}}", srv) else { assert false; return }
         assert res.contains("\"isError\":true")
         assert res.contains("PolicyBlocked")
@@ -7958,7 +7986,7 @@ priv fn recv_adb_request_bounded(
 }
 
 test "Runner.Live adb_tcp_query handles OKAY, empty OKAY, FAIL, invalid reply, and closed port" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let dev_body = "SERMOCK01\tdevice usb:1-1 model:Pixel_9 device:tokay transport_id:1\n"
         let dev_frame = mock_adb_okay_frame(dev_body)
         let port_ch = std.sync.Channel.new<u16>(1)
@@ -8055,7 +8083,7 @@ test "Runner.Live adb_tcp_query handles OKAY, empty OKAY, FAIL, invalid reply, a
 }
 
 test "Runner.Live read_private_cache and write_private_cache enforce 0700/0600 and reject symlinks" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let tmp = std.r#test.TempDir.with_prefix("cradle-cache-test-")?
         defer { let _ = try tmp.close() }
         let cache_dir = std.path.join(tmp.path(), "cache")
@@ -8146,7 +8174,7 @@ priv layer FakeSdkEnvRunner(
 }
 
 test "WorkerEnv separates ANDROID_HOME and ANDROID_SDK_ROOT so incomplete ANDROID_HOME falls back to ANDROID_SDK_ROOT" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } {
         let tmp = std.r#test.TempDir.with_prefix("cradle-sdk-fallback-")?
         defer { let _ = try tmp.close() }
         let incomplete = std.path.join(tmp.path(), "incomplete-sdk")
@@ -10350,7 +10378,7 @@ test "mutating ops fail closed with zero hydraulics and zero adb spawns on every
 }
 
 test "Runner.Live and WorkerEnv live loopback mux.sock integration handles RPCs, B1/B2 security, fleet, no-clobber shot, disconnect, and timeout" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } {
         let pid = std.os.current_pid()
         let nonce = std.sys.Clock.now() & 0xffff_ffffu64
         let dir = "/tmp/cradle-mux-$pid-$nonce"
@@ -11427,4 +11455,40 @@ test "B3/M1/M2/M3/M4/M5/M6/M7/N3 Wave 2 review regression suite" {
         assert s.hyd_calls == 0u64
         assert s.adb_calls == 0u64
     })
+}
+
+test "M5 live fs_rename_dir_no_clobber atomically refuses to overwrite an empty destination directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cradle-m5-noclobber")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+        let src = std.path.join(root, "src-bundle")
+        let dst = std.path.join(root, "dst-bundle")
+        let marker = std.path.join(src, "manifest.json")
+        std.sys.Fs.create_dir_mode(src, 0o700u32)?
+        std.sys.write_text(marker, "{\"ok\":true}")?
+        // Pre-create an EMPTY directory at dst (plain rename(2) would silently clobber it!).
+        std.sys.Fs.create_dir_mode(dst, 0o700u32)?
+
+        provide { std.sys.Env.Snapshot, Runner.Live } {
+            let rejected = try {
+                Runner.rename_dir_no_clobber(src, dst)?
+                false
+            } catch {
+                ProviderError { message, .. } => message.contains("refusing to overwrite")
+            }
+            assert rejected
+            // src and its contents MUST remain intact, and dst MUST still be empty.
+            assert std.sys.Fs.exists(marker) ?? false
+            assert std.sys.Fs.read_text(marker)? == "{\"ok\":true}"
+            assert std.sys.Fs.list(dst)?.is_empty()
+
+            // Once dst is removed, atomic publish succeeds and moves src -> dst cleanly.
+            std.sys.Fs.remove_tree(dst)?
+            Runner.rename_dir_no_clobber(src, dst)?
+            assert !(std.sys.Fs.exists(src) ?? true)
+            let moved_marker = std.path.join(dst, "manifest.json")
+            assert std.sys.Fs.read_text(moved_marker)? == "{\"ok\":true}"
+        }
+    }
 }

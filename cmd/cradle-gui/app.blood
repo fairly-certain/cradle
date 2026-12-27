@@ -87,11 +87,20 @@ pub struct DiscoveryBatch {
 
 @derive(Copy, Eq, Show)
 pub enum LiveEventTransport {
-    /// Active Wave 3 transport: per-session Unix socket push subscriptions + in-process
+    /// Active fallback transport: per-session Unix socket push subscriptions + in-process
     /// `hydraulics-mux` status telemetry (`Runner.unix_roundtrip_private`).
     PerSessionPollAndPush
-    /// Reserved extension point for Wave 4's `HYD1_STREAM_EVENTS` mux push stream.
+    /// Active when `mux.sock` `subscribe_events` (`HYD1_STREAM_EVENTS`) is acknowledged.
     MuxStreamReserved
+}
+
+@derive(Eq, Show)
+pub struct MuxDeviceEventHint {
+    pub kind: str
+    pub package_name: str
+    pub activity: str
+    pub summary: str
+    pub ts_ms: u64
 }
 
 @derive(Show)
@@ -105,6 +114,8 @@ pub enum LiveIpcPush {
         live_session_keys: Option<Vec<str>> = .None,
     }
     MuxStatus { status: Option<cradle_core.MuxStatus> }
+    MuxStreamState { active: bool }
+    DeviceEvent { serial: str, peer: str, hint: MuxDeviceEventHint }
 }
 
 pub struct DeviceRowVm {
@@ -116,6 +127,7 @@ pub struct DeviceRowVm {
     pub live_badge_label: str
     pub inspector_live_line: str
     pub mux_warm_label: str
+    pub event_hint_label: str = ""
     pub route_labels: Vec<str>
     pub route_keys: Vec<str>
 }
@@ -321,7 +333,84 @@ pub fn apply_live_ipc_push(mut state: GuiState, move ev: LiveIpcPush) {
             state.mux_status = status
             rebuild_device_vms(mut state)
         }
+        .MuxStreamState { active } => {
+            state.live_transport = if active { .MuxStreamReserved } else { .PerSessionPollAndPush }
+            if !active {
+                state.live_device_events = Map.new<str, MuxDeviceEventHint>()
+            }
+            rebuild_device_vms(mut state)
+        }
+        .DeviceEvent { serial, peer, hint } => {
+            if hint.kind == "activity" || hint.kind == "crash" || hint.kind == "display" {
+                let key = session_stats_key(serial, peer)
+                state.live_device_events.insert(key, hint)
+                rebuild_device_vms(mut state)
+            }
+        }
     }
+}
+
+priv fn truncate_event_text(raw: str, max_bytes: u64) -> str {
+    if raw.len() <= max_bytes {
+        return raw.clone()
+    }
+    let limit = if max_bytes > 3u64 { max_bytes - 3u64 } else { max_bytes }
+    let end = raw.floor_char_boundary(limit)
+    let prefix: view str = raw[0..end]
+    if max_bytes > 3u64 { "${prefix}..." } else { prefix.to_owned() }
+}
+
+pub fn format_mux_event_hint(hint: MuxDeviceEventHint) -> str {
+    let raw = if hint.kind == "crash" {
+        if !hint.package_name.is_empty() {
+            "Crash · ${hint.package_name}"
+        } else if !hint.summary.is_empty() {
+            "Crash · ${hint.summary}"
+        } else {
+            "App crashed"
+        }
+    } else if hint.kind == "activity" {
+        if !hint.package_name.is_empty() {
+            hint.package_name.clone()
+        } else if !hint.activity.is_empty() {
+            hint.activity.clone()
+        } else {
+            ""
+        }
+    } else if hint.kind == "display" {
+        if !hint.summary.is_empty() {
+            "Display · ${hint.summary}"
+        } else {
+            "Display changed"
+        }
+    } else {
+        ""
+    }
+    if raw.is_empty() {
+        return ""
+    }
+    truncate_event_text(raw, 48u64)
+}
+
+priv fn active_device_event_hint(
+    d: cradle_core.Device,
+    active_route: cradle_core.Route,
+    live_device_events: Map<str, MuxDeviceEventHint>,
+) -> Option<MuxDeviceEventHint> {
+    let active_key = session_stats_key(active_route.serial, active_route.peer)
+    if live_device_events.lookup(active_key) is .Some(hint) {
+        return .Some(hint)
+    }
+    let r: u64 = 0u64
+    while r < d.routes.len() {
+        let rt = d.routes[r]
+        let key = session_stats_key(rt.serial, rt.peer)
+        if live_device_events.lookup(key) is .Some(hint) {
+            return .Some(hint)
+        }
+        r += 1u64
+    }
+    .None
 }
 
 pub fn format_mux_warm_label(
@@ -438,6 +527,7 @@ pub struct GuiState {
     pub live_stats: Map<str, cradle_core.HydraulicsLiveStats>
     pub live_worker_authoritative: bool = false
     pub mux_status: Option<cradle_core.MuxStatus> = .None
+    pub live_device_events: Map<str, MuxDeviceEventHint> = Map.new<str, MuxDeviceEventHint>()
     pub live_transport: LiveEventTransport = .PerSessionPollAndPush
     pub warnings: Vec<str>
     pub preferred_routes: Map<str, str>
@@ -495,6 +585,7 @@ priv fn build_device_row_vm(
     live_stats: Map<str, cradle_core.HydraulicsLiveStats>,
     preferred_routes: Map<str, str>,
     mux_status: Option<cradle_core.MuxStatus>,
+    live_device_events: Map<str, MuxDeviceEventHint>,
 ) -> DeviceRowVm {
     let active_r = cradle_core.active_route_index(d, preferred_routes)
     let is_live = is_device_live_for_state(d, live_serials, live_session_keys)
@@ -505,6 +596,7 @@ priv fn build_device_row_vm(
     let live_badge_label = ""
     let inspector_live_line = ""
     let mux_warm_label = ""
+    let event_hint_label = ""
     if active_r < d.routes.len() {
         let act = d.routes[active_r]
         active_wire_label = if act.peer.is_empty() || act.wire == .Virtual || act.wire == .Cloud {
@@ -520,6 +612,9 @@ priv fn build_device_row_vm(
             }
         }
         mux_warm_label = format_mux_warm_label(d, act, mux_status)
+        if active_device_event_hint(d, act, live_device_events) is .Some(hint) {
+            event_hint_label = format_mux_event_hint(hint)
+        }
         let r: u64 = 0u64
         while r < d.routes.len() {
             let rt = d.routes[r]
@@ -548,6 +643,7 @@ priv fn build_device_row_vm(
         live_badge_label,
         inspector_live_line,
         mux_warm_label,
+        event_hint_label,
         route_labels,
         route_keys,
     }
@@ -565,6 +661,7 @@ pub fn rebuild_device_vms(mut state: GuiState) {
             state.live_stats,
             state.preferred_routes,
             state.mux_status,
+            state.live_device_events,
         ))
         i += 1u64
     }
@@ -1759,6 +1856,14 @@ priv fn draw_inspector(mut v: ui.View<GuiMsg>, d: cradle_core.Device, vm: Device
         }
         if !vm.mux_warm_label.is_empty() {
             v.text("mux-warm", vm.mux_warm_label, st.detail_muted)
+        }
+        if !vm.event_hint_label.is_empty() {
+            let hint_style = if vm.event_hint_label.starts_with("Crash") {
+                st.err_text
+            } else {
+                st.detail_muted
+            }
+            v.text("event-hint", vm.event_hint_label, hint_style)
         }
     })
 

@@ -1,0 +1,1659 @@
+namespace cradle_providers
+
+priv struct Ios3CmdCall {
+    pub program: str
+    pub args: Vec<str>
+    pub timeout_ms: u64
+    pub out_path: str = ""
+}
+
+priv struct Ios3FakeState {
+    pub calls: Vec<Ios3CmdCall>
+    pub written_files: Vec<(str, str)>
+    pub moved_files: Vec<(str, str)>
+    pub renamed_files: Vec<(str, str)>
+    pub renamed_dirs: Vec<(str, str)>
+    pub removed_files: Vec<str>
+    pub removed_dirs: Vec<str>
+    pub existing_paths: Vec<str>
+    pub file_bytes_map: Vec<(str, Vec<u8>)>
+    pub simctl_missing: bool = false
+    pub simctl_timeout: bool = false
+    pub simctl_term_rc: i32 = 0
+    pub simctl_term_stderr: str = ""
+    pub simctl_term_stdout: str = ""
+    pub simctl_launch_rc: i32 = 0
+    pub simctl_launch_stderr: str = ""
+    pub simctl_log_rc: i32 = 0
+    pub simctl_log_stdout: str = ""
+    pub simctl_log_stderr: str = ""
+    pub simctl_list_rc: i32 = 0
+    pub simctl_list_stdout: str = "{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-18-0\":[{\"udid\":\"SIM-UDID-1\",\"name\":\"iPhone 16\",\"state\":\"Booted\"}]}}"
+    pub simctl_list_stderr: str = ""
+    pub simctl_shot_rc: i32 = 0
+    pub simctl_shot_stderr: str = ""
+    pub simctl_shot_bytes: Vec<u8> = []
+    pub ios_pilot_missing: bool = false
+    pub ios_pilot_timeout: bool = false
+    pub ios_pilot_rc: i32 = 0
+    pub ios_pilot_stderr: str = ""
+    pub ios_pilot_info_rc: i32 = 0
+    pub ios_pilot_info_stdout: str = "{\"ok\":true,\"elapsed_ms\":4,\"data\":{\"udid\":\"00008030-0000000000000001\",\"name\":\"iPhone 15 Pro\"}}"
+    pub ios_pilot_info_stderr: str = ""
+    pub ios_pilot_up_stdout: str = "{\"ok\":true,\"data\":{\"udid\":\"00008030-0000000000000001\"}}"
+    pub ios_pilot_telemetry_rc: i32 = 0
+    pub ios_pilot_telemetry_stdout: str = "{\"ok\":true,\"samples\":[{\"cpu_pct\":12.5}]}"
+    pub ios_pilot_telemetry_stderr: str = ""
+    pub ios_pilot_shot_bytes: Vec<u8> = []
+    pub fail_manifest_write: bool = false
+    pub pmd_missing: bool = true
+    pub cradle_no_mux_env: str = ""
+    pub now_ticks: u64 = 0u64
+    pub wall_ms_val: u64 = 1_700_000_000_000u64
+}
+
+priv fn ios3_new_state() -> Ios3FakeState {
+    Ios3FakeState {
+        calls: Vec.new<Ios3CmdCall>(),
+        written_files: Vec.new<(str, str)>(),
+        moved_files: Vec.new<(str, str)>(),
+        renamed_files: Vec.new<(str, str)>(),
+        renamed_dirs: Vec.new<(str, str)>(),
+        removed_files: Vec.new<str>(),
+        removed_dirs: Vec.new<str>(),
+        existing_paths: Vec.new<str>(),
+        file_bytes_map: Vec.new<(str, Vec<u8>)>(),
+    }
+}
+
+priv fn ios3_set_bytes(mut entries: Vec<(str, Vec<u8>)>, path: str, bytes: [u8]) {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].0 == path {
+            entries[i] = (path.clone(), ios3_clone_bytes(bytes))
+            return ()
+        }
+        i += 1u64
+    }
+    entries.push((path.clone(), ios3_clone_bytes(bytes)))
+}
+
+priv fn ios3_remove_bytes(mut entries: Vec<(str, Vec<u8>)>, path: str) {
+    let kept: Vec<(str, Vec<u8>)> = Vec.with_capacity(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].0 != path {
+            kept.push((entries[i].0.clone(), ios3_clone_bytes(entries[i].1.view_of())))
+        }
+        i += 1u64
+    }
+    entries = kept
+}
+
+priv fn ios3_clone_vec_str(xs: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn ios3_clone_bytes(xs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn ios3_find_bytes(entries: [(str, Vec<u8>)], path: str) -> Option<Vec<u8>> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].0 == path {
+            return .Some(ios3_clone_bytes(entries[i].1.view_of()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ios3_has_path(paths: [str], target: str) -> bool {
+    let i: u64 = 0u64
+    while i < paths.len() {
+        if paths[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ios3_is_simctl_sub(args: [str], sub: str) -> bool {
+    if args.len() >= 2u64 && args[0] == "simctl" && args[1] == sub {
+        return true
+    }
+    if args.len() >= 1u64 {
+        let last = args[args.len() - 1u64]
+        if last.contains("'simctl' '$sub'") {
+            return true
+        }
+    }
+    false
+}
+
+priv layer FakeIos3Runner(state: std.sync.Shared<std.sync.Mutex<Ios3FakeState>>): Runner {
+    fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult {
+        std.sync.Shared.with_mutex(state, |mut s| {
+            let saved_args = ios3_clone_vec_str(args.view_of())
+            s.calls.push(Ios3CmdCall {
+                program: program.clone(),
+                args: saved_args,
+                timeout_ms,
+            })
+            if program == "ios-pilot" {
+                if s.ios_pilot_missing {
+                    return CmdResult { exit_code: 127, stdout: "", stderr: "ios-pilot: not found", timed_out: false, missing: true }
+                }
+                if s.ios_pilot_timeout {
+                    return CmdResult { exit_code: -1, stdout: "", stderr: "timed out", timed_out: true, missing: false }
+                }
+                if args.len() >= 1u64 && args[0] == "info" {
+                    return CmdResult {
+                        exit_code: s.ios_pilot_info_rc,
+                        stdout: s.ios_pilot_info_stdout.clone(),
+                        stderr: s.ios_pilot_info_stderr.clone(),
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                if args.len() >= 1u64 && args[0] == "up" {
+                    return CmdResult {
+                        exit_code: s.ios_pilot_rc,
+                        stdout: if s.ios_pilot_rc == 0 { s.ios_pilot_up_stdout.clone() } else { "" },
+                        stderr: s.ios_pilot_stderr.clone(),
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                if args.len() >= 1u64 && args[0] == "telemetry" {
+                    return CmdResult {
+                        exit_code: s.ios_pilot_telemetry_rc,
+                        stdout: s.ios_pilot_telemetry_stdout.clone(),
+                        stderr: s.ios_pilot_telemetry_stderr.clone(),
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                if args.len() >= 2u64 && args[0] == "shot" && s.ios_pilot_rc == 0 && !s.ios_pilot_shot_bytes.is_empty() {
+                    ios3_set_bytes(mut s.file_bytes_map, args[1], s.ios_pilot_shot_bytes.view_of())
+                }
+                return CmdResult {
+                    exit_code: s.ios_pilot_rc,
+                    stdout: if s.ios_pilot_rc == 0 { "ok\n" } else { "" },
+                    stderr: s.ios_pilot_stderr.clone(),
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if program == "pymobiledevice3" {
+                if s.pmd_missing {
+                    return CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+                }
+                return CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+            }
+            if program == "xcrun" || program == "ssh" {
+                if s.simctl_missing {
+                    return CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+                }
+                if s.simctl_timeout {
+                    return CmdResult { exit_code: -1, stdout: "", stderr: "timed out", timed_out: true, missing: false }
+                }
+                if ios3_is_simctl_sub(args.view_of(), "terminate") {
+                    return CmdResult {
+                        exit_code: s.simctl_term_rc,
+                        stdout: s.simctl_term_stdout.clone(),
+                        stderr: s.simctl_term_stderr.clone(),
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                if ios3_is_simctl_sub(args.view_of(), "launch") {
+                    return CmdResult {
+                        exit_code: s.simctl_launch_rc,
+                        stdout: if s.simctl_launch_rc == 0 { "com.example.my-app: 1234\n" } else { "" },
+                        stderr: s.simctl_launch_stderr.clone(),
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                if ios3_is_simctl_sub(args.view_of(), "spawn") {
+                    return CmdResult {
+                        exit_code: s.simctl_log_rc,
+                        stdout: s.simctl_log_stdout.clone(),
+                        stderr: s.simctl_log_stderr.clone(),
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                if ios3_is_simctl_sub(args.view_of(), "list") {
+                    return CmdResult {
+                        exit_code: s.simctl_list_rc,
+                        stdout: s.simctl_list_stdout.clone(),
+                        stderr: s.simctl_list_stderr.clone(),
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                if ios3_is_simctl_sub(args.view_of(), "openurl") {
+                    return CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+                }
+                return CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+            }
+            CmdResult { exit_code: 127, stdout: "", stderr: "unexpected program '$program'", timed_out: false, missing: true }
+        })
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0u32 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult {
+        std.sync.Shared.with_mutex(state, |mut s| {
+            let saved_args = ios3_clone_vec_str(args.view_of())
+            s.calls.push(Ios3CmdCall {
+                program: program.clone(),
+                args: saved_args,
+                timeout_ms,
+                out_path: out_path.clone(),
+            })
+            if s.simctl_missing {
+                return CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+            }
+            if s.simctl_timeout {
+                return CmdResult { exit_code: -1, stdout: "", stderr: "timed out", timed_out: true, missing: false }
+            }
+            if s.simctl_shot_rc == 0 && !s.simctl_shot_bytes.is_empty() {
+                ios3_set_bytes(mut s.file_bytes_map, out_path, s.simctl_shot_bytes.view_of())
+            }
+            CmdResult {
+                exit_code: s.simctl_shot_rc,
+                stdout: "",
+                stderr: s.simctl_shot_stderr.clone(),
+                timed_out: false,
+                missing: false,
+            }
+        })
+    }
+    fn env_var(key: str) -> Option<str> {
+        std.sync.Shared.with_mutex(state, |s| {
+            if key == "CRADLE_NO_MUX" && !s.cradle_no_mux_env.is_empty() {
+                return .Some(s.cradle_no_mux_env.clone())
+            }
+            .None
+        })
+    }
+    fn file_exists(path: str) -> bool {
+        std.sync.Shared.with_mutex(state, |s| {
+            ios3_has_path(s.existing_paths.view_of(), path) || ios3_find_bytes(s.file_bytes_map.view_of(), path).is_some()
+        })
+    }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn read_file_bytes(path: str, max_bytes: u64) -> Result<Vec<u8>, ProviderError> {
+        std.sync.Shared.with_mutex(state, |s| {
+            let .Some(bytes) = ios3_find_bytes(s.file_bytes_map.view_of(), path) else {
+                return .Err(err_exec_failed("fs", "could not read '$path'"))
+            }
+            if bytes.len() > max_bytes {
+                return .Err(err_exec_failed("fs", "file '$path' exceeds maximum allowed size"))
+            }
+            .Ok(bytes)
+        })
+    }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(path: str) -> bool {
+        path == "/ios3" || path.starts_with("/ios3/")
+    }
+    fn write_file(path: str, content: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(state, |mut s| {
+            s.written_files.push((path.clone(), content.clone()))
+        })
+    }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(state, |mut s| {
+            if s.fail_manifest_write && path.ends_with("/manifest.json") {
+                fail err_exec_failed("fs", "injected manifest write failure")
+            }
+            if ios3_has_path(s.existing_paths.view_of(), path) {
+                fail err_exec_failed("fs", "refusing to overwrite existing path '$path'")
+            }
+            s.written_files.push((path.clone(), content.clone()))
+        })
+    }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0xcdu8) }
+    fn now_ns() -> u64 {
+        std.sync.Shared.with_mutex(state, |mut s| {
+            s.now_ticks += 10_000_000u64
+            1_000_000_000u64 + s.now_ticks
+        })
+    }
+    fn wall_ms() -> u64 {
+        std.sync.Shared.with_mutex(state, |s| s.wall_ms_val)
+    }
+    fn lstat_exists(path: str) -> bool {
+        std.sync.Shared.with_mutex(state, |s| {
+            ios3_has_path(s.existing_paths.view_of(), path)
+        })
+    }
+    fn lstat_is_regular(_path: str) -> bool { true }
+    fn canonicalize_dir(path: str) -> Option<str> {
+        if path == "/ios3" || path.starts_with("/ios3/") { .Some(path.clone()) } else { .None }
+    }
+    fn move_file_no_clobber(src_path: str, dest_path: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(state, |mut s| {
+            if ios3_has_path(s.existing_paths.view_of(), dest_path) {
+                fail err_exec_failed("fs", "refusing to overwrite '$dest_path'")
+            }
+            s.moved_files.push((src_path.clone(), dest_path.clone()))
+        })
+    }
+    fn rename_file_replace(src_path: str, dest_path: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(state, |mut s| {
+            if ios3_find_bytes(s.file_bytes_map.view_of(), src_path) is .Some(bytes) {
+                ios3_set_bytes(mut s.file_bytes_map, dest_path, bytes.view_of())
+                ios3_remove_bytes(mut s.file_bytes_map, src_path)
+            }
+            s.renamed_files.push((src_path.clone(), dest_path.clone()))
+        })
+    }
+    fn rename_dir_no_clobber(src_dir: str, dest_dir: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(state, |mut s| {
+            if ios3_has_path(s.existing_paths.view_of(), dest_dir) {
+                fail err_exec_failed("fs", "refusing to overwrite existing path or symlink '$dest_dir'")
+            }
+            s.renamed_dirs.push((src_dir.clone(), dest_dir.clone()))
+        })
+    }
+    fn remove_file_quiet(path: str) {
+        std.sync.Shared.with_mutex(state, |mut s| {
+            ios3_remove_bytes(mut s.file_bytes_map, path)
+            s.removed_files.push(path.clone())
+        })
+    }
+    fn remove_dir_tree_quiet(path: str) {
+        std.sync.Shared.with_mutex(state, |mut s| {
+            s.removed_dirs.push(path.clone())
+        })
+    }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+priv fn ios3_local_sim(owner: str) -> cradle_core.Target {
+    cradle_core.Target {
+        name: "iphone-sim",
+        serial: "00000000-1111-2222-3333-444444444444",
+        platform: "ios",
+        location: "local",
+        transport: "ios-sim",
+        state: "booted",
+        owner: owner.clone(),
+        model: "iPhone 16",
+        peer: "",
+        hardware_id: "00000000-1111-2222-3333-444444444444",
+        capabilities: ["boot", "mirror", "open", "open_url", "launch", "launch_app", "shot", "screenshot", "screenshot_diff", "logs", "logcat", "bundle-failure", "bundle_failure"],
+        limitations: [],
+    }
+}
+
+priv fn ios3_ssh_sim(peer: str) -> cradle_core.Target {
+    cradle_core.Target {
+        name: "mac-iphone-sim",
+        serial: "00000000-1111-2222-3333-444444444444",
+        platform: "ios",
+        location: peer.clone(),
+        transport: "ios-sim",
+        state: "booted",
+        owner: "idle",
+        model: "iPhone 16",
+        peer: peer.clone(),
+        hardware_id: "00000000-1111-2222-3333-444444444444",
+        capabilities: ["boot", "mirror", "open", "open_url", "launch", "launch_app", "shot", "screenshot", "screenshot_diff", "logs", "logcat", "bundle-failure", "bundle_failure"],
+        limitations: [],
+    }
+}
+
+priv fn ios3_usb_target(owner: str) -> cradle_core.Target {
+    let caps: Vec<str> = ["mirror", "boot", "shot", "screenshot", "screenshot_diff", "launch", "launch_app", "tap", "type", "text", "key", "logs"]
+    cradle_core.Target {
+        name: "iphone-usb",
+        serial: "00008030-0000000000000001",
+        platform: "ios",
+        location: "local",
+        transport: "ios-usb",
+        state: "ready",
+        owner: owner.clone(),
+        model: "iPhone 15 Pro",
+        peer: "",
+        hardware_id: "00008030-0000000000000001",
+        capabilities: caps,
+        limitations: [],
+    }
+}
+
+priv fn ios3_android_target() -> cradle_core.Target {
+    cradle_core.Target {
+        name: "pixel-9",
+        serial: "SERAND01",
+        platform: "android",
+        location: "local",
+        transport: "usb",
+        state: "ready",
+        owner: "idle",
+        model: "Pixel 9",
+        peer: "",
+        hardware_id: "SERAND01",
+        capabilities: ["open", "launch", "logcat", "shot", "bundle-failure"],
+        limitations: [],
+    }
+}
+
+priv fn ios3_make_test_png(x1: i32, y1: i32, x2: i32, y2: i32) -> Vec<u8> {
+    let w: u32 = 4u32
+    let h: u32 = 4u32
+    let rgba: Vec<u8> = Vec.with_capacity(64u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let xi = x.to_i32()
+            let yi = y.to_i32()
+            let changed = (xi == x1 && yi == y1) || (xi == x2 && yi == y2)
+            if changed {
+                rgba.push(240u8)
+                rgba.push(200u8)
+                rgba.push(100u8)
+                rgba.push(255u8)
+            } else {
+                rgba.push(10u8)
+                rgba.push(20u8)
+                rgba.push(30u8)
+                rgba.push(255u8)
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let .Ok(b) = cradle_core.encode_png_rgba(w, h, rgba.view_of()) else {
+        assert false
+        return Vec.new<u8>()
+    }
+    b
+}
+
+priv fn ios3_reset(st: std.sync.Shared<std.sync.Mutex<Ios3FakeState>>) {
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.calls.clear()
+        s.written_files.clear()
+        s.moved_files.clear()
+        s.renamed_files.clear()
+        s.renamed_dirs.clear()
+        s.removed_files.clear()
+        s.removed_dirs.clear()
+        s.existing_paths.clear()
+        s.file_bytes_map.clear()
+        s.simctl_missing = false
+        s.simctl_timeout = false
+        s.simctl_term_rc = 0
+        s.simctl_term_stderr = ""
+        s.simctl_term_stdout = ""
+        s.simctl_launch_rc = 0
+        s.simctl_launch_stderr = ""
+        s.simctl_log_rc = 0
+        s.simctl_log_stdout = ""
+        s.simctl_log_stderr = ""
+        s.simctl_list_rc = 0
+        s.simctl_list_stdout = "{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-18-0\":[{\"udid\":\"SIM-UDID-1\",\"name\":\"iPhone 16\",\"state\":\"Booted\"}]}}"
+        s.simctl_list_stderr = ""
+        s.simctl_shot_rc = 0
+        s.simctl_shot_stderr = ""
+        s.simctl_shot_bytes.clear()
+        s.ios_pilot_missing = false
+        s.ios_pilot_timeout = false
+        s.ios_pilot_rc = 0
+        s.ios_pilot_stderr = ""
+        s.ios_pilot_info_rc = 0
+        s.ios_pilot_info_stdout = "{\"ok\":true,\"elapsed_ms\":4,\"data\":{\"udid\":\"00008030-0000000000000001\",\"name\":\"iPhone 15 Pro\"}}"
+        s.ios_pilot_info_stderr = ""
+        s.ios_pilot_up_stdout = "{\"ok\":true,\"data\":{\"udid\":\"00008030-0000000000000001\"}}"
+        s.ios_pilot_telemetry_rc = 0
+        s.ios_pilot_telemetry_stdout = "{\"ok\":true,\"samples\":[{\"cpu_pct\":12.5}]}"
+        s.ios_pilot_telemetry_stderr = ""
+        s.ios_pilot_shot_bytes.clear()
+        s.fail_manifest_write = false
+        s.pmd_missing = true
+        s.cradle_no_mux_env = ""
+        s.wall_ms_val = 1_700_000_000_000u64
+    })
+}
+
+test "ios3 clone_worker_env preserves cradle_no_mux" {
+    let env = WorkerEnv { cradle_no_mux: "1" }
+    let cloned = clone_worker_env(env)
+    assert cloned.cradle_no_mux == "1"
+}
+
+test "ios3 open_deeplink handles local/SSH ios-sim, owner guard, dry-run, and ios-usb Unsupported" {
+    let st = std.sync.Shared.new_mutex(ios3_new_state())
+    defer std.sync.Shared.release_mutex(move st)
+
+    let local_sim = ios3_local_sim("idle")
+    let ssh_sim = ios3_ssh_sim("mac")
+    let busy_sim = ios3_local_sim("alice")
+    let usb = ios3_usb_target("idle")
+    let busy_usb = ios3_usb_target("alice")
+
+    provide { FakeIos3Runner(st) } {
+        // Local dry-run makes 0 calls
+        let dr = open_deeplink(local_sim, "myapp://home", cradle_core.ActionOptions { dry_run: true })?
+        assert dr.ok && dr.action == "open"
+        assert dr.command[0] == "xcrun" && dr.command[1] == "simctl" && dr.command[2] == "openurl"
+
+        // Local real call
+        let ok_local = open_deeplink(local_sim, "myapp://home", cradle_core.ActionOptions {})?
+        assert ok_local.ok
+
+        // SSH peer with single quote escaping
+        let ok_ssh = open_deeplink(ssh_sim, "myapp://path?x=1'2", cradle_core.ActionOptions {})?
+        assert ok_ssh.ok
+
+        // Busy owner guard refuses without --force
+        let busy_kind: Option<cradle_core.TargetErrorKind> = try {
+            let _ = open_deeplink(busy_sim, "myapp://home", cradle_core.ActionOptions {})?
+            .None
+        } catch {
+            cradle_core.TargetError { kind, .. } => .Some(kind)
+            ProviderError { .. } => { assert false; .None }
+        }
+        assert busy_kind == .Some(.BusyOwner)
+
+        // Busy owner bypassed with --force
+        let forced = open_deeplink(busy_sim, "myapp://home", cradle_core.ActionOptions { force: true })?
+        assert forced.ok
+
+        // Control char rejected
+        let ctl_err = try {
+            let _ = open_deeplink(local_sim, "myapp://bad\nurl", cradle_core.ActionOptions {})?
+            false
+        } catch {
+            ProviderError { .. } => true
+            cradle_core.TargetError { .. } => false
+        }
+        assert ctl_err
+
+        // ios-usb checks owner guard first
+        let usb_busy: Option<cradle_core.TargetErrorKind> = try {
+            let _ = open_deeplink(busy_usb, "myapp://home", cradle_core.ActionOptions {})?
+            .None
+        } catch {
+            cradle_core.TargetError { kind, .. } => .Some(kind)
+            ProviderError { .. } => { assert false; .None }
+        }
+        assert usb_busy == .Some(.BusyOwner)
+
+        // ios-usb returns Unsupported mentioning ios-pilot
+        let usb_kind_msg: Option<(cradle_core.TargetErrorKind, str)> = try {
+            let _ = open_deeplink(usb, "myapp://home", cradle_core.ActionOptions {})?
+            .None
+        } catch {
+            cradle_core.TargetError { kind, message } => .Some((kind, message))
+            ProviderError { .. } => { assert false; .None }
+        }
+        let .Some((uk, um)) = usb_kind_msg else { assert false; return }
+        assert uk == .Unsupported
+        assert um.contains("ios-pilot")
+    }
+
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.calls.len() == 3u64
+        assert s.calls[0].program == "xcrun"
+        assert s.calls[0].args[0] == "simctl" && s.calls[0].args[1] == "openurl"
+        assert s.calls[0].args[2] == local_sim.serial && s.calls[0].args[3] == "myapp://home"
+
+        assert s.calls[1].program == "ssh"
+        let remote_cmd = s.calls[1].args[s.calls[1].args.len() - 1u64]
+        assert remote_cmd.contains("'xcrun' 'simctl' 'openurl'")
+        assert remote_cmd.contains("myapp://path?x=1'\\''2")
+
+        assert s.calls[2].program == "xcrun"
+    })
+}
+
+test "ios3 launch_app handles ios-sim (local/SSH, force_stop, hyphenated bundle ID) and ios-usb" {
+    let st = std.sync.Shared.new_mutex(ios3_new_state())
+    defer std.sync.Shared.release_mutex(move st)
+
+    let local_sim = ios3_local_sim("idle")
+    let ssh_sim = ios3_ssh_sim("mac")
+    let busy_sim = ios3_local_sim("bob")
+    let usb = ios3_usb_target("idle")
+    let busy_usb = ios3_usb_target("bob")
+
+    provide { FakeIos3Runner(st) } {
+        // 1. Local ios-sim dry-run with force_stop previews BOTH terminate and launch (M1)
+        let dr = launch_app(local_sim, "com.example.my-app", true, cradle_core.ActionOptions { dry_run: true })?
+        assert dr.ok && dr.message.contains("terminate then launch")
+        assert dr.command[0] == "xcrun" && dr.command[1] == "simctl" && dr.command[2] == "terminate"
+        assert dr.command.contains("&&")
+        assert dr.command.contains("launch")
+        std.sync.Shared.with_mutex(st, |s| { assert s.calls.len() == 0u64 })
+
+        // 2. Local ios-sim with force_stop and benign "found nothing to terminate"
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.simctl_term_rc = 3
+            s.simctl_term_stderr = "An error was encountered: found nothing to terminate"
+        })
+        let r1 = launch_app(local_sim, "com.example.my-app", true, cradle_core.ActionOptions {})?
+        assert r1.ok && r1.message.contains("xcrun simctl")
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 2u64
+            assert s.calls[0].args[1] == "terminate" && s.calls[0].args[3] == "com.example.my-app"
+            assert s.calls[1].args[1] == "launch" && s.calls[1].args[3] == "com.example.my-app"
+        })
+
+        // 3. Benign "No matching processes" also tolerated
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.simctl_term_rc = 1
+            s.simctl_term_stdout = "No matching processes"
+        })
+        let r2 = launch_app(local_sim, "com.example.my-app", true, cradle_core.ActionOptions {})?
+        assert r2.ok
+
+        // 4. Real terminate error is propagated (launch is NOT attempted)
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.simctl_term_rc = 2
+            s.simctl_term_stderr = "device disconnected"
+        })
+        let term_failed = try {
+            let _ = launch_app(local_sim, "com.example.my-app", true, cradle_core.ActionOptions {})?
+            false
+        } catch {
+            ProviderError { message, .. } => message.contains("device disconnected")
+            cradle_core.TargetError { .. } => false
+        }
+        assert term_failed
+        std.sync.Shared.with_mutex(st, |s| { assert s.calls.len() == 1u64 })
+
+        // 5. SSH peer ios-sim force_stop + launch
+        ios3_reset(st)
+        let r_ssh = launch_app(ssh_sim, "com.example.my-app", true, cradle_core.ActionOptions {})?
+        assert r_ssh.ok
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 2u64
+            assert s.calls[0].program == "ssh"
+            assert s.calls[0].args[s.calls[0].args.len() - 1u64].contains("'xcrun' 'simctl' 'terminate'")
+            assert s.calls[1].program == "ssh"
+            assert s.calls[1].args[s.calls[1].args.len() - 1u64].contains("'xcrun' 'simctl' 'launch'")
+            assert s.calls[1].args[s.calls[1].args.len() - 1u64].contains("'com.example.my-app'")
+        })
+
+        // 6. Owner guard on ios-sim
+        let busy_sim_err: Option<cradle_core.TargetErrorKind> = try {
+            let _ = launch_app(busy_sim, "com.example.my-app", false, cradle_core.ActionOptions {})?
+            .None
+        } catch {
+            cradle_core.TargetError { kind, .. } => .Some(kind)
+            ProviderError { .. } => .None
+        }
+        assert busy_sim_err == .Some(.BusyOwner)
+
+        // 7. Invalid iOS bundle ID rejected
+        let bad_id = try {
+            let _ = launch_app(local_sim, "com.example..bad", false, cradle_core.ActionOptions {})?
+            false
+        } catch {
+            ProviderError { .. } => true
+            cradle_core.TargetError { .. } => false
+        }
+        assert bad_id
+
+        // 8. ios-usb dry-run, real launch, owner-guard, and missing binary -> NotInstalled
+        ios3_reset(st)
+        let dr_usb = launch_app(usb, "com.example.my-app", false, cradle_core.ActionOptions { dry_run: true })?
+        assert dr_usb.ok && dr_usb.command[0] == "ios-pilot" && dr_usb.command[1] == "launch" && dr_usb.command[2] == "com.example.my-app"
+        std.sync.Shared.with_mutex(st, |s| { assert s.calls.len() == 0u64 })
+
+        let ok_usb = launch_app(usb, "com.example.my-app", false, cradle_core.ActionOptions {})?
+        assert ok_usb.ok && ok_usb.message.contains("ios-pilot")
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 2u64
+            assert s.calls[0].program == "ios-pilot" && s.calls[0].args[0] == "info"
+            assert s.calls[1].program == "ios-pilot"
+            assert s.calls[1].args[0] == "launch" && s.calls[1].args[1] == "com.example.my-app"
+        })
+
+        let busy_usb_err: Option<cradle_core.TargetErrorKind> = try {
+            let _ = launch_app(busy_usb, "com.example.my-app", false, cradle_core.ActionOptions {})?
+            .None
+        } catch {
+            cradle_core.TargetError { kind, .. } => .Some(kind)
+            ProviderError { .. } => .None
+        }
+        assert busy_usb_err == .Some(.BusyOwner)
+
+        std.sync.Shared.with_mutex(st, |mut s| { s.ios_pilot_missing = true })
+        let miss_kind: Option<ProviderErrorKind> = try {
+            let _ = launch_app(usb, "com.example.my-app", false, cradle_core.ActionOptions {})?
+            .None
+        } catch {
+            ProviderError { kind, .. } => .Some(kind)
+            cradle_core.TargetError { .. } => .None
+        }
+        assert miss_kind == .Some(.NotInstalled)
+    }
+}
+
+test "ios3 input_tap, input_text, input_key on ios-usb use ios-pilot argv safely" {
+    let st = std.sync.Shared.new_mutex(ios3_new_state())
+    defer std.sync.Shared.release_mutex(move st)
+
+    let usb = ios3_usb_target("idle")
+    let busy_usb = ios3_usb_target("alice")
+
+    provide { FakeIos3Runner(st) } {
+        // Dry-runs emit ios-pilot previews without running commands
+        let dr_tap = input_tap(usb, 120, 340, cradle_core.ActionOptions { dry_run: true })?
+        assert dr_tap.command[0] == "ios-pilot" && dr_tap.command[1] == "tap" && dr_tap.command[2] == "120" && dr_tap.command[3] == "340"
+        let dr_txt = input_text(usb, "hello world; rm -rf /", cradle_core.ActionOptions { dry_run: true })?
+        assert dr_txt.command[0] == "ios-pilot" && dr_txt.command[1] == "type" && dr_txt.command[2] == "--" && dr_txt.command[3] == "hello world; rm -rf /"
+        let dr_key = input_key(usb, "HOME", cradle_core.ActionOptions { dry_run: true })?
+        assert dr_key.command[0] == "ios-pilot" && dr_key.command[1] == "key" && dr_key.command[2] == "HOME"
+        std.sync.Shared.with_mutex(st, |s| { assert s.calls.len() == 0u64 })
+
+        // Owner guard blocks all three when busy
+        let t_busy: Option<cradle_core.TargetErrorKind> = try {
+            let _ = input_tap(busy_usb, 1, 2, cradle_core.ActionOptions {})?
+            .None
+        } catch {
+            cradle_core.TargetError { kind, .. } => .Some(kind)
+            ProviderError { .. } => .None
+        }
+        assert t_busy == .Some(.BusyOwner)
+
+        let tx_busy: Option<cradle_core.TargetErrorKind> = try {
+            let _ = input_text(busy_usb, "hi", cradle_core.ActionOptions {})?
+            .None
+        } catch {
+            cradle_core.TargetError { kind, .. } => .Some(kind)
+            ProviderError { .. } => .None
+        }
+        assert tx_busy == .Some(.BusyOwner)
+
+        let k_busy: Option<cradle_core.TargetErrorKind> = try {
+            let _ = input_key(busy_usb, "HOME", cradle_core.ActionOptions {})?
+            .None
+        } catch {
+            cradle_core.TargetError { kind, .. } => .Some(kind)
+            ProviderError { .. } => .None
+        }
+        assert k_busy == .Some(.BusyOwner)
+
+        // Real invocations pass exact argv arrays
+        let tap_out = input_tap(usb, 120, 340, cradle_core.ActionOptions {})?
+        assert tap_out.ok
+        let txt_out = input_text(usb, "hello world; rm -rf /", cradle_core.ActionOptions {})?
+        assert txt_out.ok
+        let key_out = input_key(usb, "HOME", cradle_core.ActionOptions {})?
+        assert key_out.ok
+
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 6u64
+            assert s.calls[0].program == "ios-pilot" && s.calls[0].args[0] == "info"
+            assert s.calls[1].program == "ios-pilot" && s.calls[1].args[0] == "tap" && s.calls[1].args[1] == "120" && s.calls[1].args[2] == "340"
+            assert s.calls[1].timeout_ms == 5000u64
+            assert s.calls[2].program == "ios-pilot" && s.calls[2].args[0] == "info"
+            assert s.calls[3].program == "ios-pilot" && s.calls[3].args[0] == "type" && s.calls[3].args[1] == "--" && s.calls[3].args[2] == "hello world; rm -rf /"
+            assert s.calls[3].timeout_ms == 8000u64
+            assert s.calls[4].program == "ios-pilot" && s.calls[4].args[0] == "info"
+            assert s.calls[5].program == "ios-pilot" && s.calls[5].args[0] == "key" && s.calls[5].args[1] == "HOME"
+            assert s.calls[5].timeout_ms == 8000u64
+        })
+
+        // Missing ios-pilot maps to NotInstalled
+        std.sync.Shared.with_mutex(st, |mut s| { s.ios_pilot_missing = true })
+        let m1: Option<ProviderErrorKind> = try {
+            let _ = input_tap(usb, 1, 2, cradle_core.ActionOptions {})?
+            .None
+        } catch {
+            ProviderError { kind, .. } => .Some(kind)
+            cradle_core.TargetError { .. } => .None
+        }
+        assert m1 == .Some(.NotInstalled)
+        let m2: Option<ProviderErrorKind> = try {
+            let _ = input_text(usb, "abc", cradle_core.ActionOptions {})?
+            .None
+        } catch {
+            ProviderError { kind, .. } => .Some(kind)
+            cradle_core.TargetError { .. } => .None
+        }
+        assert m2 == .Some(.NotInstalled)
+        let m3: Option<ProviderErrorKind> = try {
+            let _ = input_key(usb, "HOME", cradle_core.ActionOptions {})?
+            .None
+        } catch {
+            ProviderError { kind, .. } => .Some(kind)
+            cradle_core.TargetError { .. } => .None
+        }
+        assert m3 == .Some(.NotInstalled)
+    }
+}
+
+test "ios3 get_logcat supports ios-sim filtering/truncation, SSH peer, rejects ios-usb and Android hyphenated ID" {
+    let st = std.sync.Shared.new_mutex(ios3_new_state())
+    defer std.sync.Shared.release_mutex(move st)
+
+    let local_sim = ios3_local_sim("idle")
+    let ssh_sim = ios3_ssh_sim("mac")
+    let usb = ios3_usb_target("idle")
+    let and_t = ios3_android_target()
+
+    let sample_logs = "\n2026-12-27 10:00:01 I other: ignore\n2026-12-27 10:00:02 I com.example.my-app [Auth]: login 1\n2026-12-27 10:00:03 I com.example.my-app [Other]: skip\n2026-12-27 10:00:04 I com.example.my-app [Auth]: login 2\n2026-12-27 10:00:05 I com.example.my-app [Auth]: login 3\n"
+
+    provide { FakeIos3Runner(st) } {
+        // 1. ios-usb returns Unsupported guidance
+        let usb_err: Option<(cradle_core.TargetErrorKind, str)> = try {
+            let _ = get_logcat(usb, cradle_core.LogcatOptions {})?
+            .None
+        } catch {
+            cradle_core.TargetError { kind, message } => .Some((kind, message))
+            ProviderError { .. } => .None
+        }
+        let .Some((uk, um)) = usb_err else { assert false; return }
+        assert uk == .Unsupported
+        assert um.contains("ios-pilot") && um.contains("cradle logs")
+
+        // 2. Local ios-sim filter by hyphenated bundle ID + tag + line cap (keeps last 2)
+        std.sync.Shared.with_mutex(st, |mut s| { s.simctl_log_stdout = sample_logs })
+        let out_lines = get_logcat(local_sim, cradle_core.LogcatOptions {
+            package_name: "com.example.my-app",
+            tag: "Auth",
+            lines: 2u32,
+        })?
+        let c1 = std.json.Cursor.new(out_lines)
+        assert c1.opt_bool("ok")? == .Some(true)
+        assert out_lines.contains("\"platform\":\"ios\"")
+        assert out_lines.contains("\"source\":\"simctl-log\"")
+        assert out_lines.contains("\"count\":2")
+        assert out_lines.contains("\"truncated\":true")
+        assert !out_lines.contains("login 1")
+        assert out_lines.contains("login 2")
+        assert out_lines.contains("login 3")
+
+        // 3. Byte cap truncation (max_bytes: 1024u32) keeps tail lines and marks truncated=true
+        let big = ""
+        let bi: u64 = 0u64
+        while bi < 10u64 {
+            big = "${big}2026-12-27 10:00:0${bi} com.example.my-app: "
+            let pj: u64 = 0u64
+            while pj < 160u64 {
+                big = "${big}x"
+                pj += 1u64
+            }
+            big = "${big} END_${bi}\n"
+            bi += 1u64
+        }
+        std.sync.Shared.with_mutex(st, |mut s| { s.simctl_log_stdout = big })
+        let out_bytes = get_logcat(local_sim, cradle_core.LogcatOptions {
+            package_name: "com.example.my-app",
+            lines: 200u32,
+            max_bytes: 1024u32,
+        })?
+        assert out_bytes.contains("\"truncated\":true")
+        assert !out_bytes.contains("END_0")
+        assert out_bytes.contains("END_9")
+
+        // 4. SSH peer ios-sim invokes ssh with join_ssh_argv
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| { s.simctl_log_stdout = "2026-12-27 com.example.my-app: hi\n" })
+        let out_ssh = get_logcat(ssh_sim, cradle_core.LogcatOptions { package_name: "com.example.my-app" })?
+        assert out_ssh.contains("\"count\":1") && out_ssh.contains("\"truncated\":false")
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 1u64
+            assert s.calls[0].program == "ssh"
+            assert s.calls[0].args[s.calls[0].args.len() - 1u64].contains("'xcrun' 'simctl' 'spawn'")
+            assert s.calls[0].args[s.calls[0].args.len() - 1u64].contains("'log' 'show' '--last' '30s' '--style' 'compact'")
+        })
+
+        // 5. Android strictly rejects hyphenated bundle ID
+        let and_rejected = try {
+            let _ = get_logcat(and_t, cradle_core.LogcatOptions { package_name: "com.example.my-app" })?
+            false
+        } catch {
+            ProviderError { message, .. } => message.contains("Android package")
+            cradle_core.TargetError { .. } => false
+        }
+        assert and_rejected
+    }
+}
+
+test "ios3 capture_screenshot_detailed supports diff_against on ios-sim and ios-usb and rejects annotate" {
+    let st = std.sync.Shared.new_mutex(ios3_new_state())
+    defer std.sync.Shared.release_mutex(move st)
+
+    let sim = ios3_local_sim("idle")
+    let usb = ios3_usb_target("idle")
+    let png_base = ios3_make_test_png(-1, -1, -1, -1)
+    let png_same = ios3_make_test_png(-1, -1, -1, -1)
+    let png_diff = ios3_make_test_png(1, 2, 3, 2)
+
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.file_bytes_map.push(("/ios3/base.png", ios3_clone_bytes(png_base.view_of())))
+        s.simctl_shot_bytes = ios3_clone_bytes(png_same.view_of())
+        s.ios_pilot_shot_bytes = ios3_clone_bytes(png_same.view_of())
+    })
+
+    provide { FakeIos3Runner(st) } {
+        // 1. ios-sim identical PNGs
+        let (raw_sim_same, out_sim_same) = capture_screenshot_detailed(sim, "/ios3/same.png", cradle_core.ShotOptions {
+            diff_against: "/ios3/base.png",
+        })?
+        assert out_sim_same.ok
+        assert raw_sim_same.contains("\"changed\":false")
+        assert raw_sim_same.contains("\"changed_pixels\":0")
+        assert raw_sim_same.contains("\"total_pixels\":16")
+        assert raw_sim_same.contains("\"bbox\":[0,0,0,0]")
+
+        // 2. ios-sim changed PNGs -> exact 2 pixels, tight bbox [1,2,3,1]
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.simctl_shot_bytes = ios3_clone_bytes(png_diff.view_of())
+            s.ios_pilot_shot_bytes = ios3_clone_bytes(png_diff.view_of())
+        })
+        let (raw_sim_diff, out_sim_diff) = capture_screenshot_detailed(sim, "/ios3/diff.png", cradle_core.ShotOptions {
+            diff_against: "/ios3/base.png",
+        })?
+        assert out_sim_diff.ok
+        assert raw_sim_diff.contains("\"changed\":true")
+        assert raw_sim_diff.contains("\"changed_pixels\":2")
+        assert raw_sim_diff.contains("\"total_pixels\":16")
+        assert raw_sim_diff.contains("\"bbox\":[1,2,3,1]")
+
+        // 3. ios-usb identical and changed PNGs
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.ios_pilot_shot_bytes = ios3_clone_bytes(png_same.view_of())
+        })
+        let (raw_usb_same, out_usb_same) = capture_screenshot_detailed(usb, "/ios3/same.png", cradle_core.ShotOptions {
+            diff_against: "/ios3/base.png",
+        })?
+        assert out_usb_same.ok
+        assert raw_usb_same.contains("\"changed\":false")
+        assert raw_usb_same.contains("\"changed_pixels\":0")
+
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.ios_pilot_shot_bytes = ios3_clone_bytes(png_diff.view_of())
+        })
+        let (raw_usb_diff, out_usb_diff) = capture_screenshot_detailed(usb, "/ios3/diff.png", cradle_core.ShotOptions {
+            diff_against: "/ios3/base.png",
+        })?
+        assert out_usb_diff.ok
+        assert raw_usb_diff.contains("\"changed\":true")
+        assert raw_usb_diff.contains("\"changed_pixels\":2")
+        assert raw_usb_diff.contains("\"bbox\":[1,2,3,1]")
+
+        // 4. --annotate rejected on both ios-sim and ios-usb with Unsupported
+        let ann_sim: Option<cradle_core.TargetErrorKind> = try {
+            let _ = capture_screenshot_detailed(sim, "/ios3/diff.png", cradle_core.ShotOptions { annotate: true })?
+            .None
+        } catch {
+            cradle_core.TargetError { kind, .. } => .Some(kind)
+            ProviderError { .. } => .None
+        }
+        assert ann_sim == .Some(.Unsupported)
+
+        let ann_usb: Option<cradle_core.TargetErrorKind> = try {
+            let _ = capture_screenshot_detailed(usb, "/ios3/diff.png", cradle_core.ShotOptions { annotate: true })?
+            .None
+        } catch {
+            cradle_core.TargetError { kind, .. } => .Some(kind)
+            ProviderError { .. } => .None
+        }
+        assert ann_usb == .Some(.Unsupported)
+
+        // 5. Non-PNG format rejected on iOS with Unsupported
+        let jpg_sim: Option<cradle_core.TargetErrorKind> = try {
+            let _ = capture_screenshot_detailed(sim, "/ios3/diff.jpg", cradle_core.ShotOptions { format: "jpeg" })?
+            .None
+        } catch {
+            cradle_core.TargetError { kind, .. } => .Some(kind)
+            ProviderError { .. } => .None
+        }
+        assert jpg_sim == .Some(.Unsupported)
+    }
+}
+
+test "ios3 bundle_failure collects ios-sim artifacts (local/SSH), degrades gracefully, refuses clobber, and rejects ios-usb" {
+    let st = std.sync.Shared.new_mutex(ios3_new_state())
+    defer std.sync.Shared.release_mutex(move st)
+
+    let local_sim = ios3_local_sim("idle")
+    let ssh_sim = ios3_ssh_sim("mac")
+    let usb_with_cap = ios3_usb_target("idle")
+    usb_with_cap.capabilities.push("bundle-failure")
+
+    provide { FakeIos3Runner(st) } {
+        // 1. Local ios-sim full bundle
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.simctl_log_stdout = "2026-12-27 com.example.my-app: crash\n"
+        })
+        let manifest_local = bundle_failure(local_sim, cradle_core.BundleFailureOptions {
+            out_dir: "/ios3/bundle-local",
+            package_name: "com.example.my-app",
+        })?
+        assert manifest_local.contains("\"ok\":true")
+        assert manifest_local.contains("\"screen.png\"")
+        assert manifest_local.contains("\"simctl_logs.json\"")
+        assert manifest_local.contains("\"device_info.json\"")
+        assert manifest_local.contains("\"ui\":{\"ok\":false")
+        assert manifest_local.contains("ui tree unavailable on iOS simulator")
+        assert manifest_local.contains("\"skipped\":true")
+        assert manifest_local.contains("not applicable on iOS simulator")
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.moved_files.len() == 1u64
+            let src = s.moved_files[0].0
+            let dst = s.moved_files[0].1
+            assert src.contains(".cradle-tmp-shot-") && dst.starts_with("/ios3/.cradle-bundle-tmp-") && dst.ends_with("/screen.png")
+            assert s.renamed_dirs.len() == 1u64
+            assert s.renamed_dirs[0].0.starts_with("/ios3/.cradle-bundle-tmp-")
+            assert s.renamed_dirs[0].1 == "/ios3/bundle-local"
+            let saw_logs = false
+            let saw_info = false
+            let saw_manifest = false
+            let wi: u64 = 0u64
+            while wi < s.written_files.len() {
+                let wp = s.written_files[wi].0
+                if wp.ends_with("/simctl_logs.json") { saw_logs = true }
+                if wp.ends_with("/device_info.json") { saw_info = true }
+                if wp.ends_with("/manifest.json") { saw_manifest = true }
+                wi += 1u64
+            }
+            assert saw_logs && saw_info && saw_manifest
+        })
+
+        // 2. SSH peer ios-sim uses ssh + join_ssh_argv for screenshot, logs, and device list
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.simctl_log_stdout = "2026-12-27 com.example.my-app: ssh-log\n"
+        })
+        let manifest_ssh = bundle_failure(ssh_sim, cradle_core.BundleFailureOptions {
+            out_dir: "/ios3/bundle-ssh",
+            package_name: "com.example.my-app",
+        })?
+        assert manifest_ssh.contains("\"ok\":true")
+        assert manifest_ssh.contains("\"screen.png\"")
+        assert manifest_ssh.contains("\"simctl_logs.json\"")
+        assert manifest_ssh.contains("\"device_info.json\"")
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 3u64
+            assert s.calls[0].program == "ssh"
+            assert s.calls[0].args[s.calls[0].args.len() - 1u64].contains("'xcrun' 'simctl' 'io'")
+            assert s.calls[1].program == "ssh"
+            assert s.calls[1].args[s.calls[1].args.len() - 1u64].contains("'xcrun' 'simctl' 'spawn'")
+            assert s.calls[2].program == "ssh"
+            assert s.calls[2].args[s.calls[2].args.len() - 1u64].contains("'xcrun' 'simctl' 'list' 'devices' '-j'")
+        })
+
+        // 3. Graceful collector failure degradation + temp shot cleanup
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.simctl_shot_rc = 1
+            s.simctl_shot_stderr = "shot failed"
+            s.simctl_log_stdout = "2026-12-27 ok\n"
+            s.simctl_list_stdout = "not valid json"
+        })
+        let manifest_deg = bundle_failure(local_sim, cradle_core.BundleFailureOptions {
+            out_dir: "/ios3/bundle-deg",
+        })?
+        assert manifest_deg.contains("\"ok\":true")
+        assert manifest_deg.contains("\"screenshot\":{\"ok\":false")
+        assert manifest_deg.contains("\"app_state\":{\"ok\":false")
+        assert manifest_deg.contains("\"logcat\":{\"ok\":true")
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.moved_files.len() == 0u64
+            assert s.removed_files.len() == 1u64
+            assert s.removed_files[0].contains(".cradle-tmp-shot-")
+        })
+
+        // 4. Refuse clobber when final bundle directory already exists
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.existing_paths.push("/ios3/bundle-exist")
+        })
+        let clobber_err = try {
+            let _ = bundle_failure(local_sim, cradle_core.BundleFailureOptions {
+                out_dir: "/ios3/bundle-exist",
+            })?
+            false
+        } catch {
+            ProviderError { message, .. } => message.contains("refusing to overwrite")
+            cradle_core.TargetError { .. } => false
+        }
+        assert clobber_err
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 0u64
+            assert s.renamed_dirs.len() == 0u64
+        })
+
+        // 5. ios-usb supports bundle_failure (B5) with info + telemetry + atomic staging
+        ios3_reset(st)
+        let manifest_usb = bundle_failure(usb_with_cap, cradle_core.BundleFailureOptions {
+            out_dir: "/ios3/bundle-usb",
+        })?
+        assert manifest_usb.contains("\"ok\":true")
+        assert manifest_usb.contains("\"screen.png\"")
+        assert manifest_usb.contains("\"device_info.json\"")
+        assert manifest_usb.contains("ui tree unavailable on physical iOS")
+        assert manifest_usb.contains("structured logs unavailable on physical iOS via ios-pilot")
+        assert manifest_usb.contains("not applicable on physical iOS")
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.renamed_dirs.len() == 1u64
+            assert s.renamed_dirs[0].1 == "/ios3/bundle-usb"
+            let saw_info_payload = false
+            let wi: u64 = 0u64
+            while wi < s.written_files.len() {
+                if s.written_files[wi].0.ends_with("/device_info.json") {
+                    let body = s.written_files[wi].1
+                    assert body.contains("\"info\":")
+                    assert body.contains("\"telemetry\":")
+                    assert body.contains("00008030-0000000000000001")
+                    assert body.contains("cpu_pct")
+                    saw_info_payload = true
+                }
+                wi += 1u64
+            }
+            assert saw_info_payload
+        })
+    }
+}
+
+test "B1 ios-pilot UDID binding in boot_target, multi-device rejection, and missing UDID rejection" {
+    let st = std.sync.Shared.new_mutex(ios3_new_state())
+    defer std.sync.Shared.release_mutex(move st)
+
+    let local_usb = ios3_usb_target("idle")
+    local_usb.capabilities.push("bundle-failure")
+    let ssh_usb = ios3_usb_target("idle")
+    ssh_usb.peer = "mac"
+    ssh_usb.capabilities.push("bundle-failure")
+
+    provide { FakeIos3Runner(st) } {
+        // 1. boot_target passes --udid locally and --ssh + --udid for SSH peer
+        let dr_local = boot_target(local_usb, true)?
+        assert dr_local.command[0] == "ios-pilot" && dr_local.command[1] == "up"
+        assert dr_local.command[2] == "--udid" && dr_local.command[3] == local_usb.serial
+
+        let ok_ssh = boot_target(ssh_usb, false)?
+        assert ok_ssh.ok
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 1u64
+            assert s.calls[0].args[0] == "up"
+            assert s.calls[0].args[1] == "--ssh" && s.calls[0].args[2] == "mac"
+            assert s.calls[0].args[3] == "--udid" && s.calls[0].args[4] == ssh_usb.serial
+        })
+
+        // 2. boot_target rejects already-running session bound to a different UDID
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.ios_pilot_up_stdout = "{\"ok\":true,\"already_running\":true,\"data\":{\"udid\":\"OTHER-UDID-999\"}}"
+        })
+        let up_mismatch = try {
+            let _ = boot_target(ssh_usb, false)?
+            false
+        } catch {
+            ProviderError { message, .. } => message.contains("OTHER-UDID-999")
+            cradle_core.TargetError { .. } => false
+        }
+        assert up_mismatch
+
+        // 2b. B1: boot_target rejects exit 0 with {"ok":false,...}
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.ios_pilot_up_stdout = "{\"ok\":false,\"error\":\"daemon busy on another device\"}"
+        })
+        let up_ok_false = try {
+            let _ = boot_target(ssh_usb, false)?
+            false
+        } catch {
+            ProviderError { message, .. } => message.contains("ok=false") && message.contains("daemon busy")
+            cradle_core.TargetError { .. } => false
+        }
+        assert up_ok_false
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 1u64 && s.calls[0].args[0] == "up"
+        })
+
+        // 2c. B1: boot_target falls back to ios-pilot info when `up` omits UDID and rejects mismatch/missing UDID
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.ios_pilot_up_stdout = "{\"ok\":true}"
+            s.ios_pilot_info_stdout = "{\"ok\":true,\"data\":{\"udid\":\"WRONG-UDID-777\"}}"
+        })
+        let up_omit_mismatch = try {
+            let _ = boot_target(ssh_usb, false)?
+            false
+        } catch {
+            ProviderError { message, .. } => message.contains("WRONG-UDID-777")
+            cradle_core.TargetError { .. } => false
+        }
+        assert up_omit_mismatch
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 2u64
+            assert s.calls[0].args[0] == "up"
+            assert s.calls[1].args[0] == "info"
+        })
+
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.ios_pilot_up_stdout = "{\"ok\":true}"
+            s.ios_pilot_info_stdout = "{\"ok\":true,\"data\":{}}"
+        })
+        let up_omit_no_info = try {
+            let _ = boot_target(ssh_usb, false)?
+            false
+        } catch {
+            ProviderError { message, .. } => message.contains("did not report an active device UDID")
+            cradle_core.TargetError { .. } => false
+        }
+        assert up_omit_no_info
+
+        // 2d. B1: boot_target succeeds when `up` omits UDID but follow-up `ios-pilot info` verifies target.serial
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.ios_pilot_up_stdout = "{\"ok\":true}"
+            s.ios_pilot_info_stdout = "{\"ok\":true,\"data\":{\"udid\":\"00008030-0000000000000001\"}}"
+        })
+        let up_info_verified = boot_target(ssh_usb, false)?
+        assert up_info_verified.ok
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 2u64
+            assert s.calls[0].args[0] == "up"
+            assert s.calls[1].args[0] == "info"
+        })
+
+        // 2e. B1: boot_target rejects empty/whitespace UDID BEFORE QuickTime or ios-pilot up (0 subprocess spawns)
+        ios3_reset(st)
+        let empty_ssh_usb = cradle_core.Target { serial: "", ..ssh_usb.clone() }
+        let ws_ssh_usb = cradle_core.Target { serial: "   ", ..ssh_usb.clone() }
+        let empty_local_usb = cradle_core.Target { serial: "", ..local_usb.clone() }
+        let rej_empty_ios_pilot_dry = try { let _ = boot_target(empty_ssh_usb, true)?; false } catch { ProviderError { message, .. } => message.contains("has no UDID"), cradle_core.TargetError { .. } => false }
+        let rej_empty_ios_pilot_live = try { let _ = boot_target(empty_ssh_usb, false)?; false } catch { ProviderError { message, .. } => message.contains("has no UDID"), cradle_core.TargetError { .. } => false }
+        let rej_ws_ios_pilot_live = try { let _ = boot_target(ws_ssh_usb, false)?; false } catch { ProviderError { message, .. } => message.contains("has no UDID"), cradle_core.TargetError { .. } => false }
+        assert rej_empty_ios_pilot_dry && rej_empty_ios_pilot_live && rej_ws_ios_pilot_live
+        std.sync.Shared.with_mutex(st, |mut s| {
+            assert s.calls.len() == 0u64
+            s.existing_paths.push("/System/Applications/QuickTime Player.app")
+        })
+        let rej_empty_qt_dry = try { let _ = boot_target(empty_local_usb, true)?; false } catch { ProviderError { message, .. } => message.contains("has no UDID"), cradle_core.TargetError { .. } => false }
+        let rej_empty_qt_live = try { let _ = boot_target(empty_local_usb, false)?; false } catch { ProviderError { message, .. } => message.contains("has no UDID"), cradle_core.TargetError { .. } => false }
+        assert rej_empty_qt_dry && rej_empty_qt_live
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 0u64
+        })
+
+        // 3. Multi-device mismatch: Device A active in ios-pilot info, request targets Device B -> ALL actions reject pre-dispatch
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.ios_pilot_info_stdout = "{\"ok\":true,\"data\":{\"udid\":\"DEVICE-A-UDID\"}}"
+        })
+        let reject_tap = try { let _ = input_tap(local_usb, 10, 20, cradle_core.ActionOptions {})?; false } catch { ProviderError { message, .. } => message.contains("DEVICE-A-UDID"), cradle_core.TargetError { .. } => false }
+        let reject_type = try { let _ = input_text(local_usb, "hi", cradle_core.ActionOptions {})?; false } catch { ProviderError { message, .. } => message.contains("DEVICE-A-UDID"), cradle_core.TargetError { .. } => false }
+        let reject_key = try { let _ = input_key(local_usb, "HOME", cradle_core.ActionOptions {})?; false } catch { ProviderError { message, .. } => message.contains("DEVICE-A-UDID"), cradle_core.TargetError { .. } => false }
+        let reject_launch = try { let _ = launch_app(local_usb, "com.example.app", false, cradle_core.ActionOptions {})?; false } catch { ProviderError { message, .. } => message.contains("DEVICE-A-UDID"), cradle_core.TargetError { .. } => false }
+        let reject_shot = try { let _ = capture_screenshot_detailed(local_usb, "/ios3/out.png", cradle_core.ShotOptions {})?; false } catch { ProviderError { message, .. } => message.contains("DEVICE-A-UDID"), cradle_core.TargetError { .. } => false }
+        let reject_bundle = try { let _ = bundle_failure(local_usb, cradle_core.BundleFailureOptions { out_dir: "/ios3/b-mismatch" })?; false } catch { ProviderError { message, .. } => message.contains("DEVICE-A-UDID"), cradle_core.TargetError { .. } => false }
+        assert reject_tap && reject_type && reject_key && reject_launch && reject_shot && reject_bundle
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 6u64
+            let i: u64 = 0u64
+            while i < s.calls.len() {
+                assert s.calls[i].args[0] == "info"
+                i += 1u64
+            }
+            assert s.renamed_dirs.len() == 0u64
+            assert s.removed_dirs.len() == 0u64
+        })
+
+        // 4. Missing/malformed UDID in ios-pilot info rejected pre-dispatch
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.ios_pilot_info_stdout = "{\"ok\":true,\"data\":{}}"
+        })
+        let reject_missing = try {
+            let _ = input_tap(local_usb, 10, 20, cradle_core.ActionOptions {})?
+            false
+        } catch {
+            ProviderError { message, .. } => message.contains("did not report an active device UDID")
+            cradle_core.TargetError { .. } => false
+        }
+        assert reject_missing
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 1u64 && s.calls[0].args[0] == "info"
+        })
+    }
+}
+
+test "B4 iOS screenshot --diff-against protects baseline, rejects corrupt baseline pre-capture, and cleans up stage on failure" {
+    let st = std.sync.Shared.new_mutex(ios3_new_state())
+    defer std.sync.Shared.release_mutex(move st)
+
+    let sim = ios3_local_sim("idle")
+    let png_base = ios3_make_test_png(-1, -1, -1, -1)
+    let png_diff = ios3_make_test_png(0, 0, 1, 1)
+
+    provide { FakeIos3Runner(st) } {
+        // 1. Same out_path == diff_against rejected pre-capture (exact, ./, and sub/../ lexical aliases)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.file_bytes_map.push(("/ios3/base.png", ios3_clone_bytes(png_base.view_of())))
+        })
+        let alias_paths: Vec<str> = ["/ios3/base.png", "/ios3/./base.png", "/ios3/sub/../base.png"]
+        let ai: u64 = 0u64
+        while ai < alias_paths.len() {
+            let cand = alias_paths[ai]
+            let same_err = try {
+                let _ = capture_screenshot_detailed(sim, cand, cradle_core.ShotOptions { diff_against: "/ios3/base.png" })?
+                false
+            } catch {
+                ProviderError { kind, message } => kind == .InvalidArgs && message.contains("matches --diff-against")
+                cradle_core.TargetError { .. } => false
+            }
+            assert same_err
+            ai += 1u64
+        }
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 0u64
+            assert ios3_find_bytes(s.file_bytes_map.view_of(), "/ios3/base.png").is_some()
+        })
+
+        // 2. Corrupt baseline rejected BEFORE device capture subprocess runs
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.file_bytes_map.push(("/ios3/bad.png", [1u8, 2u8, 3u8]))
+        })
+        let corrupt_err = try {
+            let _ = capture_screenshot_detailed(sim, "/ios3/out.png", cradle_core.ShotOptions { diff_against: "/ios3/bad.png" })?
+            false
+        } catch {
+            ProviderError { message, .. } => message.contains("invalid baseline PNG")
+            cradle_core.TargetError { .. } => false
+        }
+        assert corrupt_err
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 0u64
+        })
+
+        // 3. Capture failure leaves baseline and out_path untouched and removes stage file
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.file_bytes_map.push(("/ios3/base.png", ios3_clone_bytes(png_base.view_of())))
+            s.file_bytes_map.push(("/ios3/out.png", ios3_clone_bytes(png_base.view_of())))
+            s.simctl_shot_rc = 1
+            s.simctl_shot_stderr = "simctl capture boom"
+        })
+        let cap_err = try {
+            let _ = capture_screenshot_detailed(sim, "/ios3/out.png", cradle_core.ShotOptions { diff_against: "/ios3/base.png" })?
+            false
+        } catch {
+            ProviderError { message, .. } => message.contains("simctl capture boom")
+            cradle_core.TargetError { .. } => false
+        }
+        assert cap_err
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.renamed_files.len() == 0u64
+            assert s.removed_files.len() == 1u64
+            assert s.removed_files[0].contains(".cradle-shot-stage-")
+            assert ios3_find_bytes(s.file_bytes_map.view_of(), "/ios3/base.png").is_some()
+            assert ios3_find_bytes(s.file_bytes_map.view_of(), "/ios3/out.png").is_some()
+        })
+
+        // 4. Valid diff capture stages, computes diff against pre-read baseline, and atomically publishes out_path
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.file_bytes_map.push(("/ios3/base.png", ios3_clone_bytes(png_base.view_of())))
+            s.simctl_shot_bytes = ios3_clone_bytes(png_diff.view_of())
+        })
+        let (raw_ok, out_ok) = capture_screenshot_detailed(sim, "/ios3/out.png", cradle_core.ShotOptions { diff_against: "/ios3/base.png" })?
+        assert out_ok.ok
+        assert raw_ok.contains("\"changed\":true")
+        assert raw_ok.contains("\"changed_pixels\":2")
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.renamed_files.len() == 1u64
+            assert s.renamed_files[0].0.contains(".cradle-shot-stage-")
+            assert s.renamed_files[0].1 == "/ios3/out.png"
+        })
+    }
+}
+
+test "M1 ios-usb launch_app force_stop passes --kill and M4 sim get_logcat honours filters and timeout" {
+    let st = std.sync.Shared.new_mutex(ios3_new_state())
+    defer std.sync.Shared.release_mutex(move st)
+
+    let usb = ios3_usb_target("idle")
+    let sim = ios3_local_sim("idle")
+
+    provide { FakeIos3Runner(st) } {
+        // M1: ios-usb force_stop adds --kill in both dry-run and live invocation
+        let dr = launch_app(usb, "com.example.my-app", true, cradle_core.ActionOptions { dry_run: true })?
+        assert dr.command[0] == "ios-pilot" && dr.command[1] == "launch" && dr.command[2] == "--kill" && dr.command[3] == "com.example.my-app"
+        let live = launch_app(usb, "com.example.my-app", true, cradle_core.ActionOptions {})?
+        assert live.ok
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 2u64
+            assert s.calls[0].args[0] == "info"
+            assert s.calls[1].args[0] == "launch" && s.calls[1].args[1] == "--kill" && s.calls[1].args[2] == "com.example.my-app"
+        })
+
+        // M4: unsupported buffer rejected with Unsupported
+        let bad_bufs: Vec<str> = ["crash", "system", "all"]
+        let bi: u64 = 0u64
+        while bi < bad_bufs.len() {
+            let rej: Option<cradle_core.TargetErrorKind> = try {
+                let _ = get_logcat(sim, cradle_core.LogcatOptions { buffer: bad_bufs[bi].clone() })?
+                .None
+            } catch {
+                cradle_core.TargetError { kind, .. } => .Some(kind)
+                ProviderError { .. } => .None
+            }
+            assert rej == .Some(.Unsupported)
+            bi += 1u64
+        }
+
+        // M4: exact timeout_ms=500, since_ms -> --last 12s, pid + level E combined predicate, compact line severity filter
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.wall_ms_val = 1_700_000_012_000u64
+            s.simctl_log_stdout = "2026-12-27 10:00:01.000 D app[100]: debug\n2026-12-27 10:00:02.000 I app[100]: info\n2026-12-27 10:00:03.000 E app[100]: err\n"
+        })
+        let lg = get_logcat(sim, cradle_core.LogcatOptions {
+            has_since_ms: true,
+            since_ms: 1_700_000_000_000u64,
+            has_pid: true,
+            pid: 4242u32,
+            level: "E",
+            timeout_ms: 500u32,
+        })?
+        assert lg.contains("err") && !lg.contains("debug") && !lg.contains("info")
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 1u64
+            assert s.calls[0].timeout_ms == 500u64
+            assert s.calls[0].args.contains("--last") && s.calls[0].args.contains("12s")
+            assert s.calls[0].args.contains("--predicate")
+            assert s.calls[0].args.contains("processID == 4242 AND (messageType == error OR messageType == fault)")
+        })
+
+        // M4: level D includes --debug and --info
+        ios3_reset(st)
+        let _ = get_logcat(sim, cradle_core.LogcatOptions { level: "D", timeout_ms: 500u32 })?
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls[0].args.contains("--debug") && s.calls[0].args.contains("--info")
+            assert s.calls[0].timeout_ms == 500u64
+        })
+
+        // M4: future since_ms (> now_ms) returns empty logs immediately with ZERO simctl spawns
+        ios3_reset(st)
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.wall_ms_val = 1_700_000_000_000u64
+            s.simctl_log_stdout = "2026-12-27 10:00:01.000 I app[100]: should never be spawned\n"
+        })
+        let future_lg = get_logcat(sim, cradle_core.LogcatOptions {
+            has_since_ms: true,
+            since_ms: 1_700_000_060_000u64,
+            timeout_ms: 500u32,
+        })?
+        assert future_lg.contains("\"ok\":true")
+        assert future_lg.contains("\"count\":0")
+        assert future_lg.contains("\"truncated\":false")
+        assert future_lg.contains("\"lines\":[]")
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 0u64
+        })
+    }
+}
+
+test "B4 live paths_resolve_same detects lexical dot/dotdot and symlink aliases" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cradle-b4-paths")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+        let sub_dir = std.path.join(root, "sub")
+        std.sys.Fs.create_dir_mode(sub_dir, 0o700u32)?
+        let base_png = std.path.join(root, "base.png")
+        std.sys.write_text(base_png, "png")?
+        let link_png = std.path.join(root, "link.png")
+        std.sys.Fs.symlink(base_png, link_png)?
+        let dot_alias = "${root}/./base.png"
+        let dotdot_alias = "${root}/sub/../base.png"
+        let nonexist_sub_alias = "${root}/missing_sub/../base.png"
+        let other_png = std.path.join(root, "other.png")
+
+        provide { std.sys.Env.Snapshot, Runner.Live } {
+            assert paths_resolve_same(dot_alias, base_png)
+            assert paths_resolve_same(base_png, dot_alias)
+            assert paths_resolve_same(dotdot_alias, base_png)
+            assert paths_resolve_same(nonexist_sub_alias, base_png)
+            assert paths_resolve_same(link_png, base_png)
+            assert !paths_resolve_same(other_png, base_png)
+        }
+    }
+}
+
+test "M4 sys_run_cmd_bounded_stdout bounds >4 MiB subprocess output during reading" {
+    provide { std.sys.Host } {
+        let cap: u64 = 4_194_304u64
+        // Emit 5 MiB of 'A' followed by a unique marker through a real subprocess pipe.
+        let big_args: Vec<str> = [
+            "-c",
+            "dd if=/dev/zero bs=65536 count=80 2>/dev/null | tr '\\000' 'A'; printf '\\nTAIL_MARKER_M4\\n'",
+        ]
+        let (big_res, big_trunc) = sys_run_cmd_bounded_stdout("sh", move big_args, 10_000u64, cap)
+        assert !big_res.missing && !big_res.timed_out
+        assert big_res.exit_code == 0
+        assert big_trunc
+        assert big_res.stdout.len() == cap
+        assert big_res.stdout.ends_with("\nTAIL_MARKER_M4\n")
+
+        // Small output under cap is NOT truncated and preserved verbatim.
+        let small_args: Vec<str> = ["-c", "printf 'hello-m4\\n'"]
+        let (small_res, small_trunc) = sys_run_cmd_bounded_stdout("sh", move small_args, 5_000u64, cap)
+        assert !small_res.missing && !small_res.timed_out
+        assert small_res.exit_code == 0
+        assert !small_trunc
+        assert small_res.stdout == "hello-m4\n"
+    }
+}
+
+test "M5 bundle_failure cleans up entire staging dir on manifest write failure" {
+    let st = std.sync.Shared.new_mutex(ios3_new_state())
+    defer std.sync.Shared.release_mutex(move st)
+    let sim = ios3_local_sim("idle")
+
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.fail_manifest_write = true
+        s.simctl_log_stdout = "2026-12-27 ok\n"
+    })
+
+    provide { FakeIos3Runner(st) } {
+        let failed = try {
+            let _ = bundle_failure(sim, cradle_core.BundleFailureOptions { out_dir: "/ios3/bundle-fail" })?
+            false
+        } catch {
+            ProviderError { message, .. } => message.contains("injected manifest write failure")
+            cradle_core.TargetError { .. } => false
+        }
+        assert failed
+    }
+    std.sync.Shared.with_mutex(st, |s| {
+        assert s.renamed_dirs.len() == 0u64
+        assert s.removed_dirs.len() == 1u64
+        assert s.removed_dirs[0].starts_with("/ios3/.cradle-bundle-tmp-")
+    })
+}
+
+test "M11 open_deeplink validates URLs and ios-usb input_text enforces printable ASCII and -- separator" {
+    let st = std.sync.Shared.new_mutex(ios3_new_state())
+    defer std.sync.Shared.release_mutex(move st)
+    let sim = ios3_local_sim("idle")
+    let usb = ios3_usb_target("idle")
+
+    provide { FakeIos3Runner(st) } {
+        // Custom scheme allowed
+        let ok_custom = open_deeplink(sim, "myapp://screen/42?a=1", cradle_core.ActionOptions { dry_run: true })?
+        assert ok_custom.ok
+
+        // Invalid URLs rejected
+        let bad_urls: Vec<str> = ["", "not-a-url", "://missing-scheme", "http://bad url", "myapp://a\nb"]
+        let ui: u64 = 0u64
+        while ui < bad_urls.len() {
+            let rejected = try {
+                let _ = open_deeplink(sim, bad_urls[ui], cradle_core.ActionOptions { dry_run: true })?
+                false
+            } catch {
+                ProviderError { .. } => true
+                cradle_core.TargetError { .. } => false
+            }
+            assert rejected
+            ui += 1u64
+        }
+
+        // ios-usb input_text with "--help" uses "--" separator
+        let help_out = input_text(usb, "--help", cradle_core.ActionOptions {})?
+        assert help_out.ok
+        std.sync.Shared.with_mutex(st, |s| {
+            assert s.calls.len() == 2u64
+            assert s.calls[1].args[0] == "type" && s.calls[1].args[1] == "--" && s.calls[1].args[2] == "--help"
+        })
+
+        // Non-ASCII and control bytes rejected on ios-usb
+        let bad_texts: Vec<str> = ["café", "line1\nline2", "tab\there"]
+        let ti: u64 = 0u64
+        while ti < bad_texts.len() {
+            let rej_txt = try {
+                let _ = input_text(usb, bad_texts[ti], cradle_core.ActionOptions {})?
+                false
+            } catch {
+                ProviderError { message, .. } => message.contains("printable ASCII")
+                cradle_core.TargetError { .. } => false
+            }
+            assert rej_txt
+            ti += 1u64
+        }
+    }
+}

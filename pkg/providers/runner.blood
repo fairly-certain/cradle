@@ -76,6 +76,7 @@ pub struct WorkerEnv {
     pub android_adb_server_socket: str = ""
     pub hydraulics_mux_socket: str = ""
     pub hydraulics_no_mux: str = ""
+    pub cradle_no_mux: str = ""
     pub hydraulics_server_jar: str = ""
     pub hydraulics_server_path: str = ""
     pub cradle_config: str = ""
@@ -97,6 +98,7 @@ pub fn capture_worker_env() -> WorkerEnv needs { Runner } {
         android_adb_server_socket: Runner.env_var("ANDROID_ADB_SERVER_SOCKET") ?? "",
         hydraulics_mux_socket: Runner.env_var("HYDRAULICS_MUX_SOCKET") ?? "",
         hydraulics_no_mux: Runner.env_var("HYDRAULICS_NO_MUX") ?? "",
+        cradle_no_mux: Runner.env_var("CRADLE_NO_MUX") ?? "",
         hydraulics_server_jar: Runner.env_var("HYDRAULICS_SERVER_JAR") ?? "",
         hydraulics_server_path: Runner.env_var("HYDRAULICS_SERVER_PATH") ?? "",
         cradle_config: Runner.env_var("CRADLE_CONFIG") ?? "",
@@ -146,6 +148,9 @@ priv fn worker_env_var(env: WorkerEnv, key: str) -> Option<str> {
     if key == "HYDRAULICS_NO_MUX" && !env.hydraulics_no_mux.is_empty() {
         return .Some(env.hydraulics_no_mux.clone())
     }
+    if key == "CRADLE_NO_MUX" && !env.cradle_no_mux.is_empty() {
+        return .Some(env.cradle_no_mux.clone())
+    }
     if key == "HYDRAULICS_SERVER_JAR" && !env.hydraulics_server_jar.is_empty() {
         return .Some(env.hydraulics_server_jar.clone())
     }
@@ -163,12 +168,47 @@ pub service Runner {
     fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult {
         Runner.run(program, move args, timeout_ms)
     }
+    fn run_bounded_stdout(program: str, move args: Vec<str>, timeout_ms: u64, max_stdout_bytes: u64) -> (CmdResult, bool) {
+        let res = Runner.run(program, move args, timeout_ms)
+        if max_stdout_bytes > 0u64 && res.stdout.len() > max_stdout_bytes {
+            let cut = res.stdout.floor_char_boundary(res.stdout.len() - max_stdout_bytes)
+            let tail = res.stdout[cut..res.stdout.len()].clone()
+            (
+                CmdResult {
+                    exit_code: res.exit_code,
+                    stdout: tail,
+                    stderr: res.stderr,
+                    timed_out: res.timed_out,
+                    missing: res.missing,
+                },
+                true,
+            )
+        } else {
+            (res, false)
+        }
+    }
     fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError }
     fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError }
     fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult
     fn env_var(key: str) -> Option<str>
     fn file_exists(path: str) -> bool
     fn read_file(path: str) -> Option<str>
+    fn read_file_bytes(path: str, max_bytes: u64) -> Result<Vec<u8>, ProviderError> {
+        let .Some(text) = Runner.read_file(path) else {
+            return .Err(err_exec_failed("fs", "could not read '$path'"))
+        }
+        let raw: [u8] = text
+        if raw.len() > max_bytes {
+            return .Err(err_exec_failed("fs", "file '$path' exceeds maximum allowed size ($max_bytes bytes)"))
+        }
+        let out: Vec<u8> = Vec.with_capacity(raw.len())
+        let i: u64 = 0u64
+        while i < raw.len() {
+            out.push(raw[i])
+            i += 1u64
+        }
+        .Ok(out)
+    }
     fn list_dir(path: str) -> Vec<str>
     fn ensure_private_dir(path: str) -> bool
     fn write_file(path: str, content: str) fails { ProviderError }
@@ -179,8 +219,23 @@ pub service Runner {
     fn lstat_exists(path: str) -> bool
     fn lstat_is_regular(path: str) -> bool
     fn canonicalize_dir(path: str) -> Option<str>
+    fn canonicalize_path(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(src_path: str, dest_path: str) fails { ProviderError }
+    fn rename_file_replace(src_path: str, dest_path: str) fails { ProviderError } {
+        let _ = src_path
+        let _ = dest_path
+    }
+    fn rename_dir_no_clobber(src_dir: str, dest_dir: str) fails { ProviderError } {
+        let _ = src_dir
+        let _ = dest_dir
+    }
     fn remove_file_quiet(path: str)
+    fn remove_dir_tree_quiet(path: str) {
+        let _ = path
+    }
+    fn wall_ms() -> u64 {
+        Runner.now_ns() / 1_000_000u64
+    }
     fn sleep_ms(ms: u64)
     fn pid_alive(pid: u32) -> bool
     fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str>
@@ -202,12 +257,47 @@ pub shareable service SharedRunner {
     fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult {
         SharedRunner.run(program, move args, timeout_ms)
     }
+    fn run_bounded_stdout(program: str, move args: Vec<str>, timeout_ms: u64, max_stdout_bytes: u64) -> (CmdResult, bool) {
+        let res = SharedRunner.run(program, move args, timeout_ms)
+        if max_stdout_bytes > 0u64 && res.stdout.len() > max_stdout_bytes {
+            let cut = res.stdout.floor_char_boundary(res.stdout.len() - max_stdout_bytes)
+            let tail = res.stdout[cut..res.stdout.len()].clone()
+            (
+                CmdResult {
+                    exit_code: res.exit_code,
+                    stdout: tail,
+                    stderr: res.stderr,
+                    timed_out: res.timed_out,
+                    missing: res.missing,
+                },
+                true,
+            )
+        } else {
+            (res, false)
+        }
+    }
     fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError }
     fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError }
     fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult
     fn env_var(key: str) -> Option<str>
     fn file_exists(path: str) -> bool
     fn read_file(path: str) -> Option<str>
+    fn read_file_bytes(path: str, max_bytes: u64) -> Result<Vec<u8>, ProviderError> {
+        let .Some(text) = SharedRunner.read_file(path) else {
+            return .Err(err_exec_failed("fs", "could not read '$path'"))
+        }
+        let raw: [u8] = text
+        if raw.len() > max_bytes {
+            return .Err(err_exec_failed("fs", "file '$path' exceeds maximum allowed size ($max_bytes bytes)"))
+        }
+        let out: Vec<u8> = Vec.with_capacity(raw.len())
+        let i: u64 = 0u64
+        while i < raw.len() {
+            out.push(raw[i])
+            i += 1u64
+        }
+        .Ok(out)
+    }
     fn list_dir(path: str) -> Vec<str>
     fn ensure_private_dir(path: str) -> bool
     fn write_file(path: str, content: str) fails { ProviderError }
@@ -218,8 +308,23 @@ pub shareable service SharedRunner {
     fn lstat_exists(path: str) -> bool
     fn lstat_is_regular(path: str) -> bool
     fn canonicalize_dir(path: str) -> Option<str>
+    fn canonicalize_path(_path: str) -> Option<str> { .None }
     fn move_file_no_clobber(src_path: str, dest_path: str) fails { ProviderError }
+    fn rename_file_replace(src_path: str, dest_path: str) fails { ProviderError } {
+        let _ = src_path
+        let _ = dest_path
+    }
+    fn rename_dir_no_clobber(src_dir: str, dest_dir: str) fails { ProviderError } {
+        let _ = src_dir
+        let _ = dest_dir
+    }
     fn remove_file_quiet(path: str)
+    fn remove_dir_tree_quiet(path: str) {
+        let _ = path
+    }
+    fn wall_ms() -> u64 {
+        SharedRunner.now_ns() / 1_000_000u64
+    }
     fn sleep_ms(ms: u64)
     fn pid_alive(pid: u32) -> bool
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str>
@@ -351,6 +456,88 @@ priv fn unix_connect_bounded(
             }
         }
     }
+}
+
+/// Opens a private `0600` (and optional `0700` parent) EUID-verified non-blocking Unix domain
+/// socket stream without requiring `std.tasks.Tasks` (suitable for poll-driven workers).
+pub fn open_private_unix_socket_stream_nonblocking(
+    socket_path: str,
+    require_parent_0700: bool,
+) -> Result<std.os.Fd, str> needs { std.os.Libc, std.sys.Net } {
+    if socket_path.is_empty() {
+        return .Err("SecurityRejected")
+    }
+    let expected_euid = verify_private_unix_socket_path(socket_path, require_parent_0700)?
+    let fd = std.os.unix_connect_nonblocking(socket_path) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ECONNREFUSED {
+                return .Err("ConnectUnavailable")
+            }
+            if code == std.os.EAGAIN || code == std.os.EINTR || code == std.os.EINPROGRESS {
+                return .Err("ConnectUnavailable")
+            }
+            return .Err("SecurityRejected")
+        }
+    }
+    let peer_res: Result<std.os.UnixPeer, std.os.Errno> = try {
+        .Ok(std.os.unix_peer(fd)?)
+    } catch {
+        e => .Err(e),
+    }
+    match peer_res {
+        .Ok(peer) => {
+            if peer.uid() != expected_euid {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("SecurityRejected")
+            }
+        }
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("SecurityRejected")
+        }
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("ConnectUnavailable")
+    }
+    .Ok(move fd)
+}
+
+/// Opens a private `0600` (and optional `0700` parent) EUID-verified non-blocking Unix domain
+/// socket stream with bounded connect retry up to `timeout_ms`.
+pub fn open_private_unix_socket_stream(
+    socket_path: str,
+    timeout_ms: u64,
+    require_parent_0700: bool,
+) -> Result<std.os.Fd, str> needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    if socket_path.is_empty() || timeout_ms == 0u64 {
+        return .Err("SecurityRejected")
+    }
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    let expected_euid = verify_private_unix_socket_path(socket_path, require_parent_0700)?
+    let fd = unix_connect_bounded(socket_path, deadline_ns, true)?
+    let peer_res: Result<std.os.UnixPeer, std.os.Errno> = try {
+        .Ok(std.os.unix_peer(fd)?)
+    } catch {
+        e => .Err(e),
+    }
+    match peer_res {
+        .Ok(peer) => {
+            if peer.uid() != expected_euid {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("SecurityRejected")
+            }
+        }
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("SecurityRejected")
+        }
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("ConnectUnavailable")
+    }
+    .Ok(move fd)
 }
 
 priv fn sys_unix_roundtrip_core(
@@ -1275,6 +1462,115 @@ priv fn fs_remove_file_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
+priv fn fs_remove_dir_tree_quiet(path: str) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return ()
+    }
+    let _removed: bool = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn fs_rename_file_replace(
+    src_path: str,
+    dest_path: str,
+) needs { std.sys.Fs } fails { ProviderError } {
+    if src_path.is_empty() || dest_path.is_empty() || cradle_core.has_ascii_ctl_byte(src_path) || cradle_core.has_ascii_ctl_byte(dest_path) {
+        fail err_exec_failed("fs", "invalid source or destination path for atomic rename")
+    }
+    if fs_lstat_exists(dest_path) && !fs_lstat_is_regular(dest_path) {
+        fail err_exec_failed("fs", "refusing to replace non-regular path or symlink '$dest_path'")
+    }
+    std.sys.Fs.rename(src_path, dest_path) catch {
+        std.sys.IoError { .. } => fail err_exec_failed("fs", "could not atomically rename '$src_path' to '$dest_path'")
+    }
+}
+
+pub shareable extern service RenameNoClobberSys {
+    @target(os = "linux") fn renameat2(olddirfd: i32, oldpath: std.ffi.CStr, newdirfd: i32, newpath: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+    @target(os = "macos") fn renamex_np(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np";
+}
+
+priv fn fs_rename_dir_no_clobber(
+    src_dir: str,
+    dest_dir: str,
+) needs { std.sys.Fs, RenameNoClobberSys } fails { ProviderError } {
+    if src_dir.is_empty() || dest_dir.is_empty() || cradle_core.has_ascii_ctl_byte(src_dir) || cradle_core.has_ascii_ctl_byte(dest_dir) {
+        fail err_exec_failed("fs", "invalid source or destination directory path")
+    }
+    if src_dir == dest_dir {
+        fail err_exec_failed("fs", "source and destination directories must differ")
+    }
+    if std.os.target() is .Linux || std.os.target() is .MacOs {
+        let rc: Result<(), i32> = provide { std.mem.Arena } {
+            let c_src = std.ffi.CStr.from_str(src_dir) catch {
+                std.Malformed { .. } => fail err_exec_failed("fs", "invalid source directory path")
+            }
+            let c_dst = std.ffi.CStr.from_str(dest_dir) catch {
+                std.Malformed { .. } => fail err_exec_failed("fs", "invalid destination directory path")
+            }
+            loop {
+                let res: Result<(), std.os.Errno> = try {
+                    if std.os.target() is .Linux {
+                        let _ = RenameNoClobberSys.renameat2(std.os.AT_FDCWD, c_src, std.os.AT_FDCWD, c_dst, std.os.RENAME_NOREPLACE)?
+                    } else {
+                        let _ = RenameNoClobberSys.renamex_np(c_src, c_dst, std.os.RENAME_EXCL)?
+                    }
+                    .Ok(())
+                } catch {
+                    e => .Err(e)
+                }
+                match res {
+                    .Ok(()) => break .Ok(())
+                    .Err(std.os.Errno { code }) => {
+                        if code == std.os.EINTR {
+                            continue
+                        }
+                        break .Err(code)
+                    }
+                }
+            }
+        }
+        match rc {
+            .Ok(()) => return ()
+            .Err(code) => {
+                if code == std.os.EEXIST || code == std.os.ENOTEMPTY {
+                    fail err_exec_failed("fs", "refusing to overwrite existing path or symlink '$dest_dir'")
+                }
+                fail err_exec_failed("fs", "could not atomically publish directory '$dest_dir' (errno $code)")
+            }
+        }
+    }
+    if fs_lstat_exists(dest_dir) {
+        fail err_exec_failed("fs", "refusing to overwrite existing path or symlink '$dest_dir'")
+    }
+    std.sys.Fs.rename(src_dir, dest_dir) catch {
+        std.sys.IoError { .. } => fail err_exec_failed("fs", "could not atomically publish directory '$dest_dir'")
+    }
+}
+
+priv fn fs_canonicalize_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() || cradle_core.has_ascii_ctl_byte(path) {
+        return .None
+    }
+    match try std.sys.Fs.resolve(path) {
+        .Ok(resolved) => if !resolved.is_empty() { .Some(resolved) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn sys_wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0u64
+    } else {
+        (ns / 1_000_000).to_u64()
+    }
+}
+
 priv fn fs_lstat_exists(path: str) -> bool needs { std.sys.Fs } {
     if path.is_empty() {
         return false
@@ -1644,6 +1940,289 @@ priv fn sys_run_cmd(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdRe
 
 const RUN_CANCEL_SLICE_NS: u64 = 25_000_000u64
 const RUN_CANCEL_QUICK_NS: u64 = 1_000_000u64
+const RUN_BOUNDED_STDERR_CAP_BYTES: u64 = 262_144u64
+
+priv struct BoundedTailBuf {
+    pub limit: u64
+    pub data: Vec<u8>
+    pub write_pos: u64
+    pub wrapped: bool
+}
+
+priv fn bounded_tail_new(limit: u64) -> BoundedTailBuf {
+    BoundedTailBuf {
+        limit,
+        data: Vec.new<u8>(),
+        write_pos: 0u64,
+        wrapped: false,
+    }
+}
+
+priv fn bounded_tail_push(mut buf: BoundedTailBuf, src: [u8]) {
+    if src.is_empty() || buf.limit == 0u64 {
+        return ()
+    }
+    if !buf.wrapped && buf.data.len() + src.len() <= buf.limit {
+        let i: u64 = 0u64
+        while i < src.len() {
+            buf.data.push(src[i])
+            i += 1u64
+        }
+        return ()
+    }
+    buf.wrapped = true
+    if src.len() >= buf.limit {
+        let start = src.len() - buf.limit
+        if buf.data.len() != buf.limit {
+            let fresh = Vec.with_capacity<u8>(buf.limit)
+            let i = start
+            while i < src.len() {
+                fresh.push(src[i])
+                i += 1u64
+            }
+            buf.data = move fresh
+        } else {
+            let i: u64 = 0u64
+            while i < buf.limit {
+                buf.data[i] = src[start + i]
+                i += 1u64
+            }
+        }
+        buf.write_pos = 0u64
+        return ()
+    }
+    let si: u64 = 0u64
+    while buf.data.len() < buf.limit && si < src.len() {
+        buf.data.push(src[si])
+        si += 1u64
+    }
+    while si < src.len() {
+        buf.data[buf.write_pos] = src[si]
+        buf.write_pos += 1u64
+        if buf.write_pos >= buf.limit {
+            buf.write_pos = 0u64
+        }
+        si += 1u64
+    }
+}
+
+priv fn bounded_tail_into_vec(move buf: BoundedTailBuf) -> Vec<u8> {
+    if !buf.wrapped || buf.write_pos == 0u64 || buf.data.len() < buf.limit {
+        return buf.data
+    }
+    let out = Vec.with_capacity<u8>(buf.limit)
+    let i = buf.write_pos
+    while i < buf.limit {
+        out.push(buf.data[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < buf.write_pos {
+        out.push(buf.data[j])
+        j += 1u64
+    }
+    out
+}
+
+/// Runs `program` with `spawn_io` while bounding captured `stdout` to `max_stdout_bytes` (keeping
+/// the newest tail bytes in a rolling ring buffer) DURING reading so unbounded subprocess output
+/// is never buffered in full. Returns `(CmdResult, stdout_was_truncated)`.
+pub fn sys_run_cmd_bounded_stdout(
+    program: str,
+    move args: Vec<str>,
+    timeout_ms: u64,
+    max_stdout_bytes: u64,
+) -> (CmdResult, bool) needs { std.sys.Process, std.sys.Clock } {
+    if max_stdout_bytes == 0u64 {
+        return (sys_run_cmd(program, move args, timeout_ms), false)
+    }
+    let cmd = new_cmd(program, move args, timeout_ms)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .NotFound {
+                return (CmdResult { exit_code: 127, stdout: "", stderr: "not found: $path", timed_out: false, missing: true }, false)
+            } else if kind == .TimedOut {
+                return (CmdResult { exit_code: 124, stdout: "", stderr: "timed out: $path", timed_out: true, missing: false }, false)
+            } else {
+                return (CmdResult { exit_code: 1, stdout: "", stderr: "io error running $path", timed_out: false, missing: false }, false)
+            }
+        }
+    }
+
+    let has_timeout = timeout_ms > 0u64
+    let deadline_ns = if has_timeout {
+        std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    } else {
+        0u64
+    }
+    let out_ring = bounded_tail_new(max_stdout_bytes)
+    let err_ring = bounded_tail_new(RUN_BOUNDED_STDERR_CAP_BYTES)
+    let out_chunk = std.bytes.Bytes.with_capacity(65_536u64)
+    let err_chunk = std.bytes.Bytes.with_capacity(16_384u64)
+    let out_eof = false
+    let err_eof = false
+    let last_got_out = false
+    let last_got_err = false
+    let exit_opt: Option<std.sys.Exit> = .None
+
+    loop {
+        let now_ns = std.sys.Clock.now()
+        if has_timeout && now_ns >= deadline_ns {
+            std.sys.IoChild.abort(move child)
+            let out_truncated = out_ring.wrapped
+            let out_s = std.sys.decode_utf8_lossy(bounded_tail_into_vec(move out_ring))
+            let err_s = std.sys.decode_utf8_lossy(bounded_tail_into_vec(move err_ring))
+            return (CmdResult { exit_code: 124, stdout: out_s, stderr: err_s, timed_out: true, missing: false }, out_truncated)
+        }
+        let slice_ns = if has_timeout {
+            let rem = deadline_ns - now_ns
+            if rem < RUN_CANCEL_SLICE_NS { rem } else { RUN_CANCEL_SLICE_NS }
+        } else {
+            RUN_CANCEL_SLICE_NS
+        }
+        let half_ns = if slice_ns > 2_000_000u64 { slice_ns / 2u64 } else { slice_ns }
+
+        if !out_eof && !err_eof {
+            let out_wait = if last_got_err && !last_got_out { RUN_CANCEL_QUICK_NS } else { half_ns }
+            last_got_out = false
+            out_chunk.clear()
+            let r_out: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.IoChild.read_stdout_within(mut child, mut out_chunk, out_wait)?)
+            } catch {
+                e => .Err(e),
+            }
+            match r_out {
+                .Ok(0) => out_eof = true
+                .Ok(_) => {
+                    bounded_tail_push(mut out_ring, out_chunk.view_of())
+                    out_chunk.clear()
+                    last_got_out = true
+                }
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind != .TimedOut && kind != .WouldBlock {
+                        out_eof = true
+                    }
+                }
+            }
+            let err_wait = if last_got_out { RUN_CANCEL_QUICK_NS } else { half_ns }
+            last_got_err = false
+            err_chunk.clear()
+            let r_err: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.IoChild.read_stderr_within(mut child, mut err_chunk, err_wait)?)
+            } catch {
+                e => .Err(e),
+            }
+            match r_err {
+                .Ok(0) => err_eof = true
+                .Ok(_) => {
+                    bounded_tail_push(mut err_ring, err_chunk.view_of())
+                    err_chunk.clear()
+                    last_got_err = true
+                }
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind != .TimedOut && kind != .WouldBlock {
+                        err_eof = true
+                    }
+                }
+            }
+        } else if !out_eof {
+            out_chunk.clear()
+            let r_out: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.IoChild.read_stdout_within(mut child, mut out_chunk, slice_ns)?)
+            } catch {
+                e => .Err(e),
+            }
+            match r_out {
+                .Ok(0) => out_eof = true
+                .Ok(_) => {
+                    bounded_tail_push(mut out_ring, out_chunk.view_of())
+                    out_chunk.clear()
+                }
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind != .TimedOut && kind != .WouldBlock {
+                        out_eof = true
+                    }
+                }
+            }
+        } else if !err_eof {
+            err_chunk.clear()
+            let r_err: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.IoChild.read_stderr_within(mut child, mut err_chunk, slice_ns)?)
+            } catch {
+                e => .Err(e),
+            }
+            match r_err {
+                .Ok(0) => err_eof = true
+                .Ok(_) => {
+                    bounded_tail_push(mut err_ring, err_chunk.view_of())
+                    err_chunk.clear()
+                }
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind != .TimedOut && kind != .WouldBlock {
+                        err_eof = true
+                    }
+                }
+            }
+        } else {
+            let w: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                .Ok(std.sys.IoChild.wait_within(mut child, slice_ns)?)
+            } catch {
+                e => .Err(e),
+            }
+            match w {
+                .Ok(.Some(ex)) => {
+                    exit_opt = .Some(ex)
+                    break
+                }
+                .Ok(.None) => ()
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind != .TimedOut && kind != .WouldBlock {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let out_truncated = out_ring.wrapped
+    let out_s = std.sys.decode_utf8_lossy(bounded_tail_into_vec(move out_ring))
+    let err_s = std.sys.decode_utf8_lossy(bounded_tail_into_vec(move err_ring))
+    try {
+        let ex = std.sys.IoChild.close_exit(move child)?
+        (
+            CmdResult {
+                exit_code: exit_to_i32(ex),
+                stdout: out_s,
+                stderr: err_s,
+                timed_out: false,
+                missing: false,
+            },
+            out_truncated,
+        )
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut {
+                (CmdResult { exit_code: 124, stdout: out_s, stderr: err_s, timed_out: true, missing: false }, out_truncated)
+            } else {
+                let code = match exit_opt {
+                    .Some(ex) => exit_to_i32(ex)
+                    .None => 1
+                }
+                (CmdResult { exit_code: code, stdout: out_s, stderr: err_s, timed_out: false, missing: false }, out_truncated)
+            }
+        }
+    }
+}
 
 priv fn is_run_stop_set(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
     std.sync.Shared.with(stop, |a| a.load(.SeqCst))
@@ -1929,6 +2508,16 @@ priv fn fs_write_file_text(path: str, content: str) needs { std.sys.Fs } fails {
     }
 }
 
+priv fn fs_read_file_bytes(path: str, max_bytes: u64) -> Result<Vec<u8>, ProviderError> needs { std.sys.Fs } {
+    if path.is_empty() || cradle_core.has_ascii_ctl_byte(path) {
+        return .Err(err_exec_failed("fs", "invalid source path '$path'"))
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) catch {
+        std.sys.IoError { .. } => return .Err(err_exec_failed("fs", "could not read regular file '$path' (bounded to $max_bytes bytes)")),
+    }
+    .Ok(std.bytes.Bytes.into_vec(move bytes))
+}
+
 priv fn fs_write_file_bytes(path: str, move data: Vec<u8>) needs { std.sys.Fs } fails { ProviderError } {
     if path.is_empty() || cradle_core.has_ascii_ctl_byte(path) {
         fail err_exec_failed("fs", "invalid destination path '$path'")
@@ -1958,15 +2547,17 @@ priv fn sys_random_bytes(count: u64) -> Vec<u8> needs { std.sys.Random } {
     }
 }
 
-pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
+pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, RenameNoClobberSys } {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult { sys_run_cmd(program, move args, timeout_ms) }
     fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult { sys_run_cmd_cancel(program, move args, timeout_ms, stop) }
+    fn run_bounded_stdout(program: str, move args: Vec<str>, timeout_ms: u64, max_stdout_bytes: u64) -> (CmdResult, bool) { sys_run_cmd_bounded_stdout(program, move args, timeout_ms, max_stdout_bytes) }
     fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError } { sys_spawn_detached_cmd(program, move args)? }
     fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError } { sys_run_inherit_cmd(program, move args)? }
     fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult { sys_run_to_file_cmd(program, move args, out_path, timeout_ms) }
     fn env_var(key: str) -> Option<str> { std.sys.Env.var(key) }
     fn file_exists(path: str) -> bool { std.sys.Fs.exists(path) ?? false }
     fn read_file(path: str) -> Option<str> { try { std.sys.Fs.read_text(path)? } }
+    fn read_file_bytes(path: str, max_bytes: u64) -> Result<Vec<u8>, ProviderError> { fs_read_file_bytes(path, max_bytes) }
     fn list_dir(path: str) -> Vec<str> { fs_list_dir(path) }
     fn ensure_private_dir(path: str) -> bool { fs_ensure_private_dir(path) }
     fn write_file(path: str, content: str) fails { ProviderError } { fs_write_file_text(path, content)? }
@@ -1977,8 +2568,13 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
     fn lstat_exists(path: str) -> bool { fs_lstat_exists(path) }
     fn lstat_is_regular(path: str) -> bool { fs_lstat_is_regular(path) }
     fn canonicalize_dir(path: str) -> Option<str> { fs_canonicalize_dir(path) }
+    fn canonicalize_path(path: str) -> Option<str> { fs_canonicalize_path(path) }
     fn move_file_no_clobber(src_path: str, dest_path: str) fails { ProviderError } { fs_move_file_no_clobber(src_path, dest_path)? }
+    fn rename_file_replace(src_path: str, dest_path: str) fails { ProviderError } { fs_rename_file_replace(src_path, dest_path)? }
+    fn rename_dir_no_clobber(src_dir: str, dest_dir: str) fails { ProviderError } { fs_rename_dir_no_clobber(src_dir, dest_dir)? }
     fn remove_file_quiet(path: str) { fs_remove_file_quiet(path) }
+    fn remove_dir_tree_quiet(path: str) { fs_remove_dir_tree_quiet(path) }
+    fn wall_ms() -> u64 { sys_wall_ms() }
     fn sleep_ms(ms: u64) { std.time.sleep(std.time.millis(ms.to_i64())) }
     fn pid_alive(pid: u32) -> bool { sys_pid_alive(pid) }
     fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str> { sys_unix_roundtrip(socket_path, payload, timeout_ms) }
@@ -1993,15 +2589,17 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
 }
 
 /// Worker-safe Runner layer that does not require `std.sys.Env`, suitable inside `fork { ... }`.
-pub layer Runner.Worker(env: WorkerEnv): Runner needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
+pub layer Runner.Worker(env: WorkerEnv): Runner needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, RenameNoClobberSys } {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult { sys_run_cmd(program, move args, timeout_ms) }
     fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult { sys_run_cmd_cancel(program, move args, timeout_ms, stop) }
+    fn run_bounded_stdout(program: str, move args: Vec<str>, timeout_ms: u64, max_stdout_bytes: u64) -> (CmdResult, bool) { sys_run_cmd_bounded_stdout(program, move args, timeout_ms, max_stdout_bytes) }
     fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError } { sys_spawn_detached_cmd(program, move args)? }
     fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError } { sys_run_inherit_cmd(program, move args)? }
     fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult { sys_run_to_file_cmd(program, move args, out_path, timeout_ms) }
     fn env_var(key: str) -> Option<str> { worker_env_var(env, key) }
     fn file_exists(path: str) -> bool { std.sys.Fs.exists(path) ?? false }
     fn read_file(path: str) -> Option<str> { try { std.sys.Fs.read_text(path)? } }
+    fn read_file_bytes(path: str, max_bytes: u64) -> Result<Vec<u8>, ProviderError> { fs_read_file_bytes(path, max_bytes) }
     fn list_dir(path: str) -> Vec<str> { fs_list_dir(path) }
     fn ensure_private_dir(path: str) -> bool { fs_ensure_private_dir(path) }
     fn write_file(path: str, content: str) fails { ProviderError } { fs_write_file_text(path, content)? }
@@ -2012,8 +2610,13 @@ pub layer Runner.Worker(env: WorkerEnv): Runner needs { std.sys.Process, std.sys
     fn lstat_exists(path: str) -> bool { fs_lstat_exists(path) }
     fn lstat_is_regular(path: str) -> bool { fs_lstat_is_regular(path) }
     fn canonicalize_dir(path: str) -> Option<str> { fs_canonicalize_dir(path) }
+    fn canonicalize_path(path: str) -> Option<str> { fs_canonicalize_path(path) }
     fn move_file_no_clobber(src_path: str, dest_path: str) fails { ProviderError } { fs_move_file_no_clobber(src_path, dest_path)? }
+    fn rename_file_replace(src_path: str, dest_path: str) fails { ProviderError } { fs_rename_file_replace(src_path, dest_path)? }
+    fn rename_dir_no_clobber(src_dir: str, dest_dir: str) fails { ProviderError } { fs_rename_dir_no_clobber(src_dir, dest_dir)? }
     fn remove_file_quiet(path: str) { fs_remove_file_quiet(path) }
+    fn remove_dir_tree_quiet(path: str) { fs_remove_dir_tree_quiet(path) }
+    fn wall_ms() -> u64 { sys_wall_ms() }
     fn sleep_ms(ms: u64) { std.time.sleep(std.time.millis(ms.to_i64())) }
     fn pid_alive(pid: u32) -> bool { sys_pid_alive(pid) }
     fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str> { sys_unix_roundtrip(socket_path, payload, timeout_ms) }
@@ -2028,15 +2631,17 @@ pub layer Runner.Worker(env: WorkerEnv): Runner needs { std.sys.Process, std.sys
 }
 
 /// Shareable worker-safe layer backing `SharedRunner` across `fork { ... }` tasks.
-pub layer SharedRunner.Worker(env: WorkerEnv): SharedRunner needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
+pub layer SharedRunner.Worker(env: WorkerEnv): SharedRunner needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, RenameNoClobberSys } {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult { sys_run_cmd(program, move args, timeout_ms) }
     fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult { sys_run_cmd_cancel(program, move args, timeout_ms, stop) }
+    fn run_bounded_stdout(program: str, move args: Vec<str>, timeout_ms: u64, max_stdout_bytes: u64) -> (CmdResult, bool) { sys_run_cmd_bounded_stdout(program, move args, timeout_ms, max_stdout_bytes) }
     fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError } { sys_spawn_detached_cmd(program, move args)? }
     fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError } { sys_run_inherit_cmd(program, move args)? }
     fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult { sys_run_to_file_cmd(program, move args, out_path, timeout_ms) }
     fn env_var(key: str) -> Option<str> { worker_env_var(env, key) }
     fn file_exists(path: str) -> bool { std.sys.Fs.exists(path) ?? false }
     fn read_file(path: str) -> Option<str> { try { std.sys.Fs.read_text(path)? } }
+    fn read_file_bytes(path: str, max_bytes: u64) -> Result<Vec<u8>, ProviderError> { fs_read_file_bytes(path, max_bytes) }
     fn list_dir(path: str) -> Vec<str> { fs_list_dir(path) }
     fn ensure_private_dir(path: str) -> bool { fs_ensure_private_dir(path) }
     fn write_file(path: str, content: str) fails { ProviderError } { fs_write_file_text(path, content)? }
@@ -2047,8 +2652,13 @@ pub layer SharedRunner.Worker(env: WorkerEnv): SharedRunner needs { std.sys.Proc
     fn lstat_exists(path: str) -> bool { fs_lstat_exists(path) }
     fn lstat_is_regular(path: str) -> bool { fs_lstat_is_regular(path) }
     fn canonicalize_dir(path: str) -> Option<str> { fs_canonicalize_dir(path) }
+    fn canonicalize_path(path: str) -> Option<str> { fs_canonicalize_path(path) }
     fn move_file_no_clobber(src_path: str, dest_path: str) fails { ProviderError } { fs_move_file_no_clobber(src_path, dest_path)? }
+    fn rename_file_replace(src_path: str, dest_path: str) fails { ProviderError } { fs_rename_file_replace(src_path, dest_path)? }
+    fn rename_dir_no_clobber(src_dir: str, dest_dir: str) fails { ProviderError } { fs_rename_dir_no_clobber(src_dir, dest_dir)? }
     fn remove_file_quiet(path: str) { fs_remove_file_quiet(path) }
+    fn remove_dir_tree_quiet(path: str) { fs_remove_dir_tree_quiet(path) }
+    fn wall_ms() -> u64 { sys_wall_ms() }
     fn sleep_ms(ms: u64) { std.time.sleep(std.time.millis(ms.to_i64())) }
     fn pid_alive(pid: u32) -> bool { sys_pid_alive(pid) }
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
@@ -2065,12 +2675,14 @@ pub layer SharedRunner.Worker(env: WorkerEnv): SharedRunner needs { std.sys.Proc
 pub layer Runner.FromShared: Runner needs { SharedRunner } {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult { SharedRunner.run(program, move args, timeout_ms) }
     fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult { SharedRunner.run_cancel(program, move args, timeout_ms, stop) }
+    fn run_bounded_stdout(program: str, move args: Vec<str>, timeout_ms: u64, max_stdout_bytes: u64) -> (CmdResult, bool) { SharedRunner.run_bounded_stdout(program, move args, timeout_ms, max_stdout_bytes) }
     fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError } { SharedRunner.spawn_detached(program, move args)? }
     fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError } { SharedRunner.run_inherit(program, move args)? }
     fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult { SharedRunner.run_to_file(program, move args, out_path, timeout_ms) }
     fn env_var(key: str) -> Option<str> { SharedRunner.env_var(key) }
     fn file_exists(path: str) -> bool { SharedRunner.file_exists(path) }
     fn read_file(path: str) -> Option<str> { SharedRunner.read_file(path) }
+    fn read_file_bytes(path: str, max_bytes: u64) -> Result<Vec<u8>, ProviderError> { SharedRunner.read_file_bytes(path, max_bytes) }
     fn list_dir(path: str) -> Vec<str> { SharedRunner.list_dir(path) }
     fn ensure_private_dir(path: str) -> bool { SharedRunner.ensure_private_dir(path) }
     fn write_file(path: str, content: str) fails { ProviderError } { SharedRunner.write_file(path, content)? }
@@ -2081,8 +2693,13 @@ pub layer Runner.FromShared: Runner needs { SharedRunner } {
     fn lstat_exists(path: str) -> bool { SharedRunner.lstat_exists(path) }
     fn lstat_is_regular(path: str) -> bool { SharedRunner.lstat_is_regular(path) }
     fn canonicalize_dir(path: str) -> Option<str> { SharedRunner.canonicalize_dir(path) }
+    fn canonicalize_path(path: str) -> Option<str> { SharedRunner.canonicalize_path(path) }
     fn move_file_no_clobber(src_path: str, dest_path: str) fails { ProviderError } { SharedRunner.move_file_no_clobber(src_path, dest_path)? }
+    fn rename_file_replace(src_path: str, dest_path: str) fails { ProviderError } { SharedRunner.rename_file_replace(src_path, dest_path)? }
+    fn rename_dir_no_clobber(src_dir: str, dest_dir: str) fails { ProviderError } { SharedRunner.rename_dir_no_clobber(src_dir, dest_dir)? }
     fn remove_file_quiet(path: str) { SharedRunner.remove_file_quiet(path) }
+    fn remove_dir_tree_quiet(path: str) { SharedRunner.remove_dir_tree_quiet(path) }
+    fn wall_ms() -> u64 { SharedRunner.wall_ms() }
     fn sleep_ms(ms: u64) { SharedRunner.sleep_ms(ms) }
     fn pid_alive(pid: u32) -> bool { SharedRunner.pid_alive(pid) }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }

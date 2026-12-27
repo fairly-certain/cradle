@@ -203,16 +203,34 @@ pub fn parse_devicectl_table(output: str, peer_host: str) -> Vec<Target> {
                     caps.push("mirror")
                     if state == "ready" {
                         caps.push("open")
+                        caps.push("open_url")
+                        caps.push("launch")
+                        caps.push("launch_app")
                         caps.push("shot")
+                        caps.push("screenshot")
+                        caps.push("screenshot_diff")
                         caps.push("logs")
+                        caps.push("logcat")
+                        caps.push("bundle-failure")
+                        caps.push("bundle_failure")
                     } else {
-                        limits.push("shutdown simulator; boot before open/shot/logs")
+                        limits.push("shutdown simulator; boot before open/launch/shot/logs/bundle-failure")
                     }
                 } else {
                     if state == "ready" {
                         caps.push("mirror")
                         caps.push("boot")
                         caps.push("shot")
+                        caps.push("screenshot")
+                        caps.push("screenshot_diff")
+                        caps.push("launch")
+                        caps.push("launch_app")
+                        caps.push("bundle-failure")
+                        caps.push("bundle_failure")
+                        caps.push("tap")
+                        caps.push("type")
+                        caps.push("text")
+                        caps.push("key")
                         caps.push("logs")
                         if peer_host.is_empty() {
                             limits.push("mirrors via QuickTime Player on macOS (or ios-pilot if installed)")

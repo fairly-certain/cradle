@@ -33,6 +33,7 @@ pub struct Device {
     pub body: Body
     pub routes: Vec<Route>
     pub health: Health
+    pub capabilities: Vec<str> = []
 }
 
 /// Strongest hardware evidence first. Never merge on model name alone.
@@ -236,6 +237,17 @@ pub fn group_devices(targets: [Target], aliases: Map<str, str>) -> Vec<Device> {
             a += 1
         }
         out[d].health = out[d].routes[0].health
+        let caps = Vec.new<str>()
+        let src_caps = targets[out[d].routes[0].target].capabilities
+        let ci: u64 = 0u64
+        while ci < src_caps.len() {
+            let cap = src_caps[ci]
+            if !caps.contains(cap) {
+                caps.push(cap.clone())
+            }
+            ci += 1u64
+        }
+        out[d].capabilities = caps
         d += 1
     }
     out

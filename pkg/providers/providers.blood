@@ -178,8 +178,8 @@ priv fn push_ssh_base_args(mut args: Vec<str>, connect_timeout_s: str, ctl_dir: 
     }
 }
 
-priv fn probe_ssh_peer_adb(peer: str, timeout_ms: u64, mut targets: Vec<cradle_core.Target>, mut warnings: Vec<str>) needs { Runner } {
-    if probe_hydraulics_mux_peer_port(peer) is .Some(port) {
+priv fn probe_ssh_peer_adb(peer: str, timeout_ms: u64, mut targets: Vec<cradle_core.Target>, mut warnings: Vec<str>, no_mux: bool = false) needs { Runner } {
+    if probe_hydraulics_mux_peer_port(peer, no_mux) is .Some(port) {
         let query_ms = std.num.min(timeout_ms, 1000u64)
         if Runner.adb_tcp_query("127.0.0.1", port, "host:devices-l", query_ms) is .Some(body) {
             let adb_targets = cradle_core.parse_adb_devices(body, "", peer)
@@ -239,6 +239,7 @@ priv fn clone_worker_env(env: WorkerEnv) -> WorkerEnv {
         hydraulics_server_jar: env.hydraulics_server_jar.clone(),
         hydraulics_server_path: env.hydraulics_server_path.clone(),
         android_adb_server_socket: env.android_adb_server_socket.clone(),
+        cradle_no_mux: env.cradle_no_mux.clone(),
     }
 }
 
@@ -942,6 +943,7 @@ priv fn discover_all_with_prefetched_and_fresh(
     config: cradle_core.CradleConfig,
     prefetched: Option<PrefetchedLocalAdb>,
     fresh: bool,
+    no_mux: bool = false,
 ) -> cradle_core.ListOutput needs { Runner } {
     let avd_prefetch = match prefetched {
         .Some(p) => clone_avd_prefetch(p.avd_prefetch)
@@ -952,8 +954,8 @@ priv fn discover_all_with_prefetched_and_fresh(
     let local_ios = scan_local_ios()
     let sw_targets = scan_sw_mobile(config.enable_sw)
     let peer_slots = Vec.with_capacity<PeerDiscoverySlot>(config.peers.len())
-    let mux_status_opt: Option<cradle_core.MuxStatus> = if config.peers.len() > 0u64 && Runner.env_var("HYDRAULICS_NO_MUX") != .Some("1") {
-        probe_hydraulics_mux_status()
+    let mux_status_opt: Option<cradle_core.MuxStatus> = if config.peers.len() > 0u64 && !effective_mux_disabled(no_mux) {
+        probe_hydraulics_mux_status(no_mux)
     } else {
         .None
     }
@@ -969,25 +971,40 @@ priv fn discover_all_with_prefetched_and_fresh(
     assemble_discovery_canonical(config, local_android, local_avds, local_ios, sw_targets, peer_slots.view_of())
 }
 
+@derive(Copy, Eq, Show)
+pub struct DiscoveryOptions {
+    pub fresh: bool = false
+    pub no_mux: bool = false
+}
+
 pub fn discover_all_with_prefetched_local_adb(
     config: cradle_core.CradleConfig,
     prefetched: Option<PrefetchedLocalAdb>,
+    no_mux: bool = false,
 ) -> cradle_core.ListOutput needs { Runner } {
-    discover_all_with_prefetched_and_fresh(config, prefetched, false)
+    discover_all_with_prefetched_and_fresh(config, prefetched, false, no_mux)
+}
+
+pub fn discover_all_with_discovery_options(
+    config: cradle_core.CradleConfig,
+    options: DiscoveryOptions,
+) -> cradle_core.ListOutput needs { Runner } {
+    discover_all_with_prefetched_and_fresh(config, .None, options.fresh, options.no_mux)
 }
 
 pub fn discover_all_with_options(config: cradle_core.CradleConfig, fresh: bool) -> cradle_core.ListOutput needs { Runner } {
-    discover_all_with_prefetched_and_fresh(config, .None, fresh)
+    discover_all_with_prefetched_and_fresh(config, .None, fresh, false)
 }
 
-pub fn discover_all_with(config: cradle_core.CradleConfig) -> cradle_core.ListOutput needs { Runner } {
-    discover_all_with_prefetched_and_fresh(config, .None, false)
+pub fn discover_all_with(config: cradle_core.CradleConfig, no_mux: bool = false) -> cradle_core.ListOutput needs { Runner } {
+    discover_all_with_prefetched_and_fresh(config, .None, false, no_mux)
 }
 
 @derive(Copy, Eq, Show)
 pub struct ParallelDiscoveryOptions {
     pub fresh: bool = false
     pub emit_mid_batch: bool = false
+    pub no_mux: bool = false
 }
 
 pub fn discover_all_parallel_progressive_with_shared_runner_cancel(
@@ -1010,8 +1027,8 @@ pub fn discover_all_parallel_progressive_with_shared_runner_cancel(
         provide { Runner.FromShared } {
             let _ = ssh_control_dir()
             let _ = peer_ios_cache_dir()
-            let mux_st: Option<cradle_core.MuxStatus> = if !is_stop_cancelled(stop) && Runner.env_var("HYDRAULICS_NO_MUX") != .Some("1") {
-                probe_hydraulics_mux_status()
+            let mux_st: Option<cradle_core.MuxStatus> = if !is_stop_cancelled(stop) && !effective_mux_disabled(options.no_mux) {
+                probe_hydraulics_mux_status(options.no_mux)
             } else {
                 .None
             }
@@ -1372,43 +1389,59 @@ pub fn discover_all_parallel_progressive_with_shared_runner(
     discover_all_parallel_progressive_with_shared_runner_cancel(config, prefetched, options, mid_ch, no_stop)
 }
 
+pub fn discover_all_parallel_with_shared_runner_options(
+    config: cradle_core.CradleConfig,
+    prefetched: Option<PrefetchedLocalAdb>,
+    options: ParallelDiscoveryOptions,
+) -> cradle_core.ListOutput needs { SharedRunner, std.tasks.Tasks } {
+    let dummy_mid = std.sync.Channel.new<cradle_core.ListOutput>(1)
+    defer std.sync.Channel.release(move dummy_mid)
+    discover_all_parallel_progressive_with_shared_runner(config, prefetched, options, dummy_mid)
+}
+
 pub fn discover_all_parallel_with_shared_runner(
     config: cradle_core.CradleConfig,
     prefetched: Option<PrefetchedLocalAdb>,
     fresh: bool,
 ) -> cradle_core.ListOutput needs { SharedRunner, std.tasks.Tasks } {
-    let dummy_mid = std.sync.Channel.new<cradle_core.ListOutput>(1)
-    defer std.sync.Channel.release(move dummy_mid)
-    discover_all_parallel_progressive_with_shared_runner(
+    discover_all_parallel_with_shared_runner_options(
         config,
         prefetched,
-        ParallelDiscoveryOptions { fresh, emit_mid_batch: false },
-        dummy_mid,
+        ParallelDiscoveryOptions { fresh, emit_mid_batch: false, no_mux: false },
     )
+}
+
+pub fn discover_all_parallel_with_options(
+    config: cradle_core.CradleConfig,
+    prefetched: Option<PrefetchedLocalAdb>,
+    options: ParallelDiscoveryOptions,
+) -> cradle_core.ListOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, RenameNoClobberSys } {
+    let env = capture_worker_env()
+    provide { SharedRunner.Worker(env) } {
+        discover_all_parallel_with_shared_runner_options(config, prefetched, options)
+    }
 }
 
 pub fn discover_all_parallel_with_prefetched(
     config: cradle_core.CradleConfig,
     prefetched: Option<PrefetchedLocalAdb>,
     fresh: bool,
-) -> cradle_core.ListOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
-    let env = capture_worker_env()
-    provide { SharedRunner.Worker(env) } {
-        discover_all_parallel_with_shared_runner(config, prefetched, fresh)
-    }
+) -> cradle_core.ListOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, RenameNoClobberSys } {
+    discover_all_parallel_with_options(config, prefetched, ParallelDiscoveryOptions { fresh, emit_mid_batch: false, no_mux: false })
 }
 
 pub fn discover_all_parallel_fresh(
     config: cradle_core.CradleConfig,
     fresh: bool,
-) -> cradle_core.ListOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
-    discover_all_parallel_with_prefetched(config, .None, fresh)
+) -> cradle_core.ListOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, RenameNoClobberSys } {
+    discover_all_parallel_with_options(config, .None, ParallelDiscoveryOptions { fresh, emit_mid_batch: false, no_mux: false })
 }
 
 pub fn discover_all_parallel(
     config: cradle_core.CradleConfig,
-) -> cradle_core.ListOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
-    discover_all_parallel_with_prefetched(config, .None, false)
+    no_mux: bool = false,
+) -> cradle_core.ListOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, RenameNoClobberSys } {
+    discover_all_parallel_with_options(config, .None, ParallelDiscoveryOptions { fresh: false, emit_mid_batch: false, no_mux })
 }
 
 priv struct ToolSpec {
@@ -1445,8 +1478,12 @@ priv fn probe_tool(spec: ToolSpec) -> cradle_core.ToolCheck needs { Runner } {
     cradle_core.ToolCheck { name: spec.label.clone(), available: true, role: spec.role.clone(), detail }
 }
 
-priv fn probe_hydraulics_doctor_raw() -> CmdResult needs { Runner } {
-    let args: Vec<str> = ["doctor", "--json"]
+priv fn probe_hydraulics_doctor_raw(no_mux: bool = false) -> CmdResult needs { Runner } {
+    let args: Vec<str> = if effective_mux_disabled(no_mux) {
+        ["doctor", "--no-mux", "--json"]
+    } else {
+        ["doctor", "--json"]
+    }
     Runner.run("hydraulics", move args, 1500)
 }
 
@@ -1630,7 +1667,7 @@ priv fn probe_doctor_peer(peer: str, timeout_ms: u64, ctl_dir: Option<str>) -> c
     }
 }
 
-pub fn run_doctor(config: cradle_core.CradleConfig) -> cradle_core.DoctorOutput needs { Runner } {
+pub fn run_doctor(config: cradle_core.CradleConfig, no_mux: bool = false) -> cradle_core.DoctorOutput needs { Runner } {
     let cfg_path = config_path()
     let cfg_exists = Runner.file_exists(cfg_path)
     let specs = doctor_tool_specs(resolve_adb_bin(), resolve_emulator_bin())
@@ -1648,8 +1685,8 @@ pub fn run_doctor(config: cradle_core.CradleConfig) -> cradle_core.DoctorOutput 
     let adb_ok = tools[0].available
     let hyd_ok = tools[1].available
     let xc_ok = tools[3].available
-    let hyd_doc_res: Option<CmdResult> = if hyd_ok { .Some(probe_hydraulics_doctor_raw()) } else { .None }
-    let direct_mux = probe_hydraulics_mux_doctor_check()
+    let hyd_doc_res: Option<CmdResult> = if hyd_ok { .Some(probe_hydraulics_doctor_raw(no_mux)) } else { .None }
+    let direct_mux = probe_hydraulics_mux_doctor_check(no_mux)
     let (usb_check, server_check, mux_check) = format_hydraulics_doctor_checks(hyd_doc_res, adb_ok, hyd_ok, move direct_mux)
     tools.push(usb_check)
     if server_check is .Some(sc) {
@@ -1683,6 +1720,7 @@ pub fn run_doctor(config: cradle_core.CradleConfig) -> cradle_core.DoctorOutput 
 priv fn run_doctor_parallel_with_shared_runner_and_mux(
     config: cradle_core.CradleConfig,
     move prefetched_mux: Option<cradle_core.ToolCheck>,
+    no_mux: bool = false,
 ) -> cradle_core.DoctorOutput needs { SharedRunner, std.tasks.Tasks } {
     let (cfg_path, cfg_exists, adb_bin, emu_bin, ctl_dir) = provide { Runner.FromShared } {
         let cp = config_path()
@@ -1752,10 +1790,10 @@ priv fn run_doctor_parallel_with_shared_runner_and_mux(
                             let check = probe_tool(spec)
                             std.sync.Shared.with_mutex(tc, |mut vec| { vec.push((idx, move check)) })
                         } else if idx == tool_count {
-                            let doc_res = probe_hydraulics_doctor_raw()
+                            let doc_res = probe_hydraulics_doctor_raw(no_mux)
                             std.sync.Shared.with_mutex(hc, |mut vec| { vec.push(move doc_res) })
                         } else if idx == tool_count + 1u64 {
-                            if probe_hydraulics_mux_doctor_check() is .Some(mchk) {
+                            if probe_hydraulics_mux_doctor_check(no_mux) is .Some(mchk) {
                                 std.sync.Shared.with_mutex(mc, |mut vec| { vec.push(move mchk) })
                             }
                         } else {
@@ -1885,17 +1923,19 @@ priv fn run_doctor_parallel_with_shared_runner_and_mux(
 
 pub fn run_doctor_parallel_with_shared_runner(
     config: cradle_core.CradleConfig,
+    no_mux: bool = false,
 ) -> cradle_core.DoctorOutput needs { SharedRunner, std.tasks.Tasks } {
-    run_doctor_parallel_with_shared_runner_and_mux(config, .None)
+    run_doctor_parallel_with_shared_runner_and_mux(config, .None, no_mux)
 }
 
 pub fn run_doctor_parallel(
     config: cradle_core.CradleConfig,
-) -> cradle_core.DoctorOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
-    let direct_mux = probe_hydraulics_mux_doctor_check()
+    no_mux: bool = false,
+) -> cradle_core.DoctorOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, RenameNoClobberSys } {
+    let direct_mux = probe_hydraulics_mux_doctor_check(no_mux)
     let env = capture_worker_env()
     provide { SharedRunner.Worker(env) } {
-        run_doctor_parallel_with_shared_runner_and_mux(config, move direct_mux)
+        run_doctor_parallel_with_shared_runner_and_mux(config, move direct_mux, no_mux)
     }
 }
 
@@ -2021,7 +2061,7 @@ priv fn build_hydraulics_rpc_args_with_trailing(
 
 priv fn run_hydraulics_rpc(t: cradle_core.Target, move prefix_args: Vec<str>, timeout_ms: u64, no_mux: bool) -> CmdResult needs { Runner } fails { ProviderError } {
     validate_hydraulics_subprocess_adb_endpoint(t.peer)?
-    let eff_no_mux = no_mux || Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1")
+    let eff_no_mux = effective_mux_disabled(no_mux)
     let args = build_hydraulics_rpc_args(t, prefix_args.view_of(), eff_no_mux)
     Runner.run("hydraulics", move args, timeout_ms)
 }
@@ -2034,9 +2074,262 @@ priv fn run_hydraulics_rpc_with_trailing(
     no_mux: bool,
 ) -> CmdResult needs { Runner } fails { ProviderError } {
     validate_hydraulics_subprocess_adb_endpoint(t.peer)?
-    let eff_no_mux = no_mux || Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1")
+    let eff_no_mux = effective_mux_disabled(no_mux)
     let args = build_hydraulics_rpc_args_with_trailing(t, prefix_args.view_of(), trailing_args.view_of(), eff_no_mux)
     Runner.run("hydraulics", move args, timeout_ms)
+}
+
+priv fn extract_ios_pilot_udid(raw_json: str) -> Option<str> {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed: Option<Option<str>> = try {
+        let c = std.json.Cursor.new(trimmed)
+        if c.kind()? != .Object {
+            return .None
+        }
+        match c.get_field("ok")? {
+            .Some(ok_c) => {
+                if ok_c.kind()? != .Bool || !ok_c.as_bool()? {
+                    return .None
+                }
+            }
+            .None => ()
+        }
+        let from_data: Option<str> = match c.get_field("data")? {
+            .Some(dc) => {
+                if dc.kind()? == .Object {
+                    dc.opt_str("udid")?
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        match from_data {
+            .Some(u) => {
+                let tu = u.trim()
+                if !tu.is_empty() { .Some(tu) } else { .None }
+            }
+            .None => match c.opt_str("udid")? {
+                .Some(u) => {
+                    let tu = u.trim()
+                    if !tu.is_empty() { .Some(tu) } else { .None }
+                }
+                .None => .None
+            }
+        }
+    }
+    match parsed {
+        .Some(v) => v
+        .None => .None
+    }
+}
+
+priv fn check_ios_pilot_up_ok_field(raw_json: str) fails { ProviderError } {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") {
+        return ()
+    }
+    let bad_detail: Option<str> = try {
+        let c = std.json.Cursor.new(trimmed)
+        if c.kind()? != .Object {
+            return ()
+        }
+        match c.get_field("ok")? {
+            .Some(ok_c) => {
+                if ok_c.kind()? != .Bool || !ok_c.as_bool()? {
+                    let err_msg = match c.opt_str("error")? {
+                        .Some(s) if !s.trim().is_empty() => s.trim()
+                        _ => match c.opt_str("message")? {
+                            .Some(s) if !s.trim().is_empty() => s.trim()
+                            _ => trimmed.clone()
+                        }
+                    }
+                    err_msg
+                } else {
+                    ""
+                }
+            }
+            .None => ""
+        }
+    }
+    if bad_detail is .Some(msg) {
+        if !msg.is_empty() {
+            fail err_exec_failed("ios-pilot", "ios-pilot up returned ok=false: $msg")
+        }
+    }
+}
+
+priv fn check_ios_pilot_udid_output(t: cradle_core.Target, stdout: str) fails { ProviderError } {
+    if t.serial.is_empty() {
+        fail err_exec_failed("ios-pilot", "target '${t.name}' has no UDID; refusing to dispatch to unverified physical iOS device")
+    }
+    match extract_ios_pilot_udid(stdout) {
+        .None => fail err_exec_failed("ios-pilot", "ios-pilot info did not report an active device UDID; refusing to dispatch to unverified target '${t.name}' (${t.serial})"),
+        .Some(actual) => {
+            if actual != t.serial {
+                fail err_exec_failed("ios-pilot", "ios-pilot session is bound to UDID '$actual', not target '${t.name}' (${t.serial}); run 'ios-pilot down' and 'ios-pilot up --udid ${t.serial}' first")
+            }
+        }
+    }
+}
+
+priv fn verify_ios_pilot_udid_binding(t: cradle_core.Target) needs { Runner } fails { ProviderError } {
+    let info_args: Vec<str> = ["info"]
+    let res = Runner.run("ios-pilot", move info_args, 5000)
+    if res.missing { fail err_not_installed("ios-pilot") }
+    if res.timed_out { fail err_timed_out("ios-pilot") }
+    if res.exit_code != 0 {
+        let detail = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+        fail err_command_failed("ios-pilot", res.exit_code, detail)
+    }
+    check_ios_pilot_udid_output(t, res.stdout)?
+}
+
+priv fn is_printable_ascii(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b < 0x20u8 || b > 0x7Eu8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn resolve_comparable_file_path(p: str) -> Option<str> needs { Runner } {
+    if p.is_empty() || cradle_core.has_ascii_ctl_byte(p) {
+        return .None
+    }
+    if Runner.canonicalize_path(p) is .Some(canon) {
+        return .Some(canon)
+    }
+    let .Some((norm_parent, file_name)) = cradle_core.normalize_abs_file_path(p) else {
+        return .None
+    }
+    let canon_parent = match Runner.canonicalize_dir(norm_parent) {
+        .Some(cp) => cp
+        .None => norm_parent
+    }
+    .Some(join_abs_child(canon_parent, file_name))
+}
+
+priv fn paths_resolve_same(a: str, b: str) -> bool needs { Runner } {
+    if a == b {
+        return true
+    }
+    match (resolve_comparable_file_path(a), resolve_comparable_file_path(b)) {
+        (.Some(ca), .Some(cb)) => ca == cb
+        _ => false
+    }
+}
+
+priv fn validate_strict_json_object_text(raw: str, label: str, prog: str) -> str fails { ProviderError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail err_command_failed(prog, 1, "empty $label output")
+    }
+    let probe = std.json.Cursor.new(trimmed)
+    let root_kind = probe.kind() catch {
+        std.json.Bad { .. } => fail err_command_failed(prog, 1, "$label returned malformed JSON"),
+    }
+    if !(root_kind is .Object) {
+        fail err_command_failed(prog, 1, "$label did not return a JSON object")
+    }
+    probe.skip_value() catch {
+        std.json.Bad { .. } => fail err_command_failed(prog, 1, "$label returned malformed JSON"),
+    }
+    if !probe.at_end() {
+        fail err_command_failed(prog, 1, "$label returned trailing data after JSON object")
+    }
+    trimmed
+}
+
+priv fn build_ios_sim_log_args(
+    serial: str,
+    options: cradle_core.LogcatOptions,
+    now_ms: u64,
+) -> Vec<str> {
+    let last_arg = if !options.has_since_ms {
+        "30s"
+    } else {
+        let delta_ms = if now_ms > options.since_ms { now_ms - options.since_ms } else { 1_000u64 }
+        let raw_secs = (delta_ms + 999u64) / 1_000u64
+        let secs = if raw_secs < 1u64 { 1u64 } else if raw_secs > 86_400u64 { 86_400u64 } else { raw_secs }
+        "${secs}s"
+    }
+    let lvl = std.text.upper(options.level.trim())
+    let args: Vec<str> = ["simctl", "spawn", serial.clone(), "log", "show", "--last", last_arg, "--style", "compact"]
+    if lvl == "V" || lvl == "D" {
+        args.push("--debug")
+        args.push("--info")
+    } else if lvl == "I" {
+        args.push("--info")
+    }
+    let pred_parts: Vec<str> = Vec.new<str>()
+    if options.has_pid || options.pid != 0u32 {
+        pred_parts.push("processID == ${options.pid}")
+    }
+    if lvl == "E" {
+        pred_parts.push("(messageType == error OR messageType == fault)")
+    } else if lvl == "F" {
+        pred_parts.push("messageType == fault")
+    }
+    if !pred_parts.is_empty() {
+        args.push("--predicate")
+        args.push(std.text.join(pred_parts, " AND "))
+    }
+    args
+}
+
+priv fn log_level_rank(lvl: str) -> u8 {
+    match lvl {
+        "V" => 0u8
+        "D" => 1u8
+        "I" => 2u8
+        "W" => 3u8
+        "E" => 4u8
+        "F" => 5u8
+        _ => 0u8
+    }
+}
+
+priv fn compact_log_line_level_rank(line: str) -> Option<u8> {
+    let parts = line.trim().split(" ")
+    let idx: u64 = 0u64
+    let seen_tokens: u64 = 0u64
+    while idx < parts.len() {
+        let tok = parts[idx].trim()
+        if !tok.is_empty() {
+            seen_tokens += 1u64
+            if tok == "D" || tok == "Db" { return .Some(1u8) }
+            if tok == "I" || tok == "Df" { return .Some(2u8) }
+            if tok == "W" { return .Some(3u8) }
+            if tok == "E" { return .Some(4u8) }
+            if tok == "F" || tok == "Ft" { return .Some(5u8) }
+            if seen_tokens >= 4u64 {
+                break
+            }
+        }
+        idx += 1u64
+    }
+    .None
+}
+
+priv fn compact_log_line_matches_level(line: str, req_level: str) -> bool {
+    let lvl = std.text.upper(req_level.trim())
+    if lvl.is_empty() || lvl == "V" || lvl == "D" {
+        return true
+    }
+    let min_rank = log_level_rank(lvl)
+    match compact_log_line_level_rank(line) {
+        .Some(r) => r >= min_rank
+        .None => true
+    }
 }
 
 priv fn is_android_target(t: cradle_core.Target) -> bool {
@@ -2643,10 +2936,10 @@ pub fn discover_local_android(config: cradle_core.CradleConfig) -> cradle_core.L
     list
 }
 
-priv fn discover_peer_adb_fast(peer: str, config: cradle_core.CradleConfig) -> cradle_core.ListOutput needs { Runner } {
+priv fn discover_peer_adb_fast(peer: str, config: cradle_core.CradleConfig, no_mux: bool = false) -> cradle_core.ListOutput needs { Runner } {
     let targets = Vec.new<cradle_core.Target>()
     let warnings = Vec.new<str>()
-    probe_ssh_peer_adb(peer, config.peer_timeout_ms, mut targets, mut warnings)
+    probe_ssh_peer_adb(peer, config.peer_timeout_ms, mut targets, mut warnings, no_mux)
     enrich_hardware_ids(mut targets)
     cradle_core.apply_aliases(mut targets, config.aliases)
     cradle_core.assign_unique_slugs(mut targets)
@@ -2706,7 +2999,7 @@ priv fn is_subset_invariant_peer_match(query: str, target: cradle_core.Target) -
     !q.is_empty() && target.serial == q
 }
 
-pub fn resolve_target_local_first(config: cradle_core.CradleConfig, query: str, route_filter: str) -> cradle_core.Target needs { Runner } fails { cradle_core.TargetError } {
+pub fn resolve_target_local_first(config: cradle_core.CradleConfig, query: str, route_filter: str, no_mux: bool = false) -> cradle_core.Target needs { Runner } fails { cradle_core.TargetError } {
     let rf = lower_ascii(route_filter.trim())
     let prefetched: Option<PrefetchedLocalAdb> = .None
     if rf.is_empty() || rf == "local" || rf == "usb" {
@@ -2724,7 +3017,7 @@ pub fn resolve_target_local_first(config: cradle_core.CradleConfig, query: str, 
         prefetched = .Some(local_raw)
     } else if !is_reserved_route_filter(rf) {
         if find_configured_peer(config, rf) is .Some(peer) {
-            let peer_list = discover_peer_adb_fast(peer, config)
+            let peer_list = discover_peer_adb_fast(peer, config, no_mux)
             let peer_hit: Option<cradle_core.Target> = try {
                 cradle_core.resolve_target_with_route(peer_list, query, route_filter)?
             }
@@ -2737,7 +3030,7 @@ pub fn resolve_target_local_first(config: cradle_core.CradleConfig, query: str, 
             }
         }
     }
-    let full = discover_all_with_prefetched_local_adb(config, prefetched)
+    let full = discover_all_with_prefetched_local_adb(config, prefetched, no_mux)
     cradle_core.resolve_target_with_route(full, query, route_filter)?
 }
 
@@ -3082,6 +3375,9 @@ pub fn boot_target(t: cradle_core.Target, dry_run: bool) -> cradle_core.ActionOu
     }
 
     if t.transport == "ios-usb" {
+        if t.serial.trim().is_empty() {
+            fail err_exec_failed("ios-pilot", "target '${t.name}' has no UDID; refusing to boot unverified physical iOS device")
+        }
         // Local physical iOS on macOS: use built-in QuickTime Player if ios-pilot is absent.
         if t.peer.is_empty() && Runner.file_exists("/System/Applications/QuickTime Player.app") {
             return open_quicktime_mirror(t, dry_run)?
@@ -3092,6 +3388,8 @@ pub fn boot_target(t: cradle_core.Target, dry_run: bool) -> cradle_core.ActionOu
             args.push("--ssh")
             args.push(t.peer.clone())
         }
+        args.push("--udid")
+        args.push(t.serial.clone())
         let preview = format_cmd("ios-pilot", args.view_of())
         if dry_run {
             return cradle_core.ActionOutput { ok: true, action: "boot", target: t.name.clone(), command: preview, message: "dry-run: would start ios-pilot daemon for ${t.name}" }
@@ -3099,7 +3397,21 @@ pub fn boot_target(t: cradle_core.Target, dry_run: bool) -> cradle_core.ActionOu
         let res = Runner.run("ios-pilot", move args, 15000)
         if res.missing { fail err_not_installed("ios-pilot") }
         if res.timed_out { fail err_timed_out("ios-pilot") }
-        if res.exit_code != 0 { fail err_command_failed("ios-pilot", res.exit_code, res.stderr) }
+        if res.exit_code != 0 {
+            let detail = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+            fail err_command_failed("ios-pilot", res.exit_code, detail)
+        }
+        check_ios_pilot_up_ok_field(res.stdout)?
+        match extract_ios_pilot_udid(res.stdout) {
+            .Some(actual) => {
+                if actual != t.serial {
+                    fail err_exec_failed("ios-pilot", "ios-pilot session is already bound to UDID '$actual', not target '${t.name}' (${t.serial}); run 'ios-pilot down' and 'ios-pilot up --udid ${t.serial}' first")
+                }
+            }
+            .None => {
+                verify_ios_pilot_udid_binding(t)?
+            }
+        }
         return cradle_core.ActionOutput { ok: true, action: "boot", target: t.name.clone(), command: preview, message: "started ios-pilot session for ${t.name}" }
     }
 
@@ -3300,6 +3612,15 @@ priv fn adb_am_start_failure(stdout: str, stderr: str) -> Option<str> {
 
 pub fn open_deeplink(t: cradle_core.Target, url: str, options: cradle_core.ActionOptions) -> cradle_core.ActionOutput needs { Runner } fails { ProviderError, cradle_core.TargetError } {
     cradle_core.check_owner_guard(t, options.force)?
+    if !cradle_core.is_valid_open_url(url) {
+        fail err_exec_failed("open", "invalid URL '$url' (must have a valid RFC 3986 scheme without whitespace or control characters)")
+    }
+    if t.transport == "ios-usb" {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "open_url is not supported on physical iOS via ios-pilot; use an iOS simulator (xcrun simctl openurl) or Android target",
+        }
+    }
     cradle_core.check_capability(t, "open")?
 
     if t.transport == "ios-sim" {
@@ -3547,7 +3868,9 @@ pub fn read_logs(t: cradle_core.Target, lines: u64, app_filter: str) -> str need
             return dc_res.stdout
         }
         if res.missing { fail err_not_installed("ios-pilot") }
+        if res.timed_out { fail err_timed_out("ios-pilot") }
         if res.exit_code != 0 { fail err_command_failed("ios-pilot", res.exit_code, res.stderr) }
+        check_ios_pilot_udid_output(t, res.stdout)?
         return res.stdout
     }
     if t.transport == "ios-sim" {
@@ -3919,82 +4242,189 @@ pub fn capture_screenshot_detailed(
     } else if norm_opts.no_adb_fallback {
         fail err_exec_failed("shot", "hydraulics-only screenshot is only supported on Android absolute paths")
     } else if custom {
-        fail err_exec_failed("shot", "custom format/max-size/crop/annotate/node/diff-against is only supported on Android absolute paths via hydraulics")
+        let is_ios_target = t.transport == "ios-sim" || t.transport == "ios-usb"
+        let ios_diff_only = is_ios_target
+            && !norm_opts.diff_against.is_empty()
+            && fmt == "png"
+            && norm_opts.max_size == 0u16
+            && norm_opts.crop.is_empty()
+            && !norm_opts.annotate
+            && norm_opts.node.is_empty()
+        if !ios_diff_only {
+            if is_ios_target {
+                fail cradle_core.TargetError {
+                    kind: .Unsupported,
+                    message: "screenshot --format(non-png)/--max-size/--crop/--annotate/--node is only supported on Android targets via hydraulics (iOS supports PNG and --diff-against)",
+                }
+            }
+            fail err_exec_failed("shot", "custom format/max-size/crop/annotate/node/diff-against is only supported on Android absolute paths via hydraulics")
+        }
     }
 
+    let ios_t0_ns = if !options.dry_run && (t.transport == "ios-sim" || t.transport == "ios-usb") {
+        Runner.now_ns()
+    } else {
+        0u64
+    }
+    let ios_diff_mode = !options.dry_run && (t.transport == "ios-sim" || t.transport == "ios-usb") && !norm_opts.diff_against.is_empty()
+    let pre_decoded_baseline: Option<cradle_core.DecodedRgbaImage> = .None
+    let stage_path = ""
+    let capture_target_path = out_path.clone()
+    if ios_diff_mode {
+        if paths_resolve_same(out_path, norm_opts.diff_against) {
+            fail err_invalid_args("screenshot output path '$out_path' matches --diff-against baseline '${norm_opts.diff_against}'; choose a distinct output path")
+        }
+        let prev_bytes = match Runner.read_file_bytes(norm_opts.diff_against, 67_108_864u64) {
+            .Ok(b) => b
+            .Err(e) => fail e
+        }
+        let decoded_prev = match cradle_core.decode_png_rgba(prev_bytes.view_of()) {
+            .Ok(img) => img
+            .Err(msg) => fail err_command_failed("shot", 1, "invalid baseline PNG '${norm_opts.diff_against}': $msg")
+        }
+        pre_decoded_baseline = .Some(decoded_prev)
+        let ts = Runner.now_ns()
+        let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
+        stage_path = match cradle_core.normalize_abs_file_path(out_path) {
+            .Some((parent_dir, _)) => join_abs_child(parent_dir, ".cradle-shot-stage-${ts}-${rand_hex}.png")
+            .None => "${out_path}.cradle-stage-${ts}-${rand_hex}.tmp"
+        }
+        capture_target_path = stage_path.clone()
+    }
     let cmd_preview = Vec.new<str>()
-    if t.transport == "ios-usb" {
-        let args: Vec<str> = ["shot", out_path.clone()]
-        cmd_preview = format_cmd("ios-pilot", args.view_of())
-        if options.dry_run {
-            let out = cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
-            return (std.json.encode(out), out)
-        }
-        let res = Runner.run("ios-pilot", move args, 8000)
-        if res.missing && t.peer.is_empty() {
-            let pmd_args: Vec<str> = ["developer", "dvt", "screenshot", out_path.clone(), "--udid", t.serial.clone()]
-            cmd_preview = format_cmd("pymobiledevice3", pmd_args.view_of())
-            let pmd_res = Runner.run("pymobiledevice3", move pmd_args, 8000)
-            if pmd_res.missing { fail err_not_installed("ios-pilot or pymobiledevice3") }
-            if pmd_res.timed_out { fail err_timed_out("pymobiledevice3") }
-            if pmd_res.exit_code != 0 { fail err_command_failed("pymobiledevice3", pmd_res.exit_code, pmd_res.stderr) }
+    let ios_cap_res: Result<(), ProviderError> = try {
+        if t.transport == "ios-usb" {
+            let args: Vec<str> = ["shot", capture_target_path.clone()]
+            cmd_preview = format_cmd("ios-pilot", args.view_of())
+            if options.dry_run {
+                let preview_args: Vec<str> = ["shot", out_path.clone()]
+                let dry_preview = format_cmd("ios-pilot", preview_args.view_of())
+                let out = cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: dry_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+                return (std.json.encode(out), out)
+            }
+            let info_args: Vec<str> = ["info"]
+            let info_res = Runner.run("ios-pilot", move info_args, 5000)
+            if info_res.missing && t.peer.is_empty() {
+                let pmd_args: Vec<str> = ["developer", "dvt", "screenshot", capture_target_path.clone(), "--udid", t.serial.clone()]
+                cmd_preview = format_cmd("pymobiledevice3", pmd_args.view_of())
+                let pmd_res = Runner.run("pymobiledevice3", move pmd_args, 8000)
+                if pmd_res.missing { fail err_not_installed("ios-pilot or pymobiledevice3") }
+                if pmd_res.timed_out { fail err_timed_out("pymobiledevice3") }
+                if pmd_res.exit_code != 0 { fail err_command_failed("pymobiledevice3", pmd_res.exit_code, pmd_res.stderr) }
+            } else {
+                if info_res.missing { fail err_not_installed("ios-pilot") }
+                if info_res.timed_out { fail err_timed_out("ios-pilot") }
+                if info_res.exit_code != 0 {
+                    let detail = if !info_res.stderr.trim().is_empty() { info_res.stderr } else { info_res.stdout }
+                    fail err_command_failed("ios-pilot", info_res.exit_code, detail)
+                }
+                check_ios_pilot_udid_output(t, info_res.stdout)?
+                let res = Runner.run("ios-pilot", move args, 8000)
+                if res.missing { fail err_not_installed("ios-pilot") }
+                if res.timed_out { fail err_timed_out("ios-pilot") }
+                if res.exit_code != 0 { fail err_command_failed("ios-pilot", res.exit_code, res.stderr) }
+            }
+        } else if t.transport == "ios-sim" {
+            let args = Vec.new<str>()
+            let prog = if t.peer.is_empty() { "xcrun" } else { "ssh" }
+            if t.peer.is_empty() {
+                args.push("simctl")
+                args.push("io")
+                args.push(t.serial.clone())
+                args.push("screenshot")
+                args.push("-")
+            } else {
+                let remote_argv: Vec<str> = ["xcrun", "simctl", "io", t.serial.clone(), "screenshot", "-"]
+                push_ssh_base_args(mut args, "3", ssh_control_dir())
+                args.push("--")
+                args.push(t.peer.clone())
+                args.push(join_ssh_argv(remote_argv.view_of()))
+            }
+            cmd_preview = format_cmd(prog, args.view_of())
+            if options.dry_run {
+                let out = cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+                return (std.json.encode(out), out)
+            }
+            let res = Runner.run_to_file(prog, move args, capture_target_path, 8000)
+            if res.missing { fail err_not_installed(prog) }
+            if res.timed_out { fail err_timed_out(prog) }
+            if res.exit_code != 0 { fail err_command_failed(prog, res.exit_code, res.stderr) }
+        } else if t.peer.is_empty() {
+            let args: Vec<str> = ["-s", t.serial.clone(), "exec-out", "screencap", "-p"]
+            cmd_preview = format_cmd("adb", args.view_of())
+            if options.dry_run {
+                let out = cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+                return (std.json.encode(out), out)
+            }
+            let res = Runner.run_to_file(resolve_adb_bin(), move args, out_path, 8000)
+            if res.missing { fail err_not_installed("adb") }
+            if res.timed_out { fail err_timed_out("adb") }
+            if res.exit_code != 0 { fail err_command_failed("adb", res.exit_code, res.stderr) }
         } else {
-            if res.missing { fail err_not_installed("ios-pilot") }
-            if res.timed_out { fail err_timed_out("ios-pilot") }
-            if res.exit_code != 0 { fail err_command_failed("ios-pilot", res.exit_code, res.stderr) }
-        }
-    } else if t.transport == "ios-sim" {
-        let args = Vec.new<str>()
-        let prog = if t.peer.is_empty() { "xcrun" } else { "ssh" }
-        if t.peer.is_empty() {
-            args.push("simctl")
-            args.push("io")
-            args.push(t.serial.clone())
-            args.push("screenshot")
-            args.push("-")
-        } else {
-            let remote_argv: Vec<str> = ["xcrun", "simctl", "io", t.serial.clone(), "screenshot", "-"]
+            let remote_argv: Vec<str> = ["sh", "-c", "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; exec adb -s \"$$0\" exec-out screencap -p", t.serial.clone()]
+            let args = Vec.new<str>()
             push_ssh_base_args(mut args, "3", ssh_control_dir())
             args.push("--")
             args.push(t.peer.clone())
             args.push(join_ssh_argv(remote_argv.view_of()))
+            cmd_preview = format_cmd("ssh", args.view_of())
+            if options.dry_run {
+                let out = cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
+                return (std.json.encode(out), out)
+            }
+            let res = Runner.run_to_file("ssh", move args, out_path, 8000)
+            if res.missing { fail err_not_installed("ssh") }
+            if res.timed_out { fail err_timed_out("ssh") }
+            if res.exit_code != 0 { fail err_command_failed("ssh", res.exit_code, res.stderr) }
         }
-        cmd_preview = format_cmd(prog, args.view_of())
-        if options.dry_run {
-            let out = cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
-            return (std.json.encode(out), out)
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if ios_cap_res is .Err(e) {
+        if !stage_path.is_empty() {
+            Runner.remove_file_quiet(stage_path)
         }
-        let res = Runner.run_to_file(prog, move args, out_path, 8000)
-        if res.missing { fail err_not_installed(prog) }
-        if res.timed_out { fail err_timed_out(prog) }
-        if res.exit_code != 0 { fail err_command_failed(prog, res.exit_code, res.stderr) }
-    } else if t.peer.is_empty() {
-        let args: Vec<str> = ["-s", t.serial.clone(), "exec-out", "screencap", "-p"]
-        cmd_preview = format_cmd("adb", args.view_of())
-        if options.dry_run {
-            let out = cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
-            return (std.json.encode(out), out)
+        fail e
+    }
+
+    if ios_diff_mode {
+        let .Some(prev_img) = pre_decoded_baseline else {
+            Runner.remove_file_quiet(stage_path)
+            fail err_exec_failed("shot", "internal error: missing decoded baseline image")
         }
-        let res = Runner.run_to_file(resolve_adb_bin(), move args, out_path, 8000)
-        if res.missing { fail err_not_installed("adb") }
-        if res.timed_out { fail err_timed_out("adb") }
-        if res.exit_code != 0 { fail err_command_failed("adb", res.exit_code, res.stderr) }
-    } else {
-        let remote_argv: Vec<str> = ["sh", "-c", "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; exec adb -s \"$$0\" exec-out screencap -p", t.serial.clone()]
-        let args = Vec.new<str>()
-        push_ssh_base_args(mut args, "3", ssh_control_dir())
-        args.push("--")
-        args.push(t.peer.clone())
-        args.push(join_ssh_argv(remote_argv.view_of()))
-        cmd_preview = format_cmd("ssh", args.view_of())
-        if options.dry_run {
-            let out = cradle_core.ActionOutput { ok: true, action: "shot", target: t.name.clone(), command: cmd_preview, message: "dry-run: would save screenshot of ${t.name} to $out_path" }
-            return (std.json.encode(out), out)
+        let curr_res: Result<Vec<u8>, ProviderError> = Runner.read_file_bytes(stage_path, 67_108_864u64)
+        let curr_bytes = match curr_res {
+            .Ok(b) => b
+            .Err(e) => {
+                Runner.remove_file_quiet(stage_path)
+                fail e
+            }
         }
-        let res = Runner.run_to_file("ssh", move args, out_path, 8000)
-        if res.missing { fail err_not_installed("ssh") }
-        if res.timed_out { fail err_timed_out("ssh") }
-        if res.exit_code != 0 { fail err_command_failed("ssh", res.exit_code, res.stderr) }
+        let curr_len = curr_bytes.len()
+        let curr_img = match cradle_core.decode_png_rgba(curr_bytes.view_of()) {
+            .Ok(img) => img
+            .Err(msg) => {
+                Runner.remove_file_quiet(stage_path)
+                fail err_command_failed("shot", 1, msg)
+            }
+        }
+        let diff = cradle_core.compute_rgba_visual_diff(prev_img, curr_img, norm_opts.diff_threshold)
+        let pub_res: Result<(), ProviderError> = try {
+            Runner.rename_file_replace(stage_path, out_path)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if pub_res is .Err(e) {
+            Runner.remove_file_quiet(stage_path)
+            fail e
+        }
+        let elapsed_ms = elapsed_ms_since(ios_t0_ns, Runner.now_ns())
+        let raw_json = cradle_core.format_platform_shot_diff_json(out_path, diff.width, diff.height, "png", curr_len, elapsed_ms, diff)
+        let msg = "saved screenshot of ${t.name} to $out_path"
+        let out = finish_screenshot(t, out_path, options.to_shelf, move cmd_preview, msg)?
+        return (raw_json, out)
     }
 
     let msg = "saved screenshot of ${t.name} to $out_path"
@@ -4560,6 +4990,34 @@ pub fn input_tap(t: cradle_core.Target, x: i32, y: i32, options: cradle_core.Act
     if x < 0 || y < 0 {
         fail err_exec_failed("tap", "coordinates must be >= 0 (got $x, $y)")
     }
+    if t.transport == "ios-usb" {
+        let args: Vec<str> = ["tap", "$x", "$y"]
+        let preview = format_cmd("ios-pilot", args.view_of())
+        if options.dry_run {
+            return cradle_core.ActionOutput {
+                ok: true,
+                action: "tap",
+                target: t.name.clone(),
+                command: preview,
+                message: "dry-run: would tap ($x, $y) on ${t.name}",
+            }
+        }
+        verify_ios_pilot_udid_binding(t)?
+        let res = Runner.run("ios-pilot", move args, 5000)
+        if res.missing { fail err_not_installed("ios-pilot") }
+        if res.timed_out { fail err_timed_out("ios-pilot") }
+        if res.exit_code != 0 {
+            let detail = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+            fail err_command_failed("ios-pilot", res.exit_code, detail)
+        }
+        return cradle_core.ActionOutput {
+            ok: true,
+            action: "tap",
+            target: t.name.clone(),
+            command: preview,
+            message: "tapped ($x, $y) on ${t.name} (via ios-pilot)",
+        }
+    }
     let prefix: Vec<str> = ["input", "tap", "$x", "$y"]
     let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of(), options.no_mux).view_of())
     if options.dry_run {
@@ -4713,6 +5171,37 @@ pub fn input_text(t: cradle_core.Target, text: str, options: cradle_core.ActionO
     if has_nul_byte(text) {
         fail err_exec_failed("type", "text must not contain NUL bytes")
     }
+    if t.transport == "ios-usb" {
+        if !is_printable_ascii(text) {
+            fail err_exec_failed("type", "physical iOS type_text via ios-pilot supports printable ASCII (0x20..=0x7E) only")
+        }
+        let args: Vec<str> = ["type", "--", text.clone()]
+        let preview = format_cmd("ios-pilot", args.view_of())
+        if options.dry_run {
+            return cradle_core.ActionOutput {
+                ok: true,
+                action: "type",
+                target: t.name.clone(),
+                command: preview,
+                message: "dry-run: would type ${text.len()} byte(s) on ${t.name}",
+            }
+        }
+        verify_ios_pilot_udid_binding(t)?
+        let res = Runner.run("ios-pilot", move args, 8000)
+        if res.missing { fail err_not_installed("ios-pilot") }
+        if res.timed_out { fail err_timed_out("ios-pilot") }
+        if res.exit_code != 0 {
+            let detail = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+            fail err_command_failed("ios-pilot", res.exit_code, detail)
+        }
+        return cradle_core.ActionOutput {
+            ok: true,
+            action: "type",
+            target: t.name.clone(),
+            command: preview,
+            message: "typed ${text.len()} byte(s) on ${t.name} (via ios-pilot)",
+        }
+    }
     let prefix: Vec<str> = ["input", "text"]
     let trailing: Vec<str> = [text.clone()]
     let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args_with_trailing(t, prefix.view_of(), trailing.view_of(), options.no_mux).view_of())
@@ -4787,6 +5276,34 @@ pub fn input_key(t: cradle_core.Target, key_spec: str, options: cradle_core.Acti
     let k = key_spec.trim()
     if !is_valid_key_spec(k) {
         fail err_exec_failed("key", "invalid key spec '$k' (expected numeric keycode or [A-Za-z0-9_]+ name)")
+    }
+    if t.transport == "ios-usb" {
+        let args: Vec<str> = ["key", k.clone()]
+        let preview = format_cmd("ios-pilot", args.view_of())
+        if options.dry_run {
+            return cradle_core.ActionOutput {
+                ok: true,
+                action: "key",
+                target: t.name.clone(),
+                command: preview,
+                message: "dry-run: would send key '$k' to ${t.name}",
+            }
+        }
+        verify_ios_pilot_udid_binding(t)?
+        let res = Runner.run("ios-pilot", move args, 8000)
+        if res.missing { fail err_not_installed("ios-pilot") }
+        if res.timed_out { fail err_timed_out("ios-pilot") }
+        if res.exit_code != 0 {
+            let detail = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+            fail err_command_failed("ios-pilot", res.exit_code, detail)
+        }
+        return cradle_core.ActionOutput {
+            ok: true,
+            action: "key",
+            target: t.name.clone(),
+            command: preview,
+            message: "sent key '$k' to ${t.name} (via ios-pilot)",
+        }
     }
     let prefix: Vec<str> = ["input", "key", k.clone()]
     let daemon_preview = format_cmd("hydraulics", build_hydraulics_rpc_args(t, prefix.view_of(), options.no_mux).view_of())
@@ -4866,6 +5383,141 @@ pub fn launch_app(t: cradle_core.Target, package_name: str, force_stop: bool, op
     cradle_core.check_owner_guard(t, options.force)?
     cradle_core.check_capability(t, "launch")?
     let pkg = package_name.trim()
+    if t.transport == "ios-sim" {
+        if !cradle_core.is_valid_ios_bundle_id(pkg) {
+            fail err_exec_failed("launch", "invalid iOS bundle ID '$pkg'")
+        }
+        let prog = if t.peer.is_empty() { "xcrun" } else { "ssh" }
+        let args = Vec.new<str>()
+        if t.peer.is_empty() {
+            args.push("simctl")
+            args.push("launch")
+            args.push(t.serial.clone())
+            args.push(pkg.clone())
+        } else {
+            let remote_argv: Vec<str> = ["xcrun", "simctl", "launch", t.serial.clone(), pkg.clone()]
+            push_ssh_base_args(mut args, "3", ssh_control_dir())
+            args.push("--")
+            args.push(t.peer.clone())
+            args.push(join_ssh_argv(remote_argv.view_of()))
+        }
+        let preview = format_cmd(prog, args.view_of())
+        if options.dry_run {
+            if force_stop {
+                let stop_args = Vec.new<str>()
+                if t.peer.is_empty() {
+                    stop_args.push("simctl")
+                    stop_args.push("terminate")
+                    stop_args.push(t.serial.clone())
+                    stop_args.push(pkg.clone())
+                } else {
+                    let remote_stop: Vec<str> = ["xcrun", "simctl", "terminate", t.serial.clone(), pkg.clone()]
+                    push_ssh_base_args(mut stop_args, "3", ssh_control_dir())
+                    stop_args.push("--")
+                    stop_args.push(t.peer.clone())
+                    stop_args.push(join_ssh_argv(remote_stop.view_of()))
+                }
+                let combined_preview = format_cmd(prog, stop_args.view_of())
+                combined_preview.push("&&")
+                let pi: u64 = 0u64
+                while pi < preview.len() {
+                    combined_preview.push(preview[pi].clone())
+                    pi += 1u64
+                }
+                return cradle_core.ActionOutput {
+                    ok: true,
+                    action: "launch",
+                    target: t.name.clone(),
+                    command: combined_preview,
+                    message: "dry-run: would terminate then launch $pkg on ${t.name}",
+                }
+            }
+            return cradle_core.ActionOutput {
+                ok: true,
+                action: "launch",
+                target: t.name.clone(),
+                command: preview,
+                message: "dry-run: would launch $pkg on ${t.name}",
+            }
+        }
+        if force_stop {
+            let stop_args = Vec.new<str>()
+            if t.peer.is_empty() {
+                stop_args.push("simctl")
+                stop_args.push("terminate")
+                stop_args.push(t.serial.clone())
+                stop_args.push(pkg.clone())
+            } else {
+                let remote_stop: Vec<str> = ["xcrun", "simctl", "terminate", t.serial.clone(), pkg.clone()]
+                push_ssh_base_args(mut stop_args, "3", ssh_control_dir())
+                stop_args.push("--")
+                stop_args.push(t.peer.clone())
+                stop_args.push(join_ssh_argv(remote_stop.view_of()))
+            }
+            let sres = Runner.run(prog, move stop_args, 5000)
+            if sres.missing { fail err_not_installed(prog) }
+            if sres.timed_out { fail err_timed_out(prog) }
+            if sres.exit_code != 0 {
+                let not_running = sres.stderr.contains("found nothing to terminate")
+                    || sres.stdout.contains("found nothing to terminate")
+                    || sres.stderr.contains("No matching processes")
+                    || sres.stdout.contains("No matching processes")
+                if !not_running {
+                    let detail = if !sres.stderr.trim().is_empty() { sres.stderr } else { sres.stdout }
+                    fail err_command_failed(prog, sres.exit_code, detail)
+                }
+            }
+        }
+        let res = Runner.run(prog, move args, HYDRAULICS_LAUNCH_TIMEOUT_MS)
+        if res.missing { fail err_not_installed(prog) }
+        if res.timed_out { fail err_timed_out(prog) }
+        if res.exit_code != 0 {
+            let detail = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+            fail err_command_failed(prog, res.exit_code, detail)
+        }
+        return cradle_core.ActionOutput {
+            ok: true,
+            action: "launch",
+            target: t.name.clone(),
+            command: preview,
+            message: "launched $pkg on ${t.name} (via xcrun simctl)",
+        }
+    }
+    if t.transport == "ios-usb" {
+        if !cradle_core.is_valid_ios_bundle_id(pkg) {
+            fail err_exec_failed("launch", "invalid iOS bundle ID '$pkg'")
+        }
+        let args: Vec<str> = ["launch"]
+        if force_stop {
+            args.push("--kill")
+        }
+        args.push(pkg.clone())
+        let preview = format_cmd("ios-pilot", args.view_of())
+        if options.dry_run {
+            return cradle_core.ActionOutput {
+                ok: true,
+                action: "launch",
+                target: t.name.clone(),
+                command: preview,
+                message: "dry-run: would launch $pkg on ${t.name}",
+            }
+        }
+        verify_ios_pilot_udid_binding(t)?
+        let res = Runner.run("ios-pilot", move args, HYDRAULICS_LAUNCH_TIMEOUT_MS)
+        if res.missing { fail err_not_installed("ios-pilot") }
+        if res.timed_out { fail err_timed_out("ios-pilot") }
+        if res.exit_code != 0 {
+            let detail = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+            fail err_command_failed("ios-pilot", res.exit_code, detail)
+        }
+        return cradle_core.ActionOutput {
+            ok: true,
+            action: "launch",
+            target: t.name.clone(),
+            command: preview,
+            message: "launched $pkg on ${t.name} (via ios-pilot)",
+        }
+    }
     if !is_valid_android_package(pkg) {
         fail err_exec_failed("launch", "invalid Android package name '$pkg'")
     }
@@ -4978,20 +5630,145 @@ priv fn err_message_from_reply(reply: cradle_core.HydraulicsStructuredRpcReply, 
     }
 }
 
-/// Reads bounded structured logcat entries via the Hydraulics daemon (read-only; no ADB fallback).
+/// Reads bounded structured logcat entries via the Hydraulics daemon on Android
+/// or via `xcrun simctl spawn <udid> log show` on iOS simulators.
 pub fn get_logcat(
     t: cradle_core.Target,
     options: cradle_core.LogcatOptions,
 ) -> str needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    if t.transport == "ios-usb" {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "structured get_logs is unavailable on physical iOS via ios-pilot; use an iOS simulator (xcrun simctl log show) or run 'cradle logs' for ios-pilot info / devicectl details",
+        }
+    }
     cradle_core.check_capability(t, "logcat")?
     if cradle_core.validate_logcat_options(options) is .Err(msg) {
         fail err_exec_failed("logcat", msg)
+    }
+    if t.transport == "ios-sim" {
+        if !options.buffer.is_empty() && options.buffer != "main" {
+            fail cradle_core.TargetError {
+                kind: .Unsupported,
+                message: "iOS simulator get_logs only supports buffer 'main' (got '${options.buffer}')",
+            }
+        }
+        let now_ms = if options.has_since_ms { Runner.wall_ms() } else { 0u64 }
+        if options.has_since_ms && options.since_ms > now_ms {
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_bool("ok", true)
+                w.field_str("platform", "ios")
+                w.field_str("source", "simctl-log")
+                w.field_str("target", t.name)
+                w.field_str("serial", t.serial)
+                w.field_u64("count", 0u64)
+                w.field_bool("truncated", false)
+                w.field_u64("elapsed_ms", 0u64)
+                w.field_array("lines") { mut _w => () }
+            }
+            return w.finish()
+        }
+        let sim_args = build_ios_sim_log_args(t.serial, options, now_ms)
+        let prog = if t.peer.is_empty() { "xcrun" } else { "ssh" }
+        let args = Vec.new<str>()
+        if t.peer.is_empty() {
+            args = sim_args
+        } else {
+            let remote_argv: Vec<str> = ["xcrun"]
+            let si: u64 = 0u64
+            while si < sim_args.len() {
+                remote_argv.push(sim_args[si].clone())
+                si += 1u64
+            }
+            push_ssh_base_args(mut args, "3", ssh_control_dir())
+            args.push("--")
+            args.push(t.peer.clone())
+            args.push(join_ssh_argv(remote_argv.view_of()))
+        }
+        let timeout_ms = options.timeout_ms.to_u64()
+        let scan_max: u64 = 4_194_304u64
+        let t0 = Runner.now_ns()
+        let (res, stdout_truncated) = Runner.run_bounded_stdout(prog, move args, timeout_ms, scan_max)
+        let elapsed_ms = elapsed_ms_since(t0, Runner.now_ns())
+        if res.missing { fail err_not_installed(prog) }
+        if res.timed_out { fail err_timed_out(prog) }
+        if res.exit_code != 0 {
+            let detail = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+            fail err_command_failed(prog, res.exit_code, detail)
+        }
+        let truncated = stdout_truncated
+        let scan_src = if res.stdout.len() > scan_max {
+            truncated = true
+            let cut = res.stdout.floor_char_boundary(res.stdout.len() - scan_max)
+            res.stdout[cut..res.stdout.len()].clone()
+        } else {
+            res.stdout.clone()
+        }
+        let raw_lines = scan_src.lines()
+        let matched = Vec.new<str>()
+        let i: u64 = 0u64
+        while i < raw_lines.len() {
+            let line = raw_lines[i]
+            if !line.trim().is_empty() {
+                let pkg_ok = options.package_name.is_empty() || line.contains(options.package_name)
+                let tag_ok = options.tag.is_empty() || line.contains(options.tag)
+                let lvl_ok = compact_log_line_matches_level(line, options.level)
+                if pkg_ok && tag_ok && lvl_ok {
+                    matched.push(line.clone())
+                }
+            }
+            i += 1u64
+        }
+        let cap_lines = options.lines.to_u64()
+        let start_idx: u64 = if matched.len() > cap_lines {
+            truncated = true
+            matched.len() - cap_lines
+        } else {
+            0u64
+        }
+        let max_b = options.max_bytes.to_u64()
+        let used_bytes: u64 = 0u64
+        let keep_from = matched.len()
+        while keep_from > start_idx {
+            let prev = keep_from - 1u64
+            let cost = matched[prev].len() + 1u64
+            if used_bytes + cost > max_b {
+                truncated = true
+                break
+            }
+            used_bytes += cost
+            keep_from = prev
+        }
+        let kept_count = matched.len() - keep_from
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("platform", "ios")
+            w.field_str("source", "simctl-log")
+            w.field_str("target", t.name)
+            w.field_str("serial", t.serial)
+            w.field_u64("count", kept_count)
+            w.field_bool("truncated", truncated)
+            w.field_u64("elapsed_ms", elapsed_ms)
+            w.field_array("lines") { mut w =>
+                let li = keep_from
+                while li < matched.len() {
+                    w.str(matched[li])
+                    li += 1u64
+                }
+            }
+        }
+        return w.finish()
     }
     if !is_android_target(t) {
         fail cradle_core.TargetError {
             kind: .Unsupported,
             message: "logcat is only supported on Android targets via hydraulics",
         }
+    }
+    if !options.package_name.is_empty() && !is_valid_android_package(options.package_name) {
+        fail err_exec_failed("logcat", "argument 'package' must be a valid Android package name")
     }
     let prefix: Vec<str> = ["logcat"]
     if !options.package_name.is_empty() {
@@ -5207,112 +5984,275 @@ priv fn collect_bundle_ring(
     }
 }
 
-/// Collects an atomic private (0700 dir, 0600 files, no-clobber) diagnostic bundle
-/// for an Android target. Individual collector failures degrade gracefully into `manifest.json`.
-pub fn bundle_failure(
+priv fn stage_bundle_into(
     t: cradle_core.Target,
     options: cradle_core.BundleFailureOptions,
-) -> str needs { Runner } fails { ProviderError, cradle_core.TargetError } {
-    cradle_core.check_capability(t, "bundle-failure")?
-    if !cradle_core.is_safe_abs_dir_path(options.out_dir) {
-        fail err_exec_failed("bundle-failure", "out_dir must be an absolute directory path without '.', '..', or control characters")
-    }
-    if !options.package_name.is_empty() && !is_valid_android_package(options.package_name) {
-        fail err_exec_failed("bundle-failure", "invalid Android package name '${options.package_name}'")
-    }
-    if !is_android_target(t) {
-        fail cradle_core.TargetError {
-            kind: .Unsupported,
-            message: "bundle-failure is only supported on Android targets",
-        }
-    }
-    let clean_dir = cradle_core.strip_trailing_slashes(options.out_dir)
-    if !Runner.ensure_private_dir(clean_dir) {
-        fail err_exec_failed("bundle-failure", "could not create or verify private 0700 directory '$clean_dir' (must not be a symlink)")
-    }
-    let .Some(canon_dir) = Runner.canonicalize_dir(clean_dir) else {
-        fail err_exec_failed("bundle-failure", "could not canonicalize bundle directory '$clean_dir'")
-    }
-    let manifest_path = join_abs_child(canon_dir, "manifest.json")
-    if Runner.lstat_exists(manifest_path) {
-        fail err_exec_failed("bundle-failure", "refusing to overwrite existing path or symlink '$manifest_path'")
-    }
-
+    stage_dir: str,
+    final_dir: str,
+) -> str needs { Runner } fails { ProviderError } {
     let t0 = Runner.now_ns()
     let files: Vec<str> = Vec.new<str>()
 
-    // 1. Compact UI tree
-    let ui_status = try {
-        let (payload, _source) = dump_ui_tree_options(t, cradle_core.UiOptions { compact: true, no_mux: options.no_mux })?
-        let ui_path = join_abs_child(canon_dir, "ui_compact.json")
-        Runner.write_private_file_no_clobber(ui_path, payload)?
-        files.push("ui_compact.json")
-        cradle_core.BundleCollectorStatus { ok: true, file: "ui_compact.json" }
-    } catch {
-        cradle_core.TargetError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
-        ProviderError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
-    }
+    let (ui_status, shot_status, logcat_status, state_status, ring_status) = if t.transport == "ios-usb" {
+        // 1. UI tree unavailable on physical iOS
+        let usb_ui = cradle_core.BundleCollectorStatus {
+            ok: false,
+            error: "ui tree unavailable on physical iOS",
+        }
 
-    // 2. Screenshot (staged to private tmp file, then published atomically with no-clobber)
-    let ts = Runner.now_ns()
-    let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
-    let tmp_shot = join_abs_child(canon_dir, ".cradle-tmp-shot-${ts}-${rand_hex}.png")
-    let shot_path = join_abs_child(canon_dir, "screen.png")
-    let shot_status = try {
-        if Runner.lstat_exists(shot_path) {
-            fail err_exec_failed("bundle-failure", "refusing to overwrite existing path or symlink '$shot_path'")
+        // 2. Screenshot via ios-pilot shot (UDID already verified before staging)
+        let ts = Runner.now_ns()
+        let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
+        let tmp_shot = join_abs_child(stage_dir, ".cradle-tmp-shot-${ts}-${rand_hex}.png")
+        let shot_path = join_abs_child(stage_dir, "screen.png")
+        let usb_shot = try {
+            if Runner.lstat_exists(shot_path) {
+                fail err_exec_failed("bundle-failure", "refusing to overwrite existing path or symlink '$shot_path'")
+            }
+            let (_raw, _out) = capture_screenshot_detailed(t, tmp_shot, cradle_core.ShotOptions { no_mux: options.no_mux })?
+            Runner.move_file_no_clobber(tmp_shot, shot_path)?
+            files.push("screen.png")
+            cradle_core.BundleCollectorStatus { ok: true, file: "screen.png" }
+        } catch {
+            cradle_core.TargetError { message, .. } => {
+                Runner.remove_file_quiet(tmp_shot)
+                cradle_core.BundleCollectorStatus { ok: false, error: message }
+            }
+            ProviderError { message, .. } => {
+                Runner.remove_file_quiet(tmp_shot)
+                cradle_core.BundleCollectorStatus { ok: false, error: message }
+            }
         }
-        let (_raw, _out) = capture_screenshot_detailed(t, tmp_shot, cradle_core.ShotOptions { no_mux: options.no_mux, no_adb_fallback: true })?
-        Runner.move_file_no_clobber(tmp_shot, shot_path)?
-        files.push("screen.png")
-        cradle_core.BundleCollectorStatus { ok: true, file: "screen.png" }
-    } catch {
-        cradle_core.TargetError { message, .. } => {
-            Runner.remove_file_quiet(tmp_shot)
-            cradle_core.BundleCollectorStatus { ok: false, error: message }
-        }
-        ProviderError { message, .. } => {
-            Runner.remove_file_quiet(tmp_shot)
-            cradle_core.BundleCollectorStatus { ok: false, error: message }
-        }
-    }
 
-    // 3. Logcat (buffer="all", lines=500)
-    let logcat_status = try {
-        let log_opts = cradle_core.LogcatOptions {
-            package_name: options.package_name.clone(),
-            buffer: "all",
-            lines: cradle_core.BUNDLE_LOGCAT_LINES,
-            no_mux: options.no_mux,
+        // 3. Structured logs unavailable on physical iOS via ios-pilot
+        let usb_logcat = cradle_core.BundleCollectorStatus {
+            ok: false,
+            error: "structured logs unavailable on physical iOS via ios-pilot",
         }
-        let payload = get_logcat(t, log_opts)?
-        let log_path = join_abs_child(canon_dir, "logcat.json")
-        Runner.write_private_file_no_clobber(log_path, payload)?
-        files.push("logcat.json")
-        cradle_core.BundleCollectorStatus { ok: true, file: "logcat.json" }
-    } catch {
-        cradle_core.TargetError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
-        ProviderError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
-    }
 
-    // 4. App state
-    let state_status = try {
-        let st_opts = cradle_core.AppStateOptions {
-            package_name: options.package_name.clone(),
-            no_mux: options.no_mux,
+        // 4. Device info + telemetry JSON via ios-pilot CLI
+        let usb_state = try {
+            let info_args: Vec<str> = ["info"]
+            let info_res = Runner.run("ios-pilot", move info_args, 5000)
+            if info_res.missing { fail err_not_installed("ios-pilot") }
+            if info_res.timed_out { fail err_timed_out("ios-pilot") }
+            if info_res.exit_code != 0 {
+                let detail = if !info_res.stderr.trim().is_empty() { info_res.stderr } else { info_res.stdout }
+                fail err_command_failed("ios-pilot", info_res.exit_code, detail)
+            }
+            check_ios_pilot_udid_output(t, info_res.stdout)?
+            let info_json = validate_strict_json_object_text(info_res.stdout, "ios-pilot info", "ios-pilot")?
+
+            let tel_args: Vec<str> = ["telemetry", "--samples", "1"]
+            let tel_res = Runner.run("ios-pilot", move tel_args, 8000)
+            let tel_json_opt: Option<str> = .None
+            let tel_err_opt: Option<str> = .None
+            if tel_res.missing {
+                tel_err_opt = .Some("ios-pilot not found on PATH")
+            } else if tel_res.timed_out {
+                tel_err_opt = .Some("ios-pilot telemetry timed out")
+            } else if tel_res.exit_code != 0 {
+                let detail = if !tel_res.stderr.trim().is_empty() { tel_res.stderr.trim() } else { tel_res.stdout.trim() }
+                tel_err_opt = .Some(if !detail.is_empty() { detail } else { "ios-pilot telemetry exited with code ${tel_res.exit_code}" })
+            } else {
+                let tel_parse: Result<str, ProviderError> = try {
+                    .Ok(validate_strict_json_object_text(tel_res.stdout, "ios-pilot telemetry", "ios-pilot")?)
+                } catch {
+                    e => .Err(e),
+                }
+                match tel_parse {
+                    .Ok(tj) => tel_json_opt = .Some(tj)
+                    .Err(ProviderError { message, .. }) => tel_err_opt = .Some(message)
+                }
+            }
+            let tel_field = match tel_json_opt {
+                .Some(tj) => tj
+                .None => "null"
+            }
+            let err_field = match tel_err_opt {
+                .Some(em) => std.json.encode(em)
+                .None => "null"
+            }
+            let combined = "{\"info\":$info_json,\"telemetry\":$tel_field,\"telemetry_error\":$err_field}"
+            let st_path = join_abs_child(stage_dir, "device_info.json")
+            Runner.write_private_file_no_clobber(st_path, combined)?
+            files.push("device_info.json")
+            cradle_core.BundleCollectorStatus { ok: true, file: "device_info.json" }
+        } catch {
+            ProviderError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
         }
-        let payload = get_app_state(t, st_opts)?
-        let st_path = join_abs_child(canon_dir, "app_state.json")
-        Runner.write_private_file_no_clobber(st_path, payload)?
-        files.push("app_state.json")
-        cradle_core.BundleCollectorStatus { ok: true, file: "app_state.json" }
-    } catch {
-        cradle_core.TargetError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
-        ProviderError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
-    }
 
-    // 5. Optional live mirror flight-recorder ring dump
-    let ring_status = collect_bundle_ring(t, canon_dir, mut files)
+        // 5. Ring dump not applicable on physical iOS
+        let usb_ring = cradle_core.BundleRingStatus {
+            ok: false,
+            skipped: true,
+            status: "skipped",
+            error: "not applicable on physical iOS",
+        }
+        (usb_ui, usb_shot, usb_logcat, usb_state, usb_ring)
+    } else if t.transport == "ios-sim" {
+        // 1. UI tree unavailable on iOS simulator
+        let ios_ui = cradle_core.BundleCollectorStatus {
+            ok: false,
+            error: "ui tree unavailable on iOS simulator",
+        }
+
+        // 2. Screenshot (staged to private tmp file, then published atomically with no-clobber)
+        let ts = Runner.now_ns()
+        let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
+        let tmp_shot = join_abs_child(stage_dir, ".cradle-tmp-shot-${ts}-${rand_hex}.png")
+        let shot_path = join_abs_child(stage_dir, "screen.png")
+        let ios_shot = try {
+            if Runner.lstat_exists(shot_path) {
+                fail err_exec_failed("bundle-failure", "refusing to overwrite existing path or symlink '$shot_path'")
+            }
+            let (_raw, _out) = capture_screenshot_detailed(t, tmp_shot, cradle_core.ShotOptions { no_mux: options.no_mux })?
+            Runner.move_file_no_clobber(tmp_shot, shot_path)?
+            files.push("screen.png")
+            cradle_core.BundleCollectorStatus { ok: true, file: "screen.png" }
+        } catch {
+            cradle_core.TargetError { message, .. } => {
+                Runner.remove_file_quiet(tmp_shot)
+                cradle_core.BundleCollectorStatus { ok: false, error: message }
+            }
+            ProviderError { message, .. } => {
+                Runner.remove_file_quiet(tmp_shot)
+                cradle_core.BundleCollectorStatus { ok: false, error: message }
+            }
+        }
+
+        // 3. Bounded simctl logs
+        let ios_logcat = try {
+            let log_opts = cradle_core.LogcatOptions {
+                package_name: options.package_name.clone(),
+                lines: cradle_core.BUNDLE_LOGCAT_LINES,
+                no_mux: options.no_mux,
+            }
+            let payload = get_logcat(t, log_opts)?
+            let log_path = join_abs_child(stage_dir, "simctl_logs.json")
+            Runner.write_private_file_no_clobber(log_path, payload)?
+            files.push("simctl_logs.json")
+            cradle_core.BundleCollectorStatus { ok: true, file: "simctl_logs.json" }
+        } catch {
+            cradle_core.TargetError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
+            ProviderError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
+        }
+
+        // 4. Simulator device inventory JSON
+        let ios_state = try {
+            let prog = if t.peer.is_empty() { "xcrun" } else { "ssh" }
+            let args = Vec.new<str>()
+            if t.peer.is_empty() {
+                args.push("simctl")
+                args.push("list")
+                args.push("devices")
+                args.push("-j")
+            } else {
+                let remote_argv: Vec<str> = ["xcrun", "simctl", "list", "devices", "-j"]
+                push_ssh_base_args(mut args, "3", ssh_control_dir())
+                args.push("--")
+                args.push(t.peer.clone())
+                args.push(join_ssh_argv(remote_argv.view_of()))
+            }
+            let res = Runner.run(prog, move args, 6000)
+            if res.missing { fail err_not_installed(prog) }
+            if res.timed_out { fail err_timed_out(prog) }
+            if res.exit_code != 0 {
+                let detail = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+                fail err_command_failed(prog, res.exit_code, detail)
+            }
+            let trimmed = validate_strict_json_object_text(res.stdout, "simctl list devices -j", prog)?
+            let st_path = join_abs_child(stage_dir, "device_info.json")
+            Runner.write_private_file_no_clobber(st_path, trimmed)?
+            files.push("device_info.json")
+            cradle_core.BundleCollectorStatus { ok: true, file: "device_info.json" }
+        } catch {
+            ProviderError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
+        }
+
+        // 5. Ring dump not applicable on iOS simulator
+        let ios_ring = cradle_core.BundleRingStatus {
+            ok: false,
+            skipped: true,
+            status: "skipped",
+            error: "not applicable on iOS simulator",
+        }
+        (ios_ui, ios_shot, ios_logcat, ios_state, ios_ring)
+    } else {
+        // 1. Compact UI tree
+        let and_ui = try {
+            let (payload, _source) = dump_ui_tree_options(t, cradle_core.UiOptions { compact: true, no_mux: options.no_mux })?
+            let ui_path = join_abs_child(stage_dir, "ui_compact.json")
+            Runner.write_private_file_no_clobber(ui_path, payload)?
+            files.push("ui_compact.json")
+            cradle_core.BundleCollectorStatus { ok: true, file: "ui_compact.json" }
+        } catch {
+            cradle_core.TargetError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
+            ProviderError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
+        }
+
+        // 2. Screenshot (staged to private tmp file, then published atomically with no-clobber)
+        let ts = Runner.now_ns()
+        let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
+        let tmp_shot = join_abs_child(stage_dir, ".cradle-tmp-shot-${ts}-${rand_hex}.png")
+        let shot_path = join_abs_child(stage_dir, "screen.png")
+        let and_shot = try {
+            if Runner.lstat_exists(shot_path) {
+                fail err_exec_failed("bundle-failure", "refusing to overwrite existing path or symlink '$shot_path'")
+            }
+            let (_raw, _out) = capture_screenshot_detailed(t, tmp_shot, cradle_core.ShotOptions { no_mux: options.no_mux, no_adb_fallback: true })?
+            Runner.move_file_no_clobber(tmp_shot, shot_path)?
+            files.push("screen.png")
+            cradle_core.BundleCollectorStatus { ok: true, file: "screen.png" }
+        } catch {
+            cradle_core.TargetError { message, .. } => {
+                Runner.remove_file_quiet(tmp_shot)
+                cradle_core.BundleCollectorStatus { ok: false, error: message }
+            }
+            ProviderError { message, .. } => {
+                Runner.remove_file_quiet(tmp_shot)
+                cradle_core.BundleCollectorStatus { ok: false, error: message }
+            }
+        }
+
+        // 3. Logcat (buffer="all", lines=500)
+        let and_logcat = try {
+            let log_opts = cradle_core.LogcatOptions {
+                package_name: options.package_name.clone(),
+                buffer: "all",
+                lines: cradle_core.BUNDLE_LOGCAT_LINES,
+                no_mux: options.no_mux,
+            }
+            let payload = get_logcat(t, log_opts)?
+            let log_path = join_abs_child(stage_dir, "logcat.json")
+            Runner.write_private_file_no_clobber(log_path, payload)?
+            files.push("logcat.json")
+            cradle_core.BundleCollectorStatus { ok: true, file: "logcat.json" }
+        } catch {
+            cradle_core.TargetError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
+            ProviderError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
+        }
+
+        // 4. App state
+        let and_state = try {
+            let st_opts = cradle_core.AppStateOptions {
+                package_name: options.package_name.clone(),
+                no_mux: options.no_mux,
+            }
+            let payload = get_app_state(t, st_opts)?
+            let st_path = join_abs_child(stage_dir, "app_state.json")
+            Runner.write_private_file_no_clobber(st_path, payload)?
+            files.push("app_state.json")
+            cradle_core.BundleCollectorStatus { ok: true, file: "app_state.json" }
+        } catch {
+            cradle_core.TargetError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
+            ProviderError { message, .. } => cradle_core.BundleCollectorStatus { ok: false, error: message }
+        }
+
+        // 5. Optional live mirror flight-recorder ring dump
+        let and_ring = collect_bundle_ring(t, stage_dir, mut files)
+        (and_ui, and_shot, and_logcat, and_state, and_ring)
+    }
 
     let elapsed_ms = elapsed_ms_since(t0, Runner.now_ns())
     let manifest = cradle_core.BundleManifest {
@@ -5320,7 +6260,7 @@ pub fn bundle_failure(
         target: t.name.clone(),
         serial: t.serial.clone(),
         peer: t.peer.clone(),
-        out_dir: canon_dir,
+        out_dir: final_dir.clone(),
         elapsed_ms,
         files,
         ui: ui_status,
@@ -5330,8 +6270,83 @@ pub fn bundle_failure(
         ring: ring_status,
     }
     let manifest_json = cradle_core.format_bundle_manifest_json(manifest)
+    let manifest_path = join_abs_child(stage_dir, "manifest.json")
     Runner.write_private_file_no_clobber(manifest_path, manifest_json)?
     manifest_json
+}
+
+/// Collects an atomic private (0700 dir, 0600 files, no-clobber) diagnostic bundle
+/// for an Android, iOS simulator, or physical iOS (`ios-pilot`) target.
+/// All artifacts and `manifest.json` are staged in a private sibling directory and
+/// atomically published with `rename_dir_no_clobber`; failures delete the staging directory.
+pub fn bundle_failure(
+    t: cradle_core.Target,
+    options: cradle_core.BundleFailureOptions,
+) -> str needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    cradle_core.check_capability(t, "bundle-failure")?
+    if !cradle_core.is_safe_abs_dir_path(options.out_dir) {
+        fail err_exec_failed("bundle-failure", "out_dir must be an absolute directory path without '.', '..', or control characters")
+    }
+    if is_android_target(t) {
+        if !options.package_name.is_empty() && !is_valid_android_package(options.package_name) {
+            fail err_exec_failed("bundle-failure", "invalid Android package name '${options.package_name}'")
+        }
+    } else if t.transport == "ios-sim" || t.transport == "ios-usb" {
+        if !options.package_name.is_empty() && !cradle_core.is_valid_ios_bundle_id(options.package_name) {
+            fail err_exec_failed("bundle-failure", "invalid iOS bundle ID '${options.package_name}'")
+        }
+    } else {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "bundle-failure is supported on Android, iOS simulator, and physical iOS targets only",
+        }
+    }
+    if t.transport == "ios-usb" {
+        verify_ios_pilot_udid_binding(t)?
+    }
+    let clean_dir = cradle_core.strip_trailing_slashes(options.out_dir)
+    let .Some((parent_dir, dir_name)) = cradle_core.split_abs_path(clean_dir) else {
+        fail err_exec_failed("bundle-failure", "out_dir '$clean_dir' must have a parent directory")
+    }
+    let .Some(canon_parent) = Runner.canonicalize_dir(parent_dir) else {
+        fail err_exec_failed("bundle-failure", "bundle parent directory '$parent_dir' is missing, not a directory, or contains an invalid symlink")
+    }
+    let final_dir = join_abs_child(canon_parent, dir_name)
+    if Runner.lstat_exists(final_dir) {
+        fail err_exec_failed("bundle-failure", "refusing to overwrite existing path or symlink '$final_dir'")
+    }
+    let stage_ts = Runner.now_ns()
+    let stage_rand = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
+    let stage_dir = join_abs_child(canon_parent, ".cradle-bundle-tmp-${stage_ts}-${stage_rand}")
+    if !Runner.ensure_private_dir(stage_dir) {
+        fail err_exec_failed("bundle-failure", "could not create private 0700 staging directory '$stage_dir'")
+    }
+    let stage_res: Result<str, ProviderError> = try {
+        .Ok(stage_bundle_into(t, options, stage_dir, final_dir)?)
+    } catch {
+        e => .Err(e)
+    }
+    match stage_res {
+        .Ok(manifest_json) => {
+            let pub_res: Result<(), ProviderError> = try {
+                Runner.rename_dir_no_clobber(stage_dir, final_dir)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            match pub_res {
+                .Ok(()) => manifest_json
+                .Err(e) => {
+                    Runner.remove_dir_tree_quiet(stage_dir)
+                    fail e
+                }
+            }
+        }
+        .Err(e) => {
+            Runner.remove_dir_tree_quiet(stage_dir)
+            fail e
+        }
+    }
 }
 
 /// Reads and validates a replay flow from either `file_path` or `flow_json`.
@@ -5453,7 +6468,7 @@ pub fn replay_flow(
         }
         return (std.json.encode(out), out)
     }
-    let mux_enabled = !options.no_mux && Runner.env_var("HYDRAULICS_NO_MUX") != .Some("1")
+    let mux_enabled = !effective_mux_disabled(options.no_mux)
     if mux_enabled && !options.capture_on_error {
         if cradle_core.compile_replay_flow_to_mux_batch(frozen_flow, options.no_fallback_coords) is .Some(compiled) {
             if compiled.steps_json.len() <= cradle_core.MUX_MAX_BATCH_JSON_BYTES {
@@ -5593,14 +6608,20 @@ priv fn push_unique_target(mut out: Vec<cradle_core.Target>, candidate: cradle_c
     out.push(candidate.clone())
 }
 
-pub fn resolve_fleet_targets(
+@derive(Copy, Eq, Show)
+pub struct FleetResolveOptions {
+    pub select_all: bool = false
+    pub no_mux: bool = false
+}
+
+pub fn resolve_fleet_targets_with_options(
     config: cradle_core.CradleConfig,
     queries: [str],
-    select_all: bool,
+    options: FleetResolveOptions,
 ) -> Vec<cradle_core.Target> needs { Runner } fails { cradle_core.TargetError } {
-    let list = discover_all_with(config)
+    let list = discover_all_with(config, options.no_mux)
     let selected: Vec<cradle_core.Target> = Vec.new<cradle_core.Target>()
-    if select_all {
+    if options.select_all {
         if !list.devices.is_empty() {
             let i: u64 = 0
             while i < list.devices.len() {
@@ -5638,6 +6659,14 @@ pub fn resolve_fleet_targets(
         }
     }
     selected
+}
+
+pub fn resolve_fleet_targets(
+    config: cradle_core.CradleConfig,
+    queries: [str],
+    select_all: bool,
+) -> Vec<cradle_core.Target> needs { Runner } fails { cradle_core.TargetError } {
+    resolve_fleet_targets_with_options(config, queries, FleetResolveOptions { select_all, no_mux: false })?
 }
 
 priv fn fleet_op_required_cap(op: str) -> str {
@@ -6066,7 +7095,7 @@ pub fn run_fleet_with_runner(
 pub fn run_fleet_parallel(
     targets: [cradle_core.Target],
     options: cradle_core.FleetOptions,
-) -> cradle_core.FleetOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } fails { ProviderError, cradle_core.TargetError } {
+) -> cradle_core.FleetOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, RenameNoClobberSys } fails { ProviderError, cradle_core.TargetError } {
     let t0 = Runner.now_ns()
     let (eff_opts, summary_opt) = preflight_fleet(targets, options)?
     if eff_opts.dry_run {

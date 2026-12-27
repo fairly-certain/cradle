@@ -1,0 +1,758 @@
+namespace cradle_core
+
+priv fn p3_push_chunk(
+    mut out: std.bytes.Bytes,
+    t0: u8,
+    t1: u8,
+    t2: u8,
+    t3: u8,
+    data: [u8],
+) {
+    let type_buf = std.bytes.Bytes.with_capacity(4u64)
+    type_buf.push_byte(t0)
+    type_buf.push_byte(t1)
+    type_buf.push_byte(t2)
+    type_buf.push_byte(t3)
+    let tv = type_buf.view_of()
+    let crc = std.hash.crc32_from(std.hash.crc32(tv), data)
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(tv)
+    out.push_bytes(data)
+    out.push_u32_be(crc)
+}
+
+priv fn p3_build_png(
+    width: u32,
+    height: u32,
+    color_type: u8,
+    plte: [u8],
+    trns: [u8],
+    scanlines: [u8],
+) -> Vec<u8> {
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+
+    let idat = std.compress.deflate.deflate_zlib(scanlines)
+
+    let out = std.bytes.Bytes.with_capacity(128u64 + idat.len())
+    out.push_byte(0x89u8)
+    out.push_byte(0x50u8)
+    out.push_byte(0x4Eu8)
+    out.push_byte(0x47u8)
+    out.push_byte(0x0Du8)
+    out.push_byte(0x0Au8)
+    out.push_byte(0x1Au8)
+    out.push_byte(0x0Au8)
+
+    p3_push_chunk(mut out, 'I', 'H', 'D', 'R', ihdr.view_of())
+    if !plte.is_empty() {
+        p3_push_chunk(mut out, 'P', 'L', 'T', 'E', plte)
+    }
+    if !trns.is_empty() {
+        p3_push_chunk(mut out, 't', 'R', 'N', 'S', trns)
+    }
+    p3_push_chunk(mut out, 'I', 'D', 'A', 'T', idat.view_of())
+    let empty_buf = std.bytes.Bytes.new()
+    p3_push_chunk(mut out, 'I', 'E', 'N', 'D', empty_buf.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn p3_solid_rgba(width: u32, height: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let total = width.to_u64() * height.to_u64()
+    let buf = std.bytes.Bytes.with_capacity(total * 4u64)
+    let i: u64 = 0u64
+    while i < total {
+        buf.push_byte(r)
+        buf.push_byte(g)
+        buf.push_byte(b)
+        buf.push_byte(a)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn p3_set_px(mut rgba: Vec<u8>, width: u32, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8) {
+    let idx = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+    rgba[idx] = r
+    rgba[idx + 1u64] = g
+    rgba[idx + 2u64] = b
+    rgba[idx + 3u64] = a
+}
+
+test "phase3 encode_mux_subscribe_events_request encodes exact wire format and rejects bad input" {
+    assert HYD1_STREAM_EVENTS == 21u16
+    assert MUX_EVENTS_MAX_LINE_BYTES == 65_536u64
+
+    let req = MuxSubscribeEventsRequest {
+        serial: "SER123"
+        peer: "mac"
+        adb_endpoint: "127.0.0.1:5555"
+        select_usb: true
+        select_tcpip: false
+        direct_usb: false
+        kinds: ["activity", "crash"]
+    }
+    let encoded = encode_mux_subscribe_events_request(req)
+    assert encoded.is_ok()
+    if encoded is .Ok(line) {
+        assert line == "{\"op\":\"subscribe_events\",\"serial\":\"SER123\",\"peer\":\"mac\",\"adb_endpoint\":\"127.0.0.1:5555\",\"select_usb\":true,\"select_tcpip\":false,\"direct_usb\":false,\"kinds\":[\"activity\",\"crash\"]}\n"
+    }
+
+    assert encode_mux_subscribe_events_request(MuxSubscribeEventsRequest { serial: "" }).is_err()
+    assert encode_mux_subscribe_events_request(MuxSubscribeEventsRequest { serial: "bad\nserial" }).is_err()
+    assert encode_mux_subscribe_events_request(MuxSubscribeEventsRequest { serial: "OK", peer: "mac\t1" }).is_err()
+    assert encode_mux_subscribe_events_request(MuxSubscribeEventsRequest { serial: "OK", adb_endpoint: "host\r:5555" }).is_err()
+    assert encode_mux_subscribe_events_request(MuxSubscribeEventsRequest { serial: "OK", kinds: ["activity", "bad\x00"] }).is_err()
+
+    let big = std.bytes.Bytes.with_capacity(65_600u64)
+    let bi: u64 = 0u64
+    while bi < 65_600u64 {
+        big.push_byte('a')
+        bi += 1u64
+    }
+    let big_str = big.to_str() ?? ""
+    assert encode_mux_subscribe_events_request(MuxSubscribeEventsRequest { serial: big_str }).is_err()
+}
+
+test "phase3 decode_mux_event_line decodes all frame types, unknown kinds, and enforces strict rejections" {
+    let sub_raw = "{\"event\":\"subscribed\",\"ok\":true,\"serial\":\"S1\",\"peer\":\"mac\",\"kinds\":[\"activity\",\"toast\"],\"extra\":{\"nested\":1}}\n"
+    let sub = decode_mux_event_line(sub_raw)
+    assert sub.is_ok()
+    if sub is .Ok(frame) {
+        match frame {
+            .Subscribed { ok, serial, peer, kinds } => {
+                assert ok
+                assert serial == "S1"
+                assert peer == "mac"
+                assert kinds.len() == 2u64
+                assert kinds[0] == "activity"
+                assert kinds[1] == "toast"
+            }
+            _ => assert false,
+        }
+    }
+
+    let err_raw = "{\"event\":\"error\",\"ok\":false,\"code\":\"device_gone\",\"error\":\"disconnected\"}\n"
+    let err_f = decode_mux_event_line(err_raw)
+    assert err_f.is_ok()
+    if err_f is .Ok(frame) {
+        match frame {
+            .Error { ok, code, error } => {
+                assert !ok
+                assert code == "device_gone"
+                assert error == "disconnected"
+            }
+            _ => assert false,
+        }
+    }
+
+    let kinds_list: Vec<str> = ["activity", "toast", "focus", "crash", "display", "heartbeat", "future_custom_kind"]
+    let ki: u64 = 0u64
+    while ki < kinds_list.len() {
+        let k = kinds_list[ki]
+        let ev_raw = "{\"event\":\"device_event\",\"seq\":7,\"ts_ms\":123456,\"serial\":\"S1\",\"peer\":\"mac\",\"kind\":\"$k\",\"package\":\"com.example.app\",\"activity\":\".Main\",\"summary\":\"ok\",\"dropped\":2,\"ignored_field\":true}\n"
+        let ev = decode_mux_event_line(ev_raw)
+        assert ev.is_ok()
+        if ev is .Ok(frame) {
+            match frame {
+                .DeviceEvent { seq, ts_ms, serial, peer, kind, package_name, activity, summary, dropped } => {
+                    assert seq == 7u64
+                    assert ts_ms == 123456u64
+                    assert serial == "S1"
+                    assert peer == "mac"
+                    assert kind == k
+                    assert package_name == "com.example.app"
+                    assert activity == ".Main"
+                    assert summary == "ok"
+                    assert dropped == 2u64
+                }
+                _ => assert false,
+            }
+        }
+        ki += 1u64
+    }
+
+    let closed_raw = "{\"event\":\"closed\",\"serial\":\"S1\",\"peer\":\"mac\",\"reason\":\"eof\"}\n"
+    let closed = decode_mux_event_line(closed_raw)
+    assert closed.is_ok()
+    if closed is .Ok(frame) {
+        match frame {
+            .Closed { serial, peer, reason } => {
+                assert serial == "S1"
+                assert peer == "mac"
+                assert reason == "eof"
+            }
+            _ => assert false,
+        }
+    }
+
+    // Strict rejections
+    let over = std.bytes.Bytes.with_capacity(65_537u64)
+    let oi: u64 = 0u64
+    while oi < 65_537u64 {
+        over.push_byte(' ')
+        oi += 1u64
+    }
+    assert decode_mux_event_line_bytes(over.view_of()).is_err()
+    assert decode_mux_event_line("{\"event\":\"closed\",\"serial\":\"S1\"}\n{\"event\":\"closed\"}\n").is_err()
+    assert decode_mux_event_line("{\"event\":\"closed\",\"serial\":\"S1\",\"serial\":\"S2\"}\n").is_err()
+    assert decode_mux_event_line("{\"event\":\"subscribed\",\"ok\":false,\"serial\":\"S1\"}\n").is_err()
+    assert decode_mux_event_line("{\"event\":\"error\",\"ok\":true,\"code\":\"x\"}\n").is_err()
+    assert decode_mux_event_line("{\"event\":\"device_event\",\"seq\":\"bad\",\"ts_ms\":1,\"serial\":\"S1\",\"kind\":\"focus\"}\n").is_err()
+    assert decode_mux_event_line("{\"event\":\"device_event\",\"seq\":1,\"ts_ms\":1,\"serial\":\"S1\"}\n").is_err()
+    assert decode_mux_event_line("{\"event\":\"mystery\"}\n").is_err()
+    assert decode_mux_event_line("{\"event\":\"closed\",\"serial\":\"S1\"} trailing\n").is_err()
+
+    let bad_utf8: Vec<u8> = [0x7Bu8, 0xFFu8, 0x7Du8, 0x0Au8]
+    assert decode_mux_event_line_bytes(bad_utf8.view_of()).is_err()
+}
+
+test "phase3 mux_event_invalidated_resources matches exact MCP URI mappings" {
+    assert mux_event_invalidated_resources("", "activity").is_empty()
+
+    let act = mux_event_invalidated_resources("pixel-9", "activity")
+    assert act.len() == 3u64
+    assert act[0] == "device://pixel-9/info"
+    assert act[1] == "device://pixel-9/ui"
+    assert act[2] == "device://pixel-9/screenshot"
+
+    let disp = mux_event_invalidated_resources("pixel-9", "display")
+    assert disp.len() == 3u64
+    assert disp[0] == "device://pixel-9/info"
+    assert disp[1] == "device://pixel-9/ui"
+    assert disp[2] == "device://pixel-9/screenshot"
+
+    let toast = mux_event_invalidated_resources("pixel-9", "toast")
+    assert toast.len() == 1u64
+    assert toast[0] == "device://pixel-9/ui"
+
+    let focus = mux_event_invalidated_resources("pixel-9", "focus")
+    assert focus.len() == 1u64
+    assert focus[0] == "device://pixel-9/ui"
+
+    let crash = mux_event_invalidated_resources("pixel-9", "crash")
+    assert crash.len() == 2u64
+    assert crash[0] == "device://pixel-9/logs"
+    assert crash[1] == "device://pixel-9/info"
+
+    assert mux_event_invalidated_resources("pixel-9", "heartbeat").is_empty()
+    assert mux_event_invalidated_resources("pixel-9", "unknown_kind").is_empty()
+}
+
+test "phase3 png encode decode roundtrip and visual diff metrics" {
+    let base = p3_solid_rgba(4u32, 4u32, 10u8, 20u8, 30u8, 255u8)
+    let base_png = encode_png_rgba(4u32, 4u32, base.view_of())
+    assert base_png.is_ok()
+    let .Ok(png_a) = base_png else { return }
+
+    let decoded_a = decode_png_rgba(png_a.view_of())
+    assert decoded_a.is_ok()
+    if decoded_a is .Ok(img) {
+        assert img.width == 4u32
+        assert img.height == 4u32
+        assert img.rgba == base
+    }
+
+    // Identical images
+    let same = compute_png_visual_diff(png_a.view_of(), png_a.view_of(), 0.01)
+    assert same.is_ok()
+    if same is .Ok(m) {
+        assert !m.changed
+        assert m.changed_pixels == 0u64
+        assert m.total_pixels == 16u64
+        assert m.diff_ratio == 0.0
+        assert m.bbox_x == 0u32
+        assert m.bbox_y == 0u32
+        assert m.bbox_w == 0u32
+        assert m.bbox_h == 0u32
+    }
+
+    // Default tolerance is 0 (matches Hydraulics): 1-level RGB change reports changed: true.
+    let one_step = p3_solid_rgba(4u32, 4u32, 11u8, 20u8, 30u8, 255u8)
+    let .Ok(png_one) = encode_png_rgba(4u32, 4u32, one_step.view_of()) else {
+        assert false
+        return
+    }
+    assert PNG_DIFF_DEFAULT_TOLERANCE == 0u8
+    let .Ok(m_one) = compute_png_visual_diff(png_a.view_of(), png_one.view_of(), 0.01) else {
+        assert false
+        return
+    }
+    assert m_one.changed
+    assert m_one.changed_pixels == 16u64
+
+    // Alpha-only change (255 -> 0 with identical RGB) reports changed: false.
+    let alpha_only = p3_solid_rgba(4u32, 4u32, 10u8, 20u8, 30u8, 0u8)
+    let .Ok(png_alpha) = encode_png_rgba(4u32, 4u32, alpha_only.view_of()) else {
+        assert false
+        return
+    }
+    let .Ok(m_alpha) = compute_png_visual_diff(png_a.view_of(), png_alpha.view_of(), 0.0) else {
+        assert false
+        return
+    }
+    assert !m_alpha.changed
+    assert m_alpha.changed_pixels == 0u64
+
+    // Explicit channel_tolerance: 8u8 suppresses delta <= 8 and detects delta == 9.
+    let delta8 = p3_solid_rgba(4u32, 4u32, 18u8, 20u8, 30u8, 255u8)
+    let .Ok(png_d8) = encode_png_rgba(4u32, 4u32, delta8.view_of()) else {
+        assert false
+        return
+    }
+    let .Ok(m_d8) = compute_png_visual_diff(png_a.view_of(), png_d8.view_of(), 0.01, 8u8) else {
+        assert false
+        return
+    }
+    assert !m_d8.changed
+    assert m_d8.changed_pixels == 0u64
+
+    let delta9 = p3_solid_rgba(4u32, 4u32, 19u8, 20u8, 30u8, 255u8)
+    let .Ok(png_d9) = encode_png_rgba(4u32, 4u32, delta9.view_of()) else {
+        assert false
+        return
+    }
+    let .Ok(m_d9) = compute_png_visual_diff(png_a.view_of(), png_d9.view_of(), 0.01, 8u8) else {
+        assert false
+        return
+    }
+    assert m_d9.changed
+    assert m_d9.changed_pixels == 16u64
+
+    // 4 changed pixels forming bbox (1, 1, 2, 2) => diff_ratio == 0.25
+    let modified = p3_solid_rgba(4u32, 4u32, 10u8, 20u8, 30u8, 255u8)
+    p3_set_px(mut modified, 4u32, 1u32, 1u32, 200u8, 20u8, 30u8, 255u8)
+    p3_set_px(mut modified, 4u32, 2u32, 1u32, 200u8, 20u8, 30u8, 255u8)
+    p3_set_px(mut modified, 4u32, 1u32, 2u32, 200u8, 20u8, 30u8, 255u8)
+    p3_set_px(mut modified, 4u32, 2u32, 2u32, 200u8, 20u8, 30u8, 255u8)
+    let .Ok(png_b) = encode_png_rgba(4u32, 4u32, modified.view_of()) else {
+        assert false
+        return
+    }
+
+    // Below threshold (0.25 < 0.5)
+    let .Ok(m_below) = compute_png_visual_diff(png_a.view_of(), png_b.view_of(), 0.5) else {
+        assert false
+        return
+    }
+    assert !m_below.changed
+    assert m_below.changed_pixels == 4u64
+    assert m_below.total_pixels == 16u64
+    assert m_below.diff_ratio == 0.25
+    assert m_below.bbox_x == 1u32
+    assert m_below.bbox_y == 1u32
+    assert m_below.bbox_w == 2u32
+    assert m_below.bbox_h == 2u32
+
+    // At threshold (0.25 >= 0.25)
+    let .Ok(m_at) = compute_png_visual_diff(png_a.view_of(), png_b.view_of(), 0.25) else {
+        assert false
+        return
+    }
+    assert m_at.changed
+    assert m_at.changed_pixels == 4u64
+    assert m_at.bbox_w == 2u32
+    assert m_at.bbox_h == 2u32
+
+    // Dimension mismatch
+    let other = p3_solid_rgba(2u32, 3u32, 10u8, 20u8, 30u8, 255u8)
+    let .Ok(png_c) = encode_png_rgba(2u32, 3u32, other.view_of()) else {
+        assert false
+        return
+    }
+    let .Ok(m_dim) = compute_png_visual_diff(png_a.view_of(), png_c.view_of(), 0.9) else {
+        assert false
+        return
+    }
+    assert m_dim.changed
+    assert m_dim.diff_ratio == 1.0
+    assert m_dim.changed_pixels == 6u64
+    assert m_dim.total_pixels == 6u64
+    assert m_dim.bbox_x == 0u32
+    assert m_dim.bbox_y == 0u32
+    assert m_dim.bbox_w == 2u32
+    assert m_dim.bbox_h == 3u32
+
+    // Format JSON schema check
+    let json_out = format_platform_shot_diff_json("/tmp/shot.png", 4u32, 4u32, "png", 123u64, 45u64, m_at)
+    assert json_out.contains("\"ok\":true")
+    assert json_out.contains("\"path\":\"/tmp/shot.png\"")
+    assert json_out.contains("\"width\":4")
+    assert json_out.contains("\"height\":4")
+    assert json_out.contains("\"format\":\"png\"")
+    assert json_out.contains("\"bytes\":123")
+    assert json_out.contains("\"elapsed_ms\":45")
+    assert json_out.contains("\"warm\":false")
+    assert json_out.contains("\"visual_diff\":{")
+    assert json_out.contains("\"changed\":true")
+    assert json_out.contains("\"changed_pixels\":4")
+    assert json_out.contains("\"total_pixels\":16")
+    assert json_out.contains("\"bbox\":[1,1,2,2]")
+}
+
+test "phase3 decode_png_rgba handles all color types, all filters, and rejects corrupt inputs" {
+    let empty_buf = std.bytes.Bytes.new()
+
+    // Color type 0 (Gray) 2x1
+    let g_scan: Vec<u8> = [0u8, 100u8, 200u8]
+    let g_png = p3_build_png(2u32, 1u32, 0u8, empty_buf.view_of(), empty_buf.view_of(), g_scan.view_of())
+    let .Ok(g_img) = decode_png_rgba(g_png.view_of()) else {
+        assert false
+        return
+    }
+    let g_exp: Vec<u8> = [100u8, 100u8, 100u8, 255u8, 200u8, 200u8, 200u8, 255u8]
+    assert g_img.rgba == g_exp
+
+    // Color type 2 (RGB) 2x1
+    let rgb_scan: Vec<u8> = [0u8, 10u8, 20u8, 30u8, 40u8, 50u8, 60u8]
+    let rgb_png = p3_build_png(2u32, 1u32, 2u8, empty_buf.view_of(), empty_buf.view_of(), rgb_scan.view_of())
+    let .Ok(rgb_img) = decode_png_rgba(rgb_png.view_of()) else {
+        assert false
+        return
+    }
+    let rgb_exp: Vec<u8> = [10u8, 20u8, 30u8, 255u8, 40u8, 50u8, 60u8, 255u8]
+    assert rgb_img.rgba == rgb_exp
+
+    // Color type 3 (Indexed + tRNS) 2x1
+    let plte: Vec<u8> = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8]
+    let trns: Vec<u8> = [128u8]
+    let idx_scan: Vec<u8> = [0u8, 0u8, 1u8]
+    let idx_png = p3_build_png(2u32, 1u32, 3u8, plte.view_of(), trns.view_of(), idx_scan.view_of())
+    let .Ok(idx_img) = decode_png_rgba(idx_png.view_of()) else {
+        assert false
+        return
+    }
+    let idx_exp: Vec<u8> = [255u8, 0u8, 0u8, 128u8, 0u8, 255u8, 0u8, 255u8]
+    assert idx_img.rgba == idx_exp
+
+    // Color type 4 (GrayA) 2x1
+    let ga_scan: Vec<u8> = [0u8, 50u8, 200u8, 90u8, 128u8]
+    let ga_png = p3_build_png(2u32, 1u32, 4u8, empty_buf.view_of(), empty_buf.view_of(), ga_scan.view_of())
+    let .Ok(ga_img) = decode_png_rgba(ga_png.view_of()) else {
+        assert false
+        return
+    }
+    let ga_exp: Vec<u8> = [50u8, 50u8, 50u8, 200u8, 90u8, 90u8, 90u8, 128u8]
+    assert ga_img.rgba == ga_exp
+
+    // Filters 1 (Sub), 2 (Up), 3 (Average), 4 (Paeth) on a 2x5 grayscale image
+    // Expected rows:
+    //   y=0 (filter 0 None):    [10, 20]
+    //   y=1 (filter 1 Sub):     [10, 25]  -> raw [10, 15]
+    //   y=2 (filter 2 Up):      [30, 35]  -> raw [20, 10]
+    //   y=3 (filter 3 Average): [50, 75]  -> avg(0,30)=15 => +35=50; avg(50,35)=42 => +33=75
+    //   y=4 (filter 4 Paeth):   [55, 85]  -> paeth(0,50,0)=50 => +5=55; paeth(55,75,50)=75 => +10=85
+    let f_scan: Vec<u8> = [
+        0u8, 10u8, 20u8,
+        1u8, 10u8, 15u8,
+        2u8, 20u8, 10u8,
+        3u8, 35u8, 33u8,
+        4u8, 5u8, 10u8,
+    ]
+    let f_png = p3_build_png(2u32, 5u32, 0u8, empty_buf.view_of(), empty_buf.view_of(), f_scan.view_of())
+    let .Ok(f_img) = decode_png_rgba(f_png.view_of()) else {
+        assert false
+        return
+    }
+    let expected_luma: Vec<u8> = [10u8, 20u8, 10u8, 25u8, 30u8, 35u8, 50u8, 75u8, 55u8, 85u8]
+    let li: u64 = 0u64
+    while li < expected_luma.len() {
+        assert f_img.rgba[li * 4u64] == expected_luma[li]
+        assert f_img.rgba[li * 4u64 + 3u64] == 255u8
+        li += 1u64
+    }
+
+    // Corrupt signature & truncated chunk rejection
+    let bad_sig: Vec<u8> = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    assert decode_png_rgba(bad_sig.view_of()).is_err()
+    assert decode_png_rgba(g_png.view_of()[0..20]).is_err()
+
+    // Invalid filter byte (> 4) rejection
+    let bad_filt: Vec<u8> = [5u8, 10u8, 20u8]
+    let bad_f_png = p3_build_png(2u32, 1u32, 0u8, empty_buf.view_of(), empty_buf.view_of(), bad_filt.view_of())
+    assert decode_png_rgba(bad_f_png.view_of()).is_err()
+}
+
+priv fn p3_start_png_with_ihdr(width: u32, height: u32, color_type: u8) -> std.bytes.Bytes {
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte(0x89u8)
+    out.push_byte(0x50u8)
+    out.push_byte(0x4Eu8)
+    out.push_byte(0x47u8)
+    out.push_byte(0x0Du8)
+    out.push_byte(0x0Au8)
+    out.push_byte(0x1Au8)
+    out.push_byte(0x0Au8)
+    p3_push_chunk(mut out, 'I', 'H', 'D', 'R', ihdr.view_of())
+    out
+}
+
+priv fn p3_push_chunk_bad_crc(
+    mut out: std.bytes.Bytes,
+    t0: u8,
+    t1: u8,
+    t2: u8,
+    t3: u8,
+    data: [u8],
+) {
+    let type_buf = std.bytes.Bytes.with_capacity(4u64)
+    type_buf.push_byte(t0)
+    type_buf.push_byte(t1)
+    type_buf.push_byte(t2)
+    type_buf.push_byte(t3)
+    let tv = type_buf.view_of()
+    let crc = std.hash.crc32_from(std.hash.crc32(tv), data) ^ 1u32
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(tv)
+    out.push_bytes(data)
+    out.push_u32_be(crc)
+}
+
+test "phase3 M2 PNG CRC-32, chunk ordering, unknown critical chunks, and trailing bytes" {
+    let empty_buf = std.bytes.Bytes.new()
+    let g_scan: Vec<u8> = [0u8, 100u8]
+    let g_idat = std.compress.deflate.deflate_zlib(g_scan.view_of())
+    let plte: Vec<u8> = [255u8, 0u8, 0u8]
+    let idx_scan: Vec<u8> = [0u8, 0u8]
+    let idx_idat = std.compress.deflate.deflate_zlib(idx_scan.view_of())
+    let text_data: Vec<u8> = ['k', 0u8, 'v']
+
+    // Bad IHDR CRC
+    let bad_ihdr = p3_start_png_with_ihdr(1u32, 1u32, 0u8)
+    p3_push_chunk(mut bad_ihdr, 'I', 'D', 'A', 'T', g_idat.view_of())
+    p3_push_chunk(mut bad_ihdr, 'I', 'E', 'N', 'D', empty_buf.view_of())
+    let bad_ihdr_vec = std.bytes.Bytes.into_vec(move bad_ihdr)
+    bad_ihdr_vec[32] = bad_ihdr_vec[32] ^ 0xFFu8
+    assert decode_png_rgba(bad_ihdr_vec.view_of()).is_err()
+
+    // Bad PLTE CRC
+    let bad_plte = p3_start_png_with_ihdr(1u32, 1u32, 3u8)
+    p3_push_chunk_bad_crc(mut bad_plte, 'P', 'L', 'T', 'E', plte.view_of())
+    p3_push_chunk(mut bad_plte, 'I', 'D', 'A', 'T', idx_idat.view_of())
+    p3_push_chunk(mut bad_plte, 'I', 'E', 'N', 'D', empty_buf.view_of())
+    assert decode_png_rgba(bad_plte.view_of()).is_err()
+
+    // Bad IDAT CRC
+    let bad_idat = p3_start_png_with_ihdr(1u32, 1u32, 0u8)
+    p3_push_chunk_bad_crc(mut bad_idat, 'I', 'D', 'A', 'T', g_idat.view_of())
+    p3_push_chunk(mut bad_idat, 'I', 'E', 'N', 'D', empty_buf.view_of())
+    assert decode_png_rgba(bad_idat.view_of()).is_err()
+
+    // Bad IEND CRC
+    let bad_iend = p3_start_png_with_ihdr(1u32, 1u32, 0u8)
+    p3_push_chunk(mut bad_iend, 'I', 'D', 'A', 'T', g_idat.view_of())
+    p3_push_chunk_bad_crc(mut bad_iend, 'I', 'E', 'N', 'D', empty_buf.view_of())
+    assert decode_png_rgba(bad_iend.view_of()).is_err()
+
+    // Bad ancillary chunk CRC
+    let bad_anc = p3_start_png_with_ihdr(1u32, 1u32, 0u8)
+    p3_push_chunk_bad_crc(mut bad_anc, 't', 'E', 'X', 't', text_data.view_of())
+    p3_push_chunk(mut bad_anc, 'I', 'D', 'A', 'T', g_idat.view_of())
+    p3_push_chunk(mut bad_anc, 'I', 'E', 'N', 'D', empty_buf.view_of())
+    assert decode_png_rgba(bad_anc.view_of()).is_err()
+
+    // Unknown critical chunk (AbCd) rejected
+    let bad_crit = p3_start_png_with_ihdr(1u32, 1u32, 0u8)
+    p3_push_chunk(mut bad_crit, 'A', 'b', 'C', 'd', empty_buf.view_of())
+    p3_push_chunk(mut bad_crit, 'I', 'D', 'A', 'T', g_idat.view_of())
+    p3_push_chunk(mut bad_crit, 'I', 'E', 'N', 'D', empty_buf.view_of())
+    assert decode_png_rgba(bad_crit.view_of()).is_err()
+
+    // Unknown valid ancillary chunk (tEXt) accepted
+    let good_anc = p3_start_png_with_ihdr(1u32, 1u32, 0u8)
+    p3_push_chunk(mut good_anc, 't', 'E', 'X', 't', text_data.view_of())
+    p3_push_chunk(mut good_anc, 'I', 'D', 'A', 'T', g_idat.view_of())
+    p3_push_chunk(mut good_anc, 'I', 'E', 'N', 'D', empty_buf.view_of())
+    assert decode_png_rgba(good_anc.view_of()).is_ok()
+
+    // Non-contiguous IDAT (IDAT -> tEXt -> IDAT) rejected
+    let split_idat = p3_start_png_with_ihdr(1u32, 1u32, 0u8)
+    let idat_view = g_idat.view_of()
+    p3_push_chunk(mut split_idat, 'I', 'D', 'A', 'T', idat_view[0..2])
+    p3_push_chunk(mut split_idat, 't', 'E', 'X', 't', text_data.view_of())
+    p3_push_chunk(mut split_idat, 'I', 'D', 'A', 'T', idat_view[2..idat_view.len()])
+    p3_push_chunk(mut split_idat, 'I', 'E', 'N', 'D', empty_buf.view_of())
+    assert decode_png_rgba(split_idat.view_of()).is_err()
+
+    // PLTE after tRNS rejected
+    let plte_after_trns = p3_start_png_with_ihdr(1u32, 1u32, 3u8)
+    let trns_one: Vec<u8> = [0u8]
+    p3_push_chunk(mut plte_after_trns, 't', 'R', 'N', 'S', trns_one.view_of())
+    p3_push_chunk(mut plte_after_trns, 'P', 'L', 'T', 'E', plte.view_of())
+    p3_push_chunk(mut plte_after_trns, 'I', 'D', 'A', 'T', idx_idat.view_of())
+    p3_push_chunk(mut plte_after_trns, 'I', 'E', 'N', 'D', empty_buf.view_of())
+    assert decode_png_rgba(plte_after_trns.view_of()).is_err()
+
+    // PLTE after IDAT rejected
+    let plte_after_idat = p3_start_png_with_ihdr(1u32, 1u32, 3u8)
+    p3_push_chunk(mut plte_after_idat, 'I', 'D', 'A', 'T', idx_idat.view_of())
+    p3_push_chunk(mut plte_after_idat, 'P', 'L', 'T', 'E', plte.view_of())
+    p3_push_chunk(mut plte_after_idat, 'I', 'E', 'N', 'D', empty_buf.view_of())
+    assert decode_png_rgba(plte_after_idat.view_of()).is_err()
+
+    // PLTE on grayscale color types 0 and 4 rejected
+    let plte_gray = p3_start_png_with_ihdr(1u32, 1u32, 0u8)
+    p3_push_chunk(mut plte_gray, 'P', 'L', 'T', 'E', plte.view_of())
+    p3_push_chunk(mut plte_gray, 'I', 'D', 'A', 'T', g_idat.view_of())
+    p3_push_chunk(mut plte_gray, 'I', 'E', 'N', 'D', empty_buf.view_of())
+    assert decode_png_rgba(plte_gray.view_of()).is_err()
+
+    let ga_scan: Vec<u8> = [0u8, 10u8, 255u8]
+    let ga_idat = std.compress.deflate.deflate_zlib(ga_scan.view_of())
+    let plte_ga = p3_start_png_with_ihdr(1u32, 1u32, 4u8)
+    p3_push_chunk(mut plte_ga, 'P', 'L', 'T', 'E', plte.view_of())
+    p3_push_chunk(mut plte_ga, 'I', 'D', 'A', 'T', ga_idat.view_of())
+    p3_push_chunk(mut plte_ga, 'I', 'E', 'N', 'D', empty_buf.view_of())
+    assert decode_png_rgba(plte_ga.view_of()).is_err()
+
+    // Trailing byte (1 byte) after IEND rejected
+    let trailing = p3_start_png_with_ihdr(1u32, 1u32, 0u8)
+    p3_push_chunk(mut trailing, 'I', 'D', 'A', 'T', g_idat.view_of())
+    p3_push_chunk(mut trailing, 'I', 'E', 'N', 'D', empty_buf.view_of())
+    trailing.push_byte(0u8)
+    assert decode_png_rgba(trailing.view_of()).is_err()
+}
+
+test "phase3 M3 PNG tRNS for grayscale and RGB and rejection on color types 4 and 6" {
+    let empty_buf = std.bytes.Bytes.new()
+
+    // Grayscale (color type 0) with valid 2-byte tRNS matching pixel 100
+    let g_trns: Vec<u8> = [0u8, 100u8]
+    let g_scan: Vec<u8> = [0u8, 100u8, 200u8]
+    let g_png = p3_build_png(2u32, 1u32, 0u8, empty_buf.view_of(), g_trns.view_of(), g_scan.view_of())
+    let .Ok(g_img) = decode_png_rgba(g_png.view_of()) else {
+        assert false
+        return
+    }
+    let g_exp: Vec<u8> = [100u8, 100u8, 100u8, 0u8, 200u8, 200u8, 200u8, 255u8]
+    assert g_img.rgba == g_exp
+
+    // Grayscale invalid tRNS length (1 byte and 3 bytes)
+    let g_bad1: Vec<u8> = [100u8]
+    let g_bad3: Vec<u8> = [0u8, 100u8, 0u8]
+    assert decode_png_rgba(p3_build_png(2u32, 1u32, 0u8, empty_buf.view_of(), g_bad1.view_of(), g_scan.view_of()).view_of()).is_err()
+    assert decode_png_rgba(p3_build_png(2u32, 1u32, 0u8, empty_buf.view_of(), g_bad3.view_of(), g_scan.view_of()).view_of()).is_err()
+
+    // Truecolor RGB (color type 2) with valid 6-byte tRNS matching (10, 20, 30)
+    let rgb_trns: Vec<u8> = [0u8, 10u8, 0u8, 20u8, 0u8, 30u8]
+    let rgb_scan: Vec<u8> = [0u8, 10u8, 20u8, 30u8, 10u8, 20u8, 31u8]
+    let rgb_png = p3_build_png(2u32, 1u32, 2u8, empty_buf.view_of(), rgb_trns.view_of(), rgb_scan.view_of())
+    let .Ok(rgb_img) = decode_png_rgba(rgb_png.view_of()) else {
+        assert false
+        return
+    }
+    let rgb_exp: Vec<u8> = [10u8, 20u8, 30u8, 0u8, 10u8, 20u8, 31u8, 255u8]
+    assert rgb_img.rgba == rgb_exp
+
+    // RGB invalid tRNS length (2 bytes and 5 bytes)
+    let rgb_bad2: Vec<u8> = [0u8, 10u8]
+    let rgb_bad5: Vec<u8> = [0u8, 10u8, 0u8, 20u8, 0u8]
+    assert decode_png_rgba(p3_build_png(2u32, 1u32, 2u8, empty_buf.view_of(), rgb_bad2.view_of(), rgb_scan.view_of()).view_of()).is_err()
+    assert decode_png_rgba(p3_build_png(2u32, 1u32, 2u8, empty_buf.view_of(), rgb_bad5.view_of(), rgb_scan.view_of()).view_of()).is_err()
+
+    // tRNS prohibited on color types 4 and 6
+    let ga_scan: Vec<u8> = [0u8, 50u8, 255u8]
+    let rgba_scan: Vec<u8> = [0u8, 10u8, 20u8, 30u8, 255u8]
+    let trns_any: Vec<u8> = [0u8, 10u8]
+    assert decode_png_rgba(p3_build_png(1u32, 1u32, 4u8, empty_buf.view_of(), trns_any.view_of(), ga_scan.view_of()).view_of()).is_err()
+    assert decode_png_rgba(p3_build_png(1u32, 1u32, 6u8, empty_buf.view_of(), trns_any.view_of(), rgba_scan.view_of()).view_of()).is_err()
+}
+
+test "phase3 capability metadata on parse_adb_devices, parse_devicectl_table, and group_devices" {
+    let adb_raw = """
+List of devices attached
+SERREADY01 device usb:1-1 model:Pixel_9 device:tokay transport_id:1
+SERUNAUTH1 unauthorized usb:1-2 transport_id:2
+"""
+    let adb_targets = parse_adb_devices(adb_raw, "", "")
+    assert adb_targets.len() == 2u64
+    let r = adb_targets[0]
+    assert r.capabilities.contains("ui")
+    assert r.capabilities.contains("screenshot")
+    assert r.capabilities.contains("screenshot_diff")
+    assert r.capabilities.contains("ui_tree")
+    assert r.capabilities.contains("open_url")
+    assert r.capabilities.contains("launch_app")
+    assert r.capabilities.contains("bundle_failure")
+    assert r.capabilities.contains("text")
+    assert r.capabilities.contains("events")
+    assert adb_targets[1].capabilities.is_empty()
+
+    let ios_raw = """
+Name                  Hostname   Identifier                                    State                Model                              Reality
+-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------
+Booted Sim                       00000000-1111-2222-3333-444444444401 (UDID)   booted               iPhone 17 (iPhone18,3)             simulated
+Stopped Sim                      00000000-1111-2222-3333-444444444402 (UDID)   shutdown             iPhone 17 (iPhone18,3)             simulated
+Desk iPhone                      00008101-0000000000000001 (UDID)              available (paired)   iPhone 16 (iPhone17,3)             physical
+Offline iPhone                   00008101-0000000000000002 (UDID)              unavailable          iPhone 12 (iPhone13,2)             physical
+"""
+    let ios_targets = parse_devicectl_table(ios_raw, "mac")
+    assert ios_targets.len() == 4u64
+
+    // Ready iOS simulator
+    let sim_ready = ios_targets[0]
+    assert sim_ready.capabilities.contains("boot")
+    assert sim_ready.capabilities.contains("open_url")
+    assert sim_ready.capabilities.contains("launch_app")
+    assert sim_ready.capabilities.contains("screenshot")
+    assert sim_ready.capabilities.contains("screenshot_diff")
+    assert sim_ready.capabilities.contains("logcat")
+    assert sim_ready.capabilities.contains("bundle-failure")
+    assert sim_ready.capabilities.contains("bundle_failure")
+
+    // Stopped iOS simulator
+    let sim_stopped = ios_targets[1]
+    assert sim_stopped.capabilities.len() == 2u64
+    assert sim_stopped.capabilities.contains("boot")
+    assert sim_stopped.capabilities.contains("mirror")
+    assert sim_stopped.limitations.contains("shutdown simulator; boot before open/launch/shot/logs/bundle-failure")
+
+    // Ready physical iOS advertises bundle-failure and honestly omits unsupported capabilities
+    let phys_ready = ios_targets[2]
+    assert phys_ready.capabilities.contains("mirror")
+    assert phys_ready.capabilities.contains("screenshot")
+    assert phys_ready.capabilities.contains("screenshot_diff")
+    assert phys_ready.capabilities.contains("launch_app")
+    assert phys_ready.capabilities.contains("bundle-failure")
+    assert phys_ready.capabilities.contains("bundle_failure")
+    assert phys_ready.capabilities.contains("tap")
+    assert phys_ready.capabilities.contains("type")
+    assert phys_ready.capabilities.contains("text")
+    assert phys_ready.capabilities.contains("key")
+    assert phys_ready.capabilities.contains("logs")
+    assert !phys_ready.capabilities.contains("open_url")
+    assert !phys_ready.capabilities.contains("logcat")
+    assert !phys_ready.capabilities.contains("ui_tree")
+    assert !phys_ready.capabilities.contains("swipe")
+    assert !phys_ready.capabilities.contains("events")
+
+    // Unavailable physical iOS
+    assert ios_targets[3].capabilities.is_empty()
+
+    // group_devices populates Device.capabilities from highest-ranked route
+    let all = Vec.new<Target>()
+    all.push(adb_targets[0].clone())
+    all.push(ios_targets[0].clone())
+    all.push(ios_targets[2].clone())
+    let devices = group_devices(all.view_of(), Map.new<str, str>())
+    assert devices.len() == 3u64
+    assert devices[0].capabilities.contains("screenshot_diff")
+    assert devices[0].capabilities.contains("events")
+    assert devices[1].capabilities.contains("bundle_failure")
+    assert devices[2].capabilities.contains("tap")
+    assert !devices[2].capabilities.contains("open_url")
+}

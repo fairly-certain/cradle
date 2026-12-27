@@ -35,6 +35,13 @@ pub fn resolve_mux_adb_endpoint_for(peer: str) -> cradle_core.MuxAdbEndpointReso
     )
 }
 
+pub fn resolve_mux_event_adb_endpoint(peer: str) -> Result<str, str> needs { Runner } {
+    match resolve_mux_adb_endpoint_for(peer) {
+        .Default(ep) | .Explicit(ep) => .Ok(ep)
+        .Unsupported => .Err("unsupported ADB server endpoint configuration (Hydraulics requires a valid TCP IP/localhost endpoint via ADB_SERVER_SOCKET=tcp:HOST:PORT)")
+    }
+}
+
 /// Validates ADB server endpoint env vars before spawning `hydraulics` subprocesses.
 /// Hydraulics subprocesses default malformed/non-TCP `ADB_SERVER_SOCKET` values to
 /// `127.0.0.1:5037` and ignore `ANDROID_ADB_SERVER_ADDRESS` / `ANDROID_ADB_SERVER_PORT`,
@@ -86,8 +93,30 @@ priv fn has_custom_hydraulics_server_override() -> bool needs { Runner } {
     false
 }
 
+pub fn effective_mux_disabled(explicit_no_mux: bool) -> bool needs { Runner } {
+    explicit_no_mux
+        || Runner.env_var("CRADLE_NO_MUX") == .Some("1")
+        || Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1")
+}
+
+pub fn is_mux_disabled_by_env() -> bool needs { Runner } {
+    effective_mux_disabled(false)
+}
+
+pub fn resolve_mux_socket_for_events(no_mux: bool) -> Result<Option<(str, bool)>, str> needs { Runner } {
+    if effective_mux_disabled(no_mux) {
+        return .Ok(.None)
+    }
+    match resolve_hydraulics_mux_socket_detailed() {
+        .Default(p) => .Ok(.Some((p, true)))
+        .Override(p) => .Ok(.Some((p, false)))
+        .InvalidOverride(msg) => .Err(msg)
+        .Unavailable => .Ok(.None)
+    }
+}
+
 pub fn probe_hydraulics_mux_ping_checked() -> Result<bool, str> needs { Runner } {
-    if Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1") {
+    if effective_mux_disabled(false) {
         return .Ok(false)
     }
     let (sock_path, require_parent_0700) = match resolve_hydraulics_mux_socket_detailed() {
@@ -114,7 +143,10 @@ pub fn probe_hydraulics_mux_ping() -> bool needs { Runner } {
     }
 }
 
-pub fn probe_hydraulics_mux_status() -> Option<cradle_core.MuxStatus> needs { Runner } {
+pub fn probe_hydraulics_mux_status(no_mux: bool = false) -> Option<cradle_core.MuxStatus> needs { Runner } {
+    if effective_mux_disabled(no_mux) {
+        return .None
+    }
     let (sock_path, require_parent_0700) = match resolve_hydraulics_mux_socket_detailed() {
         .Default(p) => (p, true)
         .Override(p) => (p, false)
@@ -148,15 +180,15 @@ pub fn lookup_mux_peer_port_in_status(st_opt: Option<cradle_core.MuxStatus>, pee
     .None
 }
 
-pub fn probe_hydraulics_mux_peer_port(peer: str) -> Option<u16> needs { Runner } {
-    if peer.is_empty() || Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1") {
+pub fn probe_hydraulics_mux_peer_port(peer: str, no_mux: bool = false) -> Option<u16> needs { Runner } {
+    if peer.is_empty() || effective_mux_disabled(no_mux) {
         return .None
     }
-    lookup_mux_peer_port_in_status(probe_hydraulics_mux_status(), peer)
+    lookup_mux_peer_port_in_status(probe_hydraulics_mux_status(no_mux), peer)
 }
 
-pub fn probe_hydraulics_mux_doctor_check() -> Option<cradle_core.ToolCheck> needs { Runner } {
-    let .Some(st) = probe_hydraulics_mux_status() else {
+pub fn probe_hydraulics_mux_doctor_check(no_mux: bool = false) -> Option<cradle_core.ToolCheck> needs { Runner } {
+    let .Some(st) = probe_hydraulics_mux_status(no_mux) else {
         return .None
     }
     .Some(cradle_core.ToolCheck {
@@ -177,7 +209,7 @@ priv fn call_hydraulics_mux_rpc_core(
     deadline_ns_opt: Option<u64>,
     no_mux: bool,
 ) -> MuxCallOutcome needs { Runner } {
-    if no_mux || Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1") {
+    if effective_mux_disabled(no_mux) {
         return .FallbackToSubprocess
     }
     let (sock_path, require_parent_0700) = match resolve_hydraulics_mux_socket_detailed() {
@@ -315,7 +347,7 @@ pub fn call_hydraulics_mux_rpc_until(
     cold_cap_ms: u64,
     no_mux: bool,
 ) -> MuxCallOutcome needs { Runner } {
-    if no_mux || Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1") {
+    if effective_mux_disabled(no_mux) {
         return .FallbackToSubprocess
     }
     let now_ns = Runner.now_ns()
@@ -407,6 +439,341 @@ fn verify_mutating_mux_ok_payload(payload: [u8]) fails { ProviderError } {
         }
         _ => {
             fail err_command_failed("hydraulics", 1, "unreadable hydraulics RPC reply payload")
+        }
+    }
+}
+
+pub linear struct MuxEventStream {
+    pub fd: std.os.Fd
+    pub rx: std.bytes.Bytes
+}
+
+pub fn close_mux_event_stream(move stream: MuxEventStream) needs { std.sys.Net } {
+    let MuxEventStream { fd, .. } = move stream
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv const MUX_EVENTS_POLL_TOKEN: u64 = 0x4556_4e54u64
+priv const MUX_EVENTS_READ_CHUNK_BYTES: u64 = 8_192u64
+
+priv fn event_remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns {
+        0u64
+    } else {
+        deadline_ns - now_ns
+    }
+}
+
+priv fn consume_event_bytes_prefix(mut buf: std.bytes.Bytes, count: u64) {
+    let total = buf.len()
+    if count == 0u64 {
+        return ()
+    }
+    if count >= total {
+        buf.clear()
+        return ()
+    }
+    let rem = total - count
+    let tail = std.bytes.Bytes.with_capacity(rem)
+    tail.push_bytes(buf.view_range(count, total))
+    buf = move tail
+}
+
+priv fn try_take_event_line(mut rx: std.bytes.Bytes) -> Result<Option<Vec<u8>>, str> {
+    let max_line = cradle_core.MUX_EVENTS_MAX_LINE_BYTES
+    let raw = rx.view_of()
+    let scan_limit = if raw.len() < max_line.saturating_add(2u64) {
+        raw.len()
+    } else {
+        max_line.saturating_add(2u64)
+    }
+    let found: Option<u64> = loop (i: u64 = 0u64) {
+        if i >= scan_limit {
+            break .None
+        }
+        if raw[i] == '\n' {
+            break .Some(i)
+        }
+        continue(i + 1u64)
+    }
+    match found {
+        .Some(pos) => {
+            let line_len = pos + 1u64
+            if line_len > max_line {
+                return .Err("LineTooLarge")
+            }
+            let line: Vec<u8> = Vec.with_capacity(line_len)
+            let j: u64 = 0u64
+            while j < line_len {
+                line.push(raw[j])
+                j += 1u64
+            }
+            consume_event_bytes_prefix(mut rx, line_len)
+            .Ok(.Some(line))
+        }
+        .None => {
+            if raw.len() >= max_line {
+                return .Err("LineTooLarge")
+            }
+            .Ok(.None)
+        }
+    }
+}
+
+pub fn try_take_mux_event_line(mut rx: std.bytes.Bytes) -> Result<Option<Vec<u8>>, str> {
+    try_take_event_line(mut rx)
+}
+
+priv fn wait_event_fd_ready(
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Poll, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= deadline_ns {
+        return .Err("Timeout")
+    }
+    events.clear()
+    let wait_res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(event_remaining_ns(deadline_ns, now_ns)))?)
+    } catch {
+        e => .Err(e),
+    }
+    match wait_res {
+        .Ok(0u64) => {
+            if std.sys.Clock.now() >= deadline_ns {
+                .Err("Timeout")
+            } else {
+                .Ok(())
+            }
+        }
+        .Ok(_) => .Ok(())
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind is .Other { code } && code == std.os.EINTR {
+                if std.sys.Clock.now() >= deadline_ns {
+                    .Err("Timeout")
+                } else {
+                    .Ok(())
+                }
+            } else {
+                .Err("IoError")
+            }
+        }
+    }
+}
+
+priv fn send_event_req_line(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    payload: str,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req: [u8] = payload
+    let sent: u64 = 0u64
+    while sent < req.len() {
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Err("Timeout")
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_vectored2(fd, req[sent..req.len()], b"")?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0u64) => return .Err("Disconnected")
+            .Ok(n) => sent += n
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .Other { code } && code == std.os.EINTR {
+                    continue
+                }
+                if kind is .WouldBlock {
+                    wait_event_fd_ready(mut poller, mut events, deadline_ns)?
+                } else {
+                    return .Err("Disconnected")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn handshake_mux_event_stream(
+    fd: std.os.Fd,
+    req_line: str,
+    deadline_ns: u64,
+) -> Result<(std.bytes.Bytes, cradle_core.MuxEventFrame), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return .Err("ConnectUnavailable"),
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let write_interest = std.sys.Interest.of(.Writable)
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: MUX_EVENTS_POLL_TOKEN }, write_interest)) is .Err(_) {
+        return .Err("ConnectUnavailable")
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    send_event_req_line(fd, mut poller, mut events, req_line, deadline_ns)?
+
+    let read_interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: MUX_EVENTS_POLL_TOKEN }, read_interest)) is .Err(_) {
+        return .Err("IoError")
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(4_096u64)
+    let read_limit = cradle_core.MUX_EVENTS_MAX_LINE_BYTES.saturating_add(2u64)
+    let first_line: Vec<u8> = loop {
+        match try_take_event_line(mut rx) {
+            .Err(msg) => return .Err(msg)
+            .Ok(.Some(line)) => break line
+            .Ok(.None) => ()
+        }
+        if rx.len() >= read_limit {
+            return .Err("LineTooLarge")
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Err("Timeout")
+        }
+        let rem = read_limit - rx.len()
+        let want = if rem > MUX_EVENTS_READ_CHUNK_BYTES { MUX_EVENTS_READ_CHUNK_BYTES } else { rem }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut rx, want)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0u64) => return .Err("EOF")
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .Other { code } && code == std.os.EINTR {
+                    continue
+                }
+                if kind is .WouldBlock {
+                    wait_event_fd_ready(mut poller, mut events, deadline_ns)?
+                } else {
+                    return .Err("Disconnected")
+                }
+            }
+        }
+    }
+    let frame = cradle_core.decode_mux_event_line_bytes(first_line.view_of())?
+    match frame {
+        .Subscribed { ok: true, .. } => .Ok((move rx, frame))
+        .Error { code, error, .. } => .Err("mux subscribe_events error ($code): $error")
+        _ => .Err("unexpected first frame on mux subscribe_events stream")
+    }
+}
+
+pub fn open_mux_event_stream(
+    socket_path: str,
+    require_parent_0700: bool,
+    req: cradle_core.MuxSubscribeEventsRequest,
+    timeout_ms: u64,
+) -> Result<(MuxEventStream, cradle_core.MuxEventFrame), str> needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let req_line = cradle_core.encode_mux_subscribe_events_request(req)?
+    let eff_timeout = if timeout_ms == 0u64 { 1_000u64 } else { timeout_ms }
+    let deadline_ns = std.sys.Clock.now().saturating_add(eff_timeout.saturating_mul(1_000_000u64))
+    let fd = open_private_unix_socket_stream(socket_path, eff_timeout, require_parent_0700)?
+    match handshake_mux_event_stream(fd, req_line, deadline_ns) {
+        .Ok((rx, frame)) => .Ok((MuxEventStream { fd: move fd, rx: move rx }, frame))
+        .Err(msg) => {
+            std.sys.Net.close_quiet(move fd)
+            .Err(msg)
+        }
+    }
+}
+
+priv fn wait_stream_readable_once(fd: std.os.Fd, wait_ms: u64, deadline_ns: u64) -> Result<bool, str> needs { std.sys.Poll, std.sys.Clock } {
+    if wait_ms == 0u64 {
+        return .Ok(false)
+    }
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= deadline_ns {
+        return .Ok(false)
+    }
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return .Err("IoError"),
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let read_interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: MUX_EVENTS_POLL_TOKEN }, read_interest)) is .Err(_) {
+        return .Err("IoError")
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let rem = event_remaining_ns(deadline_ns, now_ns)
+    let wait_res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(rem))?)
+    } catch {
+        e => .Err(e),
+    }
+    match wait_res {
+        .Ok(0u64) => .Ok(std.sys.Clock.now() < deadline_ns)
+        .Ok(_) => .Ok(true)
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind is .Other { code } && code == std.os.EINTR {
+                .Ok(std.sys.Clock.now() < deadline_ns)
+            } else {
+                .Err("IoError")
+            }
+        }
+    }
+}
+
+pub fn poll_next_mux_event(
+    mut stream: MuxEventStream,
+    wait_ms: u64,
+) -> Result<Option<cradle_core.MuxEventFrame>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match try_take_event_line(mut stream.rx) {
+        .Err(msg) => return .Err(msg)
+        .Ok(.Some(line)) => {
+            let frame = cradle_core.decode_mux_event_line_bytes(line.view_of())?
+            return .Ok(.Some(frame))
+        }
+        .Ok(.None) => ()
+    }
+    let read_limit = cradle_core.MUX_EVENTS_MAX_LINE_BYTES.saturating_add(2u64)
+    let deadline_ns = std.sys.Clock.now().saturating_add(wait_ms.saturating_mul(1_000_000u64))
+    loop {
+        if stream.rx.len() >= read_limit {
+            return .Err("LineTooLarge")
+        }
+        let rem = read_limit - stream.rx.len()
+        let want = if rem > MUX_EVENTS_READ_CHUNK_BYTES { MUX_EVENTS_READ_CHUNK_BYTES } else { rem }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(stream.fd, mut stream.rx, want)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0u64) => return .Err("EOF")
+            .Ok(_) => {
+                match try_take_event_line(mut stream.rx) {
+                    .Err(msg) => return .Err(msg)
+                    .Ok(.Some(line)) => {
+                        let frame = cradle_core.decode_mux_event_line_bytes(line.view_of())?
+                        return .Ok(.Some(frame))
+                    }
+                    .Ok(.None) => ()
+                }
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .Other { code } && code == std.os.EINTR {
+                    continue
+                }
+                if kind is .WouldBlock {
+                    let ready = wait_stream_readable_once(stream.fd, wait_ms, deadline_ns)?
+                    if !ready {
+                        return .Ok(.None)
+                    }
+                } else {
+                    return .Err("Disconnected")
+                }
+            }
         }
     }
 }

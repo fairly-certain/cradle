@@ -395,8 +395,8 @@ priv fn parse_list_flags(args: [str]) -> ListFlags {
     }
 }
 
-priv fn cmd_doctor(cfg: cradle_core.CradleConfig, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
-    let doc = cradle_providers.run_doctor_parallel(cfg)
+priv fn cmd_doctor(cfg: cradle_core.CradleConfig, as_json: bool, no_mux: bool = false) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
+    let doc = cradle_providers.run_doctor_parallel(cfg, no_mux)
     if as_json {
         write_line(std.json.encode(doc))
     } else {
@@ -431,8 +431,12 @@ priv fn cmd_doctor(cfg: cradle_core.CradleConfig, as_json: bool) -> u8 needs { c
     if doc.ok { 0 } else { 1 }
 }
 
-priv fn cmd_list(cfg: cradle_core.CradleConfig, raw_mode: bool, fresh: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
-    let out = cradle_providers.discover_all_parallel_fresh(cfg, fresh)
+priv fn cmd_list(cfg: cradle_core.CradleConfig, raw_mode: bool, fresh: bool, as_json: bool, no_mux: bool = false) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
+    let out = cradle_providers.discover_all_parallel_with_options(
+        cfg,
+        .None,
+        cradle_providers.ParallelDiscoveryOptions { fresh, emit_mid_batch: false, no_mux },
+    )
     if as_json {
         write_line(std.json.encode(out))
     } else if raw_mode {
@@ -443,8 +447,8 @@ priv fn cmd_list(cfg: cradle_core.CradleConfig, raw_mode: bool, fresh: bool, as_
     0
 }
 
-priv fn cmd_describe(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+priv fn cmd_describe(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, as_json: bool, no_mux: bool = false) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -485,7 +489,7 @@ priv fn cmd_mirror(cfg: cradle_core.CradleConfig, target_q: str, route_filter: s
         emit_action(out, as_json)
         return 0
     }
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -499,8 +503,8 @@ priv fn cmd_mirror(cfg: cradle_core.CradleConfig, target_q: str, route_filter: s
     }
 }
 
-priv fn cmd_boot(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, dry_run: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
-    let list = cradle_providers.discover_all_parallel(cfg)
+priv fn cmd_boot(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, dry_run: bool, as_json: bool, no_mux: bool = false) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
+    let list = cradle_providers.discover_all_parallel(cfg, no_mux)
     let t = match try { cradle_core.resolve_target_with_route(list, target_q, route_filter)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
@@ -515,9 +519,9 @@ priv fn cmd_boot(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str
     }
 }
 
-priv fn cmd_open(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, all_android: bool, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
+priv fn cmd_open(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, all_android: bool, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
     if all_android {
-        let list = cradle_providers.discover_all_parallel(cfg)
+        let list = cradle_providers.discover_all_parallel(cfg, opts.no_mux)
         if pos.len() < 1 {
             emit_error("InvalidArgs", "usage: cradle open --all-android <url>", as_json)
             return 2
@@ -552,7 +556,7 @@ priv fn cmd_open(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, a
         emit_error("InvalidArgs", "usage: cradle open <target> <url>", as_json)
         return 2
     }
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter, opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -566,8 +570,8 @@ priv fn cmd_open(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, a
     }
 }
 
-priv fn cmd_routes(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+priv fn cmd_routes(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, as_json: bool, no_mux: bool = false) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -597,7 +601,7 @@ priv fn cmd_forward(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str
         emit_error("InvalidArgs", "usage: cradle forward <target> [port ...]", as_json)
         return 2
     }
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter, opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -639,7 +643,7 @@ priv fn cmd_forward(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str
 }
 
 priv fn cmd_debug(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -653,8 +657,8 @@ priv fn cmd_debug(cfg: cradle_core.CradleConfig, target_q: str, route_filter: st
     }
 }
 
-priv fn cmd_logs(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, lines: u64, app_filter: str, follow: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+priv fn cmd_logs(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, lines: u64, app_filter: str, follow: bool, as_json: bool, no_mux: bool = false) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -681,7 +685,7 @@ priv fn cmd_shot(
     shot_opts: cradle_core.ShotOptions,
     as_json: bool,
 ) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.FsSys } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, shot_opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -696,9 +700,25 @@ priv fn cmd_shot(
             .Err(_) => out_path.clone()
         }
     }
-    let wave2_meta = shot_opts.annotate || !shot_opts.node.is_empty() || !shot_opts.diff_against.is_empty()
+    let resolved_diff_against = if shot_opts.diff_against.is_empty() || shot_opts.diff_against.starts_with("/") {
+        shot_opts.diff_against.clone()
+    } else {
+        match try std.sys.cwd() {
+            .Ok(cwd) => std.path.join(cwd, shot_opts.diff_against)
+            .Err(_) => shot_opts.diff_against.clone()
+        }
+    }
+    if !resolved_diff_against.is_empty() && dest == resolved_diff_against {
+        emit_error("InvalidArgs", "output path '$dest' matches --diff-against baseline; specify a different output path", as_json)
+        return 1
+    }
+    let eff_opts = cradle_core.ShotOptions {
+        diff_against: resolved_diff_against,
+        ..shot_opts.clone()
+    }
+    let wave2_meta = eff_opts.annotate || !eff_opts.node.is_empty() || !eff_opts.diff_against.is_empty()
     try {
-        let (raw_json, out) = cradle_providers.capture_screenshot_detailed(t, dest, shot_opts)?
+        let (raw_json, out) = cradle_providers.capture_screenshot_detailed(t, dest, eff_opts)?
         if as_json && wave2_meta && !raw_json.is_empty() {
             write_line(raw_json)
         } else {
@@ -760,11 +780,11 @@ priv fn resolve_mcp_server_config(args: [str], cfg: cradle_core.CradleConfig) ->
             }
         }
     }
-    let env_no_mux = cradle_providers.Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1")
-    let auto_mux = if !managed_session_socket.is_empty() || env_no_mux {
+    let no_mux_flag = has_flag(args, "--no-mux")
+    let auto_mux = if !managed_session_socket.is_empty() {
         false
     } else {
-        !has_flag(args, "--no-mux")
+        !cradle_providers.effective_mux_disabled(no_mux_flag)
     }
     .Ok(cradle_providers.McpServerConfig {
         config: cfg.clone(),
@@ -776,7 +796,7 @@ priv fn resolve_mcp_server_config(args: [str], cfg: cradle_core.CradleConfig) ->
 }
 
 priv fn run_mcp_stdio_loop(srv: cradle_providers.McpServerConfig) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    if srv.auto_mux && srv.managed_session_socket.is_empty() && cradle_providers.Runner.env_var("HYDRAULICS_NO_MUX") != .Some("1") {
+    if srv.managed_session_socket.is_empty() && !cradle_providers.effective_mux_disabled(!srv.auto_mux) {
         if cradle_providers.ensure_hydraulics_mux_warm() is .Some(warn) {
             std.sys.Stdio.eprintln("cradle mcp: warn: $warn")
         }
@@ -831,62 +851,176 @@ priv fn run_mcp_stdio_loop(srv: cradle_providers.McpServerConfig) -> u8 needs { 
     }
 }
 
+@derive(Copy)
+priv struct McpStdoutState {
+    pub mode: cradle_core.McpFrameMode
+    pub broken: bool
+}
+
+priv fn write_mcp_frame_locked(
+    stdout_mu: view std.sync.Shared<std.sync.Mutex<McpStdoutState>>,
+    mode_opt: Option<cradle_core.McpFrameMode>,
+    body: str,
+) -> bool needs { std.sys.Stdio } {
+    std.sync.Shared.with_mutex(stdout_mu, |mut st| {
+        if mode_opt is .Some(m) {
+            st.mode = m
+        }
+        if st.broken {
+            false
+        } else {
+            let ok = write_mcp_frame(st.mode, body)
+            if !ok {
+                st.broken = true
+            }
+            ok
+        }
+    })
+}
+
+priv fn write_next_pending_mcp_notification_locked(
+    stdout_mu: view std.sync.Shared<std.sync.Mutex<McpStdoutState>>,
+    registry: view std.sync.Shared<std.sync.Mutex<cradle_providers.McpSubRegistry>>,
+) -> bool needs { std.sys.Stdio } {
+    std.sync.Shared.with_mutex(stdout_mu, |mut st| {
+        if st.broken {
+            false
+        } else {
+            match cradle_providers.pop_next_pending_mcp_notification(registry) {
+                .Some(notif) => {
+                    let ok = write_mcp_frame(st.mode, notif)
+                    if !ok {
+                        st.broken = true
+                    }
+                    ok
+                }
+                .None => false
+            }
+        }
+    })
+}
+
 priv fn run_mcp_stdio_loop_parallel(
     srv: cradle_providers.McpServerConfig,
-) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
-    if srv.auto_mux && srv.managed_session_socket.is_empty() && cradle_providers.Runner.env_var("HYDRAULICS_NO_MUX") != .Some("1") {
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
+    if srv.managed_session_socket.is_empty() && !cradle_providers.effective_mux_disabled(!srv.auto_mux) {
         if cradle_providers.ensure_hydraulics_mux_warm() is .Some(warn) {
             std.sys.Stdio.eprintln("cradle mcp: warn: $warn")
         }
     }
+    let no_mux_for_events = !srv.auto_mux || !srv.managed_session_socket.is_empty()
+    let mux_sock_opt: Option<(str, bool)> = match cradle_providers.resolve_mux_socket_for_events(no_mux_for_events) {
+        .Ok(opt) => opt
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("cradle mcp: warn: $msg")
+            .None
+        }
+    }
+    let registry = std.sync.Shared.new_mutex(cradle_providers.McpSubRegistry {})
+    let wake_ch = std.sync.Channel.new<bool>(16u64)
+    let stop = std.sync.Shared.new_atomic(false)
+    let notif_wake = std.sync.Channel.new<bool>(16u64)
+    let stdout_mu = std.sync.Shared.new_mutex(McpStdoutState { mode: .NewlineDelimited, broken: false })
+    defer std.sync.Shared.release_mutex(move registry)
+    defer std.sync.Channel.release(move wake_ch)
+    defer std.sync.Shared.release_atomic(move stop)
+    defer std.sync.Channel.release(move notif_wake)
+    defer std.sync.Shared.release_mutex(move stdout_mu)
+
     let max_buf = cradle_core.MCP_MAX_MESSAGE_BYTES + cradle_core.MCP_MAX_HEADER_BYTES
     let buf = std.bytes.Bytes.with_capacity(4096u64)
-    loop {
-        let n_res: Result<u64, std.sys.IoError> = try {
-            .Ok(std.sys.Stdio.read_in_max(mut buf, 65536u64)?)
-        } catch {
-            e => .Err(e),
+    let exit_code: u8 = 0
+    scope {
+        let bridge_job = fork {
+            let b_reg = std.sync.Shared.share(registry)
+            let b_stop = std.sync.Shared.share(stop)
+            defer std.sync.Shared.release_mutex(move b_reg)
+            defer std.sync.Shared.release_atomic(move b_stop)
+            cradle_providers.run_mcp_resource_bridge(mux_sock_opt, b_reg, wake_ch, b_stop, notif_wake)
         }
-        let n = match n_res {
-            .Ok(read_n) => read_n
-            .Err(_) => {
-                std.sys.Stdio.eprintln("cradle mcp: stdin read failed")
-                return 1
+        let notif_writer_job = fork {
+            let w_reg = std.sync.Shared.share(registry)
+            let w_stdout = std.sync.Shared.share(stdout_mu)
+            defer std.sync.Shared.release_mutex(move w_reg)
+            defer std.sync.Shared.release_mutex(move w_stdout)
+            loop {
+                while write_next_pending_mcp_notification_locked(w_stdout, w_reg) {
+                    ()
+                }
+                match try notif_wake.recv() {
+                    .Ok(_) => ()
+                    .Err(_) => {
+                        while write_next_pending_mcp_notification_locked(w_stdout, w_reg) {
+                            ()
+                        }
+                        break
+                    }
+                }
             }
         }
-        if n == 0u64 {
-            if buf.len() > 0u64 {
-                std.sys.Stdio.eprintln("cradle mcp: trailing incomplete input ignored at EOF")
+        exit_code = loop {
+            let n_res: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Stdio.read_in_max(mut buf, 65536u64)?)
+            } catch {
+                e => .Err(e),
             }
-            return 0
-        }
-        loop {
-            match cradle_core.try_extract_mcp_frame(mut buf) {
-                .Incomplete => break
-                .Frame { mode, body } => {
-                    if cradle_providers.handle_mcp_message_parallel(body, srv) is .Some(reply) {
-                        if !write_mcp_frame(mode, reply) {
-                            return 0
+            let n = match n_res {
+                .Ok(read_n) => read_n
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("cradle mcp: stdin read failed")
+                    break 1
+                }
+            }
+            if n == 0u64 {
+                if buf.len() > 0u64 {
+                    std.sys.Stdio.eprintln("cradle mcp: trailing incomplete input ignored at EOF")
+                }
+                break 0
+            }
+            let abort_rc: Option<u8> = .None
+            loop {
+                match cradle_core.try_extract_mcp_frame(mut buf) {
+                    .Incomplete => break
+                    .Frame { mode, body } => {
+                        std.sync.Shared.with_mutex(stdout_mu, |mut st| {
+                            st.mode = mode
+                        })
+                        if cradle_providers.handle_mcp_message_parallel_with_subscriptions(body, srv, registry, wake_ch) is .Some(reply) {
+                            if !write_mcp_frame_locked(stdout_mu, .Some(mode), reply) {
+                                abort_rc = .Some(0)
+                                break
+                            }
+                        }
+                    }
+                    .ProtocolError { mode, fatal, message } => {
+                        std.sys.Stdio.eprintln("cradle mcp: $message")
+                        let err_json = cradle_core.format_jsonrpc_error(.Null, cradle_core.JSONRPC_PARSE_ERROR, message)
+                        if !write_mcp_frame_locked(stdout_mu, .Some(mode), err_json) {
+                            abort_rc = .Some(0)
+                            break
+                        }
+                        if fatal {
+                            abort_rc = .Some(1)
+                            break
                         }
                     }
                 }
-                .ProtocolError { mode, fatal, message } => {
-                    std.sys.Stdio.eprintln("cradle mcp: $message")
-                    let err_json = cradle_core.format_jsonrpc_error(.Null, cradle_core.JSONRPC_PARSE_ERROR, message)
-                    if !write_mcp_frame(mode, err_json) {
-                        return 0
-                    }
-                    if fatal {
-                        return 1
-                    }
-                }
+            }
+            if abort_rc is .Some(rc) {
+                break rc
+            }
+            if buf.len() > max_buf {
+                std.sys.Stdio.eprintln("cradle mcp: buffered frame exceeded maximum allowed size")
+                break 1
             }
         }
-        if buf.len() > max_buf {
-            std.sys.Stdio.eprintln("cradle mcp: buffered frame exceeded maximum allowed size")
-            return 1
-        }
+        std.sync.Shared.with(stop, |a| a.store(true, .Release))
+        wake_ch.close()
+        std.tasks.Task.join_ok(move bridge_job)
+        notif_wake.close()
+        std.tasks.Task.join_ok(move notif_writer_job)
     }
+    exit_code
 }
 
 @derive(std.Json)
@@ -976,7 +1110,7 @@ priv fn parse_selector_from_cli(args: [str], include_enabled: bool) -> Result<cr
 }
 
 priv fn cmd_ui(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, ui_opts: cradle_core.UiOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, ui_opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -999,7 +1133,7 @@ priv fn cmd_ui(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, 
 }
 
 priv fn cmd_act(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, act_opts: cradle_core.ActOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, act_opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -1018,7 +1152,7 @@ priv fn cmd_act(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str,
 }
 
 priv fn cmd_wait(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, wait_opts: cradle_core.WaitOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, wait_opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -1033,7 +1167,7 @@ priv fn cmd_wait(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str
 }
 
 priv fn cmd_batch(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, batch_opts: cradle_core.BatchOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, batch_opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -1060,7 +1194,7 @@ priv fn cmd_tap(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, op
         emit_error("InvalidArgs", "invalid y coordinate '${pos[2]}'", as_json)
         return 2
     }
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter, opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -1109,7 +1243,7 @@ priv fn cmd_swipe(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, 
     } else {
         300u32
     }
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter, opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -1124,7 +1258,7 @@ priv fn cmd_swipe(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, 
 }
 
 priv fn cmd_type(cfg: cradle_core.CradleConfig, target_q: str, text: str, route_filter: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -1139,7 +1273,7 @@ priv fn cmd_type(cfg: cradle_core.CradleConfig, target_q: str, text: str, route_
 }
 
 priv fn cmd_key(cfg: cradle_core.CradleConfig, target_q: str, key_spec: str, route_filter: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -1154,7 +1288,7 @@ priv fn cmd_key(cfg: cradle_core.CradleConfig, target_q: str, key_spec: str, rou
 }
 
 priv fn cmd_launch(cfg: cradle_core.CradleConfig, target_q: str, package_name: str, force_stop: bool, route_filter: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -1194,7 +1328,7 @@ priv fn cmd_logcat(
     opts: cradle_core.LogcatOptions,
     as_json: bool,
 ) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -1215,7 +1349,7 @@ priv fn cmd_app_state(
     opts: cradle_core.AppStateOptions,
     as_json: bool,
 ) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -1236,7 +1370,7 @@ priv fn cmd_bundle_failure(
     opts: cradle_core.BundleFailureOptions,
     as_json: bool,
 ) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -1261,7 +1395,7 @@ priv fn cmd_replay(
     opts: cradle_core.ReplayOptions,
     as_json: bool,
 ) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter)? } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, opts.no_mux)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -1305,8 +1439,14 @@ priv fn cmd_fleet(
     select_all: bool,
     opts: cradle_core.FleetOptions,
     as_json: bool,
-) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
-    let targets = match try { cradle_providers.resolve_fleet_targets(cfg, queries, select_all)? } {
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
+    let targets = match try {
+        cradle_providers.resolve_fleet_targets_with_options(
+            cfg,
+            queries,
+            cradle_providers.FleetResolveOptions { select_all, no_mux: opts.no_mux },
+        )?
+    } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
@@ -1332,7 +1472,7 @@ priv fn cmd_fleet(
     }
 }
 
-priv fn run_interactive(cfg: cradle_core.CradleConfig) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn run_interactive(cfg: cradle_core.CradleConfig) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, cradle_providers.RenameNoClobberSys } {
     loop (keep_going: bool = true) {
         if !keep_going {
             return 0
@@ -1364,7 +1504,7 @@ priv fn run_interactive(cfg: cradle_core.CradleConfig) -> u8 needs { cradle_prov
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, cradle_providers.RenameNoClobberSys } {
         provide { std.sys.Env.Snapshot, cradle_providers.Runner.Live } {
         let args = std.os.args()
         let extra_peers = flag_values(args.view_of(), "--peer")
@@ -1405,7 +1545,7 @@ pub fn main() -> u8 {
             return cmd_init(force, as_json)
         }
         if sub == "doctor" {
-            return cmd_doctor(cfg, as_json)
+            return cmd_doctor(cfg, as_json, no_mux)
         }
         if sub == "pair" {
             let skip: Vec<str> = ["--peer", "--route", "--timeout"]
@@ -1442,12 +1582,12 @@ pub fn main() -> u8 {
         }
         if sub == "list" || sub == "ls" {
             let lf = parse_list_flags(args.view_of())
-            return cmd_list(cfg, lf.raw_mode, lf.fresh, lf.as_json)
+            return cmd_list(cfg, lf.raw_mode, lf.fresh, lf.as_json, no_mux)
         }
         if sub == "describe" || sub == "info" {
             let pos = positional_args(args.view_of(), common_skip.view_of())
             if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle describe <target> [--route R] [--peer HOST] [--json]", as_json); return 2 }
-            return cmd_describe(cfg, pos[0], route_filter, as_json)
+            return cmd_describe(cfg, pos[0], route_filter, as_json, no_mux)
         }
         if sub == "mirror" || sub == "m" {
             let pos = positional_args(args.view_of(), common_skip.view_of())
@@ -1457,7 +1597,7 @@ pub fn main() -> u8 {
         if sub == "boot" {
             let pos = positional_args(args.view_of(), common_skip.view_of())
             if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle boot <target> [--route R] [--peer HOST] [--dry-run]", as_json); return 2 }
-            return cmd_boot(cfg, pos[0], route_filter, dry_run, as_json)
+            return cmd_boot(cfg, pos[0], route_filter, dry_run, as_json, no_mux)
         }
         if sub == "open" {
             let pos = positional_args(args.view_of(), common_skip.view_of())
@@ -1466,7 +1606,7 @@ pub fn main() -> u8 {
         if sub == "routes" {
             let pos = positional_args(args.view_of(), common_skip.view_of())
             if pos.len() < 1 { emit_error("InvalidArgs", "usage: cradle routes <target> [--route R] [--peer HOST] [--json]", as_json); return 2 }
-            return cmd_routes(cfg, pos[0], route_filter, as_json)
+            return cmd_routes(cfg, pos[0], route_filter, as_json, no_mux)
         }
         if sub == "forward" || sub == "ports" {
             let pos = positional_args(args.view_of(), common_skip.view_of())
@@ -1489,7 +1629,7 @@ pub fn main() -> u8 {
                 .None => 100
             }
             let app_filter = flag_value(args.view_of(), "--app").unwrap_or("")
-            return cmd_logs(cfg, pos[0], route_filter, lines_val, app_filter, has_flag(args.view_of(), "--follow"), as_json)
+            return cmd_logs(cfg, pos[0], route_filter, lines_val, app_filter, has_flag(args.view_of(), "--follow"), as_json, no_mux)
         }
         if sub == "shot" {
             let skip: Vec<str> = ["--peer", "--route", "--out", "--format", "--max-size", "--crop", "--node", "--diff-against", "--diff-threshold"]
@@ -1940,7 +2080,7 @@ pub fn main() -> u8 {
                 .Ok(.None) => ""
                 .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
             }
-            if !package_name.is_empty() && !cradle_core.is_valid_android_package(package_name) {
+            if !package_name.is_empty() && !cradle_core.is_valid_app_identifier(package_name) {
                 emit_error("InvalidArgs", "invalid --package '$package_name'", as_json)
                 return 2
             }
@@ -2508,4 +2648,267 @@ test "M6 HYDRAULICS_NO_MUX=1 disables MCP auto_mux and prevents mux ping or spaw
     }
     assert std.sync.Shared.with(proc_calls, |a| a.load(.SeqCst)) == 0u64
     assert std.sync.Shared.with(ipc_calls, |a| a.load(.SeqCst)) == 0u64
+}
+
+priv layer StreamingTestStdio(
+    in_ch: std.sync.Channel<Vec<u8>>,
+    out_ch: std.sync.Channel<str>,
+): std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        match try in_ch.recv() {
+            .Ok(chunk) => {
+                into.push_bytes(chunk.view_of())
+                chunk.len()
+            }
+            .Err(_) => 0u64
+        }
+    }
+    fn read_in_max(mut into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        match try in_ch.recv() {
+            .Ok(chunk) => {
+                into.push_bytes(chunk.view_of())
+                chunk.len()
+            }
+            .Err(_) => 0u64
+        }
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let owned: Vec<u8> = Vec.with_capacity(bytes.len())
+        let i: u64 = 0u64
+        while i < bytes.len() {
+            owned.push(bytes[i])
+            i += 1u64
+        }
+        let _ = out_ch.try_send(std.sys.decode_utf8_lossy(owned))
+    }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        let owned: Vec<u8> = Vec.with_capacity(bytes.len())
+        let i: u64 = 0u64
+        while i < bytes.len() {
+            owned.push(bytes[i])
+            i += 1u64
+        }
+        let _ = out_ch.try_send(std.sys.decode_utf8_lossy(owned))
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn write_err_bytes_no_sigpipe(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv layer FakeN3MuxLoopRunner(
+    mux_sock: str,
+    adb_devices_out: str,
+): cradle_providers.Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        if program == "adb" && args.len() >= 2 && args[0] == "devices" {
+            return cradle_providers.CmdResult { exit_code: 0, stdout: adb_devices_out.clone(), stderr: "", timed_out: false, missing: false }
+        }
+        cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "HYDRAULICS_MUX_SOCKET" { return .Some(mux_sock.clone()) }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_file_bytes(_path: str, move _data: Vec<u8>) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { cradle_providers.ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_socket_path: str, payload: str, _timeout_ms: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> {
+        if payload.contains("\"ping\"") {
+            return .Ok("{\"ok\":true}\n")
+        }
+        .Err("ConnectUnavailable")
+    }
+    fn unix_roundtrip_private_until(_socket_path: str, _payload: str, _deadline_ns: u64, _max_bytes: u64, _require_parent_0700: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+priv fn n3_run_loop_test(mode: cradle_core.McpFrameMode, label: str) needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
+    let proc_pid = std.os.current_pid()
+    let nonce = std.sys.Clock.now() & 0xffff_ffffu64
+    let sock_dir = "/tmp/cn3-$label-$proc_pid-$nonce"
+    let _pre_rm = (try std.sys.Fs.remove_tree(sock_dir)).is_ok()
+    std.sys.Fs.create_dir_mode(sock_dir, 0o700u32) catch { std.sys.IoError { .. } => { assert false; return () } }
+    defer { let _post_rm = (try std.sys.Fs.remove_tree(sock_dir)).is_ok() }
+    let sock_path = std.path.join(sock_dir, "mux.sock")
+    let adb_out = "List of devices attached\nSERN301 device usb:1-2 model:Pixel_9 device:tokay transport_id:1\n"
+
+    let srv = cradle_providers.McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control: false,
+        auto_mux: true,
+        shot_dir: sock_dir.clone(),
+    }
+    let slug = provide { FakeN3MuxLoopRunner(sock_path, adb_out) } {
+        cradle_providers.discover_all_with(srv.config).targets[0].name.clone()
+    }
+
+    let in_ch = std.sync.Channel.new<Vec<u8>>(16u64)
+    let out_ch = std.sync.Channel.new<str>(64u64)
+    let ready = std.sync.Channel.new<bool>(1u64)
+    let done_ch = std.sync.Channel.new<bool>(1u64)
+    let stop_srv = std.sync.Shared.new_atomic(false)
+    defer std.sync.Channel.release(move in_ch)
+    defer std.sync.Channel.release(move out_ch)
+    defer std.sync.Channel.release(move ready)
+    defer std.sync.Channel.release(move done_ch)
+    defer std.sync.Shared.release_atomic(move stop_srv)
+
+    let saw_sub_reply = false
+    let saw_ping_reply = false
+    let saw_notif = false
+    let saw_cl_header = false
+    let loop_rc: u8 = 255u8
+
+    scope {
+        let mock_mux = fork {
+            let st_s = std.sync.Shared.share(stop_srv)
+            defer std.sync.Shared.release_atomic(move st_s)
+            let l_opt: Option<std.os.Fd> = try { std.sys.Unix.listen_with_mode(sock_path, 4, 0o600u32)? }
+            if move l_opt is .Some(lfd) {
+                defer std.sys.Net.close_quiet(move lfd)
+                let nb_ok = (try std.sys.Net.set_nonblocking(lfd, true)).is_ok()
+                let poller_res = try std.sys.Poll.open()
+                if nb_ok && move poller_res is .Ok(poller) {
+                    let reg_ok = (try std.sys.Poll.register_fd(mut poller, lfd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))).is_ok()
+                    defer {
+                        let _d = (try std.sys.Poll.deregister_fd(mut poller, lfd.borrow())).is_ok()
+                        let _c = (try std.sys.Poll.close(mut poller)).is_ok()
+                    }
+                    if reg_ok {
+                        let _ = ready.try_send(true)
+                        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                        let dl = std.sys.Clock.now().saturating_add(4_000_000_000u64)
+                        while std.sys.Clock.now() < dl && !std.sync.Shared.with(st_s, |a| a.load(.Acquire)) {
+                            if (try std.sys.Unix.accept(lfd)) is .Ok(cfd) {
+                                let rx = std.bytes.Bytes.with_capacity(1024u64)
+                                let _r = (try std.sys.Net.recv_upto(cfd, mut rx, 1024u64)).is_ok()
+                                let _s1 = (try std.sys.Net.send(cfd, b"{\"event\":\"subscribed\",\"ok\":true,\"serial\":\"SERN301\",\"peer\":\"\",\"kinds\":[\"activity\"]}\n")).is_ok()
+                                let _s2 = (try std.sys.Net.send(cfd, b"{\"event\":\"device_event\",\"seq\":1,\"ts_ms\":1000,\"serial\":\"SERN301\",\"peer\":\"\",\"kind\":\"activity\",\"package\":\"com.ex\",\"activity\":\"Main\",\"summary\":\"\",\"dropped\":0}\n")).is_ok()
+                                let _done = done_ch.recv_timeout(2_000_000_000u64)
+                                std.sys.Net.close_quiet(move cfd)
+                                break
+                            }
+                            evs.clear()
+                            let _w = (try std.sys.Poll.wait(mut poller, mut evs, .Some(25_000_000u64))).is_ok()
+                        }
+                    }
+                }
+            }
+        }
+        assert (try ready.recv()).unwrap_or(false)
+
+        let loop_task = fork {
+            provide { FakeN3MuxLoopRunner(sock_path, adb_out), StreamingTestStdio(in_ch, out_ch) } {
+                run_mcp_stdio_loop_parallel(srv)
+            }
+        }
+
+        let sub_frame = cradle_core.format_mcp_frame(mode, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"device://$slug/info\"}}")
+        let _ = in_ch.try_send(std.bytes.of_str(sub_frame))
+
+        let ping_frame = cradle_core.format_mcp_frame(mode, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")
+        let _ = in_ch.try_send(std.bytes.of_str(ping_frame))
+
+        let wait_dl = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+        while std.sys.Clock.now() < wait_dl && !(saw_sub_reply && saw_ping_reply && saw_notif) {
+            let now = std.sys.Clock.now()
+            if now >= wait_dl { break }
+            match out_ch.recv_timeout(wait_dl - now) {
+                .Ok(chunk) => {
+                    if chunk.contains("Content-Length:") { saw_cl_header = true }
+                    if chunk.contains("\"id\":1") && chunk.contains("\"result\":{}") { saw_sub_reply = true }
+                    if chunk.contains("\"id\":2") && chunk.contains("\"result\":{}") { saw_ping_reply = true }
+                    if chunk.contains("notifications/resources/updated") && chunk.contains("device://$slug/info") { saw_notif = true }
+                }
+                .Err(_) => break
+            }
+        }
+
+        in_ch.close()
+        done_ch.close()
+        std.sync.Shared.with(stop_srv, |a| a.store(true, .Release))
+        loop_rc = std.tasks.Task.join_ok(move loop_task)
+        std.tasks.Task.join_ok(move mock_mux)
+    }
+    assert loop_rc == 0u8
+    assert saw_sub_reply
+    assert saw_ping_reply
+    assert saw_notif
+    if mode is .ContentLength {
+        assert saw_cl_header
+    } else {
+        assert !saw_cl_header
+    }
+}
+
+test "N3 run_mcp_stdio_loop_parallel streams notifications concurrently in Content-Length and JSON-lines modes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
+        n3_run_loop_test(.ContentLength, "cl")
+        n3_run_loop_test(.NewlineDelimited, "nl")
+    }
+}
+
+test "M10 write_next_pending_mcp_notification_locked serializes stdout against unsubscribe response" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let in_ch = std.sync.Channel.new<Vec<u8>>(4u64)
+        let out_ch = std.sync.Channel.new<str>(16u64)
+        let wake_ch = std.sync.Channel.new<bool>(8u64)
+        let registry = std.sync.Shared.new_mutex(cradle_providers.McpSubRegistry {
+            entries: [cradle_providers.McpSubscriptionEntry {
+                uri: "device://pixel-9/ui",
+                slug: "pixel-9",
+                peer: "",
+                serial: "SERM10STDIO",
+                adb_endpoint: "",
+                is_android_mux: true,
+            }],
+            pending_uris: ["device://pixel-9/ui"],
+            generation: 1u64,
+        })
+        let stdout_mu = std.sync.Shared.new_mutex(McpStdoutState { mode: .NewlineDelimited, broken: false })
+        let mux_calls = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Channel.release(move in_ch)
+        defer std.sync.Channel.release(move out_ch)
+        defer std.sync.Channel.release(move wake_ch)
+        defer std.sync.Shared.release_mutex(move registry)
+        defer std.sync.Shared.release_mutex(move stdout_mu)
+        defer std.sync.Shared.release_atomic(move mux_calls)
+
+        provide { StreamingTestStdio(in_ch, out_ch) } {
+            let unsub_req = "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"resources/unsubscribe\",\"params\":{\"uri\":\"device://pixel-9/ui\"}}"
+            let srv = cradle_providers.McpServerConfig { config: cradle_core.default_config(), allow_control: false, auto_mux: false }
+            let .Some(unsub_reply) = provide { FakeCliMcpRunner(0, std.sync.Shared.share(mux_calls)) } {
+                cradle_providers.handle_mcp_message_with_subscriptions(unsub_req, srv, registry, wake_ch)
+            } else { assert false; return }
+            assert write_mcp_frame_locked(stdout_mu, .Some(.NewlineDelimited), unsub_reply)
+            assert !write_next_pending_mcp_notification_locked(stdout_mu, registry)
+        }
+        let .Ok(first) = out_ch.try_recv() else { assert false; return }
+        assert first.contains("\"id\":77") && first.contains("\"result\":{}")
+        assert out_ch.try_recv() is .Err(_)
+    }
 }
