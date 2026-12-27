@@ -9,70 +9,27 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  BLOOD_VERSION: v0.0.25
+permissions:
+  contents: read
 
 jobs:
-  macos:
-    name: macOS (check, lint, test, build)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Install Blood ${{ env.BLOOD_VERSION }}
-        run: |
-          mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-macos-arm64.tar.gz" \
-            | tar -xz -C "$HOME/.blood/toolchains/${BLOOD_VERSION}"
-          ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
-          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
-          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
-
-      - name: Fetch locked packages
-        run: blood pkg fetch
-
-      - name: Check, lint, and test
-        run: make check
-
-      - name: Build CLI and GUI
-        run: |
-          make build-all
-          ./cradle --version
-          ./cradle-gui --help
-
-  linux:
-    name: Linux (check, lint, CLI test & build)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Install Blood ${{ env.BLOOD_VERSION }}
-        run: |
-          mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-linux-x86_64.tar.gz" \
-            | tar -xz -C "$HOME/.blood/toolchains/${BLOOD_VERSION}"
-          ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
-          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
-          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
-
-      - name: Fetch locked packages
-        run: blood pkg fetch
-
-      # Hosted ubuntu-latest runs `blood check --all-errors` and `blood lint` across the entire
+  check:
+    uses: fairly-certain/.github/.github/workflows/reusable-check-blood.yml@main
+    with:
+      blood-version: v0.0.25
+      macos-size: small
+      # Coreload Linux runs `blood check --all-errors` and `blood lint` across the entire
       # workspace (including `cradle_gui`), while `cradle_gui` runtime tests depend on `wgpu-native`
       # and execute on macOS CI and Boat.
-      - name: Check, lint, and test core + CLI
-        run: |
-          blood check --all-errors
-          blood lint
-          blood test --release -k cradle_core. -k cradle_providers. -k cradle.
-
-      - name: Build CLI release binary
-        run: |
-          make build
-          ./cradle --version
-          ./cradle doctor --json || true
+      linux-command: |
+        blood check --all-errors
+        blood lint
+        blood test --release -k cradle_core. -k cradle_providers. -k cradle.
+        make build
+        ./cradle --version
+        ./cradle doctor --json || true
+      macos-command: |
+        make check
+        make build-all
+        ./cradle --version
+        ./cradle-gui --help
