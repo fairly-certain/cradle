@@ -246,13 +246,13 @@ priv fn wait_fd_writable(fd: std.os.BorrowedFd, wait_ns: u64) -> bool needs { st
 
 priv fn send_subscribe_req(
     fd: std.os.Fd,
-    req: str,
+    move req: str,
     live_req: std.sync.Channel<bool>,
     timeout_ns: u64,
     mut stop_out: bool,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
-    let buf = std.bytes.Bytes.from_vec(std.bytes.of_str(req))
+    let buf = std.text.into_bytes(move req)
     let sent: u64 = 0
     while sent < buf.len() {
         let step: Result<u64, std.sys.IoError> = try {
@@ -300,7 +300,7 @@ priv fn try_open_sub_conn(
         std.os.Errno { .. } => return .None,
     }
     let req = cradle_core.format_hydraulics_subscribe_request()
-    if !send_subscribe_req(fd, req, live_req, send_timeout_ns, mut stop_out) {
+    if !send_subscribe_req(fd, move req, live_req, send_timeout_ns, mut stop_out) {
         std.sys.Net.close_quiet(move fd)
         return .None
     }
@@ -679,6 +679,58 @@ priv fn run_live_ipc_worker(
     run_live_ipc_worker_with_config(live_req, push_ch, default_live_ipc_config())
 }
 
+fn run_startup_discovery_early(
+    cfg: cradle_core.CradleConfig,
+) -> (DiscoveryBatch, cradle_providers.PrefetchedLocalAdb) needs { cradle_providers.Runner } {
+    let (local, prefetched) = cradle_providers.discover_local_android_with_prefetch(cfg)
+    let live_local = if std.os.target() is .Linux {
+        cradle_providers.active_mirror_serials()
+    } else {
+        Vec.new<str>()
+    }
+    let early = DiscoveryBatch { list: move local, live_serials: move live_local, is_final: false, gen: 0 }
+    (early, prefetched)
+}
+
+fn run_startup_discovery_with_shared_runner(
+    cfg: cradle_core.CradleConfig,
+    results: std.sync.Channel<DiscoveryBatch>,
+) needs { cradle_providers.SharedRunner, cradle_providers.Runner, std.tasks.Tasks } {
+    let (early, prefetched) = run_startup_discovery_early(cfg)
+    let live_mid = early.live_serials.clone()
+    let _ = results.try_send(move early)
+    let emit_mid = cfg.peers.len() > 0u64 || (std.os.target() is .MacOs)
+    let mid_ch = std.sync.Channel.new<cradle_core.ListOutput>(1)
+    defer std.sync.Channel.release(move mid_ch)
+    let found = cradle_core.ListOutput {
+        devices: Vec.new<cradle_core.Device>(),
+        targets: Vec.new<cradle_core.Target>(),
+        warnings: Vec.new<str>(),
+    }
+    scope {
+        let fwd = fork {
+            if (try mid_ch.recv()) is .Ok(mid_list) {
+                let _ = results.try_send(DiscoveryBatch {
+                    list: move mid_list,
+                    live_serials: live_mid.clone(),
+                    is_final: false,
+                    gen: 0,
+                })
+            }
+        }
+        found = cradle_providers.discover_all_parallel_progressive_with_shared_runner(
+            cfg,
+            .Some(prefetched),
+            cradle_providers.ParallelDiscoveryOptions { fresh: false, emit_mid_batch: emit_mid },
+            mid_ch,
+        )
+        std.sync.Channel.close(mid_ch)
+        std.tasks.Task.join_ok(move fwd)
+    }
+    let live = cradle_providers.active_mirror_serials()
+    let _ = results.try_send(DiscoveryBatch { list: move found, live_serials: move live, is_final: true, gen: 0 })
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, std.os.Libc } {
         provide { std.sys.Env.Snapshot, cradle_providers.Runner.Live } {
@@ -692,7 +744,7 @@ pub fn main() -> u8 {
         let dry_run = has_flag(args.view_of(), "--dry-run")
 
         if has_flag(args.view_of(), "--headless-check") {
-            let discovered = cradle_providers.discover_all_with(cfg)
+            let discovered = cradle_providers.discover_all_parallel(cfg)
             let live = cradle_providers.active_mirror_serials()
             let stats = cradle_providers.active_mirror_stats()
             let state = new_gui_state(move cfg, move discovered, move live, dry_run)
@@ -701,7 +753,7 @@ pub fn main() -> u8 {
         }
 
         if flag_value(args.view_of(), "--screenshot") is .Some(out_path) {
-            let discovered = cradle_providers.discover_all_with(cfg)
+            let discovered = cradle_providers.discover_all_parallel(cfg)
             let live = cradle_providers.active_mirror_serials()
             let stats = cradle_providers.active_mirror_stats()
             let state = new_gui_state(move cfg, move discovered, move live, dry_run)
@@ -713,39 +765,26 @@ pub fn main() -> u8 {
             return render_offscreen_png(mut state, out_path)
         }
 
-        // Read env vars on main thread so background discovery worker needs no std.sys.Env.
-        let android_home = cradle_providers.Runner.env_var("ANDROID_HOME")
-            ?? (cradle_providers.Runner.env_var("ANDROID_SDK_ROOT") ?? "")
-        let home_dir = cradle_providers.Runner.env_var("HOME") ?? ""
-        let xdg_runtime_dir = cradle_providers.Runner.env_var("XDG_RUNTIME_DIR") ?? ""
-        let live_android_home = android_home.clone()
-        let live_home_dir = home_dir.clone()
-        let live_xdg_runtime_dir = xdg_runtime_dir.clone()
+        // Capture env vars on main thread so background workers need no std.sys.Env.
+        let worker_env = cradle_providers.capture_worker_env()
+        let live_worker_env = worker_env.clone()
         let worker_cfg = cfg.clone()
 
-        let results = std.sync.Channel.new<DiscoveryBatch>(4)
+        let results = std.sync.Channel.new<DiscoveryBatch>(8)
         let live_req = std.sync.Channel.new<bool>(1)
         let live_push = std.sync.Channel.new<LiveIpcPush>(32)
         let state = new_loading_state(move cfg, dry_run)
 
         scope {
             let initial_job = fork {
-                provide { cradle_providers.Runner.Worker(android_home, home_dir, xdg_runtime_dir) } {
-                    let local = cradle_providers.discover_local_android(worker_cfg)
-                    let live_local = if std.os.target() is .Linux {
-                        cradle_providers.active_mirror_serials()
-                    } else {
-                        Vec.new<str>()
-                    }
-                    let _ = results.try_send(DiscoveryBatch { list: move local, live_serials: move live_local, is_final: false, gen: 0 })
-                    let found = cradle_providers.discover_all_with(worker_cfg)
-                    let live = cradle_providers.active_mirror_serials()
-                    let _ = results.try_send(DiscoveryBatch { list: move found, live_serials: move live, is_final: true, gen: 0 })
+                let initial_runner_env = worker_env.clone()
+                provide { cradle_providers.SharedRunner.Worker(worker_env), cradle_providers.Runner.Worker(initial_runner_env) } {
+                    run_startup_discovery_with_shared_runner(worker_cfg, results)
                 }
             }
 
             let live_job = fork {
-                provide { cradle_providers.Runner.Worker(live_android_home, live_home_dir, live_xdg_runtime_dir) } {
+                provide { cradle_providers.Runner.Worker(live_worker_env) } {
                     run_live_ipc_worker(live_req, live_push)
                 }
             }
@@ -800,7 +839,7 @@ pub fn main() -> u8 {
                             }
                         }
                     } else if s.pending_op != .None {
-                        provide { std.sys.Host } {
+                        provide { std.sys.Host, std.os.Libc } {
                             provide { std.sys.Env.Snapshot, cradle_providers.Runner.Live } {
                                 execute_pending(mut s)
                             }

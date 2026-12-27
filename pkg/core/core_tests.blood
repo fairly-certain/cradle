@@ -1037,8 +1037,14 @@ test "parse_mcp_request enforces strict JSON-RPC 2.0, duplicate keys, and method
     let names: Vec<str> = []
     loop {
         let .Some(item) = tools_c.next_elem()? else { break }
-        names.push(item.field("name")?.as_str()?)
+        let tool_name = item.field("name")?.as_str()?
+        names.push(tool_name.clone())
         assert item.field("inputSchema")?.field("type")?.as_str()? == "object"
+        if tool_name == "list_devices" {
+            let props = item.field("inputSchema")?.field("properties")?
+            assert props.field("raw")?.field("type")?.as_str()? == "boolean"
+            assert props.field("fresh")?.field("type")?.as_str()? == "boolean"
+        }
     }
     assert names.len() == 20
     assert names.contains("list_devices")
@@ -1100,8 +1106,10 @@ test "parse_mcp_request enforces strict JSON-RPC 2.0, duplicate keys, and method
 
 test "parse_mcp_request validates all 10 tool calls and rejects invalid params with -32602" {
     // Valid calls across all 10 tools.
-    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\"}}") == .ToolsCall { id: .Int(1), call: .ListDevices { raw: false } }
-    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\",\"arguments\":{\"raw\":true}}}") == .ToolsCall { id: .Int(2), call: .ListDevices { raw: true } }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\"}}") == .ToolsCall { id: .Int(1), call: .ListDevices { raw: false, fresh: false } }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\",\"arguments\":{\"raw\":true}}}") == .ToolsCall { id: .Int(2), call: .ListDevices { raw: true, fresh: false } }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\",\"arguments\":{\"fresh\":true}}}") == .ToolsCall { id: .Int(12), call: .ListDevices { raw: false, fresh: true } }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\",\"arguments\":{\"raw\":true,\"fresh\":true}}}") == .ToolsCall { id: .Int(13), call: .ListDevices { raw: true, fresh: true } }
     assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"device_info\",\"arguments\":{\"target\":\"pixel\",\"route\":\"usb\"}}}") == .ToolsCall { id: .Int(3), call: .DeviceInfo { target: "pixel", route: "usb" } }
     assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"pixel\"}}}") == .ToolsCall { id: .Int(4), call: .UiTree { target: "pixel", route: "", compact: false, diff_against: "" } }
     match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"pixel\",\"out_path\":\"/tmp/a.webp\",\"format\":\"webp\",\"max_size\":1024,\"crop\":\"10,20,300,400\"}}}") {
@@ -1125,6 +1133,7 @@ test "parse_mcp_request validates all 10 tool calls and rejects invalid params w
     let bad_cases: Vec<str> = [
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown\",\"arguments\":{}}}",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\",\"arguments\":{\"raw\":\"yes\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\",\"arguments\":{\"fresh\":\"yes\"}}}",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"device_info\",\"arguments\":{}}}",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"\"}}}",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"target\":\"p\",\"format\":\"gif\"}}}",
@@ -2529,4 +2538,365 @@ test "managed_tool_timeout_ms derives per-tool deadlines with floor and ceiling"
         capture_on_error: false, bundle_on_error: "", no_fallback_coords: false,
         timeout_ms: 150000u32, force: false, dry_run: false,
     }) == 120000u64
+}
+
+test "resolve_adb_tcp_endpoint handles defaults, ADB_SERVER_SOCKET, env vars, and rejections" {
+    assert ADB_DEFAULT_HOST == "127.0.0.1"
+    assert ADB_DEFAULT_PORT == 5037u16
+
+    // Defaults when no env vars are set.
+    let .Some(def_ep) = resolve_adb_tcp_endpoint(.None, .None, .None) else {
+        assert false
+        return
+    }
+    assert def_ep.host == "127.0.0.1"
+    assert def_ep.port == 5037u16
+
+    // ADB_SERVER_SOCKET valid forms.
+    let .Some(ep_port_only) = resolve_adb_tcp_endpoint(.Some("tcp:5039"), .None, .None) else {
+        assert false
+        return
+    }
+    assert ep_port_only.host == "127.0.0.1"
+    assert ep_port_only.port == 5039u16
+
+    let .Some(ep_ipv4) = resolve_adb_tcp_endpoint(.Some("tcp:127.0.0.1:5038"), .None, .None) else {
+        assert false
+        return
+    }
+    assert ep_ipv4.host == "127.0.0.1"
+    assert ep_ipv4.port == 5038u16
+
+    let .Some(ep_localhost) = resolve_adb_tcp_endpoint(.Some("tcp:localhost:5040"), .None, .None) else {
+        assert false
+        return
+    }
+    assert ep_localhost.host == "127.0.0.1"
+    assert ep_localhost.port == 5040u16
+
+    let .Some(ep_ipv6) = resolve_adb_tcp_endpoint(.Some("tcp:[::1]:5037"), .None, .None) else {
+        assert false
+        return
+    }
+    assert ep_ipv6.host == "::1"
+    assert ep_ipv6.port == 5037u16
+
+    // Non-TCP sockets fall back to .None.
+    assert resolve_adb_tcp_endpoint(.Some("localfilesystem:/tmp/adb.sock"), .None, .None).is_none()
+    assert resolve_adb_tcp_endpoint(.Some("localabstract:adb"), .None, .None).is_none()
+    assert resolve_adb_tcp_endpoint(.Some("vsock:2:5037"), .None, .None).is_none()
+
+    // Malformed ADB_SERVER_SOCKET values rejected.
+    assert resolve_adb_tcp_endpoint(.Some("tcp:127.0.0.1:0"), .None, .None).is_none()
+    assert resolve_adb_tcp_endpoint(.Some("tcp:127.0.0.1:99999"), .None, .None).is_none()
+    assert resolve_adb_tcp_endpoint(.Some("tcp:adb.example.com:5037"), .None, .None).is_none()
+    assert resolve_adb_tcp_endpoint(.Some("tcp:127.0.0.1:5037\n"), .None, .None).is_none()
+
+    // ANDROID_ADB_SERVER_ADDRESS + ANDROID_ADB_SERVER_PORT.
+    let .Some(env_ipv4) = resolve_adb_tcp_endpoint(.None, .Some("127.0.0.1"), .Some("5041")) else {
+        assert false
+        return
+    }
+    assert env_ipv4.host == "127.0.0.1"
+    assert env_ipv4.port == 5041u16
+
+    let .Some(env_local) = resolve_adb_tcp_endpoint(.None, .Some("localhost"), .None) else {
+        assert false
+        return
+    }
+    assert env_local.host == "127.0.0.1"
+    assert env_local.port == 5037u16
+
+    let .Some(env_ipv6) = resolve_adb_tcp_endpoint(.None, .Some("::1"), .None) else {
+        assert false
+        return
+    }
+    assert env_ipv6.host == "::1"
+    assert env_ipv6.port == 5037u16
+
+    assert resolve_adb_tcp_endpoint(.None, .Some("127.0.0.1"), .Some("notaport")).is_none()
+    assert resolve_adb_tcp_endpoint(.None, .Some("127.0.0.1"), .Some("0")).is_none()
+    assert resolve_adb_tcp_endpoint(.None, .Some("adb.example.com"), .Some("5037")).is_none()
+
+    // ADB_SERVER_SOCKET takes precedence; empty ADB_SERVER_SOCKET falls through.
+    let .Some(prec) = resolve_adb_tcp_endpoint(.Some("tcp:5050"), .Some("::1"), .Some("5041")) else {
+        assert false
+        return
+    }
+    assert prec.host == "127.0.0.1"
+    assert prec.port == 5050u16
+
+    let .Some(fallthrough) = resolve_adb_tcp_endpoint(.Some(""), .Some("127.0.0.1"), .Some("5042")) else {
+        assert false
+        return
+    }
+    assert fallthrough.host == "127.0.0.1"
+    assert fallthrough.port == 5042u16
+}
+
+test "format_adb_host_request, parse_adb_hex4, and parse_adb_host_reply handle wire protocol strictly" {
+    assert format_adb_host_request("host:devices-l") == .Some("000ehost:devices-l")
+    assert format_adb_host_request("host:mdns:services") == .Some("0012host:mdns:services")
+    assert format_adb_host_request("").is_none()
+    assert format_adb_host_request("host:foo\n").is_none()
+
+    assert parse_adb_hex4(std.bytes.of_str("0000").view_of()) == .Some(0u64)
+    assert parse_adb_hex4(std.bytes.of_str("000e").view_of()) == .Some(14u64)
+    assert parse_adb_hex4(std.bytes.of_str("00FF").view_of()) == .Some(255u64)
+    assert parse_adb_hex4(std.bytes.of_str("ffff").view_of()) == .Some(65535u64)
+    assert parse_adb_hex4(std.bytes.of_str("000g").view_of()).is_none()
+    assert parse_adb_hex4(std.bytes.of_str("00").view_of()).is_none()
+
+    match parse_adb_host_reply(std.bytes.of_str("OKAY0000").view_of()) {
+        .Ok(body) => assert body == ""
+        _ => assert false
+    }
+    match parse_adb_host_reply(std.bytes.of_str("OKAY0005hello").view_of()) {
+        .Ok(body) => assert body == "hello"
+        _ => assert false
+    }
+    match parse_adb_host_reply(std.bytes.of_str("FAIL0004oops").view_of()) {
+        .Fail(msg) => assert msg == "oops"
+        _ => assert false
+    }
+
+    let invalid_replies: Vec<str> = [
+        "OKA",
+        "NOPE0000",
+        "OKAY000z",
+        "OKAY0005hi",
+        "OKAY0002hix",
+    ]
+    let i: u64 = 0u64
+    while i < invalid_replies.len() {
+        match parse_adb_host_reply(std.bytes.of_str(invalid_replies[i]).view_of()) {
+            .Invalid(_) => ()
+            _ => assert false
+        }
+        i += 1u64
+    }
+}
+
+test "AVD filesystem helpers validate names, pair ini/avd dirs, sort, and match parse_avd_list" {
+    assert is_valid_avd_name("Pixel_8a")
+    assert is_valid_avd_name("Pixel-Tablet_35")
+    assert !is_valid_avd_name("")
+    assert !is_valid_avd_name(".secret")
+    assert !is_valid_avd_name("Bad Name")
+
+    let file_names: Vec<str> = [
+        "Pixel_Tablet.ini",
+        "Pixel_8a.ini",
+        "Orphan.ini",
+        ".secret.ini",
+        "Bad Name.ini",
+        ".ini",
+        "notes.txt",
+    ]
+    let dir_names: Vec<str> = [
+        "Pixel_Tablet.avd",
+        "Pixel_8a.avd",
+        "DirOnly.avd",
+        ".secret.avd",
+        "Bad Name.avd",
+        ".avd",
+    ]
+    let names = parse_avd_ini_entries(file_names.view_of(), dir_names.view_of())
+    assert names.len() == 2u64
+    assert names[0] == "Pixel_8a"
+    assert names[1] == "Pixel_Tablet"
+
+    let got = avd_names_to_targets(names.view_of())
+    let want = parse_avd_list("INFO | Storing crashdata\nPixel_8a\nPixel_Tablet\n")
+    assert got.len() == want.len()
+    let i: u64 = 0u64
+    while i < want.len() {
+        assert got[i].name == want[i].name
+        assert got[i].serial == want[i].serial
+        assert got[i].platform == want[i].platform
+        assert got[i].location == want[i].location
+        assert got[i].transport == want[i].transport
+        assert got[i].state == want[i].state
+        assert got[i].owner == want[i].owner
+        assert got[i].model == want[i].model
+        assert got[i].peer == want[i].peer
+        assert got[i].capabilities == want[i].capabilities
+        assert got[i].limitations == want[i].limitations
+        i += 1u64
+    }
+}
+
+test "peer iOS cache helpers sanitise filenames and validate TTL, clock, peer, version, and dup keys" {
+    assert PEER_IOS_CACHE_VERSION == 1u64
+    assert PEER_IOS_CACHE_TTL_NS == 10_000_000_000u64
+
+    let peers: Vec<str> = ["mac", "../bad peer/name", "host..name", ""]
+    let i: u64 = 0u64
+    while i < peers.len() {
+        let fname = peer_ios_cache_filename(peers[i])
+        assert fname.starts_with("peer-ios-")
+        assert fname.ends_with(".json")
+        assert !fname.contains("/")
+        assert !fname.contains("..")
+        assert !fname.contains(" ")
+        assert fname == peer_ios_cache_filename(peers[i])
+        i += 1u64
+    }
+
+    let sample_out = "{\"result\":{\"devices\":[]}}"
+    let cached_at: u64 = 1_000_000_000_000u64
+    let raw = format_peer_ios_cache_entry("mac", cached_at, sample_out)
+
+    // Hit within TTL.
+    let .Some(hit) = parse_peer_ios_cache_entry(raw, "mac", cached_at + 100u64, PEER_IOS_CACHE_TTL_NS) else {
+        assert false
+        return
+    }
+    assert hit.peer == "mac"
+    assert hit.cached_at_ns == cached_at
+    assert hit.devicectl_output == sample_out
+
+    // Exact TTL boundary is still valid.
+    let .Some(edge) = parse_peer_ios_cache_entry(raw, "mac", cached_at + PEER_IOS_CACHE_TTL_NS, PEER_IOS_CACHE_TTL_NS) else {
+        assert false
+        return
+    }
+    assert edge.peer == "mac"
+    assert edge.cached_at_ns == cached_at
+    assert edge.devicectl_output == sample_out
+
+    // Expired (ttl_ns + 1).
+    assert parse_peer_ios_cache_entry(raw, "mac", cached_at + PEER_IOS_CACHE_TTL_NS + 1u64, PEER_IOS_CACHE_TTL_NS).is_none()
+
+    // Clock rollback.
+    assert parse_peer_ios_cache_entry(raw, "mac", cached_at - 1u64, PEER_IOS_CACHE_TTL_NS).is_none()
+
+    // Peer mismatch.
+    assert parse_peer_ios_cache_entry(raw, "linux", cached_at + 100u64, PEER_IOS_CACHE_TTL_NS).is_none()
+
+    // cached_at_ns == 0 rejected.
+    let zero_raw = format_peer_ios_cache_entry("mac", 0u64, sample_out)
+    assert parse_peer_ios_cache_entry(zero_raw, "mac", 100u64, PEER_IOS_CACHE_TTL_NS).is_none()
+
+    // Duplicate JSON keys rejected.
+    let dup_raw = "{\"version\":1,\"peer\":\"mac\",\"peer\":\"mac\",\"cached_at_ns\":100,\"devicectl_output\":\"\"}"
+    assert parse_peer_ios_cache_entry(dup_raw, "mac", 200u64, PEER_IOS_CACHE_TTL_NS).is_none()
+
+    // Unknown root fields and nested duplicate keys rejected strictly.
+    let extra_raw = "{\"version\":1,\"peer\":\"mac\",\"cached_at_ns\":100,\"devicectl_output\":\"\",\"extra\":1}"
+    assert parse_peer_ios_cache_entry(extra_raw, "mac", 200u64, PEER_IOS_CACHE_TTL_NS).is_none()
+    let nested_dup_raw = "{\"version\":1,\"peer\":\"mac\",\"cached_at_ns\":100,\"devicectl_output\":\"\",\"extra\":{\"a\":1,\"a\":2}}"
+    assert parse_peer_ios_cache_entry(nested_dup_raw, "mac", 200u64, PEER_IOS_CACHE_TTL_NS).is_none()
+
+    // Wrong version rejected.
+    let wrong_ver = "{\"version\":2,\"peer\":\"mac\",\"cached_at_ns\":100,\"devicectl_output\":\"\"}"
+    assert parse_peer_ios_cache_entry(wrong_ver, "mac", 200u64, PEER_IOS_CACHE_TTL_NS).is_none()
+}
+
+test "resolve_avd_home_dir follows Android emulator env precedence and parse_avd_ini_content handles relocated paths" {
+    assert resolve_avd_home_dir(.Some("/a/avd"), .Some("/e"), .Some("/u"), .Some("/s"), .Some("/h")) == .Some("/a/avd")
+    assert resolve_avd_home_dir(.Some("   "), .Some("/e/"), .Some("/u"), .Some("/s"), .Some("/h")) == .Some("/e/avd")
+    assert resolve_avd_home_dir(.None, .None, .Some("/u/"), .Some("/s"), .Some("/h")) == .Some("/u/avd")
+    assert resolve_avd_home_dir(.None, .None, .None, .Some("/s/"), .Some("/h")) == .Some("/s/.android/avd")
+    assert resolve_avd_home_dir(.None, .None, .None, .None, .Some("/home/user")) == .Some("/home/user/.android/avd")
+    assert resolve_avd_home_dir(.None, .None, .None, .None, .None).is_none()
+
+    // Standard Android Studio .ini with both absolute path and path.rel.
+    let .Some(std_spec) = parse_avd_ini_content("avd.ini.encoding=UTF-8\npath=/tmp/relocated/Pixel_9.avd\npath.rel=avd/Pixel_9.avd\ntarget=android-35\n") else {
+        assert false
+        return
+    }
+    assert std_spec.path == .Some("/tmp/relocated/Pixel_9.avd")
+    assert std_spec.path_rel == .Some("avd/Pixel_9.avd")
+    let .Some(std_paths) = resolve_avd_ini_target_paths("/home/user/.android/avd", std_spec) else {
+        assert false
+        return
+    }
+    assert std_paths.contains("/tmp/relocated/Pixel_9.avd")
+    assert std_paths.contains("/home/user/.android/avd/avd/Pixel_9.avd")
+    assert std_paths.contains("/home/user/.android/avd/Pixel_9.avd")
+
+    // Direct path.rel relative to AVD root.
+    let .Some(rel_spec) = parse_avd_ini_content("# comment\npath.rel=Custom_Sub/Pixel_8a.avd\n") else {
+        assert false
+        return
+    }
+    let .Some(rel_paths) = resolve_avd_ini_target_paths("/custom/avds", rel_spec) else {
+        assert false
+        return
+    }
+    assert rel_paths.len() == 1u64
+    assert rel_paths[0] == "/custom/avds/Custom_Sub/Pixel_8a.avd"
+
+    // Unsupported/malformed .ini layouts rejected so caller falls back to emulator -list-avds.
+    assert parse_avd_ini_content("target=android-35\n").is_none()
+    assert parse_avd_ini_content("[section]\npath=/tmp/a.avd\n").is_none()
+    assert parse_avd_ini_content("not-a-key-value-line\n").is_none()
+    assert parse_avd_ini_content("avd.ini.encoding=UTF-16\npath=/tmp/a.avd\n").is_none()
+    assert parse_avd_ini_content("path=/tmp/a.avd\npath=/tmp/b.avd\n").is_none()
+    let .Some(win_spec) = parse_avd_ini_content("path=C:\\Users\\a\\Pixel.avd\n") else {
+        assert false
+        return
+    }
+    assert resolve_avd_ini_target_paths("/home/user/.android/avd", win_spec).is_none()
+}
+
+test "all benchmark fixtures parse cleanly and produce non-trivial results" {
+    let adb_targets = parse_adb_devices(bench_adb_devices_fixture(), "", "")
+    assert adb_targets.len() == 5u64
+
+    let ios_targets = parse_devicectl_table(bench_devicectl_fixture(), "mac")
+    assert ios_targets.len() == 5u64
+
+    let aliases = bench_aliases_fixture()
+    let all_targets = bench_targets_fixture(aliases)
+    assert all_targets.len() >= 10u64
+    let devices = group_devices(all_targets.view_of(), aliases)
+    assert devices.len() >= 8u64
+
+    let list = ListOutput { devices, targets: all_targets, warnings: [] }
+    let queries: Vec<str> = ["pixel-9", "pixel-9", "SERUSB01", "desk-iphone", "lab-ipad", "SERUSB01"]
+    let routes: Vec<str> = ["", "wifi", "", "mac", "", "usb"]
+    let qi: u64 = 0u64
+    while qi < queries.len() {
+        let resolved = resolve_target_with_route(list, queries[qi], routes[qi])?
+        assert !resolved.serial.is_empty()
+        qi += 1u64
+    }
+
+    let reqs = bench_mcp_requests_fixture()
+    assert reqs.len() == 4u64
+    let ri: u64 = 0u64
+    while ri < reqs.len() {
+        match parse_mcp_request(reqs[ri]) {
+            .ToolsCall { call, .. } => assert !mcp_tool_name(call).is_empty()
+            _ => assert false
+        }
+        ri += 1u64
+    }
+
+    let tools_json = format_mcp_tools_list_result(.Int(1i64))
+    assert tools_json.contains("\"list_devices\"")
+    assert tools_json.contains("\"run_batch\"")
+
+    match validate_replay_flow_json(bench_replay_flow_fixture()) {
+        .Ok(summary) => {
+            assert summary.name == "onboarding-smoke"
+            assert summary.steps_count == 10u64
+            assert summary.has_mutations
+        }
+        .Err(_) => assert false
+    }
+
+    let payload = build_adb_qr_payload("ADB_WIFI_a1b2c3d4", "CradlePair99")
+    let qr = encode_qr_v3_l(payload)?
+    assert qr.size == QR_SIZE
+    assert qr.modules.len() == QR_SIZE * QR_SIZE
+    let dark: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < qr.modules.len() {
+        if qr.modules[mi] { dark += 1u64 }
+        mi += 1u64
+    }
+    assert dark > 100u64 && dark < qr.modules.len() - 100u64
 }

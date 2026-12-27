@@ -1,0 +1,15 @@
+date	host	toolchain	base_head	suite	benchmark	metric	median	p95	peak_rss_mib	samples	delta_pct	notes
+2026-12-27	boat/cradle-v4-boat	blood-0.0.25	503a8a8	cradle_core	bench_format_mcp_tools_list	ns/iter	72253.0	72896.0	2.5	25	0.00%	Phase 0+1 baseline (-O3, data-dependent anti-DCE checksum)
+2026-12-27	boat/cradle-v4-boat	blood-0.0.25	503a8a8	cradle_core	bench_group_devices	ns/iter	7134.0	7796.7	2.5	25	0.00%	Phase 0+1 baseline (-O3, data-dependent anti-DCE checksum)
+2026-12-27	boat/cradle-v4-boat	blood-0.0.25	503a8a8	cradle_core	bench_parse_adb_devices	ns/iter	2569.5	2767.6	2.3	25	0.00%	Phase 0+1 baseline (-O3, data-dependent anti-DCE checksum)
+2026-12-27	boat/cradle-v4-boat	blood-0.0.25	503a8a8	cradle_core	bench_parse_devicectl_table	ns/iter	5595.8	5787.0	2.3	25	0.00%	Phase 0+1 baseline (-O3, data-dependent anti-DCE checksum)
+2026-12-27	boat/cradle-v4-boat	blood-0.0.25	503a8a8	cradle_core	bench_parse_mcp_request	ns/iter	21356.0	23113.0	2.4	25	0.00%	Phase 0+1 baseline (-O3, data-dependent anti-DCE checksum)
+2026-12-27	boat/cradle-v4-boat	blood-0.0.25	503a8a8	cradle_core	bench_qr_encode	ns/iter	54298.0	56322.0	2.2	25	0.00%	Phase 0+1 baseline (-O3, full 29x29 QR module bit fold)
+2026-12-27	boat/cradle-v4-boat	blood-0.0.25	503a8a8	cradle_core	bench_resolve_target_with_route	ns/iter	2798.1	4340.8	2.5	25	0.00%	Phase 0+1 baseline (-O3, data-dependent anti-DCE checksum)
+2026-12-27	boat/cradle-v4-boat	blood-0.0.25	503a8a8	cradle_core	bench_validate_replay_flow	ns/iter	11676.0	13302.0	2.4	25	0.00%	Phase 0+1 baseline (-O3, data-dependent anti-DCE checksum)
+2026-12-27	boat/cradle-v4-boat	blood-0.0.25	503a8a8	pgo_cli	cradle_mcp_600_reqs_base	ms	15.357	-	-	25	0.00%	--release --opt 3 --lto thin (3.4 MiB binary)
+2026-12-27	boat/cradle-v4-boat	blood-0.0.25	503a8a8	pgo_cli	cradle_mcp_600_reqs_pgo	ms	13.669	-	-	25	-10.99%	--release --opt 3 --lto thin --pgo=use (llvm-profdata, interleaved)
+2026-12-27	boat/cradle-v4-boat	blood-0.0.25	503a8a8	pgo_cli	cradle_list_json_base	ms	4.152	-	-	15	0.00%	--release --opt 3 --lto thin (no live devices)
+2026-12-27	boat/cradle-v4-boat	blood-0.0.25	503a8a8	pgo_cli	cradle_list_json_pgo	ms	3.916	-	-	15	-5.68%	--release --opt 3 --lto thin --pgo=use (interleaved)
+2026-12-27	boat/cradle-v4-boat	blood-0.0.25	503a8a8	pgo_cli	cradle_doctor_json_base	ms	9.700	-	-	15	0.00%	--release --opt 3 --lto thin
+2026-12-27	boat/cradle-v4-boat	blood-0.0.25	503a8a8	pgo_cli	cradle_doctor_json_pgo	ms	8.504	-	-	15	-12.32%	--release --opt 3 --lto thin --pgo=use (interleaved)

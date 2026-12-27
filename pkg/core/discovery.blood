@@ -1,0 +1,589 @@
+namespace cradle_core
+
+pub const ADB_DEFAULT_HOST: str = "127.0.0.1"
+pub const ADB_DEFAULT_PORT: u16 = 5037u16
+pub const ADB_TCP_MAX_REPLY_BYTES: u64 = 1_048_576u64
+pub const PEER_IOS_CACHE_VERSION: u64 = 1u64
+pub const PEER_IOS_CACHE_TTL_NS: u64 = 10_000_000_000u64
+pub const PEER_IOS_CACHE_MAX_BYTES: u64 = 262_144u64
+
+@derive(Eq, Show)
+pub struct AdbTcpEndpoint {
+    pub host: str
+    pub port: u16
+}
+
+@derive(Eq, Show)
+pub enum AdbHostReply {
+    Ok(str)
+    Fail(str)
+    Invalid(str)
+}
+
+@derive(Eq, Show)
+pub struct PeerIosCacheEntry {
+    pub peer: str
+    pub cached_at_ns: u64
+    pub devicectl_output: str
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_adb_port(raw: str) -> Option<u16> {
+    let bytes: [u8] = raw
+    if bytes.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 65535u64 {
+            return .None
+        }
+        i += 1u64
+    }
+    if acc == 0u64 {
+        return .None
+    }
+    .Some(acc.to_u16())
+}
+
+priv fn last_colon_index(s: str) -> Option<u64> {
+    let bytes: [u8] = s
+    let i = bytes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bytes[i] == ':' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_valid_ipv4(s: str) -> bool {
+    let parsed: Option<std.sys.Ipv4Addr> = try { std.sys.Ipv4Addr.parse(s)? }
+    parsed.is_some()
+}
+
+priv fn is_valid_ipv6(s: str) -> bool {
+    let parsed: Option<std.sys.Ipv6Addr> = try { std.sys.Ipv6Addr.parse(s)? }
+    parsed.is_some()
+}
+
+priv fn hex_lower_digit(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn strict_json_u64(c: std.json.Cursor) -> Option<u64> {
+    let k_opt: Option<std.json.Kind> = try { c.kind()? }
+    let .Some(.Number) = k_opt else { return .None }
+    let raw_opt: Option<[u8]> = try { c.raw()? }
+    let .Some(raw) = raw_opt else { return .None }
+    if raw.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        i += 1u64
+    }
+    let s = match try std.text.from_utf8_slice(raw) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    try { std.num.parse_u64(s)? }
+}
+
+priv fn strict_json_str(c: std.json.Cursor) -> Option<str> {
+    let k_opt: Option<std.json.Kind> = try { c.kind()? }
+    let .Some(.Str) = k_opt else { return .None }
+    try { c.as_str()? }
+}
+
+pub fn resolve_adb_tcp_endpoint(
+    server_socket: Option<str>,
+    server_address: Option<str>,
+    server_port: Option<str>,
+) -> Option<AdbTcpEndpoint> {
+    if server_socket is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            if has_ascii_ctl_byte(raw) {
+                return .None
+            }
+            if !trimmed.starts_with("tcp:") {
+                return .None
+            }
+            let rest: str = trimmed[4..trimmed.len()].clone()
+            if is_all_ascii_digits(rest) {
+                let .Some(port) = parse_adb_port(rest) else { return .None }
+                return .Some(AdbTcpEndpoint { host: ADB_DEFAULT_HOST, port })
+            }
+            if rest.starts_with("[") {
+                let close_opt: Option<u64> = try { rest.find("]:")? }
+                let .Some(close_idx) = close_opt else { return .None }
+                if close_idx <= 1u64 {
+                    return .None
+                }
+                let inner: str = rest[1..close_idx].clone()
+                let port_part: str = rest[close_idx + 2u64..rest.len()].clone()
+                if !is_valid_ipv6(inner) {
+                    return .None
+                }
+                let .Some(port) = parse_adb_port(port_part) else { return .None }
+                return .Some(AdbTcpEndpoint { host: inner, port })
+            }
+            let .Some(colon_idx) = last_colon_index(rest) else { return .None }
+            let host_part: str = rest[0..colon_idx].clone()
+            let port_part: str = rest[colon_idx + 1u64..rest.len()].clone()
+            let .Some(port) = parse_adb_port(port_part) else { return .None }
+            if std.text.eq_ignore_ascii_case(host_part, "localhost") {
+                return .Some(AdbTcpEndpoint { host: ADB_DEFAULT_HOST, port })
+            }
+            if !is_valid_ipv4(host_part) {
+                return .None
+            }
+            return .Some(AdbTcpEndpoint { host: host_part, port })
+        }
+    }
+
+    let host: str = match server_address {
+        .None => ADB_DEFAULT_HOST
+        .Some(raw) => {
+            let h = raw.trim()
+            if h.is_empty() {
+                ADB_DEFAULT_HOST
+            } else {
+                if has_ascii_ctl_byte(raw) {
+                    return .None
+                }
+                if std.text.eq_ignore_ascii_case(h, "localhost") {
+                    ADB_DEFAULT_HOST
+                } else if h.starts_with("[") && h.ends_with("]") && h.len() > 2u64 {
+                    let inner: str = h[1..h.len() - 1u64].clone()
+                    if !is_valid_ipv6(inner) {
+                        return .None
+                    }
+                    inner
+                } else if is_valid_ipv4(h) {
+                    h
+                } else if is_valid_ipv6(h) {
+                    h
+                } else {
+                    return .None
+                }
+            }
+        }
+    }
+
+    let port: u16 = match server_port {
+        .None => ADB_DEFAULT_PORT
+        .Some(raw) => {
+            let p = raw.trim()
+            if p.is_empty() {
+                ADB_DEFAULT_PORT
+            } else {
+                if has_ascii_ctl_byte(raw) {
+                    return .None
+                }
+                let .Some(parsed) = parse_adb_port(p) else { return .None }
+                parsed
+            }
+        }
+    }
+
+    .Some(AdbTcpEndpoint { host, port })
+}
+
+pub fn format_adb_host_request(service_cmd: str) -> Option<str> {
+    let n = service_cmd.len()
+    if n == 0u64 || n > 65535u64 || has_ascii_ctl_byte(service_cmd) {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(4u64 + n)
+    out.push_byte(hex_lower_digit(((n >> 12) & 0x0fu64).to_u8()))
+    out.push_byte(hex_lower_digit(((n >> 8) & 0x0fu64).to_u8()))
+    out.push_byte(hex_lower_digit(((n >> 4) & 0x0fu64).to_u8()))
+    out.push_byte(hex_lower_digit((n & 0x0fu64).to_u8()))
+    out.push_str(service_cmd)
+    .Some(out.into_str_lossy())
+}
+
+pub fn parse_adb_hex4(bytes: [u8]) -> Option<u64> {
+    if bytes.len() != 4u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let b = bytes[i]
+        let nib: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        acc = (acc << 4) | nib
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+pub fn parse_adb_host_reply(raw: [u8]) -> AdbHostReply {
+    if raw.len() < 4u64 {
+        return .Invalid("truncated adb status")
+    }
+    let is_okay = raw[0] == 'O' && raw[1] == 'K' && raw[2] == 'A' && raw[3] == 'Y'
+    let is_fail = raw[0] == 'F' && raw[1] == 'A' && raw[2] == 'I' && raw[3] == 'L'
+    if !is_okay && !is_fail {
+        return .Invalid("unexpected adb status prefix")
+    }
+    if raw.len() < 8u64 {
+        return .Invalid("truncated adb length prefix")
+    }
+    let .Some(payload_len) = parse_adb_hex4(raw[4..8]) else {
+        return .Invalid("invalid adb hex length")
+    }
+    let expected = 8u64 + payload_len
+    if raw.len() < expected {
+        return .Invalid("truncated adb payload")
+    }
+    if raw.len() > expected {
+        return .Invalid("trailing bytes after adb payload")
+    }
+    match try std.text.from_utf8_slice(raw[8..expected]) {
+        .Ok(text) => if is_okay { .Ok(text) } else { .Fail(text) }
+        .Err(_) => .Invalid("invalid utf-8 in adb payload")
+    }
+}
+
+pub fn is_valid_avd_name(stem: str) -> bool {
+    let bytes: [u8] = stem
+    let n = bytes.len()
+    if n == 0u64 || n > 255u64 || bytes[0] == '.' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b < 0x20u8 || b == 0x7fu8
+            || b == ' ' || b == '\t' || b == '\r' || b == '\n'
+            || b == '/' || b == '\\'
+        {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@derive(Eq, Show)
+pub struct AvdIniSpec {
+    pub path: Option<str>
+    pub path_rel: Option<str>
+}
+
+priv fn join_posix_subpath(base: str, rel: str) -> str {
+    let b = base.clone()
+    while b.len() > 1u64 && b.ends_with("/") {
+        b = b[0..b.len() - 1u64].clone()
+    }
+    let r = rel.clone()
+    while r.starts_with("/") {
+        r = r[1..r.len()].clone()
+    }
+    if b == "/" {
+        "/$r"
+    } else if r.is_empty() {
+        b
+    } else {
+        "$b/$r"
+    }
+}
+
+pub fn resolve_avd_home_dir(
+    android_avd_home: Option<str>,
+    android_emulator_home: Option<str>,
+    android_user_home: Option<str>,
+    android_sdk_home: Option<str>,
+    home: Option<str>,
+) -> Option<str> {
+    if android_avd_home is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    if android_emulator_home is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(join_posix_subpath(t, "avd"))
+        }
+    }
+    if android_user_home is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(join_posix_subpath(t, "avd"))
+        }
+    }
+    if android_sdk_home is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(join_posix_subpath(t, ".android/avd"))
+        }
+    }
+    if home is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(join_posix_subpath(t, ".android/avd"))
+        }
+    }
+    .None
+}
+
+pub fn parse_avd_ini_content(content: str) -> Option<AvdIniSpec> {
+    let path_val: Option<str> = .None
+    let path_rel_val: Option<str> = .None
+    let lines = content.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        if !trimmed.is_empty() && !trimmed.starts_with("#") && !trimmed.starts_with(";") {
+            if trimmed.starts_with("[") {
+                return .None
+            }
+            let eq_opt: Option<u64> = try { trimmed.find("=")? }
+            let .Some(eq) = eq_opt else { return .None }
+            let key = trimmed[0..eq].trim()
+            let val = trimmed[eq + 1u64..trimmed.len()].trim()
+            if key.is_empty() || has_ascii_ctl_byte(key) || has_ascii_ctl_byte(val) {
+                return .None
+            }
+            if key == "avd.ini.encoding" {
+                if !std.text.eq_ignore_ascii_case(val, "UTF-8")
+                    && !std.text.eq_ignore_ascii_case(val, "UTF8")
+                    && !std.text.eq_ignore_ascii_case(val, "ISO-8859-1")
+                    && !std.text.eq_ignore_ascii_case(val, "US-ASCII")
+                {
+                    return .None
+                }
+            } else if key == "path" {
+                if val.is_empty() || path_val.is_some() {
+                    return .None
+                }
+                path_val = .Some(val)
+            } else if key == "path.rel" {
+                if val.is_empty() || path_rel_val.is_some() {
+                    return .None
+                }
+                path_rel_val = .Some(val)
+            }
+        }
+        i += 1u64
+    }
+    if path_val.is_none() && path_rel_val.is_none() {
+        return .None
+    }
+    .Some(AvdIniSpec { path: path_val, path_rel: path_rel_val })
+}
+
+pub fn resolve_avd_ini_target_paths(avd_root: str, spec: AvdIniSpec) -> Option<Vec<str>> {
+    let root = avd_root.trim()
+    if root.is_empty() || has_ascii_ctl_byte(root) {
+        return .None
+    }
+    let out = Vec.new<str>()
+    if spec.path is .Some(p) {
+        if p.is_empty() || p.contains("\\") || has_ascii_ctl_byte(p) {
+            return .None
+        }
+        if p.starts_with("/") {
+            out.push(p.clone())
+        } else {
+            out.push(join_posix_subpath(root, p))
+        }
+    }
+    if spec.path_rel is .Some(pr) {
+        if pr.is_empty() || pr.contains("\\") || pr.starts_with("/") || has_ascii_ctl_byte(pr) {
+            return .None
+        }
+        let direct = join_posix_subpath(root, pr)
+        if !out.contains(direct) {
+            out.push(direct)
+        }
+        // Standard Android Studio .ini writes `path.rel=avd/<Name>.avd` relative to `~/.android`.
+        let root_clean = root
+        while root_clean.len() > 1u64 && root_clean.ends_with("/") {
+            root_clean = root_clean[0..root_clean.len() - 1u64].clone()
+        }
+        if pr.starts_with("avd/") && (root_clean == "avd" || root_clean.ends_with("/avd")) {
+            let stripped: str = pr[4..pr.len()].clone()
+            if !stripped.is_empty() {
+                let studio_cand = join_posix_subpath(root_clean, stripped)
+                if !out.contains(studio_cand) {
+                    out.push(studio_cand)
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        .None
+    } else {
+        .Some(out)
+    }
+}
+
+pub fn parse_avd_ini_entries(file_names: [str], dir_names: [str]) -> Vec<str> {
+    let avd_dirs = Set.new<str>()
+    let i: u64 = 0u64
+    while i < dir_names.len() {
+        let name = dir_names[i]
+        if name.len() > 4u64 && name.ends_with(".avd") {
+            let stem: str = name[0..name.len() - 4u64].clone()
+            if is_valid_avd_name(stem) {
+                avd_dirs.insert(stem)
+            }
+        }
+        i += 1u64
+    }
+
+    let seen = Set.new<str>()
+    let out = Vec.new<str>()
+    let j: u64 = 0u64
+    while j < file_names.len() {
+        let name = file_names[j]
+        if name.len() > 4u64 && name.ends_with(".ini") {
+            let stem: str = name[0..name.len() - 4u64].clone()
+            if is_valid_avd_name(stem) && avd_dirs.contains(stem) && seen.insert(stem.clone()) {
+                out.push(stem)
+            }
+        }
+        j += 1u64
+    }
+
+    out.sort()
+    out
+}
+
+pub fn peer_ios_cache_filename(peer: str) -> str {
+    let raw: [u8] = peer
+    let digest = fnv1a_64_bytes_hex(raw)
+    "peer-ios-${digest}.json"
+}
+
+pub fn format_peer_ios_cache_entry(peer: str, cached_at_ns: u64, devicectl_output: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("version", PEER_IOS_CACHE_VERSION)
+        w.field_str("peer", peer)
+        w.field_u64("cached_at_ns", cached_at_ns)
+        w.field_str("devicectl_output", devicectl_output)
+    }
+    w.finish()
+}
+
+pub fn parse_peer_ios_cache_entry(
+    raw: str,
+    expected_peer: str,
+    now_ns: u64,
+    ttl_ns: u64,
+) -> Option<PeerIosCacheEntry> {
+    if expected_peer.is_empty() || raw.len() > PEER_IOS_CACHE_MAX_BYTES {
+        return .None
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        let c = std.json.Cursor.new(trimmed)
+        if c.kind()? != .Object {
+            return .None
+        }
+        c.skip_value()?
+        if !c.at_end() {
+            return .None
+        }
+        if !check_no_dup_keys(std.json.Cursor.new(trimmed), 0u64) {
+            return .None
+        }
+        let iter = std.json.Cursor.new(trimmed)
+        let seen = Set.new<str>()
+        let has_version = false
+        let version: u64 = 0u64
+        let has_peer = false
+        let peer = ""
+        let has_cached_at = false
+        let cached_at_ns: u64 = 0u64
+        let has_output = false
+        let devicectl_output = ""
+        loop {
+            let .Some(f) = iter.next_field()? else { break }
+            let key = f.key_str()?
+            if !seen.insert(key.clone()) {
+                return .None
+            }
+            match key {
+                "version" => {
+                    let .Some(v) = strict_json_u64(f.value) else { return .None }
+                    version = v
+                    has_version = true
+                }
+                "peer" => {
+                    let .Some(s) = strict_json_str(f.value) else { return .None }
+                    peer = s
+                    has_peer = true
+                }
+                "cached_at_ns" => {
+                    let .Some(ts) = strict_json_u64(f.value) else { return .None }
+                    cached_at_ns = ts
+                    has_cached_at = true
+                }
+                "devicectl_output" => {
+                    let .Some(s) = strict_json_str(f.value) else { return .None }
+                    devicectl_output = s
+                    has_output = true
+                }
+                _ => return .None
+            }
+        }
+        if !has_version || !has_peer || !has_cached_at || !has_output {
+            return .None
+        }
+        if version != PEER_IOS_CACHE_VERSION || peer != expected_peer || cached_at_ns == 0u64 {
+            return .None
+        }
+        if devicectl_output.len() > PEER_IOS_CACHE_MAX_BYTES {
+            return .None
+        }
+        if now_ns < cached_at_ns || now_ns - cached_at_ns > ttl_ns {
+            return .None
+        }
+        PeerIosCacheEntry { peer, cached_at_ns, devicectl_output }
+    }
+}

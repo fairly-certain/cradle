@@ -1015,7 +1015,7 @@ pub enum JsonRpcId {
 
 @derive(Eq, Show)
 pub enum McpToolCall {
-    ListDevices { raw: bool }
+    ListDevices { raw: bool, fresh: bool }
     DeviceInfo { target: str, route: str }
     UiTree { target: str, route: str, compact: bool, diff_against: str }
     Screenshot { target: str, route: str, out_path: str, options: ShotOptions }
@@ -1415,10 +1415,11 @@ priv fn opt_str_array_arg(args: std.json.Cursor, key: str) -> Result<Vec<str>, s
 
 priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall, str> {
     if name == "list_devices" {
-        let allowed: Vec<str> = ["raw"]
+        let allowed: Vec<str> = ["raw", "fresh"]
         ensure_allowed_keys(args, allowed.view_of())?
         let raw = opt_bool_arg(args, "raw", false)?
-        return .Ok(.ListDevices { raw })
+        let fresh = opt_bool_arg(args, "fresh", false)?
+        return .Ok(.ListDevices { raw, fresh })
     }
     if name == "device_info" {
         let allowed: Vec<str> = ["target", "route"]
@@ -2254,6 +2255,7 @@ pub fn format_mcp_tools_list_result(id: JsonRpcId) -> str {
                         w.field_str("type", "object")
                         w.field_object("properties") { mut w =>
                             write_prop_bool(mut w, "raw", "Include raw ungrouped target entries alongside devices")
+                            write_prop_bool(mut w, "fresh", "Bypass short-lived peer iOS discovery cache and force live remote probe")
                         }
                         w.field_bool("additionalProperties", false)
                     }
@@ -3358,8 +3360,9 @@ priv fn write_selector_fields(mut w: std.json.Writer, sel: SemanticSelector) {
 
 priv fn write_managed_tool_request_body(mut w: std.json.Writer, call: McpToolCall) {
     match call {
-        .ListDevices { raw } => {
+        .ListDevices { raw, fresh } => {
             w.field_bool("raw", raw)
+            if fresh { w.field_bool("fresh", true) }
         }
         .DeviceInfo { target, route } => {
             w.field_str("target", target)

@@ -208,58 +208,245 @@ priv fn probe_ssh_peer_adb(peer: str, timeout_ms: u64, mut targets: Vec<cradle_c
     }
 }
 
-priv fn probe_ssh_peer(peer: str, timeout_ms: u64, mut targets: Vec<cradle_core.Target>, mut warnings: Vec<str>) needs { Runner } {
-    let script = "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; tmp=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/cradle-probe.XXXXXX\")\" || exit 1; trap 'rm -rf \"$$tmp\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; adb devices -l >\"$$tmp/adb\" 2>/dev/null || true & p1=$$!; adb mdns services >\"$$tmp/mdns\" 2>/dev/null || true & p2=$$!; xcrun devicectl list devices >\"$$tmp/dev\" 2>/dev/null || true & p3=$$!; wait \"$$p1\" \"$$p2\" \"$$p3\" 2>/dev/null || true; printf '__CRADLE_ADB__\\n'; cat \"$$tmp/adb\" 2>/dev/null || true; printf '__CRADLE_MDNS__\\n'; cat \"$$tmp/mdns\" 2>/dev/null || true; printf '__CRADLE_DEVICECTL__\\n'; cat \"$$tmp/dev\" 2>/dev/null || true"
+priv fn clone_worker_env(env: WorkerEnv) -> WorkerEnv {
+    WorkerEnv {
+        android_home: env.android_home.clone(),
+        android_sdk_root: env.android_sdk_root.clone(),
+        home_dir: env.home_dir.clone(),
+        xdg_runtime_dir: env.xdg_runtime_dir.clone(),
+        android_avd_home: env.android_avd_home.clone(),
+        android_emulator_home: env.android_emulator_home.clone(),
+        android_user_home: env.android_user_home.clone(),
+        android_sdk_home: env.android_sdk_home.clone(),
+        adb_server_socket: env.adb_server_socket.clone(),
+        adb_server_address: env.adb_server_address.clone(),
+        adb_server_port: env.adb_server_port.clone(),
+        cradle_config: env.cradle_config.clone(),
+    }
+}
+
+priv fn peer_ios_cache_dir() -> Option<str> needs { Runner } {
+    let base = ""
+    if Runner.env_var("XDG_RUNTIME_DIR") is .Some(xdg) {
+        let trimmed = xdg.trim()
+        if !trimmed.is_empty() && trimmed.starts_with("/") {
+            base = std.path.join(trimmed, "cradle-cache")
+        }
+    }
+    if base.is_empty() {
+        if Runner.env_var("HOME") is .Some(home) {
+            let trimmed = home.trim()
+            if !trimmed.is_empty() && trimmed.starts_with("/") {
+                base = std.path.join(std.path.join(trimmed, ".cache"), "cradle-cache")
+            }
+        }
+    }
+    if base.is_empty() {
+        return .None
+    }
+    if Runner.ensure_private_dir(base) {
+        .Some(base)
+    } else {
+        .None
+    }
+}
+
+priv fn peer_ios_cache_path(peer: str) -> Option<str> needs { Runner } {
+    let .Some(dir) = peer_ios_cache_dir() else { return .None }
+    .Some(std.path.join(dir, cradle_core.peer_ios_cache_filename(peer)))
+}
+
+pub struct PeerAndroidProbe {
+    pub peer: str
+    pub reachable: bool
+    pub adb_targets: Vec<cradle_core.Target>
+    pub mdns_raw: str
+    pub warnings: Vec<str>
+}
+
+pub struct PeerIosProbe {
+    pub peer: str
+    pub from_cache: bool
+    pub ios_targets: Vec<cradle_core.Target>
+    pub warnings: Vec<str>
+}
+
+pub struct PeerDiscoverySlot {
+    pub peer: str
+    pub adb_targets: Vec<cradle_core.Target>
+    pub mdns_raw: str
+    pub ios_targets: Vec<cradle_core.Target>
+    pub warnings: Vec<str>
+}
+
+priv fn clone_peer_android_probe(p: PeerAndroidProbe) -> PeerAndroidProbe {
+    PeerAndroidProbe {
+        peer: p.peer.clone(),
+        reachable: p.reachable,
+        adb_targets: p.adb_targets.clone(),
+        mdns_raw: p.mdns_raw.clone(),
+        warnings: p.warnings.clone(),
+    }
+}
+
+priv fn clone_peer_ios_probe(p: PeerIosProbe) -> PeerIosProbe {
+    PeerIosProbe {
+        peer: p.peer.clone(),
+        from_cache: p.from_cache,
+        ios_targets: p.ios_targets.clone(),
+        warnings: p.warnings.clone(),
+    }
+}
+
+priv fn probe_ssh_peer_android(peer: str, timeout_ms: u64) -> PeerAndroidProbe needs { Runner } {
     let ctl_dir = ssh_control_dir()
     let args = Vec.new<str>()
     push_ssh_base_args(mut args, "2", ctl_dir)
     args.push("--")
     args.push(peer.clone())
+    let script = "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; tmp=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/cradle-probe.XXXXXX\")\" || exit 1; trap 'rm -rf \"$$tmp\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; adb devices -l >\"$$tmp/adb\" 2>/dev/null || true & p1=$$!; adb mdns services >\"$$tmp/mdns\" 2>/dev/null || true & p2=$$!; wait \"$$p1\" \"$$p2\" 2>/dev/null || true; printf '__CRADLE_ADB__\\n'; cat \"$$tmp/adb\" 2>/dev/null || true; printf '__CRADLE_MDNS__\\n'; cat \"$$tmp/mdns\" 2>/dev/null || true"
     args.push(script)
     let res = Runner.run("ssh", move args, timeout_ms)
+    let warnings = Vec.new<str>()
     if res.missing {
         warnings.push("ssh not found on PATH; skipped peer '$peer'")
-        return ()
+        return PeerAndroidProbe { peer: peer.clone(), reachable: false, adb_targets: Vec.new<cradle_core.Target>(), mdns_raw: "", warnings }
     }
     if res.timed_out {
         warnings.push("peer '$peer' timed out after ${timeout_ms}ms")
-        return ()
+        return PeerAndroidProbe { peer: peer.clone(), reachable: false, adb_targets: Vec.new<cradle_core.Target>(), mdns_raw: "", warnings }
     }
     if res.exit_code != 0 {
         let msg = res.stderr.trim()
         warnings.push("peer '$peer' unreachable: $msg")
-        return ()
+        return PeerAndroidProbe { peer: peer.clone(), reachable: false, adb_targets: Vec.new<cradle_core.Target>(), mdns_raw: "", warnings }
     }
     let adb_out = extract_section(res.stdout, "__CRADLE_ADB__", "__CRADLE_MDNS__")
     let adb_targets = cradle_core.parse_adb_devices(adb_out, "", peer)
-    let i: u64 = 0
-    while i < adb_targets.len() {
-        targets.push(adb_targets[i].clone())
-        i += 1
+    let mdns_raw = extract_section(res.stdout, "__CRADLE_MDNS__", "__CRADLE_DEVICECTL__")
+    PeerAndroidProbe { peer: peer.clone(), reachable: true, adb_targets, mdns_raw, warnings }
+}
+
+priv fn probe_ssh_peer_ios(peer: str, timeout_ms: u64, fresh: bool) -> PeerIosProbe needs { Runner } {
+    let cached_opt: Option<cradle_core.PeerIosCacheEntry> = if !fresh {
+        if peer_ios_cache_path(peer) is .Some(cpath) {
+            if Runner.read_private_cache(cpath) is .Some(raw) {
+                cradle_core.parse_peer_ios_cache_entry(
+                    raw,
+                    peer,
+                    Runner.now_ns(),
+                    cradle_core.PEER_IOS_CACHE_TTL_NS,
+                )
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
     }
-    let mdns_out = extract_section(res.stdout, "__CRADLE_MDNS__", "__CRADLE_DEVICECTL__")
-    let mdns_targets = cradle_core.parse_adb_mdns_services(mdns_out, peer, targets.view_of())
-    let m: u64 = 0
-    while m < mdns_targets.len() {
-        targets.push(mdns_targets[m].clone())
-        m += 1
+    if cached_opt is .Some(entry) {
+        let ios_targets = cradle_core.parse_devicectl_table(entry.devicectl_output, peer)
+        return PeerIosProbe {
+            peer: peer.clone(),
+            from_cache: true,
+            ios_targets,
+            warnings: Vec.new<str>(),
+        }
     }
-    let dev_out = extract_section(res.stdout, "__CRADLE_DEVICECTL__", "")
+
+    let ctl_dir = ssh_control_dir()
+    let args = Vec.new<str>()
+    push_ssh_base_args(mut args, "2", ctl_dir)
+    args.push("--")
+    args.push(peer.clone())
+    let script = "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; printf '__CRADLE_DEVICECTL__\\n'; xcrun devicectl list devices 2>/dev/null; rc=$$?; printf '\\n__CRADLE_DEVICECTL_RC__\\n%s\\n' \"$$rc\""
+    args.push(script)
+    let res = Runner.run("ssh", move args, timeout_ms)
+    let warnings = Vec.new<str>()
+    if res.missing {
+        return PeerIosProbe { peer: peer.clone(), from_cache: false, ios_targets: Vec.new<cradle_core.Target>(), warnings }
+    }
+    if res.timed_out {
+        warnings.push("peer '$peer' iOS probe timed out after ${timeout_ms}ms")
+        return PeerIosProbe { peer: peer.clone(), from_cache: false, ios_targets: Vec.new<cradle_core.Target>(), warnings }
+    }
+    if res.exit_code != 0 {
+        return PeerIosProbe { peer: peer.clone(), from_cache: false, ios_targets: Vec.new<cradle_core.Target>(), warnings }
+    }
+    let dev_rc = extract_section(res.stdout, "__CRADLE_DEVICECTL_RC__", "").trim()
+    if dev_rc != "0" {
+        return PeerIosProbe { peer: peer.clone(), from_cache: false, ios_targets: Vec.new<cradle_core.Target>(), warnings }
+    }
+    let dev_out = extract_section(res.stdout, "__CRADLE_DEVICECTL__", "__CRADLE_DEVICECTL_RC__")
     let ios_targets = cradle_core.parse_devicectl_table(dev_out, peer)
-    let j: u64 = 0
-    while j < ios_targets.len() {
-        targets.push(ios_targets[j].clone())
-        j += 1
+    if dev_out.len() <= cradle_core.PEER_IOS_CACHE_MAX_BYTES {
+        if peer_ios_cache_path(peer) is .Some(cpath) {
+            let now_ns = Runner.now_ns()
+            if now_ns > 0u64 {
+                let _ = Runner.write_private_cache(
+                    cpath,
+                    cradle_core.format_peer_ios_cache_entry(peer, now_ns, dev_out),
+                )
+            }
+        }
+    }
+    PeerIosProbe { peer: peer.clone(), from_cache: false, ios_targets, warnings }
+}
+
+priv fn combine_peer_probes(
+    peer: str,
+    android: PeerAndroidProbe,
+    ios_opt: Option<PeerIosProbe>,
+) -> PeerDiscoverySlot {
+    let warnings = android.warnings.clone()
+    let ios_targets = Vec.new<cradle_core.Target>()
+    if ios_opt is .Some(ios) {
+        if !ios.from_cache || android.reachable {
+            let j: u64 = 0u64
+            while j < ios.ios_targets.len() {
+                ios_targets.push(ios.ios_targets[j].clone())
+                j += 1u64
+            }
+        }
+        if android.reachable {
+            let w: u64 = 0u64
+            while w < ios.warnings.len() {
+                warnings.push(ios.warnings[w].clone())
+                w += 1u64
+            }
+        }
+    }
+    PeerDiscoverySlot {
+        peer: peer.clone(),
+        adb_targets: android.adb_targets.clone(),
+        mdns_raw: android.mdns_raw.clone(),
+        ios_targets,
+        warnings,
     }
 }
 
-priv struct PrefetchedLocalAdb {
-    targets: Option<Vec<cradle_core.Target>>
-    warnings: Vec<str>
+pub struct PrefetchedLocalAdb {
+    pub targets: Option<Vec<cradle_core.Target>>
+    pub warnings: Vec<str>
+}
+
+priv fn resolve_local_adb_endpoint() -> Option<cradle_core.AdbTcpEndpoint> needs { Runner } {
+    cradle_core.resolve_adb_tcp_endpoint(
+        Runner.env_var("ADB_SERVER_SOCKET"),
+        Runner.env_var("ANDROID_ADB_SERVER_ADDRESS"),
+        Runner.env_var("ANDROID_ADB_SERVER_PORT"),
+    )
 }
 
 priv fn scan_local_adb_raw() -> (Option<Vec<cradle_core.Target>>, Vec<str>) needs { Runner } {
     let warnings = Vec.new<str>()
+    if resolve_local_adb_endpoint() is .Some(ep) {
+        if Runner.adb_tcp_query(ep.host, ep.port, "host:devices-l", 1000u64) is .Some(body) {
+            return (.Some(cradle_core.parse_adb_devices(body, "", "")), warnings)
+        }
+    }
     let adb_args: Vec<str> = ["devices", "-l"]
     let adb_res = Runner.run(resolve_adb_bin(), move adb_args, 2500)
     if adb_res.missing {
@@ -278,12 +465,81 @@ priv fn scan_local_adb_raw() -> (Option<Vec<cradle_core.Target>>, Vec<str>) need
     (.Some(cradle_core.parse_adb_devices(adb_res.stdout, "", "")), warnings)
 }
 
-priv fn discover_all_with_prefetched_local_adb(config: cradle_core.CradleConfig, prefetched: Option<PrefetchedLocalAdb>) -> cradle_core.ListOutput needs { Runner } {
+priv fn scan_local_mdns_raw(already_connected: [cradle_core.Target]) -> Vec<cradle_core.Target> needs { Runner } {
+    if resolve_local_adb_endpoint() is .Some(ep) {
+        if Runner.adb_tcp_query(ep.host, ep.port, "host:mdns:services", 800u64) is .Some(body) {
+            return cradle_core.parse_adb_mdns_services(body, "", already_connected)
+        }
+    }
+    let mdns_args: Vec<str> = ["mdns", "services"]
+    let mdns_res = Runner.run(resolve_adb_bin(), move mdns_args, 1500)
+    if !mdns_res.missing && !mdns_res.timed_out && mdns_res.exit_code == 0 {
+        return cradle_core.parse_adb_mdns_services(mdns_res.stdout, "", already_connected)
+    }
+    Vec.new<cradle_core.Target>()
+}
+
+priv fn resolve_avd_dir() -> Option<str> needs { Runner } {
+    cradle_core.resolve_avd_home_dir(
+        Runner.env_var("ANDROID_AVD_HOME"),
+        Runner.env_var("ANDROID_EMULATOR_HOME"),
+        Runner.env_var("ANDROID_USER_HOME"),
+        Runner.env_var("ANDROID_SDK_HOME"),
+        Runner.env_var("HOME"),
+    )
+}
+
+priv fn scan_local_avds() -> (Vec<cradle_core.Target>, Vec<str>) needs { Runner } {
+    let warnings = Vec.new<str>()
+    if resolve_avd_dir() is .Some(dir) {
+        if Runner.list_avd_inis(dir) is .Some(names) {
+            if !names.is_empty() {
+                return (cradle_core.avd_names_to_targets(names.view_of()), warnings)
+            }
+        }
+    }
+    let emu_args: Vec<str> = ["-list-avds"]
+    let emu_res = Runner.run(resolve_emulator_bin(), move emu_args, 2000)
+    if !emu_res.missing {
+        if emu_res.timed_out {
+            warnings.push("emulator -list-avds timed out after 2s")
+        } else if emu_res.exit_code == 0 {
+            return (cradle_core.parse_avd_list(emu_res.stdout), warnings)
+        }
+    }
+    (Vec.new<cradle_core.Target>(), warnings)
+}
+
+priv fn scan_local_ios() -> Vec<cradle_core.Target> needs { Runner } {
+    if !(std.os.target() is .MacOs) {
+        return Vec.new<cradle_core.Target>()
+    }
+    let xc_args: Vec<str> = ["devicectl", "list", "devices"]
+    let xc_res = Runner.run("xcrun", move xc_args, 2500)
+    if !xc_res.missing && !xc_res.timed_out && xc_res.exit_code == 0 {
+        return cradle_core.parse_devicectl_table(xc_res.stdout, "")
+    }
+    Vec.new<cradle_core.Target>()
+}
+
+priv fn scan_sw_mobile(enable_sw: bool) -> Vec<cradle_core.Target> needs { Runner } {
+    if !enable_sw {
+        return Vec.new<cradle_core.Target>()
+    }
+    let sw_args: Vec<str> = ["mobile", "status", "-o", "json"]
+    let sw_res = Runner.run("sw", move sw_args, 2000)
+    if !sw_res.missing && !sw_res.timed_out && sw_res.exit_code == 0 {
+        return cradle_core.parse_sw_mobile_status(sw_res.stdout)
+    }
+    Vec.new<cradle_core.Target>()
+}
+
+priv fn scan_local_android_bundle(
+    wireless: [str],
+    prefetched: Option<PrefetchedLocalAdb>,
+) -> (Vec<cradle_core.Target>, Vec<str>) needs { Runner } {
     let targets = Vec.new<cradle_core.Target>()
     let warnings = Vec.new<str>()
-    let adb_bin = resolve_adb_bin()
-
-    // 1. Local Android USB + wireless ADB + running emulators (reuse prefetched scan when available)
     let (raw_adb_opt, adb_warnings) = match prefetched {
         .Some(p) => (p.targets.clone(), p.warnings.clone())
         .None => scan_local_adb_raw()
@@ -299,85 +555,45 @@ priv fn discover_all_with_prefetched_local_adb(config: cradle_core.CradleConfig,
             targets.push(parsed[i].clone())
             i += 1
         }
-        // 1b. Discover connectable LAN wireless debugging services via adb mdns
-        let mdns_args: Vec<str> = ["mdns", "services"]
-        let mdns_res = Runner.run(adb_bin, move mdns_args, 1500)
-        if !mdns_res.missing && !mdns_res.timed_out && mdns_res.exit_code == 0 {
-            let mdns_found = cradle_core.parse_adb_mdns_services(mdns_res.stdout, "", targets.view_of())
-            let m: u64 = 0
-            while m < mdns_found.len() {
-                targets.push(mdns_found[m].clone())
-                m += 1
-            }
+        let mdns_found = scan_local_mdns_raw(targets.view_of())
+        let m: u64 = 0
+        while m < mdns_found.len() {
+            targets.push(mdns_found[m].clone())
+            m += 1
         }
     }
-
-    // 1c. Configured static wireless ADB endpoints from config.toml
-    let cfg_wifi = cradle_core.parse_configured_wireless(config.wireless.view_of(), targets.view_of())
+    let cfg_wifi = cradle_core.parse_configured_wireless(wireless, targets.view_of())
     let cw: u64 = 0
     while cw < cfg_wifi.len() {
         targets.push(cfg_wifi[cw].clone())
         cw += 1
     }
+    (targets, warnings)
+}
 
-    // 2. Local stopped AVDs
-    let emu_bin = resolve_emulator_bin()
-    let emu_args = Vec.new<str>()
-    emu_args.push("-list-avds")
-    let emu_res = Runner.run(emu_bin, move emu_args, 2000)
-    if !emu_res.missing {
-        if emu_res.timed_out {
-            warnings.push("emulator -list-avds timed out after 2s")
-        } else if emu_res.exit_code == 0 {
-            let avds = cradle_core.parse_avd_list(emu_res.stdout)
-            let j: u64 = 0
-            while j < avds.len() {
-                targets.push(avds[j].clone())
-                j += 1
-            }
-        }
+priv fn append_targets_and_warnings(
+    mut dst_targets: Vec<cradle_core.Target>,
+    mut dst_warnings: Vec<str>,
+    src_targets: [cradle_core.Target],
+    src_warnings: [str],
+) {
+    let i: u64 = 0
+    while i < src_targets.len() {
+        dst_targets.push(src_targets[i].clone())
+        i += 1
     }
-
-    // 3. Local macOS iOS devices & simulators (when running on macOS)
-    let xc_args = Vec.new<str>()
-    xc_args.push("devicectl")
-    xc_args.push("list")
-    xc_args.push("devices")
-    let xc_res = Runner.run("xcrun", move xc_args, 2500)
-    if !xc_res.missing && !xc_res.timed_out && xc_res.exit_code == 0 {
-        let local_ios = cradle_core.parse_devicectl_table(xc_res.stdout, "")
-        let k: u64 = 0
-        while k < local_ios.len() {
-            targets.push(local_ios[k].clone())
-            k += 1
-        }
+    let w: u64 = 0
+    while w < src_warnings.len() {
+        dst_warnings.push(src_warnings[w].clone())
+        w += 1
     }
+}
 
-    // 4. Remote Somewhere mobile sandboxes (sw mobile status -o json)
-    if config.enable_sw {
-        let sw_args = Vec.new<str>()
-        sw_args.push("mobile")
-        sw_args.push("status")
-        sw_args.push("-o")
-        sw_args.push("json")
-        let sw_res = Runner.run("sw", move sw_args, 2000)
-        if !sw_res.missing && !sw_res.timed_out && sw_res.exit_code == 0 {
-            let sw_targets = cradle_core.parse_sw_mobile_status(sw_res.stdout)
-            let s: u64 = 0
-            while s < sw_targets.len() {
-                targets.push(sw_targets[s].clone())
-                s += 1
-            }
-        }
-    }
-
-    // 5. Configured SSH peers (e.g. mac <-> linux companion machines)
-    let p_idx: u64 = 0
-    while p_idx < config.peers.len() {
-        probe_ssh_peer(config.peers[p_idx], config.peer_timeout_ms, mut targets, mut warnings)
-        p_idx += 1
-    }
-
+priv fn finalize_discovery(
+    config: cradle_core.CradleConfig,
+    move targets: Vec<cradle_core.Target>,
+    move warnings: Vec<str>,
+) -> cradle_core.ListOutput needs { Runner } {
     enrich_hardware_ids(mut targets)
     cradle_core.apply_aliases(mut targets, config.aliases)
     cradle_core.assign_unique_slugs(mut targets)
@@ -385,8 +601,400 @@ priv fn discover_all_with_prefetched_local_adb(config: cradle_core.CradleConfig,
     cradle_core.ListOutput { devices, targets, warnings }
 }
 
+pub fn assemble_discovery_canonical(
+    config: cradle_core.CradleConfig,
+    local_android: (Vec<cradle_core.Target>, Vec<str>),
+    local_avds: (Vec<cradle_core.Target>, Vec<str>),
+    local_ios: Vec<cradle_core.Target>,
+    sw_targets: Vec<cradle_core.Target>,
+    peer_slots: [PeerDiscoverySlot],
+) -> cradle_core.ListOutput needs { Runner } {
+    let targets = Vec.new<cradle_core.Target>()
+    let warnings = Vec.new<str>()
+    append_targets_and_warnings(mut targets, mut warnings, local_android.0.view_of(), local_android.1.view_of())
+    append_targets_and_warnings(mut targets, mut warnings, local_avds.0.view_of(), local_avds.1.view_of())
+    let k: u64 = 0
+    while k < local_ios.len() {
+        targets.push(local_ios[k].clone())
+        k += 1
+    }
+    let s: u64 = 0
+    while s < sw_targets.len() {
+        targets.push(sw_targets[s].clone())
+        s += 1
+    }
+    let p: u64 = 0
+    while p < peer_slots.len() {
+        let slot = peer_slots[p]
+        append_targets_and_warnings(mut targets, mut warnings, slot.adb_targets.view_of(), slot.warnings.view_of())
+        if !slot.mdns_raw.is_empty() {
+            let mdns_targets = cradle_core.parse_adb_mdns_services(slot.mdns_raw, slot.peer, targets.view_of())
+            let m: u64 = 0
+            while m < mdns_targets.len() {
+                targets.push(mdns_targets[m].clone())
+                m += 1
+            }
+        }
+        let j: u64 = 0
+        while j < slot.ios_targets.len() {
+            targets.push(slot.ios_targets[j].clone())
+            j += 1
+        }
+        p += 1
+    }
+    finalize_discovery(config, move targets, move warnings)
+}
+
+priv fn discover_all_with_prefetched_and_fresh(
+    config: cradle_core.CradleConfig,
+    prefetched: Option<PrefetchedLocalAdb>,
+    fresh: bool,
+) -> cradle_core.ListOutput needs { Runner } {
+    let local_android = scan_local_android_bundle(config.wireless.view_of(), prefetched)
+    let local_avds = scan_local_avds()
+    let local_ios = scan_local_ios()
+    let sw_targets = scan_sw_mobile(config.enable_sw)
+    let peer_slots = Vec.with_capacity<PeerDiscoverySlot>(config.peers.len())
+    let p_idx: u64 = 0
+    while p_idx < config.peers.len() {
+        let peer = config.peers[p_idx]
+        let p_android = probe_ssh_peer_android(peer, config.peer_timeout_ms)
+        let p_ios_opt: Option<PeerIosProbe> = .Some(probe_ssh_peer_ios(peer, config.peer_timeout_ms, fresh))
+        peer_slots.push(combine_peer_probes(peer, p_android, p_ios_opt))
+        p_idx += 1
+    }
+    assemble_discovery_canonical(config, local_android, local_avds, local_ios, sw_targets, peer_slots.view_of())
+}
+
+pub fn discover_all_with_prefetched_local_adb(
+    config: cradle_core.CradleConfig,
+    prefetched: Option<PrefetchedLocalAdb>,
+) -> cradle_core.ListOutput needs { Runner } {
+    discover_all_with_prefetched_and_fresh(config, prefetched, false)
+}
+
+pub fn discover_all_with_options(config: cradle_core.CradleConfig, fresh: bool) -> cradle_core.ListOutput needs { Runner } {
+    discover_all_with_prefetched_and_fresh(config, .None, fresh)
+}
+
 pub fn discover_all_with(config: cradle_core.CradleConfig) -> cradle_core.ListOutput needs { Runner } {
-    discover_all_with_prefetched_local_adb(config, .None)
+    discover_all_with_prefetched_and_fresh(config, .None, false)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParallelDiscoveryOptions {
+    pub fresh: bool = false
+    pub emit_mid_batch: bool = false
+}
+
+pub fn discover_all_parallel_progressive_with_shared_runner(
+    config: cradle_core.CradleConfig,
+    prefetched: Option<PrefetchedLocalAdb>,
+    options: ParallelDiscoveryOptions,
+    mid_ch: std.sync.Channel<cradle_core.ListOutput>,
+) -> cradle_core.ListOutput needs { SharedRunner, std.tasks.Tasks } {
+    let peer_count = config.peers.len()
+    if peer_count > 0u64 {
+        provide { Runner.FromShared } {
+            let _ = ssh_control_dir()
+            let _ = peer_ios_cache_dir()
+        }
+    }
+    let peer_workers = std.num.min(peer_count, 8u64)
+    let peer_timeout_ms = config.peer_timeout_ms
+    let enable_sw = config.enable_sw
+    let fresh = options.fresh
+    let emit_mid_batch = options.emit_mid_batch
+    let is_macos = std.os.target() is .MacOs
+    let owned_wireless = config.wireless.clone()
+    let owned_peers = config.peers.clone()
+    let prefetched_owned: Option<PrefetchedLocalAdb> = match prefetched {
+        .Some(v) => .Some(PrefetchedLocalAdb { targets: v.targets.clone(), warnings: v.warnings.clone() })
+        .None => .None
+    }
+    let shared_wireless = std.sync.Shared.new(move owned_wireless)
+    let shared_prefetched = std.sync.Shared.new(move prefetched_owned)
+    let shared_peers_android = std.sync.Shared.new(move owned_peers)
+    let shared_peers_ios = std.sync.Shared.share(shared_peers_android)
+    let local_android_slot = std.sync.Shared.new_mutex(Vec.with_capacity<(Vec<cradle_core.Target>, Vec<str>)>(1u64))
+    let local_avds_slot = std.sync.Shared.new_mutex(Vec.with_capacity<(Vec<cradle_core.Target>, Vec<str>)>(1u64))
+    let local_ios_slot = std.sync.Shared.new_mutex(Vec.with_capacity<Vec<cradle_core.Target>>(1u64))
+    let sw_slot = std.sync.Shared.new_mutex(Vec.with_capacity<Vec<cradle_core.Target>>(1u64))
+    let peer_android_next_idx = std.sync.Shared.new_atomic(0u64)
+    let peer_ios_next_idx = std.sync.Shared.new_atomic(0u64)
+    let peer_android_collected = std.sync.Shared.new_mutex(Vec.with_capacity<(u64, PeerAndroidProbe)>(peer_count))
+    let peer_ios_collected = std.sync.Shared.new_mutex(Vec.with_capacity<(u64, PeerIosProbe)>(peer_count))
+    defer std.sync.Shared.release(move shared_wireless)
+    defer std.sync.Shared.release(move shared_prefetched)
+    defer std.sync.Shared.release(move shared_peers_android)
+    defer std.sync.Shared.release(move shared_peers_ios)
+    defer std.sync.Shared.release_mutex(move local_android_slot)
+    defer std.sync.Shared.release_mutex(move local_avds_slot)
+    defer std.sync.Shared.release_mutex(move local_ios_slot)
+    defer std.sync.Shared.release_mutex(move sw_slot)
+    defer std.sync.Shared.release_atomic(move peer_android_next_idx)
+    defer std.sync.Shared.release_atomic(move peer_ios_next_idx)
+    defer std.sync.Shared.release_mutex(move peer_android_collected)
+    defer std.sync.Shared.release_mutex(move peer_ios_collected)
+
+    let local_android: (Vec<cradle_core.Target>, Vec<str>) = (Vec.new<cradle_core.Target>(), Vec.new<str>())
+    let local_avds: (Vec<cradle_core.Target>, Vec<str>) = (Vec.new<cradle_core.Target>(), Vec.new<str>())
+    let sw_targets = Vec.new<cradle_core.Target>()
+    let ordered_peer_android = Vec.with_capacity<PeerAndroidProbe>(peer_count)
+
+    scope {
+        let fast_handles = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let slow_handles = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let h_android = fork {
+            let sw = std.sync.Shared.share(shared_wireless)
+            let sp = std.sync.Shared.share(shared_prefetched)
+            let sa = std.sync.Shared.share(local_android_slot)
+            defer std.sync.Shared.release(move sw)
+            defer std.sync.Shared.release(move sp)
+            defer std.sync.Shared.release_mutex(move sa)
+            provide { Runner.FromShared } {
+                let wifi = std.sync.Shared.with(sw, |w| w.clone())
+                let pf: Option<PrefetchedLocalAdb> = std.sync.Shared.with(sp, |p| {
+                    match p {
+                        .Some(v) => Option.Some(PrefetchedLocalAdb { targets: v.targets.clone(), warnings: v.warnings.clone() })
+                        .None => Option.None
+                    }
+                })
+                let res = scan_local_android_bundle(wifi.view_of(), pf)
+                std.sync.Shared.with_mutex(sa, |mut vec| { vec.push(move res) })
+            }
+        }
+        fast_handles.push_linear(move h_android)
+        let h_avds = fork {
+            let sa = std.sync.Shared.share(local_avds_slot)
+            defer std.sync.Shared.release_mutex(move sa)
+            provide { Runner.FromShared } {
+                let res = scan_local_avds()
+                std.sync.Shared.with_mutex(sa, |mut vec| { vec.push(move res) })
+            }
+        }
+        fast_handles.push_linear(move h_avds)
+        if enable_sw {
+            let h_sw = fork {
+                let ss = std.sync.Shared.share(sw_slot)
+                defer std.sync.Shared.release_mutex(move ss)
+                provide { Runner.FromShared } {
+                    let res = scan_sw_mobile(true)
+                    std.sync.Shared.with_mutex(ss, |mut vec| { vec.push(move res) })
+                }
+            }
+            fast_handles.push_linear(move h_sw)
+        }
+        let wi_a: u64 = 0
+        while wi_a < peer_workers {
+            let h_peer_a = fork {
+                let sp = std.sync.Shared.share(shared_peers_android)
+                let ni = std.sync.Shared.share(peer_android_next_idx)
+                let pc = std.sync.Shared.share(peer_android_collected)
+                defer std.sync.Shared.release(move sp)
+                defer std.sync.Shared.release_atomic(move ni)
+                defer std.sync.Shared.release_mutex(move pc)
+                provide { Runner.FromShared } {
+                    loop {
+                        let idx = std.sync.Shared.with(ni, |a| a.fetch_add(1u64, .SeqCst))
+                        if idx >= peer_count {
+                            break
+                        }
+                        let peer = std.sync.Shared.with(sp, |ps| ps[idx].clone())
+                        let res = probe_ssh_peer_android(peer, peer_timeout_ms)
+                        std.sync.Shared.with_mutex(pc, |mut vec| { vec.push((idx, move res)) })
+                    }
+                }
+            }
+            fast_handles.push_linear(move h_peer_a)
+            wi_a += 1u64
+        }
+
+        // Launch slow iOS probes independently so peer Android never waits behind devicectl.
+        if is_macos {
+            let h_ios = fork {
+                let si = std.sync.Shared.share(local_ios_slot)
+                defer std.sync.Shared.release_mutex(move si)
+                provide { Runner.FromShared } {
+                    let res = scan_local_ios()
+                    std.sync.Shared.with_mutex(si, |mut vec| { vec.push(move res) })
+                }
+            }
+            slow_handles.push_linear(move h_ios)
+        }
+        let wi_i: u64 = 0
+        while wi_i < peer_workers {
+            let h_peer_i = fork {
+                let sp = std.sync.Shared.share(shared_peers_ios)
+                let ni = std.sync.Shared.share(peer_ios_next_idx)
+                let pc = std.sync.Shared.share(peer_ios_collected)
+                defer std.sync.Shared.release(move sp)
+                defer std.sync.Shared.release_atomic(move ni)
+                defer std.sync.Shared.release_mutex(move pc)
+                provide { Runner.FromShared } {
+                    loop {
+                        let idx = std.sync.Shared.with(ni, |a| a.fetch_add(1u64, .SeqCst))
+                        if idx >= peer_count {
+                            break
+                        }
+                        let peer = std.sync.Shared.with(sp, |ps| ps[idx].clone())
+                        let res = probe_ssh_peer_ios(peer, peer_timeout_ms, fresh)
+                        std.sync.Shared.with_mutex(pc, |mut vec| { vec.push((idx, move res)) })
+                    }
+                }
+            }
+            slow_handles.push_linear(move h_peer_i)
+            wi_i += 1u64
+        }
+
+        // Join fast Android/AVD/sw probes first so callers can emit a progressive batch before iOS finishes.
+        fast_handles.drain_with { move h => std.tasks.Task.join_ok(move h) }
+
+        local_android = std.sync.Shared.with_mutex(local_android_slot, |vec| {
+            if vec.len() > 0u64 {
+                (vec[0].0.clone(), vec[0].1.clone())
+            } else {
+                (Vec.new<cradle_core.Target>(), Vec.new<str>())
+            }
+        })
+        local_avds = std.sync.Shared.with_mutex(local_avds_slot, |vec| {
+            if vec.len() > 0u64 {
+                (vec[0].0.clone(), vec[0].1.clone())
+            } else {
+                (Vec.new<cradle_core.Target>(), Vec.new<str>())
+            }
+        })
+        sw_targets = std.sync.Shared.with_mutex(sw_slot, |vec| {
+            if vec.len() > 0u64 {
+                vec[0].clone()
+            } else {
+                Vec.new<cradle_core.Target>()
+            }
+        })
+        let oi_a: u64 = 0u64
+        while oi_a < peer_count {
+            let found_a: Option<PeerAndroidProbe> = std.sync.Shared.with_mutex(peer_android_collected, |vec| {
+                let k: u64 = 0u64
+                while k < vec.len() {
+                    if vec[k].0 == oi_a {
+                        return Option.Some(clone_peer_android_probe(vec[k].1))
+                    }
+                    k += 1u64
+                }
+                Option.None
+            })
+            if found_a is .Some(pa) {
+                ordered_peer_android.push(move pa)
+            } else {
+                let empty_w = Vec.new<str>()
+                empty_w.push("worker did not produce result for peer '${config.peers[oi_a]}'")
+                ordered_peer_android.push(PeerAndroidProbe {
+                    peer: config.peers[oi_a].clone(),
+                    reachable: false,
+                    adb_targets: Vec.new<cradle_core.Target>(),
+                    mdns_raw: "",
+                    warnings: empty_w,
+                })
+            }
+            oi_a += 1u64
+        }
+
+        if emit_mid_batch && (peer_count > 0u64 || is_macos) {
+            let mid_peer_slots = Vec.with_capacity<PeerDiscoverySlot>(peer_count)
+            let mp: u64 = 0u64
+            while mp < peer_count {
+                mid_peer_slots.push(combine_peer_probes(
+                    config.peers[mp],
+                    clone_peer_android_probe(ordered_peer_android[mp]),
+                    .None,
+                ))
+                mp += 1u64
+            }
+            let mid_list = provide { Runner.FromShared } {
+                assemble_discovery_canonical(
+                    config,
+                    (local_android.0.clone(), local_android.1.clone()),
+                    (local_avds.0.clone(), local_avds.1.clone()),
+                    Vec.new<cradle_core.Target>(),
+                    sw_targets.clone(),
+                    mid_peer_slots.view_of(),
+                )
+            }
+            let _ = mid_ch.try_send(move mid_list)
+        }
+
+        slow_handles.drain_with { move h => std.tasks.Task.join_ok(move h) }
+    }
+
+    let local_ios = std.sync.Shared.with_mutex(local_ios_slot, |vec| {
+        if vec.len() > 0u64 {
+            vec[0].clone()
+        } else {
+            Vec.new<cradle_core.Target>()
+        }
+    })
+    let peer_slots = Vec.with_capacity<PeerDiscoverySlot>(peer_count)
+    let oi: u64 = 0u64
+    while oi < peer_count {
+        let found_i: Option<PeerIosProbe> = std.sync.Shared.with_mutex(peer_ios_collected, |vec| {
+            let k: u64 = 0u64
+            while k < vec.len() {
+                if vec[k].0 == oi {
+                    return Option.Some(clone_peer_ios_probe(vec[k].1))
+                }
+                k += 1u64
+            }
+            Option.None
+        })
+        peer_slots.push(combine_peer_probes(
+            config.peers[oi],
+            clone_peer_android_probe(ordered_peer_android[oi]),
+            found_i,
+        ))
+        oi += 1u64
+    }
+    provide { Runner.FromShared } {
+        assemble_discovery_canonical(config, local_android, local_avds, local_ios, sw_targets, peer_slots.view_of())
+    }
+}
+
+pub fn discover_all_parallel_with_shared_runner(
+    config: cradle_core.CradleConfig,
+    prefetched: Option<PrefetchedLocalAdb>,
+    fresh: bool,
+) -> cradle_core.ListOutput needs { SharedRunner, std.tasks.Tasks } {
+    let dummy_mid = std.sync.Channel.new<cradle_core.ListOutput>(1)
+    defer std.sync.Channel.release(move dummy_mid)
+    discover_all_parallel_progressive_with_shared_runner(
+        config,
+        prefetched,
+        ParallelDiscoveryOptions { fresh, emit_mid_batch: false },
+        dummy_mid,
+    )
+}
+
+pub fn discover_all_parallel_with_prefetched(
+    config: cradle_core.CradleConfig,
+    prefetched: Option<PrefetchedLocalAdb>,
+    fresh: bool,
+) -> cradle_core.ListOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
+    let env = capture_worker_env()
+    provide { SharedRunner.Worker(env) } {
+        discover_all_parallel_with_shared_runner(config, prefetched, fresh)
+    }
+}
+
+pub fn discover_all_parallel_fresh(
+    config: cradle_core.CradleConfig,
+    fresh: bool,
+) -> cradle_core.ListOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
+    discover_all_parallel_with_prefetched(config, .None, fresh)
+}
+
+pub fn discover_all_parallel(
+    config: cradle_core.CradleConfig,
+) -> cradle_core.ListOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
+    discover_all_parallel_with_prefetched(config, .None, false)
 }
 
 priv struct ToolSpec {
@@ -394,6 +1002,18 @@ priv struct ToolSpec {
     bin: str
     check_arg: str
     role: str
+}
+
+priv fn doctor_tool_specs(adb_bin: str, emu_bin: str) -> Vec<ToolSpec> {
+    [
+        ToolSpec { label: "adb", bin: adb_bin.clone(), check_arg: "version", role: "Android USB and wireless debugging" },
+        ToolSpec { label: "hydraulics", bin: "hydraulics", check_arg: "--version", role: "Android low-latency screen mirroring" },
+        ToolSpec { label: "emulator", bin: emu_bin.clone(), check_arg: "-version", role: "Android Virtual Devices" },
+        ToolSpec { label: "xcrun", bin: "xcrun", check_arg: "--version", role: "macOS iOS devices and simulators" },
+        ToolSpec { label: "sw", bin: "sw", check_arg: "--version", role: "Somewhere remote sandboxes" },
+        ToolSpec { label: "ios-pilot", bin: "ios-pilot", check_arg: "--help", role: "optional cross-machine physical iOS CLI" },
+        ToolSpec { label: "shelf", bin: "shelf", check_arg: "--version", role: "optional Fairly Certain artefact ledger" },
+    ]
 }
 
 priv fn probe_tool(spec: ToolSpec) -> cradle_core.ToolCheck needs { Runner } {
@@ -411,7 +1031,16 @@ priv fn probe_tool(spec: ToolSpec) -> cradle_core.ToolCheck needs { Runner } {
     cradle_core.ToolCheck { name: spec.label.clone(), available: true, role: spec.role.clone(), detail }
 }
 
-priv fn check_hydraulics_doctor(adb_ok: bool, hydraulics_ok: bool) -> (cradle_core.ToolCheck, Option<cradle_core.ToolCheck>, Option<cradle_core.ToolCheck>) needs { Runner } {
+priv fn probe_hydraulics_doctor_raw() -> CmdResult needs { Runner } {
+    let args: Vec<str> = ["doctor", "--json"]
+    Runner.run("hydraulics", move args, 1500)
+}
+
+priv fn format_hydraulics_doctor_checks(
+    res_opt: Option<CmdResult>,
+    adb_ok: bool,
+    hydraulics_ok: bool,
+) -> (cradle_core.ToolCheck, Option<cradle_core.ToolCheck>, Option<cradle_core.ToolCheck>) {
     let usb_role = "optional exclusive USB ADB library support (--direct-usb, non-destructive probe)"
     let jar_role = "Android server jar for hydraulics mirroring and daemon RPCs"
     let mux_role = "persistent host HYD1 multiplexer"
@@ -427,8 +1056,18 @@ priv fn check_hydraulics_doctor(adb_ok: bool, hydraulics_ok: bool) -> (cradle_co
             .None,
         )
     }
-    let args: Vec<str> = ["doctor", "--json"]
-    let res = Runner.run("hydraulics", move args, 1500)
+    let .Some(res) = res_opt else {
+        return (
+            cradle_core.ToolCheck {
+                name: "direct-usb",
+                available: false,
+                role: usb_role,
+                detail: "hydraulics not found on PATH; --direct-usb unavailable",
+            },
+            .None,
+            .None,
+        )
+    }
     if res.missing {
         return (
             cradle_core.ToolCheck {
@@ -555,21 +1194,44 @@ priv fn check_hydraulics_doctor(adb_ok: bool, hydraulics_ok: bool) -> (cradle_co
     )
 }
 
+priv fn probe_doctor_peer(peer: str, timeout_ms: u64, ctl_dir: Option<str>) -> cradle_core.PeerCheck needs { Runner } {
+    let args = Vec.new<str>()
+    push_ssh_base_args(mut args, "2", ctl_dir)
+    args.push("--")
+    args.push(peer.clone())
+    args.push("printf ok")
+    let res = Runner.run("ssh", move args, timeout_ms)
+    if res.missing {
+        cradle_core.PeerCheck { peer: peer.clone(), reachable: false, detail: "ssh not found on PATH" }
+    } else if res.timed_out {
+        cradle_core.PeerCheck { peer: peer.clone(), reachable: false, detail: "timed out" }
+    } else if res.exit_code != 0 {
+        cradle_core.PeerCheck { peer: peer.clone(), reachable: false, detail: res.stderr.trim() }
+    } else {
+        cradle_core.PeerCheck { peer: peer.clone(), reachable: true, detail: "reachable" }
+    }
+}
+
 pub fn run_doctor(config: cradle_core.CradleConfig) -> cradle_core.DoctorOutput needs { Runner } {
     let cfg_path = config_path()
     let cfg_exists = Runner.file_exists(cfg_path)
-    let tools = Vec.new<cradle_core.ToolCheck>()
-    tools.push(probe_tool(ToolSpec { label: "adb", bin: resolve_adb_bin(), check_arg: "version", role: "Android USB and wireless debugging" }))
-    tools.push(probe_tool(ToolSpec { label: "hydraulics", bin: "hydraulics", check_arg: "--version", role: "Android low-latency screen mirroring" }))
-    tools.push(probe_tool(ToolSpec { label: "emulator", bin: resolve_emulator_bin(), check_arg: "-version", role: "Android Virtual Devices" }))
-    tools.push(probe_tool(ToolSpec { label: "xcrun", bin: "xcrun", check_arg: "--version", role: "macOS iOS devices and simulators" }))
-    tools.push(probe_tool(ToolSpec { label: "sw", bin: "sw", check_arg: "--version", role: "Somewhere remote sandboxes" }))
-    tools.push(probe_tool(ToolSpec { label: "ios-pilot", bin: "ios-pilot", check_arg: "--help", role: "optional cross-machine physical iOS CLI" }))
-    tools.push(probe_tool(ToolSpec { label: "shelf", bin: "shelf", check_arg: "--version", role: "optional Fairly Certain artefact ledger" }))
+    let specs = doctor_tool_specs(resolve_adb_bin(), resolve_emulator_bin())
+    let tools = Vec.with_capacity<cradle_core.ToolCheck>(specs.len() + 3u64)
+    let ti: u64 = 0
+    while ti < specs.len() {
+        tools.push(probe_tool(ToolSpec {
+            label: specs[ti].label.clone(),
+            bin: specs[ti].bin.clone(),
+            check_arg: specs[ti].check_arg.clone(),
+            role: specs[ti].role.clone(),
+        }))
+        ti += 1
+    }
     let adb_ok = tools[0].available
     let hyd_ok = tools[1].available
     let xc_ok = tools[3].available
-    let (usb_check, server_check, mux_check) = check_hydraulics_doctor(adb_ok, hyd_ok)
+    let hyd_doc_res: Option<CmdResult> = if hyd_ok { .Some(probe_hydraulics_doctor_raw()) } else { .None }
+    let (usb_check, server_check, mux_check) = format_hydraulics_doctor_checks(hyd_doc_res, adb_ok, hyd_ok)
     tools.push(usb_check)
     if server_check is .Some(sc) {
         tools.push(sc)
@@ -578,26 +1240,15 @@ pub fn run_doctor(config: cradle_core.CradleConfig) -> cradle_core.DoctorOutput 
         tools.push(mc)
     }
 
-    let peers = Vec.new<cradle_core.PeerCheck>()
+    let peers = Vec.with_capacity<cradle_core.PeerCheck>(config.peers.len())
     let ctl_dir = ssh_control_dir()
     let i: u64 = 0
     while i < config.peers.len() {
-        let p = config.peers[i]
-        let args = Vec.new<str>()
-        push_ssh_base_args(mut args, "2", ctl_dir)
-        args.push("--")
-        args.push(p.clone())
-        args.push("printf ok")
-        let res = Runner.run("ssh", move args, config.peer_timeout_ms)
-        if res.missing {
-            peers.push(cradle_core.PeerCheck { peer: p.clone(), reachable: false, detail: "ssh not found on PATH" })
-        } else if res.timed_out {
-            peers.push(cradle_core.PeerCheck { peer: p.clone(), reachable: false, detail: "timed out" })
-        } else if res.exit_code != 0 {
-            peers.push(cradle_core.PeerCheck { peer: p.clone(), reachable: false, detail: res.stderr.trim() })
-        } else {
-            peers.push(cradle_core.PeerCheck { peer: p.clone(), reachable: true, detail: "reachable" })
+        let ctl_copy: Option<str> = match ctl_dir {
+            .Some(s) => .Some(s.clone())
+            .None => .None
         }
+        peers.push(probe_doctor_peer(config.peers[i], config.peer_timeout_ms, ctl_copy))
         i += 1
     }
 
@@ -607,6 +1258,193 @@ pub fn run_doctor(config: cradle_core.CradleConfig) -> cradle_core.DoctorOutput 
         config_exists: cfg_exists,
         tools,
         peers,
+    }
+}
+
+pub fn run_doctor_parallel_with_shared_runner(
+    config: cradle_core.CradleConfig,
+) -> cradle_core.DoctorOutput needs { SharedRunner, std.tasks.Tasks } {
+    let (cfg_path, cfg_exists, adb_bin, emu_bin, ctl_dir) = provide { Runner.FromShared } {
+        let cp = config_path()
+        let ce = Runner.file_exists(cp)
+        let ab = resolve_adb_bin()
+        let eb = resolve_emulator_bin()
+        let cd = ssh_control_dir()
+        (cp, ce, ab, eb, cd)
+    }
+    let specs = doctor_tool_specs(adb_bin, emu_bin)
+    let tool_count = specs.len()
+    let peer_count = config.peers.len()
+    let peer_timeout_ms = config.peer_timeout_ms
+    let total_jobs = tool_count + 1u64 + peer_count
+    let worker_count = std.num.min(total_jobs, 12u64)
+    let owned_peers = config.peers.clone()
+    let shared_specs = std.sync.Shared.new(specs.clone())
+    let shared_peers = std.sync.Shared.new(move owned_peers)
+    let shared_ctl = std.sync.Shared.new(move ctl_dir)
+    let next_idx = std.sync.Shared.new_atomic(0u64)
+    let tool_collected = std.sync.Shared.new_mutex(Vec.with_capacity<(u64, cradle_core.ToolCheck)>(tool_count))
+    let hyd_collected = std.sync.Shared.new_mutex(Vec.with_capacity<CmdResult>(1u64))
+    let peer_collected = std.sync.Shared.new_mutex(Vec.with_capacity<(u64, cradle_core.PeerCheck)>(peer_count))
+    defer std.sync.Shared.release(move shared_specs)
+    defer std.sync.Shared.release(move shared_peers)
+    defer std.sync.Shared.release(move shared_ctl)
+    defer std.sync.Shared.release_atomic(move next_idx)
+    defer std.sync.Shared.release_mutex(move tool_collected)
+    defer std.sync.Shared.release_mutex(move hyd_collected)
+    defer std.sync.Shared.release_mutex(move peer_collected)
+    scope {
+        let handles = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let wi: u64 = 0
+        while wi < worker_count {
+            let h = fork {
+                let ss = std.sync.Shared.share(shared_specs)
+                let sp = std.sync.Shared.share(shared_peers)
+                let sc = std.sync.Shared.share(shared_ctl)
+                let ni = std.sync.Shared.share(next_idx)
+                let tc = std.sync.Shared.share(tool_collected)
+                let hc = std.sync.Shared.share(hyd_collected)
+                let pc = std.sync.Shared.share(peer_collected)
+                defer std.sync.Shared.release(move ss)
+                defer std.sync.Shared.release(move sp)
+                defer std.sync.Shared.release(move sc)
+                defer std.sync.Shared.release_atomic(move ni)
+                defer std.sync.Shared.release_mutex(move tc)
+                defer std.sync.Shared.release_mutex(move hc)
+                defer std.sync.Shared.release_mutex(move pc)
+                provide { Runner.FromShared } {
+                    loop {
+                        let idx = std.sync.Shared.with(ni, |a| a.fetch_add(1u64, .SeqCst))
+                        if idx >= total_jobs {
+                            break
+                        }
+                        if idx < tool_count {
+                            let spec = std.sync.Shared.with(ss, |list| ToolSpec {
+                                label: list[idx].label.clone(),
+                                bin: list[idx].bin.clone(),
+                                check_arg: list[idx].check_arg.clone(),
+                                role: list[idx].role.clone(),
+                            })
+                            let check = probe_tool(spec)
+                            std.sync.Shared.with_mutex(tc, |mut vec| { vec.push((idx, move check)) })
+                        } else if idx == tool_count {
+                            let doc_res = probe_hydraulics_doctor_raw()
+                            std.sync.Shared.with_mutex(hc, |mut vec| { vec.push(move doc_res) })
+                        } else {
+                            let p_idx = idx - (tool_count + 1u64)
+                            let peer = std.sync.Shared.with(sp, |ps| ps[p_idx].clone())
+                            let ctl: Option<str> = std.sync.Shared.with(sc, |cd| match cd {
+                                .Some(s) => Option.Some(s.clone())
+                                .None => Option.None
+                            })
+                            let p_check = probe_doctor_peer(peer, peer_timeout_ms, ctl)
+                            std.sync.Shared.with_mutex(pc, |mut vec| { vec.push((p_idx, move p_check)) })
+                        }
+                    }
+                }
+            }
+            handles.push_linear(move h)
+            wi += 1u64
+        }
+        handles.drain_with { move h => std.tasks.Task.join_ok(move h) }
+    }
+    let tools = Vec.with_capacity<cradle_core.ToolCheck>(tool_count + 3u64)
+    let ti: u64 = 0
+    while ti < tool_count {
+        let found: Option<cradle_core.ToolCheck> = std.sync.Shared.with_mutex(tool_collected, |vec| {
+            let k: u64 = 0
+            while k < vec.len() {
+                if vec[k].0 == ti {
+                    return Option.Some(cradle_core.ToolCheck {
+                        name: vec[k].1.name.clone(),
+                        available: vec[k].1.available,
+                        role: vec[k].1.role.clone(),
+                        detail: vec[k].1.detail.clone(),
+                    })
+                }
+                k += 1u64
+            }
+            Option.None
+        })
+        if found is .Some(chk) {
+            tools.push(chk)
+        } else {
+            tools.push(cradle_core.ToolCheck {
+                name: specs[ti].label.clone(),
+                available: false,
+                role: specs[ti].role.clone(),
+                detail: "worker did not produce result",
+            })
+        }
+        ti += 1u64
+    }
+    let hyd_doc_res: Option<CmdResult> = std.sync.Shared.with_mutex(hyd_collected, |vec| {
+        if vec.len() > 0u64 {
+            Option.Some(CmdResult {
+                exit_code: vec[0].exit_code,
+                stdout: vec[0].stdout.clone(),
+                stderr: vec[0].stderr.clone(),
+                timed_out: vec[0].timed_out,
+                missing: vec[0].missing,
+            })
+        } else {
+            Option.None
+        }
+    })
+    let adb_ok = tools[0].available
+    let hyd_ok = tools[1].available
+    let xc_ok = tools[3].available
+    let (usb_check, server_check, mux_check) = format_hydraulics_doctor_checks(hyd_doc_res, adb_ok, hyd_ok)
+    tools.push(usb_check)
+    if server_check is .Some(sc) {
+        tools.push(sc)
+    }
+    if mux_check is .Some(mc) {
+        tools.push(mc)
+    }
+    let peers = Vec.with_capacity<cradle_core.PeerCheck>(peer_count)
+    let pi: u64 = 0
+    while pi < peer_count {
+        let found: Option<cradle_core.PeerCheck> = std.sync.Shared.with_mutex(peer_collected, |vec| {
+            let k: u64 = 0
+            while k < vec.len() {
+                if vec[k].0 == pi {
+                    return Option.Some(cradle_core.PeerCheck {
+                        peer: vec[k].1.peer.clone(),
+                        reachable: vec[k].1.reachable,
+                        detail: vec[k].1.detail.clone(),
+                    })
+                }
+                k += 1u64
+            }
+            Option.None
+        })
+        if found is .Some(chk) {
+            peers.push(chk)
+        } else {
+            peers.push(cradle_core.PeerCheck {
+                peer: config.peers[pi].clone(),
+                reachable: false,
+                detail: "worker did not produce result",
+            })
+        }
+        pi += 1u64
+    }
+    cradle_core.DoctorOutput {
+        ok: adb_ok || xc_ok,
+        config_path: cfg_path,
+        config_exists: cfg_exists,
+        tools,
+        peers,
+    }
+}
+
+pub fn run_doctor_parallel(
+    config: cradle_core.CradleConfig,
+) -> cradle_core.DoctorOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
+    let env = capture_worker_env()
+    provide { SharedRunner.Worker(env) } {
+        run_doctor_parallel_with_shared_runner(config)
     }
 }
 
@@ -1047,7 +1885,7 @@ pub fn try_focus_running_mirror(_config: cradle_core.CradleConfig, query: str, r
     }
 }
 
-priv fn discover_local_android_raw(config: cradle_core.CradleConfig) -> (cradle_core.ListOutput, PrefetchedLocalAdb) needs { Runner } {
+pub fn discover_local_android_with_prefetch(config: cradle_core.CradleConfig) -> (cradle_core.ListOutput, PrefetchedLocalAdb) needs { Runner } {
     let (raw_opt, adb_warnings) = scan_local_adb_raw()
     let targets = Vec.new<cradle_core.Target>()
     if raw_opt is .Some(raw) {
@@ -1073,7 +1911,7 @@ priv fn discover_local_android_raw(config: cradle_core.CradleConfig) -> (cradle_
 }
 
 pub fn discover_local_android(config: cradle_core.CradleConfig) -> cradle_core.ListOutput needs { Runner } {
-    let (list, _) = discover_local_android_raw(config)
+    let (list, _) = discover_local_android_with_prefetch(config)
     list
 }
 
@@ -1144,7 +1982,7 @@ pub fn resolve_target_local_first(config: cradle_core.CradleConfig, query: str, 
     let rf = lower_ascii(route_filter.trim())
     let prefetched: Option<PrefetchedLocalAdb> = .None
     if rf.is_empty() || rf == "local" || rf == "usb" {
-        let (local_list, local_raw) = discover_local_android_raw(config)
+        let (local_list, local_raw) = discover_local_android_with_prefetch(config)
         let local_hit: Option<cradle_core.Target> = try {
             cradle_core.resolve_target_with_route(local_list, query, route_filter)?
         }
@@ -3977,15 +4815,13 @@ pub fn run_fleet_with_runner(
 pub fn run_fleet_parallel(
     targets: [cradle_core.Target],
     options: cradle_core.FleetOptions,
-) -> cradle_core.FleetOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { ProviderError, cradle_core.TargetError } {
+) -> cradle_core.FleetOutput needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } fails { ProviderError, cradle_core.TargetError } {
     let t0 = Runner.now_ns()
     let (eff_opts, summary_opt) = preflight_fleet(targets, options)?
     if eff_opts.dry_run {
         return build_fleet_dry_run_output(targets, eff_opts, summary_opt, elapsed_ms_since(t0, Runner.now_ns()))
     }
-    let android_home = Runner.env_var("ANDROID_HOME") ?? Runner.env_var("ANDROID_SDK_ROOT") ?? ""
-    let home_dir = Runner.env_var("HOME") ?? ""
-    let xdg_runtime_dir = Runner.env_var("XDG_RUNTIME_DIR") ?? ""
+    let env = capture_worker_env()
     let conc_raw = eff_opts.concurrency.to_u64()
     let conc = if conc_raw < 1u64 {
         1u64
@@ -4004,7 +4840,7 @@ pub fn run_fleet_parallel(
     }
     let shared_targets = std.sync.Shared.new(move owned_targets)
     let shared_opts = std.sync.Shared.new(eff_opts.clone())
-    let shared_env = std.sync.Shared.new((android_home, home_dir, xdg_runtime_dir))
+    let shared_env = std.sync.Shared.new(move env)
     let next_idx = std.sync.Shared.new_atomic(0u64)
     let collected = std.sync.Shared.new_mutex(Vec.with_capacity<(u64, cradle_core.FleetTargetResult)>(n))
     defer std.sync.Shared.release(move shared_targets)
@@ -4027,8 +4863,8 @@ pub fn run_fleet_parallel(
                 defer std.sync.Shared.release(move se)
                 defer std.sync.Shared.release_atomic(move ni)
                 defer std.sync.Shared.release_mutex(move cb)
-                let (ah, hd, xdg) = std.sync.Shared.with(se, |e| (e.0.clone(), e.1.clone(), e.2.clone()))
-                provide { Runner.Worker(ah, hd, xdg) } {
+                let w_env = std.sync.Shared.with(se, |e| clone_worker_env(e))
+                provide { Runner.Worker(w_env) } {
                     loop {
                         let idx = std.sync.Shared.with(ni, |a| a.fetch_add(1u64, .SeqCst))
                         if idx >= n {

@@ -135,7 +135,7 @@ USAGE:
   cradle [--peer HOST ...]                    Launch interactive TUI picker
   cradle init [--force] [--json]              Create ~/.config/cradle/config.toml
   cradle doctor [--peer HOST ...] [--json]    Check host tools, config, and SSH peers
-  cradle list [--peer HOST ...] [--raw] [--json]
+  cradle list [--peer HOST ...] [--raw] [--fresh] [--json]
                                               Discover deduplicated local, wireless, sw, and peer devices
   cradle describe <target> [--route R] [--peer HOST] [--json]
                                               Show capabilities, limitations, and active routes
@@ -380,8 +380,23 @@ priv fn cmd_init(force: bool, as_json: bool) -> u8 needs { cradle_providers.Runn
     }
 }
 
-priv fn cmd_doctor(cfg: cradle_core.CradleConfig, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let doc = cradle_providers.run_doctor(cfg)
+@derive(Copy, Eq, Show)
+priv struct ListFlags {
+    raw_mode: bool
+    fresh: bool
+    as_json: bool
+}
+
+priv fn parse_list_flags(args: [str]) -> ListFlags {
+    ListFlags {
+        raw_mode: has_flag(args, "--raw"),
+        fresh: has_flag(args, "--fresh"),
+        as_json: has_flag(args, "--json"),
+    }
+}
+
+priv fn cmd_doctor(cfg: cradle_core.CradleConfig, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
+    let doc = cradle_providers.run_doctor_parallel(cfg)
     if as_json {
         write_line(std.json.encode(doc))
     } else {
@@ -416,8 +431,8 @@ priv fn cmd_doctor(cfg: cradle_core.CradleConfig, as_json: bool) -> u8 needs { c
     if doc.ok { 0 } else { 1 }
 }
 
-priv fn cmd_list(cfg: cradle_core.CradleConfig, raw_mode: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let out = cradle_providers.discover_all_with(cfg)
+priv fn cmd_list(cfg: cradle_core.CradleConfig, raw_mode: bool, fresh: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
+    let out = cradle_providers.discover_all_parallel_fresh(cfg, fresh)
     if as_json {
         write_line(std.json.encode(out))
     } else if raw_mode {
@@ -484,8 +499,8 @@ priv fn cmd_mirror(cfg: cradle_core.CradleConfig, target_q: str, route_filter: s
     }
 }
 
-priv fn cmd_boot(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, dry_run: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let list = cradle_providers.discover_all_with(cfg)
+priv fn cmd_boot(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str, dry_run: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
+    let list = cradle_providers.discover_all_parallel(cfg)
     let t = match try { cradle_core.resolve_target_with_route(list, target_q, route_filter)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
@@ -500,9 +515,9 @@ priv fn cmd_boot(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str
     }
 }
 
-priv fn cmd_open(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, all_android: bool, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+priv fn cmd_open(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, all_android: bool, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
     if all_android {
-        let list = cradle_providers.discover_all_with(cfg)
+        let list = cradle_providers.discover_all_parallel(cfg)
         if pos.len() < 1 {
             emit_error("InvalidArgs", "usage: cradle open --all-android <url>", as_json)
             return 2
@@ -817,7 +832,7 @@ priv fn run_mcp_stdio_loop(srv: cradle_providers.McpServerConfig) -> u8 needs { 
 
 priv fn run_mcp_stdio_loop_parallel(
     srv: cradle_providers.McpServerConfig,
-) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
     if srv.auto_mux && srv.managed_session_socket.is_empty() {
         if cradle_providers.ensure_hydraulics_mux_warm() is .Some(warn) {
             std.sys.Stdio.eprintln("cradle mcp: warn: $warn")
@@ -1289,7 +1304,7 @@ priv fn cmd_fleet(
     select_all: bool,
     opts: cradle_core.FleetOptions,
     as_json: bool,
-) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
     let targets = match try { cradle_providers.resolve_fleet_targets(cfg, queries, select_all)? } {
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
@@ -1316,12 +1331,12 @@ priv fn cmd_fleet(
     }
 }
 
-priv fn run_interactive(cfg: cradle_core.CradleConfig) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn run_interactive(cfg: cradle_core.CradleConfig) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     loop (keep_going: bool = true) {
         if !keep_going {
             return 0
         }
-        let discovered = cradle_providers.discover_all_with(cfg)
+        let discovered = cradle_providers.discover_all_parallel(cfg)
         let state = new_tui_state(move discovered)
         let _ = run_tui_once(mut state)
         if state.pending_action == "refresh" {
@@ -1425,7 +1440,8 @@ pub fn main() -> u8 {
             }
         }
         if sub == "list" || sub == "ls" {
-            return cmd_list(cfg, has_flag(args.view_of(), "--raw"), as_json)
+            let lf = parse_list_flags(args.view_of())
+            return cmd_list(cfg, lf.raw_mode, lf.fresh, lf.as_json)
         }
         if sub == "describe" || sub == "info" {
             let pos = positional_args(args.view_of(), common_skip.view_of())
@@ -2156,6 +2172,10 @@ priv layer FakeCliMcpRunner(mux_exit: i32, move mux_calls: std.sync.Shared<std.s
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "run_mcp_stdio_loop handles Content-Length, newline-delimited, and clean EOF shutdown" {
@@ -2245,6 +2265,10 @@ priv layer FakeCliActFailRunner: cradle_providers.Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "cmd_act preserves structured failure JSON and exits non-zero (B2)" {
@@ -2295,6 +2319,10 @@ priv layer FakeEnvMcpRunner(session_env: Option<str>, move mux_calls: std.sync.S
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "resolve_mcp_server_config parses --sw-session-socket, env fallback, disables auto_mux, and rejects invalid paths" {
@@ -2369,4 +2397,18 @@ test "resolve_mcp_server_config parses --sw-session-socket, env fallback, disabl
         assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
     }
     assert std.sync.Shared.with(mux_calls, |a| a.load(.SeqCst)) == 0u64
+}
+
+test "parse_list_flags parses --raw, --fresh, --json and stops at --" {
+    let a1: Vec<str> = ["list"]
+    assert parse_list_flags(a1.view_of()) == ListFlags { raw_mode: false, fresh: false, as_json: false }
+
+    let a2: Vec<str> = ["list", "--fresh", "--json"]
+    assert parse_list_flags(a2.view_of()) == ListFlags { raw_mode: false, fresh: true, as_json: true }
+
+    let a3: Vec<str> = ["ls", "--raw", "--fresh"]
+    assert parse_list_flags(a3.view_of()) == ListFlags { raw_mode: true, fresh: true, as_json: false }
+
+    let a4: Vec<str> = ["list", "--json", "--", "--fresh", "--raw"]
+    assert parse_list_flags(a4.view_of()) == ListFlags { raw_mode: false, fresh: false, as_json: true }
 }

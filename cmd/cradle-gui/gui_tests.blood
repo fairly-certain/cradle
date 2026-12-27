@@ -44,7 +44,7 @@ layer FakeGuiRunner: cradle_providers.Runner {
         if program == "ssh" && args.len() >= 7 && args[4] == "--" && args[5] == "mac" {
             return cradle_providers.CmdResult {
                 exit_code: 0,
-                stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n__CRADLE_MDNS__\nList of discovered mdns services\n__CRADLE_DEVICECTL__\nName                  Hostname   Identifier                                    State                Model                              Reality  \n-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------\nDesk’s iPad                      00008030-0000000000000001 (UDID)              available (paired)   iPad (9th generation) (iPad12,1)   physical \n",
+                stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n__CRADLE_MDNS__\nList of discovered mdns services\n__CRADLE_DEVICECTL__\nName                  Hostname   Identifier                                    State                Model                              Reality  \n-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------\nDesk’s iPad                      00008030-0000000000000001 (UDID)              available (paired)   iPad (9th generation) (iPad12,1)   physical \n__CRADLE_DEVICECTL_RC__\n0\n",
                 stderr: "",
                 timed_out: false,
                 missing: false,
@@ -98,6 +98,10 @@ layer FakeGuiRunner: cradle_providers.Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "cradle-gui deduplicates USB, mDNS TLS, and IP:port routes for the same phone into one device" {
@@ -470,6 +474,10 @@ layer TargetCheckRunner: cradle_providers.Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 layer PairedQrRunner: cradle_providers.Runner {
@@ -531,6 +539,10 @@ layer PairedQrRunner: cradle_providers.Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 priv fn only_device_batch(list: cradle_core.ListOutput, keep_id: str, live_serials: Vec<str>, is_final: bool, gen: u64) -> DiscoveryBatch {
@@ -925,6 +937,10 @@ layer MockSubSessionRunner(xdg_dir: str, sessions_dir: str, serial: str, pid: u3
         .None
     }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 priv fn recv_push_until(
@@ -1433,6 +1449,10 @@ priv layer MockTwoSubSessionRunner(
         .None
     }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 priv fn accept_once_bounded(lfd: std.os.Fd, timeout_ns: u64) -> Option<std.os.Fd> needs { std.sys.Unix, std.sys.Poll, std.sys.Clock } {
@@ -1618,4 +1638,323 @@ test "live IPC worker reconciles fallback stats individually for uncovered sessi
         assert saw_s2_after_s1_acked
         assert std.sync.Shared.with(stats_calls_2) { a => std.sync.Atomic.load(a, .SeqCst) } >= 2u64
     }
+}
+
+priv layer CountingProgressiveGuiSharedRunner(
+    adb_devices_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    release_ios: std.sync.Channel<bool>,
+): cradle_providers.SharedRunner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        if program == "adb" && args.len() >= 2 && args[0] == "devices" {
+            std.sync.Shared.with(adb_devices_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: "List of devices attached\nSERUSB01 device usb:1-2 model:Pixel_9 device:P9 transport_id:1\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" && args.len() >= 2 && args[0] == "mdns" && args[1] == "services" {
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: "List of discovered mdns services\nadb-SERLAN01-00ABCD\t_adb-tls-connect._tcp\t198.51.100.55:39123\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "emulator" && args.len() >= 1 && args[0] == "-list-avds" {
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: "Pixel_Tablet\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "xcrun" {
+            return cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+        }
+        if program == "sw" && args.len() >= 2 && args[0] == "mobile" {
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: r#"{"sessions":[{"platform":"android","target":"boat-qa","provider":"boat-android-emu","emulators":[{"id":"emu-5554","platform":"android","serial":"emulator-5554","state":"ready","controller":"agent","app_package":"com.example.app"}]}]}"#,
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "ssh" && args.len() >= 7 && args[4] == "--" && args[5] == "mac" {
+            let script = args[args.len() - 1u64]
+            if script.contains("xcrun devicectl") {
+                let _ = std.sync.Channel.recv_timeout(release_ios, 2_000_000_000u64)
+                return cradle_providers.CmdResult {
+                    exit_code: 0,
+                    stdout: "__CRADLE_DEVICECTL__\nName                  Hostname   Identifier                                    State                Model                              Reality\n-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------\nDesk's iPad                      00008030-0000000000000001 (UDID)              available (paired)   iPad (9th generation) (iPad12,1)   physical\n__CRADLE_DEVICECTL_RC__\n0\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n__CRADLE_MDNS__\nList of discovered mdns services\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" && args.len() >= 2 && args[0] == "sessions" && args[1] == "--json" {
+            return cradle_providers.CmdResult { exit_code: 0, stdout: "[]", stderr: "", timed_out: false, missing: false }
+        }
+        cradle_providers.CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { cradle_providers.ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 1u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { cradle_providers.ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+priv fn batch_has_target(targets: [cradle_core.Target], serial: str, peer: str, transport: str) -> bool {
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let t = targets[i]
+        if t.serial == serial && t.peer == peer && t.transport == transport {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "cradle-gui production startup discovery reuses prefetched local ADB and streams 3 progressive batches before slow peer iOS" {
+    let adb_calls = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move adb_calls)
+    let release_ios = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move release_ios)
+    let results = std.sync.Channel.new<DiscoveryBatch>(8)
+    defer std.sync.Channel.release(move results)
+
+    let cfg = cradle_core.default_config()
+    cfg.peers.push("mac")
+    let cfg_worker = cfg.clone()
+    let cfg_state = cfg.clone()
+
+    let b1_opt: Option<DiscoveryBatch> = .None
+    let b2_opt: Option<DiscoveryBatch> = .None
+    let b3_opt: Option<DiscoveryBatch> = .None
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { CountingProgressiveGuiSharedRunner(adb_calls, release_ios) } {
+            scope {
+                let job = fork {
+                    provide { cradle_providers.Runner.FromShared } {
+                        run_startup_discovery_with_shared_runner(cfg_worker, results)
+                    }
+                }
+
+                // Batch 1: fast local Android (non-final).
+                b1_opt = match std.sync.Channel.recv_timeout(results, 2_000_000_000u64) {
+                    .Ok { value } => .Some(move value)
+                    .Err { .. } => .None
+                }
+
+                // Batch 2: fast Android peers + local mDNS + AVDs + sw MUST arrive BEFORE releasing slow peer iOS!
+                b2_opt = match std.sync.Channel.recv_timeout(results, 2_000_000_000u64) {
+                    .Ok { value } => .Some(move value)
+                    .Err { .. } => .None
+                }
+
+                // Release slow peer devicectl so Batch 3 (final combined batch including iOS) can complete.
+                let _ = release_ios.try_send(true)
+
+                b3_opt = match std.sync.Channel.recv_timeout(results, 2_000_000_000u64) {
+                    .Ok { value } => .Some(move value)
+                    .Err { .. } => .None
+                }
+
+                std.tasks.Task.join_ok(move job)
+            }
+        }
+    }
+
+    assert std.sync.Shared.with(adb_calls, |a| a.load(.SeqCst)) == 1u64
+
+    let .Some(b1) = move b1_opt else { assert false; return }
+    let .Some(b2) = move b2_opt else { assert false; return }
+    let .Some(b3) = move b3_opt else { assert false; return }
+
+    // Batch 1: local Android only, non-final.
+    assert !b1.is_final
+    assert b1.list.devices.len() == 1u64
+    assert b1.list.devices[0].id == "SERUSB01"
+
+    // Batch 2: local Android + mDNS + AVD + sw + fast peer Android, NO slow peer iOS yet, non-final.
+    assert !b2.is_final
+    assert b2.list.targets.len() == 5u64
+    assert batch_has_target(b2.list.targets.view_of(), "SERUSB01", "", "usb")
+    assert batch_has_target(b2.list.targets.view_of(), "198.51.100.55:39123", "", "wifi-mdns")
+    assert batch_has_target(b2.list.targets.view_of(), "Pixel_Tablet", "", "avd")
+    assert batch_has_target(b2.list.targets.view_of(), "emulator-5554", "sw", "sw-bridge")
+    assert batch_has_target(b2.list.targets.view_of(), "SERUSB02", "mac", "usb")
+    assert !batch_has_target(b2.list.targets.view_of(), "00008030-0000000000000001", "mac", "ios-usb")
+
+    // Batch 3: final combined batch including slow peer iOS.
+    assert b3.is_final
+    assert b3.list.targets.len() == 6u64
+    assert batch_has_target(b3.list.targets.view_of(), "SERUSB01", "", "usb")
+    assert batch_has_target(b3.list.targets.view_of(), "SERUSB02", "mac", "usb")
+    assert batch_has_target(b3.list.targets.view_of(), "00008030-0000000000000001", "mac", "ios-usb")
+
+    let state = new_loading_state(move cfg_state, true)
+    assert state.loading
+    assert state.refreshing_remotes
+
+    apply_discovery_batch(mut state, move b1)
+    assert !state.loading
+    assert state.refreshing_remotes
+    assert state.devices.len() == 1u64
+    assert state.selected_id == "SERUSB01"
+
+    apply_discovery_batch(mut state, move b2)
+    assert !state.loading
+    assert state.refreshing_remotes
+    assert state.devices.len() == 5u64
+    assert state.selected_id == "SERUSB01"
+
+    apply_discovery_batch(mut state, move b3)
+    assert !state.loading
+    assert !state.refreshing_remotes
+    assert state.devices.len() == 6u64
+    assert state.selected_id == "SERUSB01"
+}
+
+priv layer FakeLivePingRunner(
+    sessions_dir: str,
+    sock_path: str,
+    move ping_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): cradle_providers.Runner needs { cradle_providers.SharedRunner } {
+    fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.SharedRunner.run(program, move args, timeout_ms)
+    }
+    fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { cradle_providers.ProviderError } {
+        cradle_providers.SharedRunner.spawn_detached(program, move args)?
+    }
+    fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { cradle_providers.ProviderError } {
+        cradle_providers.SharedRunner.run_inherit(program, move args)?
+    }
+    fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> cradle_providers.CmdResult {
+        cradle_providers.SharedRunner.run_to_file(program, move args, out_path, timeout_ms)
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" || key == "HOME" {
+            return .Some(sessions_dir.clone())
+        }
+        cradle_providers.SharedRunner.env_var(key)
+    }
+    fn file_exists(path: str) -> bool {
+        if path == "/proc/self/stat" {
+            return false
+        }
+        path == sock_path || cradle_providers.SharedRunner.file_exists(path)
+    }
+    fn read_file(path: str) -> Option<str> {
+        if path.ends_with("session-SERUSB01-4242.json") {
+            return .Some("{\"serial\":\"SERUSB01\",\"pid\":4242,\"window_title\":\"cradle\",\"transport\":\"usb\",\"started_at_ms\":1000,\"backend\":\"metal\",\"peer\":\"\"}\n")
+        }
+        cradle_providers.SharedRunner.read_file(path)
+    }
+    fn list_dir(path: str) -> Vec<str> {
+        if path.ends_with("/hydraulics/sessions") {
+            let v: Vec<str> = ["session-SERUSB01-4242.json"]
+            return v
+        }
+        cradle_providers.SharedRunner.list_dir(path)
+    }
+    fn ensure_private_dir(path: str) -> bool { cradle_providers.SharedRunner.ensure_private_dir(path) }
+    fn write_file(path: str, content: str) fails { cradle_providers.ProviderError } { cradle_providers.SharedRunner.write_file(path, content)? }
+    fn write_private_file_no_clobber(path: str, content: str) fails { cradle_providers.ProviderError } { cradle_providers.SharedRunner.write_private_file_no_clobber(path, content)? }
+    fn random_bytes(count: u64) -> Vec<u8> { cradle_providers.SharedRunner.random_bytes(count) }
+    fn now_ns() -> u64 { cradle_providers.SharedRunner.now_ns() }
+    fn lstat_exists(path: str) -> bool { path == sock_path || cradle_providers.SharedRunner.lstat_exists(path) }
+    fn lstat_is_regular(path: str) -> bool { cradle_providers.SharedRunner.lstat_is_regular(path) }
+    fn canonicalize_dir(path: str) -> Option<str> { cradle_providers.SharedRunner.canonicalize_dir(path) }
+    fn move_file_no_clobber(src_path: str, dest_path: str) fails { cradle_providers.ProviderError } { cradle_providers.SharedRunner.move_file_no_clobber(src_path, dest_path)? }
+    fn remove_file_quiet(path: str) { cradle_providers.SharedRunner.remove_file_quiet(path) }
+    fn sleep_ms(ms: u64) { cradle_providers.SharedRunner.sleep_ms(ms) }
+    fn pid_alive(pid: u32) -> bool { pid == 4242u32 }
+    fn unix_roundtrip(socket_path: str, payload: str, _timeout_ms: u64) -> Option<str> {
+        if socket_path == sock_path && payload == "ping\n" {
+            let _ = std.sync.Shared.with(ping_calls, |a| a.fetch_add(1u64, .SeqCst))
+            return .Some("ok\n")
+        }
+        .None
+    }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> {
+        cradle_providers.SharedRunner.adb_tcp_query(host, port, service_cmd, timeout_ms)
+    }
+    fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { cradle_providers.SharedRunner.list_avd_inis(dir_path) }
+    fn read_private_cache(path: str) -> Option<str> { cradle_providers.SharedRunner.read_private_cache(path) }
+    fn write_private_cache(path: str, content: str) -> bool { cradle_providers.SharedRunner.write_private_cache(path, content) }
+}
+
+test "cradle-gui startup discovery final batch preserves live mirror serials via Runner unix IPC" {
+    let adb_calls = std.sync.Shared.new_atomic(0u64)
+    let ping_calls = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move adb_calls)
+    defer std.sync.Shared.release_atomic(move ping_calls)
+    let release_ios = std.sync.Channel.new<bool>(1)
+    let _ = release_ios.try_send(true)
+    defer std.sync.Channel.release(move release_ios)
+    let results = std.sync.Channel.new<DiscoveryBatch>(8)
+    defer std.sync.Channel.release(move results)
+
+    let cfg = cradle_core.default_config()
+    cfg.enable_sw = false
+
+    let final_opt: Option<DiscoveryBatch> = .None
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { CountingProgressiveGuiSharedRunner(adb_calls, release_ios) } {
+            provide { FakeLivePingRunner("/fake-run", "/fake-run/hydraulics/sessions/SERUSB01.4242.sock", std.sync.Shared.share(ping_calls)) } {
+                run_startup_discovery_with_shared_runner(cfg, results)
+            }
+        }
+    }
+    loop {
+        match results.try_recv() {
+            .Ok { value } => {
+                if value.is_final {
+                    final_opt = .Some(move value)
+                }
+            }
+            .Err { .. } => break,
+        }
+    }
+    let .Some(final_batch) = move final_opt else { assert false; return }
+    assert final_batch.live_serials.contains("SERUSB01")
+    assert std.sync.Shared.with(ping_calls, |a| a.load(.SeqCst)) >= 1u64
 }

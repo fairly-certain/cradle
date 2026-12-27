@@ -35,7 +35,7 @@ layer FakeRunner: Runner {
         if program == "ssh" && args.len() >= 7 && args[4] == "--" && args[5] == "mac" {
             return CmdResult {
                 exit_code: 0,
-                stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n__CRADLE_MDNS__\nList of discovered mdns services\n__CRADLE_DEVICECTL__\nName                  Hostname   Identifier                                    State                Model                              Reality  \n-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------\nSim iPhone 17                    00000000-1111-2222-3333-444444444444 (UDID)   shutdown             iPhone 17 (iPhone18,3)             simulated\nDesk's iPad                      00008030-0000000000000001 (UDID)              available (paired)   iPad (9th generation) (iPad12,1)   physical \n",
+                stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n__CRADLE_MDNS__\nList of discovered mdns services\n__CRADLE_DEVICECTL__\nName                  Hostname   Identifier                                    State                Model                              Reality  \n-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------\nSim iPhone 17                    00000000-1111-2222-3333-444444444444 (UDID)   shutdown             iPhone 17 (iPhone18,3)             simulated\nDesk's iPad                      00008030-0000000000000001 (UDID)              available (paired)   iPad (9th generation) (iPad12,1)   physical \n__CRADLE_DEVICECTL_RC__\n0\n",
                 stderr: "",
                 timed_out: false,
                 missing: false,
@@ -156,6 +156,10 @@ layer FakeRunner: Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "discover_all_with merges local android, avds, sw mobile, and mac ssh peer targets" {
@@ -360,6 +364,10 @@ layer FakeStaleFocusRunner(move focus_calls: std.sync.Atomic<u64>): Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 layer FakeMissingHydraulicsRunner: Runner {
@@ -391,6 +399,10 @@ layer FakeMissingHydraulicsRunner: Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "mirror_target invokes focus for stale session and falls back to spawning fresh hydraulics" {
@@ -503,6 +515,10 @@ layer FakeAdbNoHydraulicsRunner: Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "run_doctor reports direct-usb unavailable when hydraulics is missing without failing doctor" {
@@ -575,6 +591,10 @@ layer FakeNoLibusbRunner: Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 layer FakeLibusbNoAdbRunner: Runner {
@@ -622,6 +642,10 @@ layer FakeLibusbNoAdbRunner: Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 layer FakeMissingServerJarRunner: Runner {
@@ -678,6 +702,10 @@ layer FakeMissingServerJarRunner: Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "run_doctor reports direct-usb unavailable when doctor --json reports libusb false" {
@@ -752,6 +780,10 @@ layer FakeIncompatibleServerJarRunner: Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "run_doctor reports hydraulics-server missing while preserving honest direct-usb readiness" {
@@ -865,6 +897,10 @@ layer FakeLinuxProcRunner(move hyd_calls: std.sync.Shared<std.sync.Atomic<u64>>)
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "list_hydraulics_sessions reads session files in-process on Linux /proc without spawning hydraulics" {
@@ -933,6 +969,10 @@ layer FakeFastPathRunner(move ssh_calls: std.sync.Shared<std.sync.Atomic<u64>>, 
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "resolve_target_local_first skips slow peer and sw discovery for exact local ready usb/emulator targets" {
@@ -964,7 +1004,7 @@ test "resolve_target_local_first skips slow peer and sw discovery for exact loca
         // Non-exact prefix must fall back to full discovery to preserve ambiguity checks.
         let pref: Option<cradle_core.Target> = try { resolve_target_local_first(cfg, "SERUSB", "")? }
         assert pref.is_none()
-        assert std.sync.Shared.with(ssh_calls, |a| a.load(.SeqCst)) == 1
+        assert std.sync.Shared.with(ssh_calls, |a| a.load(.SeqCst)) == 2
         assert std.sync.Shared.with(sw_calls, |a| a.load(.SeqCst)) == 1
 
         // Peer target must fall back to full discovery.
@@ -973,14 +1013,18 @@ test "resolve_target_local_first skips slow peer and sw discovery for exact loca
         if moto_opt is .Some(moto) {
             assert moto.serial == "SERUSB02"
         }
-        assert std.sync.Shared.with(ssh_calls, |a| a.load(.SeqCst)) == 2
+        assert std.sync.Shared.with(ssh_calls, |a| a.load(.SeqCst)) == 4
         assert std.sync.Shared.with(sw_calls, |a| a.load(.SeqCst)) == 2
     }
     std.sync.Shared.release_atomic(move ssh_calls)
     std.sync.Shared.release_atomic(move sw_calls)
 }
 
-layer FakeMuxRunner(move saw_mux_probe: std.sync.Shared<std.sync.Atomic<u64>>, move saw_parallel_probe: std.sync.Shared<std.sync.Atomic<u64>>): Runner {
+layer FakeMuxRunner(
+    move saw_mux_probe: std.sync.Shared<std.sync.Atomic<u64>>,
+    move saw_android_probe: std.sync.Shared<std.sync.Atomic<u64>>,
+    move saw_ios_probe: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner {
     fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
         if program == "ssh" {
             let has_master = args.contains("ControlMaster=auto")
@@ -999,13 +1043,16 @@ layer FakeMuxRunner(move saw_mux_probe: std.sync.Shared<std.sync.Atomic<u64>>, m
             }
             if args.len() > 0 {
                 let script = args[args.len() - 1]
-                if script.contains("wait \"$$p1\" \"$$p2\" \"$$p3\"") {
-                    std.sync.Shared.with(saw_parallel_probe, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+                if script.contains("wait \"$$p1\" \"$$p2\"") && !script.contains("xcrun devicectl") {
+                    std.sync.Shared.with(saw_android_probe, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+                }
+                if script.contains("xcrun devicectl") && !script.contains("adb devices") {
+                    std.sync.Shared.with(saw_ios_probe, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
                 }
             }
             return CmdResult {
                 exit_code: 0,
-                stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n__CRADLE_MDNS__\nList of discovered mdns services\n__CRADLE_DEVICECTL__\n",
+                stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n__CRADLE_MDNS__\nList of discovered mdns services\n__CRADLE_DEVICECTL__\n__CRADLE_DEVICECTL_RC__\n0\n",
                 stderr: "",
                 timed_out: false,
                 missing: false,
@@ -1041,20 +1088,32 @@ layer FakeMuxRunner(move saw_mux_probe: std.sync.Shared<std.sync.Atomic<u64>>, m
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "ssh_control_dir enables ControlMaster multiplexing in peer discovery and mirror_target uses native --peer" {
     let saw_mux = std.sync.Shared.new_atomic(0u64)
-    let saw_par = std.sync.Shared.new_atomic(0u64)
+    let saw_android = std.sync.Shared.new_atomic(0u64)
+    let saw_ios = std.sync.Shared.new_atomic(0u64)
+    defer {
+        std.sync.Shared.release_atomic(move saw_mux)
+        std.sync.Shared.release_atomic(move saw_android)
+        std.sync.Shared.release_atomic(move saw_ios)
+    }
     let mux_layer = std.sync.Shared.share(saw_mux)
-    let par_layer = std.sync.Shared.share(saw_par)
-    provide { FakeMuxRunner(mux_layer, par_layer) } {
+    let android_layer = std.sync.Shared.share(saw_android)
+    let ios_layer = std.sync.Shared.share(saw_ios)
+    provide { FakeMuxRunner(mux_layer, android_layer, ios_layer) } {
         let cfg = cradle_core.default_config()
         cfg.peers.push("mac")
         cfg.aliases.insert("SERUSB02", "moto")
         let out = discover_all_with(cfg)
-        assert std.sync.Shared.with(saw_mux, |a| a.load(.SeqCst)) == 1
-        assert std.sync.Shared.with(saw_par, |a| a.load(.SeqCst)) == 1
+        assert std.sync.Shared.with(saw_mux, |a| a.load(.SeqCst)) == 2
+        assert std.sync.Shared.with(saw_android, |a| a.load(.SeqCst)) == 1
+        assert std.sync.Shared.with(saw_ios, |a| a.load(.SeqCst)) == 1
 
         let moto_opt: Option<cradle_core.Target> = try { cradle_core.resolve_target(out.targets.view_of(), "moto")? }
         assert moto_opt.is_some()
@@ -1075,8 +1134,6 @@ test "ssh_control_dir enables ControlMaster multiplexing in peer discovery and m
             }
         }
     }
-    std.sync.Shared.release_atomic(move saw_mux)
-    std.sync.Shared.release_atomic(move saw_par)
 }
 
 layer FakeRouteFallbackRunner(move adb_devices_calls: std.sync.Shared<std.sync.Atomic<u64>>): Runner {
@@ -1125,6 +1182,10 @@ layer FakeRouteFallbackRunner(move adb_devices_calls: std.sync.Shared<std.sync.A
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "resolve_target_local_first falls back on --route local offline usb and does not double-run adb on --route wifi" {
@@ -1188,6 +1249,10 @@ layer FakeXdgDirRunner(xdg_dir: str): Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "ssh_control_dir rejects paths of length 46..=55, whitespace, and percent" {
@@ -1230,7 +1295,7 @@ test "ssh_control_dir rejects paths of length 46..=55, whitespace, and percent" 
 }
 
 test "fs_ensure_private_dir validates mode, type, and symlink refusal on live filesystem" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let pid = std.os.current_pid()
         let root = "/tmp/cradle-priv-dir-test-$pid"
         let _ = try { std.sys.Fs.remove_tree(root)? }
@@ -1339,6 +1404,10 @@ layer FakeMacSessionsRunner(
         .None
     }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "list_hydraulics_sessions corroborates macOS PIDs via ping socket and normalizes trailing slashes" {
@@ -1417,6 +1486,10 @@ layer FakeMacRetryPingRunner(move ping_calls: std.sync.Shared<std.sync.Atomic<u6
         .None
     }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "list_hydraulics_sessions retries transient macOS ping failure once at 250ms" {
@@ -1432,7 +1505,7 @@ test "list_hydraulics_sessions retries transient macOS ping failure once at 250m
 }
 
 test "Runner.Live pid_alive returns false for pid 0" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
         assert !Runner.pid_alive(0u32)
     } }
 }
@@ -1456,10 +1529,12 @@ layer FakePeerRouteRunner(
             }
             let script = if args.len() > 0 { args[args.len() - 1] } else { "" }
             if peer == "other" || peer == "wifi" {
-                std.sync.Shared.with(other_peer_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+                if !script.contains("xcrun") {
+                    std.sync.Shared.with(other_peer_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+                }
                 return CmdResult {
                     exit_code: 0,
-                    stdout: "__CRADLE_ADB__\nList of devices attached\n__CRADLE_MDNS__\n__CRADLE_DEVICECTL__\n",
+                    stdout: "__CRADLE_ADB__\nList of devices attached\n__CRADLE_MDNS__\n__CRADLE_DEVICECTL__\n__CRADLE_DEVICECTL_RC__\n0\n",
                     stderr: "",
                     timed_out: false,
                     missing: false,
@@ -1475,11 +1550,20 @@ layer FakePeerRouteRunner(
                     missing: false,
                 }
             }
-            if peer == "mac" && script.contains("wait \"$$p1\" \"$$p2\" \"$$p3\"") {
+            if peer == "mac" && script.contains("adb devices -l") && script.contains("mdns") && !script.contains("xcrun") {
                 std.sync.Shared.with(full_mac_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
                 return CmdResult {
                     exit_code: 0,
-                    stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n203.0.113.77:5555 device model:Pixel_8 device:shiba transport_id:2\nSEROFF02 offline usb:1315 model:Pixel_7 device:panther transport_id:3\n__CRADLE_MDNS__\nList of discovered mdns services\nadb-SEROFF02-00AA11\t_adb-tls-connect._tcp\t203.0.113.88:37777\n__CRADLE_DEVICECTL__\nName                  Hostname   Identifier                                    State                Model                              Reality  \n-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------\nDesk's iPad                      00008030-0000000000000001 (UDID)              available (paired)   iPad (9th generation) (iPad12,1)   physical \n",
+                    stdout: "__CRADLE_ADB__\nList of devices attached\nSERUSB02 device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1\n203.0.113.77:5555 device model:Pixel_8 device:shiba transport_id:2\nSEROFF02 offline usb:1315 model:Pixel_7 device:panther transport_id:3\n__CRADLE_MDNS__\nList of discovered mdns services\nadb-SEROFF02-00AA11\t_adb-tls-connect._tcp\t203.0.113.88:37777\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if peer == "mac" && script.contains("xcrun devicectl") {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "__CRADLE_DEVICECTL__\nName                  Hostname   Identifier                                    State                Model                              Reality  \n-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------\nDesk's iPad                      00008030-0000000000000001 (UDID)              available (paired)   iPad (9th generation) (iPad12,1)   physical \n__CRADLE_DEVICECTL_RC__\n0\n",
                     stderr: "",
                     timed_out: false,
                     missing: false,
@@ -1515,6 +1599,10 @@ layer FakePeerRouteRunner(
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "resolve_target_local_first targets peer adb fast-path on --route <peer> and falls back cleanly" {
@@ -1690,6 +1778,10 @@ layer FakeDirectFocusRunner(
         reply.clone()
     }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 priv fn make_live_target(serial: str) -> cradle_core.Target {
@@ -1805,7 +1897,7 @@ test "mirror_target uses direct Unix IPC for ok/ok_fallback/err, forwards activa
 }
 
 test "Runner.Live unix_roundtrip completes loopback exchange and enforces bounded timeout" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let pid = std.os.current_pid()
         let sock_ok = "/tmp/cradle-ipc-ok-$pid.sock"
         let sock_hang = "/tmp/cradle-ipc-hang-$pid.sock"
@@ -1952,6 +2044,10 @@ layer FakeZeroAdbMirrorRunner(
         reply.clone()
     }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "try_focus_running_mirror matches exact local serial with zero subprocesses and skips aliases" {
@@ -2184,6 +2280,10 @@ layer FakeSingleAdbFallbackRunner(
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "resolve_target_local_first fallback calls adb devices -l once while still running mdns, peers, and sw" {
@@ -2210,7 +2310,7 @@ test "resolve_target_local_first fallback calls adb devices -l once while still 
     }
     assert std.sync.Shared.with(dev, |a| a.load(.SeqCst)) == 1
     assert std.sync.Shared.with(mdns, |a| a.load(.SeqCst)) == 1
-    assert std.sync.Shared.with(ssh, |a| a.load(.SeqCst)) == 1
+    assert std.sync.Shared.with(ssh, |a| a.load(.SeqCst)) == 2
     assert std.sync.Shared.with(sw, |a| a.load(.SeqCst)) == 1
 
     // When local adb is missing, fallback still calls adb devices -l only once and skips mdns.
@@ -2235,12 +2335,12 @@ test "resolve_target_local_first fallback calls adb devices -l once while still 
     }
     assert std.sync.Shared.with(dev2, |a| a.load(.SeqCst)) == 2
     assert std.sync.Shared.with(mdns2, |a| a.load(.SeqCst)) == 0
-    assert std.sync.Shared.with(ssh2, |a| a.load(.SeqCst)) == 2
+    assert std.sync.Shared.with(ssh2, |a| a.load(.SeqCst)) == 4
     assert std.sync.Shared.with(sw2, |a| a.load(.SeqCst)) == 2
 }
 
 test "Runner.Live unix_roundtrip returns None within bounded deadline when listener backlog is saturated" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let pid = std.os.current_pid()
         let sock_full = "/tmp/cradle-ipc-full-$pid.sock"
         let _ = try { std.sys.Fs.remove(sock_full)? }
@@ -2308,7 +2408,7 @@ layer FakeThreeIdenticalPhonesRunner(
                 i += 1
             }
             let script = if args.len() > 0 { args[args.len() - 1] } else { "" }
-            if peer == "mac" && !script.contains("xcrun") {
+            if peer == "mac" && !script.contains("mdns") && !script.contains("xcrun") {
                 std.sync.Shared.with(fast_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
                 return CmdResult {
                     exit_code: 0,
@@ -2318,11 +2418,20 @@ layer FakeThreeIdenticalPhonesRunner(
                     missing: false,
                 }
             }
-            if peer == "mac" {
+            if peer == "mac" && script.contains("mdns") && !script.contains("xcrun") {
                 std.sync.Shared.with(full_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
                 return CmdResult {
                     exit_code: 0,
-                    stdout: "__CRADLE_ADB__\nList of devices attached\nSERA1 device usb:2-1 model:Pixel_9 device:tokay transport_id:1\n__CRADLE_MDNS__\n__CRADLE_DEVICECTL__\n",
+                    stdout: "__CRADLE_ADB__\nList of devices attached\nSERA1 device usb:2-1 model:Pixel_9 device:tokay transport_id:1\n__CRADLE_MDNS__\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if peer == "mac" && script.contains("xcrun") {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "__CRADLE_DEVICECTL__\n__CRADLE_DEVICECTL_RC__\n0\n",
                     stderr: "",
                     timed_out: false,
                     missing: false,
@@ -2331,7 +2440,7 @@ layer FakeThreeIdenticalPhonesRunner(
             if peer == "other" {
                 return CmdResult {
                     exit_code: 0,
-                    stdout: "__CRADLE_ADB__\nList of devices attached\nSERB1 device usb:3-1 model:Pixel_9 device:tokay transport_id:1\n__CRADLE_MDNS__\n__CRADLE_DEVICECTL__\n",
+                    stdout: "__CRADLE_ADB__\nList of devices attached\nSERB1 device usb:3-1 model:Pixel_9 device:tokay transport_id:1\n__CRADLE_MDNS__\n__CRADLE_DEVICECTL__\n__CRADLE_DEVICECTL_RC__\n0\n",
                     stderr: "",
                     timed_out: false,
                     missing: false,
@@ -2363,6 +2472,10 @@ layer FakeThreeIdenticalPhonesRunner(
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 layer FakePeerCollisionTwoOnMacRunner(
@@ -2381,7 +2494,7 @@ layer FakePeerCollisionTwoOnMacRunner(
         }
         if program == "ssh" {
             let script = if args.len() > 0 { args[args.len() - 1] } else { "" }
-            if !script.contains("xcrun") {
+            if !script.contains("mdns") && !script.contains("xcrun") {
                 std.sync.Shared.with(fast_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
                 return CmdResult {
                     exit_code: 0,
@@ -2391,10 +2504,19 @@ layer FakePeerCollisionTwoOnMacRunner(
                     missing: false,
                 }
             }
-            std.sync.Shared.with(full_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            if script.contains("mdns") && !script.contains("xcrun") {
+                std.sync.Shared.with(full_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "__CRADLE_ADB__\nList of devices attached\nSERA1 device usb:2-1 model:Pixel_9 device:tokay transport_id:1\nSERA2 device usb:2-2 model:Pixel_9 device:tokay transport_id:2\n__CRADLE_MDNS__\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
             return CmdResult {
                 exit_code: 0,
-                stdout: "__CRADLE_ADB__\nList of devices attached\nSERA1 device usb:2-1 model:Pixel_9 device:tokay transport_id:1\nSERA2 device usb:2-2 model:Pixel_9 device:tokay transport_id:2\n__CRADLE_MDNS__\n__CRADLE_DEVICECTL__\n",
+                stdout: "__CRADLE_DEVICECTL__\n__CRADLE_DEVICECTL_RC__\n0\n",
                 stderr: "",
                 timed_out: false,
                 missing: false,
@@ -2425,6 +2547,10 @@ layer FakePeerCollisionTwoOnMacRunner(
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "resolve_target_local_first rejects generated slugs on peer fast-path across colliding Pixel 9 devices" {
@@ -2534,6 +2660,10 @@ layer FakeLocalPeerEmulatorRunner(
         .None
     }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "mirror_target isolates local vs peer emulator-5554 sessions" {
@@ -2642,6 +2772,10 @@ layer FakePeerOnlySessionRunner(move ipc_calls: std.sync.Shared<std.sync.Atomic<
         .Some("ok\n")
     }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 layer FakeAliasSlugCollisionRunner(
@@ -2670,11 +2804,20 @@ layer FakeAliasSlugCollisionRunner(
                     missing: false,
                 }
             }
-            if script.contains("wait \"$$p1\" \"$$p2\" \"$$p3\"") {
+            if script.contains("adb devices -l") && script.contains("mdns") && !script.contains("xcrun") {
                 std.sync.Shared.with(full_mac_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
                 return CmdResult {
                     exit_code: 0,
-                    stdout: "__CRADLE_ADB__\nList of devices attached\nSERA1 device usb:222 model:Pixel_9 device:tokay transport_id:2\nSERA2 device usb:333 model:Pixel_9 device:tokay transport_id:3\n__CRADLE_MDNS__\n__CRADLE_DEVICECTL__\n",
+                    stdout: "__CRADLE_ADB__\nList of devices attached\nSERA1 device usb:222 model:Pixel_9 device:tokay transport_id:2\nSERA2 device usb:333 model:Pixel_9 device:tokay transport_id:3\n__CRADLE_MDNS__\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if script.contains("xcrun") {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "__CRADLE_DEVICECTL__\n__CRADLE_DEVICECTL_RC__\n0\n",
                     stderr: "",
                     timed_out: false,
                     missing: false,
@@ -2706,6 +2849,10 @@ layer FakeAliasSlugCollisionRunner(
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "resolve_target_local_first alias colliding with generated slug resolves SERA1 not SERA2" {
@@ -2787,6 +2934,10 @@ layer FakePeerDirectUnavailableRunner(
         .None
     }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "mirror_target never calls hydraulics focus when peer direct IPC is unavailable" {
@@ -2913,6 +3064,10 @@ layer FakeCliFocusExitRunner(
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "mirror_target preserves all four focus states across CLI focus fallback" {
@@ -3016,6 +3171,10 @@ layer FakeHomeTrailingSlashRunner: Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "resolve_hydraulics_sessions_dir normalizes trailing slashes via std.path.join" {
@@ -3123,6 +3282,10 @@ layer FakeIpcV2Runner(
         .None
     }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 priv fn make_ipc_target() -> cradle_core.Target {
@@ -3338,6 +3501,10 @@ priv layer FakeIpcMutationPolicyRunner(
         .Some(reply.clone())
     }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 priv fn assert_ipc_mutation_fails_closed(t: cradle_core.Target, reply: str, want_substr: str) {
@@ -3494,6 +3661,10 @@ priv layer FakeAdbAmStartRunner(
         .None
     }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "open_deeplink propagates definitive Android IPC failure without adb retry and validates adb stdout (B3)" {
@@ -3838,6 +4009,10 @@ priv layer FakeAgentRpcRunner(
         .None
     }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "agent mutating RPCs enforce owner guard unless forced and honor dry-run with zero calls" {
@@ -4423,6 +4598,10 @@ priv layer FakeBadUiDumpRunner(dump_stdout: str): Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "dump_ui_tree rejects uiautomator fallback output missing valid hierarchy tags (M4)" {
@@ -4500,6 +4679,10 @@ priv layer FakeDupRpcErrorRunner(
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 priv fn assert_dup_rpc_error_fails_closed(t: cradle_core.Target, payload: str) {
@@ -4588,6 +4771,10 @@ priv layer FakeMuxDoctorRunner(mux_json: str): Runner {
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "run_doctor reports hydraulics-mux running and stopped cleanly without failing doc.ok" {
@@ -4738,6 +4925,10 @@ priv layer FakeMcpRunner(
         .Some("{\"ok\":true,\"path\":\"/tmp/crop.webp\",\"width\":1080,\"height\":2424,\"bytes\":9999,\"elapsed_ms\":4}\n")
     }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "capture_screenshot_with bypasses mirror IPC for webp/max-size/crop and passes flags to hydraulics shot" {
@@ -4993,6 +5184,10 @@ priv layer FakeNoMuxAndMuxWarnRunner(
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "M3 & M4: --no-mux propagates to MCP hydraulics RPCs, mux start warnings surface, and id-less requests stay silent" {
@@ -5117,7 +5312,7 @@ test "B6: MCP screenshot enforces private root, rejects symlink/sibling/existing
 }
 
 test "B6 Runner.Live: canonicalize_dir, lstat_exists, and move_file_no_clobber reject symlinks, loops, and overwrites" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let ts = Runner.now_ns()
         let base = "/tmp/cradle-b6-test-$ts"
         let _ = try std.sys.Fs.remove_tree(base)
@@ -5403,6 +5598,10 @@ priv layer FakeWave2Runner(
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 priv fn make_wave2_target(owner: str) -> cradle_core.Target {
@@ -6179,6 +6378,10 @@ priv layer FakeWave3Runner(
         .None
     }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 priv fn wave3_target(name: str, serial: str, owner: str) -> cradle_core.Target {
@@ -6391,7 +6594,7 @@ test "bundle_failure handles live mirror dump_ring ok, ring_disabled, absent ses
 }
 
 test "Runner.Live write_private_file_no_clobber and bundle_failure enforce 0700/0600, reject symlinks, and never clobber" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let tmp = std.r#test.TempDir.with_prefix("cradle-bundle-w3-")?
         defer { let _ = try tmp.close() }
         let base = tmp.path().clone()
@@ -6569,7 +6772,7 @@ test "fleet pre-flight blocks ALL targets on BusyOwner and aggregates ui_diff_su
 }
 
 test "Runner.Live run_fleet_parallel runs bounded fork workers with Runner.Worker and enforces pre-flight BusyOwner" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let t1 = wave3_target("pixel-9", "NONEXISTENT_F1", "idle")
         let t2 = wave3_target("pixel-8a", "NONEXISTENT_F2", "agent")
         let mixed: Vec<cradle_core.Target> = [t1.clone(), t2]
@@ -6767,6 +6970,10 @@ priv layer FakeMutatingFlowRunner(
     fn pid_alive(_pid: u32) -> bool { false }
     fn unix_roundtrip(_sock: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 test "B2 replay_flow and run_fleet freeze validated flow JSON once at preflight" {
@@ -7008,6 +7215,10 @@ priv layer FakeManagedSessionRunner(
         }
         tool_reply.clone()
     }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
 }
 
 priv fn send_all_bytes(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
@@ -7213,7 +7424,7 @@ test "managed session mode enforces isolation, caps, allowlists, forwarding, tim
 }
 
 test "Runner.Live unix_roundtrip_bounded handles >128KiB managed session reply and detects oversized replies" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.Env.Snapshot, Runner.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
         let pid = std.os.current_pid()
         let sock = "/tmp/cradle-sw-large-$pid.sock"
         let _ = try { std.sys.Fs.remove(sock)? }
@@ -7324,11 +7535,1311 @@ test "handle_mcp_message_parallel blocks fleet_run in managed session mode" {
         auto_mux: false,
         managed_session_socket: "/run/user/1000/sw-mobile-session.sock",
     }
-    provide { std.sys.Host, std.tasks.PoolTasks, FakeManagedSessionRunner(.None, .Err("Unavailable"), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, FakeManagedSessionRunner(.None, .Err("Unavailable"), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
         let .Some(res) = handle_mcp_message_parallel("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet_run\",\"arguments\":{\"op\":\"ui\",\"all\":true}}}", srv) else { assert false; return }
         assert res.contains("\"isError\":true")
         assert res.contains("PolicyBlocked")
     }
     assert std.sync.Shared.with(proc_calls, |a| a.load(.SeqCst)) == 0u64
     std.sync.Shared.with_mutex(ipc_payloads, |v| { assert v.is_empty() })
+}
+
+priv fn mock_adb_hex4(n: u64) -> str {
+    let digits: [u8] = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_byte(digits[(n >> 12) & 0x0fu64])
+    out.push_byte(digits[(n >> 8) & 0x0fu64])
+    out.push_byte(digits[(n >> 4) & 0x0fu64])
+    out.push_byte(digits[n & 0x0fu64])
+    out.into_str_lossy()
+}
+
+priv fn mock_adb_okay_frame(body: str) -> str {
+    "OKAY${mock_adb_hex4(body.len())}$body"
+}
+
+priv fn accept_tcp_bounded(
+    lfd: std.os.Fd,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    deadline_ns: u64,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    while !std.sync.Shared.with(stop, |a| a.load(.SeqCst)) && std.sys.Clock.now() < deadline_ns {
+        let step: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept(lfd)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move step {
+            .Ok(cfd) => return .Some(move cfd)
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    std.time.sleep(std.time.millis(2))
+                } else {
+                    return .None
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn recv_exact_str_bounded(
+    fd: std.os.Fd,
+    expected_len: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    deadline_ns: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(expected_len)
+    while buf.len() < expected_len {
+        if std.sync.Shared.with(stop, |a| a.load(.SeqCst)) || std.sys.Clock.now() >= deadline_ns {
+            return .None
+        }
+        let want = expected_len - buf.len()
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut buf, want)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => return .None
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    std.time.sleep(std.time.millis(2))
+                } else {
+                    return .None
+                }
+            }
+        }
+    }
+    try { buf.to_str()? }
+}
+
+priv fn send_all_bytes_bounded(
+    fd: std.os.Fd,
+    data: [u8],
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let sent: u64 = 0u64
+    while sent < data.len() {
+        if std.sync.Shared.with(stop, |a| a.load(.SeqCst)) || std.sys.Clock.now() >= deadline_ns {
+            return false
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_vectored2(fd, data[sent..data.len()], b"")?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => return false
+            .Ok(n) => sent += n
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    std.time.sleep(std.time.millis(2))
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn recv_adb_request_bounded(
+    fd: std.os.Fd,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    deadline_ns: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let .Some(hex) = recv_exact_str_bounded(fd, 4u64, stop, deadline_ns) else { return .None }
+    let hex_bytes: [u8] = hex
+    let .Some(n) = cradle_core.parse_adb_hex4(hex_bytes) else { return .None }
+    recv_exact_str_bounded(fd, n, stop, deadline_ns)
+}
+
+test "Runner.Live adb_tcp_query handles OKAY, empty OKAY, FAIL, invalid reply, and closed port" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
+        let dev_body = "SERMOCK01\tdevice usb:1-1 model:Pixel_9 device:tokay transport_id:1\n"
+        let dev_frame = mock_adb_okay_frame(dev_body)
+        let port_ch = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release(move port_ch)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let stop_srv = std.sync.Shared.share(stop)
+        defer std.sync.Shared.release_atomic(move stop_srv)
+        let got_reqs = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move got_reqs)
+        let reqs_srv = std.sync.Shared.share(got_reqs)
+        defer std.sync.Shared.release_mutex(move reqs_srv)
+
+        let r1: Option<str> = .None
+        let r2: Option<str> = .Some("unexpected")
+        let r3: Option<str> = .Some("unexpected")
+        let r4: Option<str> = .Some("unexpected")
+        let bound_port: u16 = 0u16
+        scope {
+            let srv = fork {
+                let l_opt: Option<std.os.Fd> = try {
+                    std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true })?
+                }
+                if move l_opt is .Some(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    let nb_lfd = (try std.sys.Net.set_nonblocking(lfd, true)) is .Ok(())
+                    let p_opt: Option<u16> = if nb_lfd { try { std.sys.Net.local_port(lfd)? } } else { .None }
+                    let p = p_opt.unwrap_or(0u16)
+                    let _ = port_ch.try_send(p)
+                    if p != 0u16 {
+                        let deadline_ns = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+                        let idx: u64 = 0u64
+                        while idx < 4u64 {
+                            if accept_tcp_bounded(lfd, stop_srv, deadline_ns) is .Some(cfd) {
+                                defer std.sys.Net.close_quiet(move cfd)
+                                if (try std.sys.Net.set_nonblocking(cfd, true)) is .Err(_) {
+                                    break
+                                }
+                                let want_len: u64 = if idx == 1u64 { 22u64 } else { 18u64 }
+                                let req_opt = recv_exact_str_bounded(cfd, want_len, stop_srv, deadline_ns)
+                                if req_opt is .Some(req) {
+                                    std.sync.Shared.with_mutex(reqs_srv, |mut v| { v.push(req) })
+                                }
+                                if idx == 0u64 {
+                                    let _ = send_all_bytes_bounded(cfd, std.bytes.of_str(dev_frame).view_of(), stop_srv, deadline_ns)
+                                } else if idx == 1u64 {
+                                    let _ = send_all_bytes_bounded(cfd, b"OKAY0000", stop_srv, deadline_ns)
+                                } else if idx == 2u64 {
+                                    let _ = send_all_bytes_bounded(cfd, b"FAIL0004busy", stop_srv, deadline_ns)
+                                } else {
+                                    let _ = send_all_bytes_bounded(cfd, b"NOPE1234", stop_srv, deadline_ns)
+                                }
+                                idx += 1u64
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                } else {
+                    let _ = port_ch.try_send(0u16)
+                }
+            }
+            bound_port = (try port_ch.recv()).unwrap_or(0u16)
+            if bound_port != 0u16 {
+                r1 = Runner.adb_tcp_query("127.0.0.1", bound_port, "host:devices-l", 2000u64)
+                r2 = Runner.adb_tcp_query("127.0.0.1", bound_port, "host:mdns:services", 2000u64)
+                r3 = Runner.adb_tcp_query("127.0.0.1", bound_port, "host:devices-l", 2000u64)
+                r4 = Runner.adb_tcp_query("127.0.0.1", bound_port, "host:devices-l", 2000u64)
+            }
+            std.sync.Shared.with(stop, |a| a.store(true, .SeqCst))
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert bound_port != 0u16
+        let .Some(body1) = r1 else { assert false; return }
+        assert body1.contains("SERMOCK01")
+        assert r2 == .Some("")
+        assert r3.is_none()
+        assert r4.is_none()
+        std.sync.Shared.with_mutex(got_reqs, |v| {
+            assert v.len() == 4u64
+            assert v[0] == "000ehost:devices-l"
+            assert v[1] == "0012host:mdns:services"
+            assert v[2] == "000ehost:devices-l"
+            assert v[3] == "000ehost:devices-l"
+        })
+
+        // Closed ephemeral port returns None cleanly within timeout.
+        let t0 = std.sys.Clock.now()
+        let closed_res = Runner.adb_tcp_query("127.0.0.1", bound_port, "host:devices-l", 1500u64)
+        let elapsed_ms = (if std.sys.Clock.now() > t0 { std.sys.Clock.now() - t0 } else { 0u64 }) / 1_000_000u64
+        assert closed_res.is_none()
+        assert elapsed_ms < 1500u64
+    } }
+}
+
+test "Runner.Live read_private_cache and write_private_cache enforce 0700/0600 and reject symlinks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Snapshot, Runner.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cradle-cache-test-")?
+        defer { let _ = try tmp.close() }
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        let cache_file = std.path.join(cache_dir, "peer-ios-test.json")
+        let payload = cradle_core.format_peer_ios_cache_entry("mac", 1000u64, "Name\n")
+
+        assert Runner.write_private_cache(cache_file, payload)
+        assert Runner.read_private_cache(cache_file) == .Some(payload.clone())
+
+        let st_dir = std.sys.Fs.lstat(cache_dir)?
+        assert st_dir.kind == .Dir
+        assert (st_dir.mode & 0o777u16) == 0o700u16
+        let st_file = std.sys.Fs.lstat(cache_file)?
+        assert st_file.kind == .File
+        assert (st_file.mode & 0o777u16) == 0o600u16
+
+        // Loosening permissions to 0644 causes read_private_cache to reject the file.
+        let fd_wide = std.sys.Fs.open(cache_file, .ReadNonBlockNoFollow)?
+        let wide_ok: Option<()> = try { std.sys.set_file_mode(fd_wide, 0o644u32)? }
+        std.sys.Fs.close_quiet(move fd_wide)
+        assert wide_ok.is_some()
+        assert Runner.read_private_cache(cache_file).is_none()
+
+        // Restore 0600 and verify symlink rejection on both read and write.
+        let fd_fix = std.sys.Fs.open(cache_file, .ReadNonBlockNoFollow)?
+        let fix_ok: Option<()> = try { std.sys.set_file_mode(fd_fix, 0o600u32)? }
+        std.sys.Fs.close_quiet(move fd_fix)
+        assert fix_ok.is_some()
+        assert Runner.read_private_cache(cache_file) == .Some(payload.clone())
+
+        let sym_path = std.path.join(cache_dir, "peer-ios-sym.json")
+        std.sys.Fs.symlink(cache_file, sym_path)?
+        assert Runner.read_private_cache(sym_path).is_none()
+        assert !Runner.write_private_cache(sym_path, "evil")
+        assert Runner.read_private_cache(cache_file) == .Some(payload)
+    } }
+}
+
+priv layer FakeSdkEnvRunner(
+    android_home: str,
+    android_sdk_root: str,
+    avd_home: str,
+    emu_home: str,
+    user_home: str,
+    sdk_home: str,
+): Runner {
+    fn run(_program: str, move _args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0u32 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "ANDROID_HOME" && !android_home.is_empty() { return .Some(android_home.clone()) }
+        if key == "ANDROID_SDK_ROOT" && !android_sdk_root.is_empty() { return .Some(android_sdk_root.clone()) }
+        if key == "ANDROID_AVD_HOME" && !avd_home.is_empty() { return .Some(avd_home.clone()) }
+        if key == "ANDROID_EMULATOR_HOME" && !emu_home.is_empty() { return .Some(emu_home.clone()) }
+        if key == "ANDROID_USER_HOME" && !user_home.is_empty() { return .Some(user_home.clone()) }
+        if key == "ANDROID_SDK_HOME" && !sdk_home.is_empty() { return .Some(sdk_home.clone()) }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+test "WorkerEnv separates ANDROID_HOME and ANDROID_SDK_ROOT so incomplete ANDROID_HOME falls back to ANDROID_SDK_ROOT" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("cradle-sdk-fallback-")?
+        defer { let _ = try tmp.close() }
+        let incomplete = std.path.join(tmp.path(), "incomplete-sdk")
+        let complete = std.path.join(tmp.path(), "complete-sdk")
+        std.sys.Fs.make_dir_all(incomplete)?
+        std.sys.Fs.make_dir_all(std.path.join(complete, "platform-tools"))?
+        std.sys.Fs.make_dir_all(std.path.join(complete, "emulator"))?
+        let want_adb = std.path.join(std.path.join(complete, "platform-tools"), "adb")
+        let want_emu = std.path.join(std.path.join(complete, "emulator"), "emulator")
+        std.sys.write_text(want_adb, "#!/bin/sh\n")?
+        std.sys.write_text(want_emu, "#!/bin/sh\n")?
+
+        let captured = provide { FakeSdkEnvRunner(incomplete.clone(), complete.clone(), "/a", "/e", "/u", "/s") } {
+            capture_worker_env()
+        }
+        assert captured.android_home == incomplete
+        assert captured.android_sdk_root == complete
+        assert captured.android_avd_home == "/a"
+        assert captured.android_emulator_home == "/e"
+        assert captured.android_user_home == "/u"
+        assert captured.android_sdk_home == "/s"
+
+        provide { Runner.Worker(captured) } {
+            assert Runner.env_var("ANDROID_HOME") == .Some(incomplete.clone())
+            assert Runner.env_var("ANDROID_SDK_ROOT") == .Some(complete.clone())
+            assert Runner.env_var("ANDROID_AVD_HOME") == .Some("/a")
+            assert Runner.env_var("ANDROID_EMULATOR_HOME") == .Some("/e")
+            assert Runner.env_var("ANDROID_USER_HOME") == .Some("/u")
+            assert Runner.env_var("ANDROID_SDK_HOME") == .Some("/s")
+            assert resolve_adb_bin() == want_adb
+            assert resolve_emulator_bin() == want_emu
+        }
+    }
+}
+
+priv layer FakeAvdFallbackRunner(
+    emu_home: str,
+    move emu_runs: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner needs { std.sys.Fs } {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "emulator" && args.len() >= 1u64 && args[0] == "-list-avds" {
+            std.sync.Shared.with(emu_runs, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult {
+                exit_code: 0,
+                stdout: "Fallback_Pixel\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0u32 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "ANDROID_EMULATOR_HOME" { return .Some(emu_home.clone()) }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .Some("") }
+    fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+test "fs_list_avd_inis handles relocated path= AVDs, path.rel=, and falls back on empty or unresolvable dir" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("cradle-avd-reloc-")?
+        defer { let _ = try tmp.close() }
+        let emu_home = std.path.join(tmp.path(), "emu-home")
+        let avd_dir = std.path.join(emu_home, "avd")
+        let relocated_root = std.path.join(tmp.path(), "external-ssd")
+        let relocated_avd = std.path.join(relocated_root, "Relocated_Pixel.avd")
+        std.sys.Fs.make_dir_all(avd_dir)?
+        std.sys.Fs.make_dir_all(relocated_avd)?
+        std.sys.Fs.make_dir_all(std.path.join(avd_dir, "Studio_8a.avd"))?
+
+        // 1. Empty AVD dir returns None and falls back to `emulator -list-avds`.
+        let emu_runs_empty = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move emu_runs_empty)
+        let empty_home = std.path.join(tmp.path(), "empty-home")
+        std.sys.Fs.make_dir_all(std.path.join(empty_home, "avd"))?
+        assert fs_list_avd_inis(std.path.join(empty_home, "avd")).is_none()
+        let cfg = cradle_core.default_config()
+        cfg.enable_sw = false
+        provide { FakeAvdFallbackRunner(empty_home, std.sync.Shared.share(emu_runs_empty)) } {
+            let out = discover_all_with(cfg)
+            assert has_target_name_and_transport(out.targets.view_of(), "fallback-pixel", "avd")
+        }
+        assert std.sync.Shared.with(emu_runs_empty, |a| a.load(.SeqCst)) == 1u64
+
+        // 2. Relocated absolute `path=` + Android Studio `path.rel=avd/...` resolve cleanly with 0 CLI spawns.
+        std.sys.write_text(
+            std.path.join(avd_dir, "Relocated_Pixel.ini"),
+            "avd.ini.encoding=UTF-8\npath=${relocated_avd}\ntarget=android-35\n",
+        )?
+        std.sys.write_text(
+            std.path.join(avd_dir, "Studio_8a.ini"),
+            "avd.ini.encoding=UTF-8\npath.rel=avd/Studio_8a.avd\n",
+        )?
+        let emu_runs_fast = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move emu_runs_fast)
+        provide { FakeAvdFallbackRunner(emu_home.clone(), std.sync.Shared.share(emu_runs_fast)) } {
+            let out = discover_all_with(cfg)
+            assert has_target_name_and_transport(out.targets.view_of(), "relocated-pixel", "avd")
+            assert has_target_name_and_transport(out.targets.view_of(), "studio-8a", "avd")
+        }
+        assert std.sync.Shared.with(emu_runs_fast, |a| a.load(.SeqCst)) == 0u64
+
+        // 3. Adding an unresolvable .ini returns None so Cradle cleanly falls back to `emulator -list-avds`.
+        std.sys.write_text(
+            std.path.join(avd_dir, "Broken.ini"),
+            "path=${std.path.join(tmp.path(), "missing.avd")}\n",
+        )?
+        assert fs_list_avd_inis(avd_dir).is_none()
+        let emu_runs_broken = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move emu_runs_broken)
+        provide { FakeAvdFallbackRunner(emu_home, std.sync.Shared.share(emu_runs_broken)) } {
+            let out = discover_all_with(cfg)
+            assert has_target_name_and_transport(out.targets.view_of(), "fallback-pixel", "avd")
+        }
+        assert std.sync.Shared.with(emu_runs_broken, |a| a.load(.SeqCst)) == 1u64
+    }
+}
+
+priv layer FakeZeroSpawnLocalRunner(
+    tcp_ok: bool,
+    avd_ok: bool,
+    adb_socket_override: Option<str>,
+    move run_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    move adb_runs: std.sync.Shared<std.sync.Atomic<u64>>,
+    move emu_runs: std.sync.Shared<std.sync.Atomic<u64>>,
+    move tcp_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        std.sync.Shared.with(run_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        if program == "adb" {
+            std.sync.Shared.with(adb_runs, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            if args.len() >= 2 && args[0] == "devices" {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "List of devices attached\nSERFALL01\tdevice usb:1-2 model:Pixel_9 device:tokay transport_id:1\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if args.len() >= 2 && args[0] == "mdns" {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "List of discovered mdns services\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+        }
+        if program == "emulator" && args.len() >= 1 && args[0] == "-list-avds" {
+            std.sync.Shared.with(emu_runs, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult {
+                exit_code: 0,
+                stdout: "Pixel_8a\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0u32 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "ANDROID_AVD_HOME" {
+            return .Some("/custom/avds")
+        }
+        if key == "ADB_SERVER_SOCKET" {
+            return adb_socket_override.clone()
+        }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_socket_path: str, _payload: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("Unavailable") }
+    fn adb_tcp_query(host: str, port: u16, service_cmd: str, _timeout_ms: u64) -> Option<str> {
+        std.sync.Shared.with(tcp_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        if !tcp_ok || host != "127.0.0.1" || port != 5037u16 {
+            return .None
+        }
+        if service_cmd == "host:devices-l" {
+            return .Some("SERFAST01\tdevice usb:1-1 model:Pixel_9 device:tokay transport_id:1\n")
+        }
+        if service_cmd == "host:mdns:services" {
+            return .Some("adb-SERFAST02-abc\t_adb-tls-connect._tcp\t198.51.100.55:39999\n")
+        }
+        .None
+    }
+    fn list_avd_inis(dir_path: str) -> Option<Vec<str>> {
+        if avd_ok && dir_path == "/custom/avds" {
+            let names: Vec<str> = ["Pixel_8a", "Pixel_Tablet"]
+            return .Some(names)
+        }
+        .None
+    }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+priv fn has_target_name_and_transport(targets: [cradle_core.Target], name: str, transport: str) -> bool {
+    let i: u64 = 0u64
+    while i < targets.len() {
+        if targets[i].name == name && targets[i].transport == transport {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "zero-spawn local ADB and AVD fast path avoids subprocesses and falls back cleanly" {
+    let cfg = cradle_core.default_config()
+    cfg.enable_sw = false
+
+    // A. Zero-spawn happy path.
+    let runs_a = std.sync.Shared.new_atomic(0u64)
+    let adb_a = std.sync.Shared.new_atomic(0u64)
+    let emu_a = std.sync.Shared.new_atomic(0u64)
+    let tcp_a = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move runs_a)
+    defer std.sync.Shared.release_atomic(move adb_a)
+    defer std.sync.Shared.release_atomic(move emu_a)
+    defer std.sync.Shared.release_atomic(move tcp_a)
+    provide { FakeZeroSpawnLocalRunner(true, true, .None, std.sync.Shared.share(runs_a), std.sync.Shared.share(adb_a), std.sync.Shared.share(emu_a), std.sync.Shared.share(tcp_a)) } {
+        let out = discover_all_with(cfg)
+        assert has_target_name_and_transport(out.targets.view_of(), "pixel-9", "usb")
+        assert has_target_name_and_transport(out.targets.view_of(), "adb-serfast02-abc", "wifi-mdns")
+        assert has_target_name_and_transport(out.targets.view_of(), "pixel-8a", "avd")
+        assert has_target_name_and_transport(out.targets.view_of(), "pixel-tablet", "avd")
+    }
+    assert std.sync.Shared.with(adb_a, |a| a.load(.SeqCst)) == 0u64
+    assert std.sync.Shared.with(emu_a, |a| a.load(.SeqCst)) == 0u64
+    assert std.sync.Shared.with(tcp_a, |a| a.load(.SeqCst)) == 2u64
+    if !(std.os.target() is .MacOs) {
+        assert std.sync.Shared.with(runs_a, |a| a.load(.SeqCst)) == 0u64
+    }
+
+    // B1. Non-TCP ADB_SERVER_SOCKET bypasses adb_tcp_query and invokes adb subprocess.
+    let runs_b1 = std.sync.Shared.new_atomic(0u64)
+    let adb_b1 = std.sync.Shared.new_atomic(0u64)
+    let emu_b1 = std.sync.Shared.new_atomic(0u64)
+    let tcp_b1 = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move runs_b1)
+    defer std.sync.Shared.release_atomic(move adb_b1)
+    defer std.sync.Shared.release_atomic(move emu_b1)
+    defer std.sync.Shared.release_atomic(move tcp_b1)
+    provide { FakeZeroSpawnLocalRunner(true, true, .Some("localfilesystem:/tmp/adb.sock"), std.sync.Shared.share(runs_b1), std.sync.Shared.share(adb_b1), std.sync.Shared.share(emu_b1), std.sync.Shared.share(tcp_b1)) } {
+        let out = discover_all_with(cfg)
+        assert has_target_name_and_transport(out.targets.view_of(), "pixel-9", "usb")
+        assert has_target_name_and_transport(out.targets.view_of(), "pixel-8a", "avd")
+    }
+    assert std.sync.Shared.with(tcp_b1, |a| a.load(.SeqCst)) == 0u64
+    assert std.sync.Shared.with(adb_b1, |a| a.load(.SeqCst)) >= 1u64
+    assert std.sync.Shared.with(emu_b1, |a| a.load(.SeqCst)) == 0u64
+
+    // B2. TCP query failure + AVD dir missing fall back cleanly to adb and emulator -list-avds.
+    let runs_b2 = std.sync.Shared.new_atomic(0u64)
+    let adb_b2 = std.sync.Shared.new_atomic(0u64)
+    let emu_b2 = std.sync.Shared.new_atomic(0u64)
+    let tcp_b2 = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move runs_b2)
+    defer std.sync.Shared.release_atomic(move adb_b2)
+    defer std.sync.Shared.release_atomic(move emu_b2)
+    defer std.sync.Shared.release_atomic(move tcp_b2)
+    provide { FakeZeroSpawnLocalRunner(false, false, .None, std.sync.Shared.share(runs_b2), std.sync.Shared.share(adb_b2), std.sync.Shared.share(emu_b2), std.sync.Shared.share(tcp_b2)) } {
+        let out = discover_all_with(cfg)
+        assert has_target_name_and_transport(out.targets.view_of(), "pixel-9", "usb")
+        assert has_target_name_and_transport(out.targets.view_of(), "pixel-8a", "avd")
+    }
+    assert std.sync.Shared.with(tcp_b2, |a| a.load(.SeqCst)) == 2u64
+    assert std.sync.Shared.with(adb_b2, |a| a.load(.SeqCst)) >= 2u64
+    assert std.sync.Shared.with(emu_b2, |a| a.load(.SeqCst)) == 1u64
+}
+
+priv struct FakePeerCacheState {
+    cache_map: Map<str, str>
+    clock_ns: u64
+    xcrun_ssh_calls: u64
+    fast_ssh_calls: u64
+    dev_rc: u64
+    ssh_fail: bool
+    ios_timeout: bool
+    android_timeout: bool = false
+    emit_partial_on_nonzero: bool
+}
+
+priv layer FakePeerCacheRunner(
+    state: std.sync.Shared<std.sync.Mutex<FakePeerCacheState>>,
+): SharedRunner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "ssh" {
+            let script = if args.len() > 0u64 { args[args.len() - 1u64] } else { "" }
+            let is_ios = script.contains("xcrun devicectl")
+            return std.sync.Shared.with_mutex(state, |mut st| {
+                if is_ios {
+                    st.xcrun_ssh_calls += 1u64
+                    if st.ssh_fail {
+                        return CmdResult { exit_code: 255, stdout: "", stderr: "Connection refused", timed_out: false, missing: false }
+                    }
+                    if st.ios_timeout {
+                        return CmdResult { exit_code: 124, stdout: "", stderr: "timed out", timed_out: true, missing: false }
+                    }
+                    let rc = st.dev_rc
+                    let dev_table = if rc == 0u64 || st.emit_partial_on_nonzero {
+                        "Name                  Hostname   Identifier                                    State                Model                              Reality  \n-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------\nDesk's iPad                      00008030-0000000000000001 (UDID)              available (paired)   iPad (9th generation) (iPad12,1)   physical \n"
+                    } else {
+                        ""
+                    }
+                    return CmdResult {
+                        exit_code: 0,
+                        stdout: "__CRADLE_DEVICECTL__\n${dev_table}__CRADLE_DEVICECTL_RC__\n${rc}\n",
+                        stderr: "",
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                st.fast_ssh_calls += 1u64
+                if st.ssh_fail {
+                    return CmdResult { exit_code: 255, stdout: "", stderr: "Connection refused", timed_out: false, missing: false }
+                }
+                if st.android_timeout {
+                    return CmdResult { exit_code: 124, stdout: "", stderr: "timed out", timed_out: true, missing: false }
+                }
+                CmdResult {
+                    exit_code: 0,
+                    stdout: "__CRADLE_ADB__\nList of devices attached\nSERPEER01\tdevice usb:1-3 model:Pixel_9 device:tokay transport_id:1\n__CRADLE_MDNS__\nList of discovered mdns services\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            })
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0u32 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" {
+            return .Some("/priv/xdg")
+        }
+        if key == "ANDROID_AVD_HOME" {
+            return .Some("/empty/avds")
+        }
+        .None
+    }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { true }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0u8) }
+    fn now_ns() -> u64 { std.sync.Shared.with_mutex(state, |st| st.clock_ns) }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .Some("") }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(path: str) -> Option<str> {
+        std.sync.Shared.with_mutex(state, |st| st.cache_map.lookup(path))
+    }
+    fn write_private_cache(path: str, content: str) -> bool {
+        std.sync.Shared.with_mutex(state, |mut st| { st.cache_map.insert(path.clone(), content.clone()) })
+        true
+    }
+}
+
+priv fn has_target_serial(targets: [cradle_core.Target], serial: str) -> bool {
+    let i: u64 = 0u64
+    while i < targets.len() {
+        if targets[i].serial == serial {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "peer devicectl cache handles cold miss, warm hit, fresh bypass, MCP fresh, TTL expiry, nonzero partial output, iOS timeout, and unreachable peer" {
+    let cfg = cradle_core.default_config()
+    cfg.enable_sw = false
+    cfg.peers.push("mac")
+    let srv = McpServerConfig {
+        config: cfg.clone(),
+        allow_control: false,
+        auto_mux: false,
+        managed_session_socket: "",
+    }
+
+    let base_ns: u64 = 1_700_000_000_000_000_000u64
+    let st_main = std.sync.Shared.new_mutex(FakePeerCacheState {
+        cache_map: Map.new<str, str>(),
+        clock_ns: base_ns,
+        xcrun_ssh_calls: 0u64,
+        fast_ssh_calls: 0u64,
+        dev_rc: 0u64,
+        ssh_fail: false,
+        ios_timeout: false,
+        emit_partial_on_nonzero: false,
+    })
+    defer std.sync.Shared.release_mutex(move st_main)
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { FakePeerCacheRunner(st_main) } {
+            provide { Runner.FromShared } {
+                // 1. Cold call runs separate Android + iOS SSH probes and populates private cache.
+                let cold = discover_all_with_options(cfg, false)
+                assert has_target_serial(cold.targets.view_of(), "SERPEER01")
+                assert has_target_serial(cold.targets.view_of(), "00008030-0000000000000001")
+                std.sync.Shared.with_mutex(st_main, |st| {
+                    assert st.fast_ssh_calls == 1u64
+                    assert st.xcrun_ssh_calls == 1u64
+                    assert st.cache_map.len() == 1u64
+                })
+
+                // 2. Warm call within 10s hits cache and runs ONLY fast Android SSH probe (0 xcrun calls).
+                std.sync.Shared.with_mutex(st_main, |mut st| { st.clock_ns = base_ns + 5_000_000_000u64 })
+                let warm = discover_all_with_options(cfg, false)
+                assert has_target_serial(warm.targets.view_of(), "SERPEER01")
+                assert has_target_serial(warm.targets.view_of(), "00008030-0000000000000001")
+                assert warm.targets == cold.targets
+                std.sync.Shared.with_mutex(st_main, |st| {
+                    assert st.fast_ssh_calls == 2u64
+                    assert st.xcrun_ssh_calls == 1u64
+                })
+
+                // 3. --fresh bypasses cache and invokes iOS probe again.
+                let forced = discover_all_with_options(cfg, true)
+                assert has_target_serial(forced.targets.view_of(), "00008030-0000000000000001")
+                std.sync.Shared.with_mutex(st_main, |st| {
+                    assert st.fast_ssh_calls == 3u64
+                    assert st.xcrun_ssh_calls == 2u64
+                })
+
+                // 4. MCP list_devices uses warm cache by default and bypasses cache with fresh: true.
+                let .Some(mcp_warm) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\",\"arguments\":{}}}", srv) else { assert false; return }
+                assert mcp_warm.contains("00008030-0000000000000001")
+                std.sync.Shared.with_mutex(st_main, |st| {
+                    assert st.fast_ssh_calls == 4u64
+                    assert st.xcrun_ssh_calls == 2u64
+                })
+
+                let .Some(mcp_fresh) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_devices\",\"arguments\":{\"fresh\":true}}}", srv) else { assert false; return }
+                assert mcp_fresh.contains("00008030-0000000000000001")
+                std.sync.Shared.with_mutex(st_main, |st| {
+                    assert st.fast_ssh_calls == 5u64
+                    assert st.xcrun_ssh_calls == 3u64
+                })
+
+                // 5. Advancing past 10s TTL expires cache and invokes iOS probe again.
+                std.sync.Shared.with_mutex(st_main, |mut st| { st.clock_ns = base_ns + 16_000_000_000u64 })
+                let expired = discover_all_with_options(cfg, false)
+                assert has_target_serial(expired.targets.view_of(), "00008030-0000000000000001")
+                std.sync.Shared.with_mutex(st_main, |st| {
+                    assert st.fast_ssh_calls == 6u64
+                    assert st.xcrun_ssh_calls == 4u64
+                })
+
+                // 6. Unreachable peer on warm cache warns and returns 0 peer iOS targets (no ghosts).
+                std.sync.Shared.with_mutex(st_main, |mut st| { st.ssh_fail = true })
+                let down = discover_all_with_options(cfg, false)
+                assert !has_target_serial(down.targets.view_of(), "00008030-0000000000000001")
+                assert !has_target_serial(down.targets.view_of(), "SERPEER01")
+                assert down.warnings.len() >= 1u64
+                assert down.warnings[0].contains("unreachable")
+            }
+            // Same no-ghosts guarantee under parallel discovery when peer is unreachable on warm cache.
+            let down_par = discover_all_parallel_with_shared_runner(cfg, .None, false)
+            assert !has_target_serial(down_par.targets.view_of(), "00008030-0000000000000001")
+            assert !has_target_serial(down_par.targets.view_of(), "SERPEER01")
+            assert down_par.warnings.len() >= 1u64
+            assert down_par.warnings[0].contains("unreachable")
+        }
+
+        // 7. M2 regression: devicectl exits non-zero WITH partial table output -> 0 iOS targets emitted, nothing cached, Android preserved.
+        let st_fail = std.sync.Shared.new_mutex(FakePeerCacheState {
+            cache_map: Map.new<str, str>(),
+            clock_ns: base_ns,
+            xcrun_ssh_calls: 0u64,
+            fast_ssh_calls: 0u64,
+            dev_rc: 1u64,
+            ssh_fail: false,
+            ios_timeout: false,
+            emit_partial_on_nonzero: true,
+        })
+        defer std.sync.Shared.release_mutex(move st_fail)
+        provide { FakePeerCacheRunner(st_fail) } {
+            let out_seq = provide { Runner.FromShared } { discover_all_with_options(cfg, false) }
+            assert has_target_serial(out_seq.targets.view_of(), "SERPEER01")
+            assert !has_target_serial(out_seq.targets.view_of(), "00008030-0000000000000001")
+            std.sync.Shared.with_mutex(st_fail, |st| { assert st.cache_map.len() == 0u64 })
+
+            let out_par = discover_all_parallel_with_shared_runner(cfg, .None, false)
+            assert out_par.targets == out_seq.targets
+            std.sync.Shared.with_mutex(st_fail, |st| { assert st.cache_map.len() == 0u64 })
+        }
+
+        // 8. B1 regression: peer iOS probe timeout preserves peer Android targets in sequential & parallel discovery.
+        let st_to = std.sync.Shared.new_mutex(FakePeerCacheState {
+            cache_map: Map.new<str, str>(),
+            clock_ns: base_ns,
+            xcrun_ssh_calls: 0u64,
+            fast_ssh_calls: 0u64,
+            dev_rc: 0u64,
+            ssh_fail: false,
+            ios_timeout: true,
+            emit_partial_on_nonzero: false,
+        })
+        defer std.sync.Shared.release_mutex(move st_to)
+        provide { FakePeerCacheRunner(st_to) } {
+            let out_seq = provide { Runner.FromShared } { discover_all_with_options(cfg, false) }
+            assert has_target_serial(out_seq.targets.view_of(), "SERPEER01")
+            assert !has_target_serial(out_seq.targets.view_of(), "00008030-0000000000000001")
+            assert out_seq.warnings.len() == 1u64
+            assert out_seq.warnings[0].contains("iOS probe timed out")
+            std.sync.Shared.with_mutex(st_to, |st| { assert st.cache_map.len() == 0u64 })
+
+            let out_par = discover_all_parallel_with_shared_runner(cfg, .None, false)
+            assert out_par.targets == out_seq.targets
+            assert out_par.warnings == out_seq.warnings
+            std.sync.Shared.with_mutex(st_to, |st| { assert st.cache_map.len() == 0u64 })
+        }
+
+        // 9. B1 reverse symmetry: peer Android timeout + live iOS success matches across sequential & parallel discovery.
+        let st_and_to = std.sync.Shared.new_mutex(FakePeerCacheState {
+            cache_map: Map.new<str, str>(),
+            clock_ns: base_ns,
+            xcrun_ssh_calls: 0u64,
+            fast_ssh_calls: 0u64,
+            dev_rc: 0u64,
+            ssh_fail: false,
+            ios_timeout: false,
+            android_timeout: true,
+            emit_partial_on_nonzero: false,
+        })
+        defer std.sync.Shared.release_mutex(move st_and_to)
+        provide { FakePeerCacheRunner(st_and_to) } {
+            let out_seq = provide { Runner.FromShared } { discover_all_with_options(cfg, false) }
+            assert !has_target_serial(out_seq.targets.view_of(), "SERPEER01")
+            assert has_target_serial(out_seq.targets.view_of(), "00008030-0000000000000001")
+            assert out_seq.warnings.len() == 1u64
+            assert out_seq.warnings[0].contains("timed out")
+
+            std.sync.Shared.with_mutex(st_and_to, |mut st| { st.cache_map.clear() })
+            let out_par = discover_all_parallel_with_shared_runner(cfg, .None, false)
+            assert out_par.targets == out_seq.targets
+            assert out_par.warnings == out_seq.warnings
+        }
+    }
+}
+
+priv layer ControlledLiveTcpAvdSharedRunner(avd_home: str, adb_sock: str): SharedRunner needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "xcrun" && args.len() >= 3u64 && args[0] == "devicectl" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "Name                  Hostname   Identifier                                    State     Model                    Reality\n-------------------   --------   -------------------------------------------   -------   ----------------------   ---------\nSim iPhone 17                    00000000-aaaa-bbbb-cccc-111111111111 (UDID)   booted    iPhone 17 (iPhone18,3)   simulated\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "disabled in hermetic test", timed_out: false, missing: true }
+    }
+    fn spawn_detached(program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { fail err_not_installed(program) }
+    fn run_inherit(program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { fail err_not_installed(program) }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "disabled in hermetic test", timed_out: false, missing: true }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "ANDROID_AVD_HOME" { return .Some(avd_home.clone()) }
+        if key == "ADB_SERVER_SOCKET" { return .Some(adb_sock.clone()) }
+        .None
+    }
+    fn file_exists(path: str) -> bool { std.sys.Fs.exists(path) ?? false }
+    fn read_file(path: str) -> Option<str> { try { std.sys.Fs.read_text(path)? } }
+    fn list_dir(path: str) -> Vec<str> { fs_list_dir(path) }
+    fn ensure_private_dir(path: str) -> bool { fs_ensure_private_dir(path) }
+    fn write_file(path: str, content: str) fails { ProviderError } { fs_write_file_text(path, content)? }
+    fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError } { fs_write_private_file_no_clobber(path, content)? }
+    fn random_bytes(count: u64) -> Vec<u8> { sys_random_bytes(count) }
+    fn now_ns() -> u64 { std.sys.Clock.now() }
+    fn lstat_exists(path: str) -> bool { fs_lstat_exists(path) }
+    fn lstat_is_regular(path: str) -> bool { fs_lstat_is_regular(path) }
+    fn canonicalize_dir(path: str) -> Option<str> { fs_canonicalize_dir(path) }
+    fn move_file_no_clobber(src_path: str, dest_path: str) fails { ProviderError } { fs_move_file_no_clobber(src_path, dest_path)? }
+    fn remove_file_quiet(path: str) { fs_remove_file_quiet(path) }
+    fn sleep_ms(ms: u64) { std.time.sleep(std.time.millis(ms.to_i64())) }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { sys_adb_tcp_query(host, port, service_cmd, timeout_ms) }
+    fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
+    fn read_private_cache(path: str) -> Option<str> { fs_read_private_cache(path) }
+    fn write_private_cache(path: str, content: str) -> bool { fs_write_private_cache(path, content) }
+}
+
+test "discover_all_parallel matches discover_all_with with live TCP ADB, relocated AVDs, and controlled xcrun on Linux and macOS" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("cradle-par-eq-")?
+        defer { let _ = try tmp.close() }
+        let avd_dir = std.path.join(tmp.path(), "avds")
+        let relocated_dir = std.path.join(tmp.path(), "relocated-avds")
+        std.sys.Fs.create_dir_mode(avd_dir, 0o700u32)?
+        std.sys.Fs.create_dir_mode(relocated_dir, 0o700u32)?
+        let reloc_tablet = std.path.join(relocated_dir, "Pixel_Tablet.avd")
+        std.sys.Fs.create_dir_mode(reloc_tablet, 0o700u32)?
+        std.sys.Fs.create_dir_mode(std.path.join(avd_dir, "Pixel_8a.avd"), 0o700u32)?
+        std.sys.write_text(std.path.join(avd_dir, "Pixel_Tablet.ini"), "path=${reloc_tablet}\n")?
+        std.sys.write_text(std.path.join(avd_dir, "Pixel_8a.ini"), "path.rel=Pixel_8a.avd\n")?
+
+        let dev_frame = mock_adb_okay_frame("SERPAR01\tdevice usb:1-1 model:Pixel_9 device:tokay transport_id:1\nSERPAR02\tdevice usb:1-2 model:Pixel_8 device:shiba transport_id:2\n")
+        let mdns_frame = mock_adb_okay_frame("adb-SERPAR03-xyz\t_adb-tls-connect._tcp\t198.51.100.66:37777\n")
+        let port_ch = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release(move port_ch)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let stop_srv = std.sync.Shared.share(stop)
+        defer std.sync.Shared.release_atomic(move stop_srv)
+
+        let cfg = cradle_core.default_config()
+        cfg.enable_sw = false
+        cfg.wireless.push("198.51.100.77:5555")
+        cfg.aliases.insert("SERPAR01", "daily")
+
+        let seq_opt: Option<cradle_core.ListOutput> = .None
+        let par_opt: Option<cradle_core.ListOutput> = .None
+        let bound_port: u16 = 0u16
+        scope {
+            let srv = fork {
+                let l_opt: Option<std.os.Fd> = try {
+                    std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true })?
+                }
+                if move l_opt is .Some(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    let nb_lfd = (try std.sys.Net.set_nonblocking(lfd, true)) is .Ok(())
+                    let p = if nb_lfd { (try { std.sys.Net.local_port(lfd)? }).unwrap_or(0u16) } else { 0u16 }
+                    let _ = port_ch.try_send(p)
+                    if p != 0u16 {
+                        let deadline_ns = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+                        let idx: u64 = 0u64
+                        while idx < 4u64 {
+                            if accept_tcp_bounded(lfd, stop_srv, deadline_ns) is .Some(cfd) {
+                                defer std.sys.Net.close_quiet(move cfd)
+                                if (try std.sys.Net.set_nonblocking(cfd, true)) is .Err(_) {
+                                    break
+                                }
+                                if recv_adb_request_bounded(cfd, stop_srv, deadline_ns) is .Some(cmd) {
+                                    if cmd == "host:devices-l" {
+                                        let _ = send_all_bytes_bounded(cfd, std.bytes.of_str(dev_frame).view_of(), stop_srv, deadline_ns)
+                                    } else if cmd == "host:mdns:services" {
+                                        let _ = send_all_bytes_bounded(cfd, std.bytes.of_str(mdns_frame).view_of(), stop_srv, deadline_ns)
+                                    }
+                                }
+                                idx += 1u64
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                } else {
+                    let _ = port_ch.try_send(0u16)
+                }
+            }
+            bound_port = (try port_ch.recv()).unwrap_or(0u16)
+            if bound_port != 0u16 {
+                let sock = "tcp:127.0.0.1:${bound_port}"
+                provide { ControlledLiveTcpAvdSharedRunner(avd_dir.clone(), sock) } {
+                    seq_opt = .Some(provide { Runner.FromShared } { discover_all_with(cfg) })
+                    par_opt = .Some(discover_all_parallel_with_shared_runner(cfg, .None, false))
+                }
+            }
+            std.sync.Shared.with(stop, |a| a.store(true, .SeqCst))
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert bound_port != 0u16
+        let .Some(seq) = seq_opt else { assert false; return }
+        let .Some(par) = par_opt else { assert false; return }
+        assert par.targets == seq.targets
+        assert par.devices == seq.devices
+        assert par.warnings == seq.warnings
+        let expected_len: u64 = if std.os.target() is .MacOs { 7u64 } else { 6u64 }
+        assert par.targets.len() == expected_len
+        assert par.targets[0].name == "daily"
+        assert par.targets[4].name == "pixel-8a"
+        assert par.targets[5].name == "pixel-tablet"
+    }
+}
+
+priv layer BarrierMultiPeerSharedRunner(
+    b_done: std.sync.Channel<bool>,
+    c_done: std.sync.Channel<bool>,
+    enable_barriers: bool,
+    completion_order: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+): SharedRunner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "ssh" {
+            let peer = ""
+            let i: u64 = 0u64
+            while i + 1u64 < args.len() {
+                if args[i] == "--" {
+                    peer = args[i + 1u64].clone()
+                    break
+                }
+                i += 1u64
+            }
+            let script = if args.len() > 0u64 { args[args.len() - 1u64] } else { "" }
+            if script.contains("xcrun devicectl") {
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "__CRADLE_DEVICECTL__\n__CRADLE_DEVICECTL_RC__\n0\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if peer == "peer-a" {
+                if enable_barriers {
+                    let _ = std.sync.Channel.recv_timeout(c_done, 2_000_000_000u64)
+                }
+                std.sync.Shared.with_mutex(completion_order, |mut v| { v.push("peer-a") })
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "__CRADLE_ADB__\nSER_A\tdevice usb:1-1 model:Pixel_9 device:tokay transport_id:1\n__CRADLE_MDNS__\nadb-SERLAN01-00ABCD\t_adb-tls-connect._tcp\t198.51.100.55:39123\nadb-SERPEERA-001122\t_adb-tls-connect._tcp\t198.51.100.88:37777\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if peer == "peer-b" {
+                std.sync.Shared.with_mutex(completion_order, |mut v| { v.push("peer-b") })
+                if enable_barriers {
+                    let _ = b_done.try_send(true)
+                }
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "__CRADLE_ADB__\nSER_B\tdevice usb:1-1 model:Pixel_9 device:tokay transport_id:1\n__CRADLE_MDNS__\nadb-SERPEERA-001122\t_adb-tls-connect._tcp\t198.51.100.88:37777\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+            if peer == "peer-c" {
+                if enable_barriers {
+                    let _ = std.sync.Channel.recv_timeout(b_done, 2_000_000_000u64)
+                }
+                std.sync.Shared.with_mutex(completion_order, |mut v| { v.push("peer-c") })
+                if enable_barriers {
+                    let _ = c_done.try_send(true)
+                }
+                return CmdResult {
+                    exit_code: 0,
+                    stdout: "__CRADLE_ADB__\nSER_C\tdevice usb:1-1 model:Pixel_9 device:tokay transport_id:1\n__CRADLE_MDNS__\n",
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0u32 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn adb_tcp_query(_host: str, _port: u16, service_cmd: str, _timeout_ms: u64) -> Option<str> {
+        if service_cmd == "host:devices-l" {
+            return .Some("")
+        }
+        if service_cmd == "host:mdns:services" {
+            return .Some("adb-SERLAN01-00ABCD\t_adb-tls-connect._tcp\t198.51.100.55:39123\n")
+        }
+        .None
+    }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+test "production discover_all_parallel handles out-of-order multi-peer completion and canonical peer mDNS deduplication" {
+    let cfg = cradle_core.default_config()
+    cfg.enable_sw = false
+    cfg.peers.push("peer-a")
+    cfg.peers.push("peer-b")
+    cfg.peers.push("peer-c")
+
+    let b_done = std.sync.Channel.new<bool>(1)
+    let c_done = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move b_done)
+    defer std.sync.Channel.release(move c_done)
+    let seq_order = std.sync.Shared.new_mutex(Vec.new<str>())
+    let par_order = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move seq_order)
+    defer std.sync.Shared.release_mutex(move par_order)
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seq_out = provide { BarrierMultiPeerSharedRunner(b_done, c_done, false, seq_order) } {
+            provide { Runner.FromShared } { discover_all_with(cfg) }
+        }
+        let par_out = provide { BarrierMultiPeerSharedRunner(b_done, c_done, true, par_order) } {
+            discover_all_parallel_with_shared_runner(cfg, .None, false)
+        }
+
+        // Verify peer workers actually finished out-of-order (peer-b -> peer-c -> peer-a).
+        std.sync.Shared.with_mutex(par_order, |v| {
+            assert v.len() == 3u64
+            assert v[0] == "peer-b"
+            assert v[1] == "peer-c"
+            assert v[2] == "peer-a"
+        })
+
+        // Output MUST match sequential HEAD order identically (including mDNS dedup against local & earlier peers).
+        assert par_out.targets == seq_out.targets
+        assert par_out.devices == seq_out.devices
+        assert par_out.warnings == seq_out.warnings
+
+        // Expected canonical targets:
+        // [0] local mDNS 198.51.100.55:39123 (peer-a's duplicate of this endpoint is deduplicated!)
+        // [1] peer-a SER_A -> pixel-9
+        // [2] peer-a mDNS 198.51.100.88:37777 (peer-b's duplicate of this endpoint is deduplicated!)
+        // [3] peer-b SER_B -> pixel-9-2
+        // [4] peer-c SER_C -> pixel-9-3
+        assert par_out.targets.len() == 5u64
+        assert par_out.targets[0].peer == ""
+        assert par_out.targets[0].serial == "198.51.100.55:39123"
+        assert par_out.targets[1].peer == "peer-a"
+        assert par_out.targets[1].name == "pixel-9"
+        assert par_out.targets[2].peer == "peer-a"
+        assert par_out.targets[2].serial == "198.51.100.88:37777"
+        assert par_out.targets[3].peer == "peer-b"
+        assert par_out.targets[3].name == "pixel-9-2"
+        assert par_out.targets[4].peer == "peer-c"
+        assert par_out.targets[4].name == "pixel-9-3"
+    }
+}
+
+priv layer ControlledDoctorSharedRunner: SharedRunner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" {
+            return CmdResult { exit_code: 0, stdout: "Android Debug Bridge version 1.0.41\n", stderr: "", timed_out: false, missing: false }
+        }
+        if program == "hydraulics" && args.len() >= 1u64 && args[0] == "--version" {
+            return CmdResult { exit_code: 0, stdout: "hydraulics 0.2.0\n", stderr: "", timed_out: false, missing: false }
+        }
+        if program == "hydraulics" && args.len() >= 2u64 && args[0] == "doctor" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"version\":\"hydraulics 0.2.0\",\"platform\":\"linux\",\"server_jar\":{\"found\":true,\"path\":\"/opt/hydraulics-server.jar\",\"sha256\":\"aa\",\"abis\":[\"arm64-v8a\"]},\"adb_endpoint\":\"127.0.0.1:5037\",\"adb_reachable\":true,\"direct_usb\":{\"ok\":true,\"libusb\":true,\"adb_devices\":0,\"error\":\"\"},\"sessions_dir\":\"/tmp/s\"}\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "ssh" {
+            let peer = ""
+            let i: u64 = 0u64
+            while i + 1u64 < args.len() {
+                if args[i] == "--" {
+                    peer = args[i + 1u64].clone()
+                    break
+                }
+                i += 1u64
+            }
+            if peer == "mac" {
+                return CmdResult { exit_code: 0, stdout: "ok", stderr: "", timed_out: false, missing: false }
+            }
+            return CmdResult { exit_code: 255, stdout: "", stderr: "unreachable host", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_program: str, move _args: Vec<str>) -> u32 fails { ProviderError } { 0u32 }
+    fn run_inherit(_program: str, move _args: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_program: str, move _args: Vec<str>, _out_path: str, _timeout_ms: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "not found", timed_out: false, missing: true }
+    }
+    fn env_var(_key: str) -> Option<str> { .None }
+    fn file_exists(_path: str) -> bool { false }
+    fn read_file(_path: str) -> Option<str> { .None }
+    fn list_dir(_path: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_path: str) -> bool { false }
+    fn write_file(_path: str, _content: str) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(_path: str, _content: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn lstat_exists(_path: str) -> bool { false }
+    fn lstat_is_regular(_path: str) -> bool { false }
+    fn canonicalize_dir(_path: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_src_path: str, _dest_path: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_path: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn adb_tcp_query(_host: str, _port: u16, _service_cmd: str, _timeout_ms: u64) -> Option<str> { .None }
+    fn list_avd_inis(_dir_path: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_path: str) -> Option<str> { .None }
+    fn write_private_cache(_path: str, _content: str) -> bool { false }
+}
+
+test "run_doctor_parallel matches run_doctor canonical ordering" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { ControlledDoctorSharedRunner } {
+            let cfg = cradle_core.default_config()
+            cfg.enable_sw = false
+            cfg.peers.push("mac")
+            cfg.peers.push("down-box")
+            let doc_seq = provide { Runner.FromShared } { run_doctor(cfg) }
+            let doc_par = run_doctor_parallel_with_shared_runner(cfg)
+            assert doc_par.ok == doc_seq.ok
+            assert doc_par.ok
+            assert doc_par.peers.len() == 2u64
+            assert doc_seq.peers.len() == 2u64
+            assert doc_par.peers[0].peer == "mac"
+            assert doc_par.peers[0].reachable
+            assert doc_par.peers[1].peer == "down-box"
+            assert !doc_par.peers[1].reachable
+            assert doc_par.tools.len() == doc_seq.tools.len()
+            assert doc_par.tools.len() >= 9u64
+            let i: u64 = 0u64
+            while i < doc_seq.tools.len() {
+                assert doc_par.tools[i].name == doc_seq.tools[i].name
+                assert doc_par.tools[i].available == doc_seq.tools[i].available
+                i += 1u64
+            }
+            assert doc_par.tools[0].name == "adb"
+            assert doc_par.tools[1].name == "hydraulics"
+            assert doc_par.tools[2].name == "emulator"
+            assert doc_par.tools[3].name == "xcrun"
+            assert doc_par.tools[4].name == "sw"
+            assert doc_par.tools[5].name == "ios-pilot"
+            assert doc_par.tools[6].name == "shelf"
+            assert doc_par.tools[7].name == "direct-usb"
+        }
+    }
 }

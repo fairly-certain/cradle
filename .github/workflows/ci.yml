@@ -62,6 +62,9 @@ jobs:
       - name: Fetch locked packages
         run: blood pkg fetch
 
+      # Hosted ubuntu-latest runs `blood check --all-errors` and `blood lint` across the entire
+      # workspace (including `cradle_gui`), while `cradle_gui` runtime tests depend on `wgpu-native`
+      # and execute on macOS CI and Boat.
       - name: Check, lint, and test core + CLI
         run: |
           blood check --all-errors

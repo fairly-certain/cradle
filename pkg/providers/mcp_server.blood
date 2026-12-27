@@ -206,7 +206,7 @@ priv fn run_managed_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToo
         .Err((kind, msg)) => return cradle_core.format_mcp_tool_error(id, kind, msg),
     }
     match call {
-        .ListDevices { raw } => {
+        .ListDevices { raw, .. } => {
             let out = cradle_core.managed_session_to_list_output(info)
             let body = if raw {
                 std.json.encode(out)
@@ -272,8 +272,8 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
 
     try {
         match call {
-            .ListDevices { raw } => {
-                let out = discover_all_with(srv.config)
+            .ListDevices { raw, fresh } => {
+                let out = discover_all_with_options(srv.config, fresh)
                 let body = if raw {
                     std.json.encode(out)
                 } else {
@@ -693,13 +693,26 @@ pub fn handle_mcp_message(raw_json: str, srv: McpServerConfig) -> Option<str> ne
     }
 }
 
-/// Live stdio variant of `handle_mcp_message` that executes `fleet_run` with bounded
-/// OS-thread parallelism via `run_fleet_parallel` while reusing `handle_mcp_message` for all other tools.
+/// Live stdio variant of `handle_mcp_message` that executes `list_devices` (via
+/// `discover_all_parallel_fresh`) and `fleet_run` (via `run_fleet_parallel`) with bounded
+/// OS-thread parallelism while reusing `handle_mcp_message` for all other tools.
 pub fn handle_mcp_message_parallel(
     raw_json: str,
     srv: McpServerConfig,
-) -> Option<str> needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) -> Option<str> needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
     match cradle_core.parse_mcp_request(raw_json) {
+        .ToolsCall { id, call: .ListDevices { raw, fresh } } => {
+            if !srv.managed_session_socket.is_empty() {
+                return .Some(run_managed_mcp_tool(id, .ListDevices { raw, fresh }, srv))
+            }
+            let out = discover_all_parallel_fresh(srv.config, fresh)
+            let body = if raw {
+                std.json.encode(out)
+            } else {
+                std.json.encode(McpDevicesOnlyOutput { devices: out.devices, warnings: out.warnings })
+            }
+            .Some(cradle_core.format_mcp_tool_ok(id, body))
+        }
         .ToolsCall { id, call: .FleetRun { op, targets, select_all, concurrency, compact, package_name, out_dir, flow_file, flow_json, logcat, capture_on_error, no_fallback_coords, timeout_ms, force, dry_run } } => {
             if !srv.managed_session_socket.is_empty() {
                 return .Some(cradle_core.format_mcp_tool_error(

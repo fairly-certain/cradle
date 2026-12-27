@@ -1,0 +1,283 @@
+namespace cradle_core
+
+fn bench_adb_devices_fixture() -> str {
+    """
+List of devices attached
+* daemon not running; starting now at tcp:5037
+* daemon started successfully
+SERUSB01               device usb:1-2 product:panther model:Pixel_9 device:panther transport_id:1
+adb-SERUSB01-00S9VW._adb-tls-connect._tcp device product:panther model:Pixel_9 device:panther transport_id:2
+198.51.100.42:37891    device product:OP594DL1 model:OnePlus_12 device:OP594DL1 transport_id:3
+emulator-5554          device product:sdk_gphone64_x86_64 model:Pixel_Tablet_API_35 device:emu64xa transport_id:4
+SERUSB02               unauthorized usb:1-4 transport_id:5
+"""
+}
+
+fn bench_devicectl_fixture() -> str {
+    """
+Name                  Hostname                         Identifier                                    State                Model                              Reality
+-------------------   ------------------------------   -------------------------------------------   ------------------   --------------------------------   ---------
+Sim iPhone 17                                          00000000-1111-2222-3333-444444444444 (UDID)   shutdown             iPhone 17 (iPhone18,3)             simulated
+Sim iPad Pro 13                                        00000000-1111-2222-3333-555555555555 (UDID)   booted               iPad Pro 13 (iPad16,6)             simulated
+Desk’s iPhone         desk-iphone.coredevice.local     00008130-0000000000000001 (UDID)              available (paired)   iPhone 15 Pro (iPhone16,1)         physical
+Lab’s iPad            lab-ipad.coredevice.local        00008030-0000000000000002 (UDID)              connected            iPad (9th generation) (iPad12,1)   physical
+QA iPhone 12          qa-iphone.coredevice.local       00008101-0000000000000003 (UDID)              unavailable          iPhone 12 (iPhone13,2)             physical
+"""
+}
+
+priv fn bench_append_targets(mut dst: Vec<Target>, src: [Target]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst.push(src[i].clone())
+        i += 1u64
+    }
+}
+
+fn bench_aliases_fixture() -> Map<str, str> {
+    let aliases = Map.new<str, str>()
+    aliases.insert("SERUSB01", "Pixel 9")
+    aliases.insert("00008130-0000000000000001", "Desk iPhone")
+    aliases.insert("00008030-0000000000000002", "Lab iPad")
+    aliases
+}
+
+fn bench_targets_fixture(aliases: Map<str, str>) -> Vec<Target> {
+    let local_ios_raw = """
+Name                  Hostname   Identifier                                    State     Model                    Reality
+-------------------   --------   -------------------------------------------   -------   ----------------------   ---------
+Local Sim iPhone 17              00000000-aaaa-bbbb-cccc-111111111111 (UDID)   booted    iPhone 17 (iPhone18,3)   simulated
+"""
+    let peer_ios_raw = """
+Name                  Hostname                       Identifier                                    State                Model                              Reality
+-------------------   ----------------------------   -------------------------------------------   ------------------   --------------------------------   ---------
+Peer Sim iPhone 17                                   00000000-1111-2222-3333-444444444444 (UDID)   booted               iPhone 17 (iPhone18,3)             simulated
+Desk’s iPhone         desk-iphone.coredevice.local   00008130-0000000000000001 (UDID)              available (paired)   iPhone 15 Pro (iPhone16,1)         physical
+Lab’s iPad            lab-ipad.coredevice.local      00008030-0000000000000002 (UDID)              connected            iPad (9th generation) (iPad12,1)   physical
+"""
+    let sw_raw = r#"{"sessions":[{"platform":"android","target":"qa-box","provider":"boat-android-emu","emulators":[{"id":"emu-5554","platform":"android","serial":"emulator-5554","state":"ready","controller":"idle","app_package":"com.example.app"}]}]}"#
+
+    let targets = parse_adb_devices(bench_adb_devices_fixture(), "", "")
+    let avds = parse_avd_list("Pixel_8a\nPixel_Tablet\n")
+    let local_ios = parse_devicectl_table(local_ios_raw, "")
+    let peer_ios = parse_devicectl_table(peer_ios_raw, "mac")
+    let sw_targets = parse_sw_mobile_status(sw_raw)
+
+    bench_append_targets(mut targets, avds.view_of())
+    bench_append_targets(mut targets, local_ios.view_of())
+    bench_append_targets(mut targets, peer_ios.view_of())
+    bench_append_targets(mut targets, sw_targets.view_of())
+
+    apply_aliases(mut targets, aliases)
+    assign_unique_slugs(mut targets)
+    targets
+}
+
+fn bench_mcp_requests_fixture() -> Vec<str> {
+    let reqs: Vec<str> = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_devices","arguments":{"raw":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"act","arguments":{"target":"pixel-9","route":"usb","action":"fill","id":"com.example.app:id/email","text_contains":"Email","clickable":true,"enabled":true,"value":"user@example.com","max_scrolls":3,"direction":"down"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"screenshot","arguments":{"target":"pixel-9","route":"usb","out_path":"/tmp/cradle-shot.png","format":"png","max_size":1080,"annotate":true,"diff_against":"/tmp/prev-shot.png","diff_threshold":0.02}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_batch","arguments":{"target":"pixel-9","steps":[{"op":"launch","package":"com.example.app"},{"op":"wait","mode":"idle"},{"op":"semantic","action":"tap","text":"Continue"},{"op":"text","text":"hello"},{"op":"key","key":"enter"},{"op":"shot","format":"png"}],"capture_on_error":true,"timeout_ms":15000,"dry_run":true}}}"#,
+    ]
+    reqs
+}
+
+fn bench_replay_flow_fixture() -> str {
+    r#"{"version":1,"name":"onboarding-smoke","steps":[{"op":"launch","package":"com.example.app","force_stop":true},{"op":"wait_for","activity":"MainActivity","timeout_ms":5000},{"op":"tap","selector":{"resource_id":"com.example.app:id/login_btn","clickable":true},"fallback_ratio":[0.5,0.8]},{"op":"fill","selector":{"resource_id":"com.example.app:id/email","enabled":true},"value":"tester@example.com","clear":true},{"op":"scroll_to","selector":{"text_contains":"Accept terms"},"direction":"down","max_scrolls":5},{"op":"wait_idle","quiet_ms":150,"timeout_ms":3000},{"op":"assert_present","selector":{"text":"Dashboard","role":"heading"},"timeout_ms":4000},{"op":"key","key":"KEYCODE_BACK"},{"op":"open","url":"https://example.com/profile"},{"op":"assert_gone","selector":{"text":"Loading"},"timeout_ms":2000}]}"#
+}
+
+priv fn bench_fold_u64(acc: u64, v: u64) -> u64 {
+    acc.wrapping_mul(0x9e3779b97f4a7c15u64).wrapping_add(v)
+}
+
+priv fn bench_fold_str(acc: u64, s: str) -> u64 {
+    let bytes: [u8] = s
+    let h = bench_fold_u64(acc, bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = h.wrapping_mul(1099511628211u64) ^ bytes[i].to_u64()
+        i += 1u64
+    }
+    h
+}
+
+priv fn bench_fold_targets(acc: u64, targets: [Target]) -> u64 {
+    let h = bench_fold_u64(acc, targets.len())
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let t = targets[i]
+        h = bench_fold_str(h, t.name)
+        h = bench_fold_str(h, t.serial)
+        h = bench_fold_str(h, t.transport)
+        h = bench_fold_str(h, t.state)
+        h = bench_fold_str(h, t.model)
+        h = bench_fold_str(h, t.hardware_id)
+        h = bench_fold_u64(h, t.capabilities.len())
+        i += 1u64
+    }
+    h
+}
+
+priv fn bench_fold_devices(acc: u64, devices: [Device]) -> u64 {
+    let h = bench_fold_u64(acc, devices.len())
+    let i: u64 = 0u64
+    while i < devices.len() {
+        let d = devices[i]
+        h = bench_fold_str(h, d.id)
+        h = bench_fold_str(h, d.title)
+        h = bench_fold_u64(h, d.routes.len())
+        let r: u64 = 0u64
+        while r < d.routes.len() {
+            h = bench_fold_str(h, d.routes[r].serial)
+            h = bench_fold_u64(h, d.routes[r].target)
+            r += 1u64
+        }
+        i += 1u64
+    }
+    h
+}
+
+priv fn bench_fold_mcp_call(acc: u64, call: McpToolCall) -> u64 {
+    let h = bench_fold_str(acc, mcp_tool_name(call))
+    match call {
+        .ListDevices { raw, fresh } => {
+            bench_fold_u64(h, (if raw { 1u64 } else { 0u64 }) | (if fresh { 2u64 } else { 0u64 }))
+        }
+        .Act { target, route, options } => {
+            let h1 = bench_fold_str(bench_fold_str(bench_fold_str(h, target), route), options.action)
+            let h2 = bench_fold_str(bench_fold_str(h1, options.selector.resource_id), options.selector.text_contains)
+            let val = options.value ?? ""
+            let h3 = bench_fold_str(bench_fold_str(h2, val), options.direction)
+            bench_fold_u64(h3, options.max_scrolls.to_u64())
+        }
+        .Screenshot { target, route, out_path, options } => {
+            let h1 = bench_fold_str(bench_fold_str(bench_fold_str(h, target), route), out_path)
+            let h2 = bench_fold_str(bench_fold_str(h1, options.format), options.diff_against)
+            bench_fold_u64(h2, options.max_size.to_u64() * 2u64 + (if options.annotate { 1u64 } else { 0u64 }))
+        }
+        .RunBatch { target, steps_json, capture_on_error, timeout_ms, dry_run, .. } => {
+            let h1 = bench_fold_str(bench_fold_str(h, target), steps_json)
+            let flags = (if capture_on_error { 1u64 } else { 0u64 }) | (if dry_run { 2u64 } else { 0u64 })
+            bench_fold_u64(bench_fold_u64(h1, timeout_ms.to_u64()), flags)
+        }
+        _ => h
+    }
+}
+
+pub fn bench_parse_adb_devices(mut b: std.perf.Bencher) -> u64 {
+    let fixture = bench_adb_devices_fixture()
+    let acc: u64 = 0u64
+    while b.step() {
+        let targets = parse_adb_devices(fixture, "", "")
+        acc = bench_fold_targets(acc, targets.view_of())
+    }
+    acc.black_box()
+}
+
+pub fn bench_parse_devicectl_table(mut b: std.perf.Bencher) -> u64 {
+    let fixture = bench_devicectl_fixture()
+    let acc: u64 = 0u64
+    while b.step() {
+        let targets = parse_devicectl_table(fixture, "mac")
+        acc = bench_fold_targets(acc, targets.view_of())
+    }
+    acc.black_box()
+}
+
+pub fn bench_group_devices(mut b: std.perf.Bencher) -> u64 {
+    let aliases = bench_aliases_fixture()
+    let targets = bench_targets_fixture(aliases)
+    let acc: u64 = 0u64
+    while b.step() {
+        let devices = group_devices(targets.view_of(), aliases)
+        acc = bench_fold_devices(acc, devices.view_of())
+    }
+    acc.black_box()
+}
+
+pub fn bench_resolve_target_with_route(mut b: std.perf.Bencher) -> u64 {
+    let aliases = bench_aliases_fixture()
+    let targets = bench_targets_fixture(aliases)
+    let devices = group_devices(targets.view_of(), aliases)
+    let list = ListOutput { devices, targets, warnings: [] }
+    let queries: Vec<str> = ["pixel-9", "pixel-9", "SERUSB01", "desk-iphone", "lab-ipad", "SERUSB01"]
+    let routes: Vec<str> = ["", "wifi", "", "mac", "", "usb"]
+    let acc: u64 = 0u64
+    while b.step() {
+        let i: u64 = 0u64
+        while i < queries.len() {
+            match try resolve_target_with_route(list, queries[i], routes[i]) {
+                .Ok(t) => {
+                    acc = bench_fold_str(bench_fold_str(bench_fold_str(acc, t.name), t.serial), t.transport)
+                }
+                .Err(_) => ()
+            }
+            i += 1u64
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_parse_mcp_request(mut b: std.perf.Bencher) -> u64 {
+    let reqs = bench_mcp_requests_fixture()
+    let acc: u64 = 0u64
+    while b.step() {
+        let i: u64 = 0u64
+        while i < reqs.len() {
+            match parse_mcp_request(reqs[i]) {
+                .ToolsCall { call, .. } => acc = bench_fold_mcp_call(acc, call)
+                .Initialize { .. } => acc = bench_fold_u64(acc, 1u64)
+                .Ping { .. } => acc = bench_fold_u64(acc, 2u64)
+                .ToolsList { .. } => acc = bench_fold_u64(acc, 3u64)
+                .NoReply => acc = bench_fold_u64(acc, 4u64)
+                .Error { .. } => ()
+            }
+            i += 1u64
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_format_mcp_tools_list(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let json = format_mcp_tools_list_result(.Int(1i64))
+        acc = bench_fold_str(acc, json)
+    }
+    acc.black_box()
+}
+
+pub fn bench_validate_replay_flow(mut b: std.perf.Bencher) -> u64 {
+    let flow = bench_replay_flow_fixture()
+    let acc: u64 = 0u64
+    while b.step() {
+        match validate_replay_flow_json(flow) {
+            .Ok(summary) => {
+                let flags = if summary.has_mutations { 1u64 } else { 0u64 }
+                acc = bench_fold_u64(bench_fold_str(acc, summary.name), summary.steps_count * 2u64 + flags)
+            }
+            .Err(_) => ()
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_qr_encode(mut b: std.perf.Bencher) -> u64 {
+    let payload = build_adb_qr_payload("ADB_WIFI_a1b2c3d4", "CradlePair99")
+    let acc: u64 = 0u64
+    while b.step() {
+        match try encode_qr_v3_l(payload) {
+            .Ok(qr) => {
+                let h = bench_fold_u64(acc, qr.size)
+                let i: u64 = 0u64
+                while i < qr.modules.len() {
+                    h = h.wrapping_mul(1099511628211u64) ^ (if qr.modules[i] { 0x5au64 } else { 0xa5u64 })
+                    i += 1u64
+                }
+                acc = h
+            }
+            .Err(_) => ()
+        }
+    }
+    acc.black_box()
+}

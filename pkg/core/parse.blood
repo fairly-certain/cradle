@@ -1,11 +1,12 @@
 namespace cradle_core
 
 pub fn slugify(raw: str) -> str {
+    let bytes: [u8] = raw
     let out = std.bytes.Bytes.new()
     let prev_dash = true
     let i: u64 = 0
-    while i < raw.len() {
-        let b = raw.byte(i)
+    while i < bytes.len() {
+        let b = bytes[i]
         let is_upper = b >= 65 && b <= 90
         let is_lower = b >= 97 && b <= 122
         let is_digit = b >= 48 && b <= 57
@@ -32,15 +33,16 @@ pub fn slugify(raw: str) -> str {
 }
 
 fn split_ws(line: str) -> Vec<str> {
+    let bytes: [u8] = line
     let parts = Vec.new<str>()
-    let n = line.len()
+    let n = bytes.len()
     let i: u64 = 0
     while i < n {
-        while i < n && (line.byte(i) == 32 || line.byte(i) == 9 || line.byte(i) == 13) {
+        while i < n && (bytes[i] == 32 || bytes[i] == 9 || bytes[i] == 13) {
             i += 1
         }
         let start = i
-        while i < n && line.byte(i) != 32 && line.byte(i) != 9 && line.byte(i) != 13 {
+        while i < n && bytes[i] != 32 && bytes[i] != 9 && bytes[i] != 13 {
             i += 1
         }
         if i > start {
@@ -210,6 +212,27 @@ pub fn parse_adb_devices(output: str, location: str, peer_host: str) -> Vec<Targ
     targets
 }
 
+priv fn avd_name_to_target(name: str) -> Target {
+    let caps = Vec.new<str>()
+    caps.push("boot")
+    caps.push("mirror")
+    let limits = Vec.new<str>()
+    limits.push("stopped AVD; boot before logs/open/routes")
+    Target {
+        name: slugify(name),
+        serial: name.clone(),
+        platform: "android",
+        location: "local-avd",
+        transport: "avd",
+        state: "stopped",
+        owner: "idle",
+        model: name.replace("_", " "),
+        peer: "",
+        capabilities: caps,
+        limitations: limits,
+    }
+}
+
 pub fn parse_avd_list(output: str) -> Vec<Target> {
     let targets = Vec.new<Target>()
     let lines = output.lines()
@@ -222,24 +245,20 @@ pub fn parse_avd_list(output: str) -> Vec<Target> {
             && !line.starts_with("ERROR")
             && !line.contains(" ")
         {
-            let caps = Vec.new<str>()
-            caps.push("boot")
-            caps.push("mirror")
-            let limits = Vec.new<str>()
-            limits.push("stopped AVD; boot before logs/open/routes")
-            targets.push(Target {
-                name: slugify(line),
-                serial: line.clone(),
-                platform: "android",
-                location: "local-avd",
-                transport: "avd",
-                state: "stopped",
-                owner: "idle",
-                model: line.replace("_", " "),
-                peer: "",
-                capabilities: caps,
-                limitations: limits,
-            })
+            targets.push(avd_name_to_target(line))
+        }
+        i += 1
+    }
+    targets
+}
+
+pub fn avd_names_to_targets(names: [str]) -> Vec<Target> {
+    let targets = Vec.new<Target>()
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names[i]
+        if is_valid_avd_name(name) {
+            targets.push(avd_name_to_target(name))
         }
         i += 1
     }
