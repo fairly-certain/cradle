@@ -176,6 +176,29 @@ priv fn resolve_confined_mcp_dir(raw_path: str, field_name: str, canonical_root:
     .Ok(resolved)
 }
 
+priv fn fetch_managed_session_info(socket_path: str) -> Result<cradle_core.ManagedSessionInfo, (str, str)> needs { Runner } {
+    if !cradle_core.is_valid_managed_session_socket(socket_path) {
+        return .Err(("SessionUnavailable", "configured managed session socket path is invalid"))
+    }
+    let info_raw = match Runner.unix_roundtrip_bounded(
+        socket_path,
+        cradle_core.MANAGED_SESSION_INFO_REQ,
+        cradle_core.MANAGED_SESSION_INFO_TIMEOUT_MS,
+        cradle_core.MANAGED_SESSION_MAX_REPLY_BYTES,
+    ) {
+        .Ok(raw) => raw
+        .Err("ReplyTooLarge") => return .Err((
+            "SessionReplyTooLarge",
+            "managed session reply exceeded maximum allowed size",
+        ))
+        .Err(_) => return .Err((
+            "SessionUnavailable",
+            "managed session socket unavailable or timed out",
+        ))
+    }
+    cradle_core.parse_managed_session_info(info_raw)
+}
+
 priv fn run_managed_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, srv: McpServerConfig) -> str needs { Runner } {
     if call is .FleetRun { .. } {
         return cradle_core.format_mcp_tool_error(
@@ -184,32 +207,7 @@ priv fn run_managed_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToo
             "fleet_run is disabled in managed session mode; operate only on the single leased device",
         )
     }
-    if !cradle_core.is_valid_managed_session_socket(srv.managed_session_socket) {
-        return cradle_core.format_mcp_tool_error(
-            id,
-            "SessionUnavailable",
-            "configured managed session socket path is invalid",
-        )
-    }
-    let info_raw = match Runner.unix_roundtrip_bounded(
-        srv.managed_session_socket,
-        cradle_core.MANAGED_SESSION_INFO_REQ,
-        cradle_core.MANAGED_SESSION_INFO_TIMEOUT_MS,
-        cradle_core.MANAGED_SESSION_MAX_REPLY_BYTES,
-    ) {
-        .Ok(raw) => raw
-        .Err("ReplyTooLarge") => return cradle_core.format_mcp_tool_error(
-            id,
-            "SessionReplyTooLarge",
-            "managed session reply exceeded maximum allowed size",
-        )
-        .Err(_) => return cradle_core.format_mcp_tool_error(
-            id,
-            "SessionUnavailable",
-            "managed session socket unavailable or timed out",
-        )
-    }
-    let info = match cradle_core.parse_managed_session_info(info_raw) {
+    let info = match fetch_managed_session_info(srv.managed_session_socket) {
         .Ok(parsed) => parsed
         .Err((kind, msg)) => return cradle_core.format_mcp_tool_error(id, kind, msg),
     }
@@ -693,9 +691,28 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
 pub fn handle_mcp_message(raw_json: str, srv: McpServerConfig) -> Option<str> needs { Runner } {
     match cradle_core.parse_mcp_request(raw_json) {
         .NoReply => .None
-        .Initialize { id, protocol_version } => .Some(cradle_core.format_mcp_initialize_result(id, protocol_version))
+        .Initialize { id, protocol_version } => {
+            if srv.managed_session_socket.is_empty() {
+                return .Some(cradle_core.format_mcp_initialize_result(id, protocol_version))
+            }
+            match fetch_managed_session_info(srv.managed_session_socket) {
+                .Ok(info) => {
+                    let instructions = cradle_core.format_managed_mcp_instructions(info, srv.allow_control)
+                    .Some(cradle_core.format_mcp_initialize_result_with_instructions(id, protocol_version, instructions))
+                }
+                .Err((kind, msg)) => .Some(cradle_core.format_jsonrpc_error(id, cradle_core.JSONRPC_INTERNAL_ERROR, "$kind: $msg")),
+            }
+        }
         .Ping { id } => .Some(cradle_core.format_mcp_empty_result(id))
-        .ToolsList { id } => .Some(cradle_core.format_mcp_tools_list_result(id))
+        .ToolsList { id } => {
+            if srv.managed_session_socket.is_empty() {
+                return .Some(cradle_core.format_mcp_tools_list_result(id))
+            }
+            match fetch_managed_session_info(srv.managed_session_socket) {
+                .Ok(info) => .Some(cradle_core.format_managed_mcp_tools_list_result(id, info, srv.allow_control)),
+                .Err((kind, msg)) => .Some(cradle_core.format_jsonrpc_error(id, cradle_core.JSONRPC_INTERNAL_ERROR, "$kind: $msg")),
+            }
+        }
         .ToolsCall { id, call } => .Some(run_mcp_tool(id, call, srv))
         .Error { id, code, message } => .Some(cradle_core.format_jsonrpc_error(id, code, message))
     }

@@ -2154,6 +2154,33 @@ pub fn format_mcp_initialize_result(id: JsonRpcId, protocol_version: str) -> str
     w.finish()
 }
 
+pub fn format_mcp_initialize_result_with_instructions(
+    id: JsonRpcId,
+    protocol_version: str,
+    instructions: str,
+) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        write_jsonrpc_id(mut w, id)
+        w.field_object("result") { mut w =>
+            w.field_str("protocolVersion", protocol_version)
+            w.field_object("capabilities") { mut w =>
+                w.field_object("tools") { _ => () }
+            }
+            w.field_object("serverInfo") { mut w =>
+                w.field_str("name", "cradle")
+                w.field_str("version", version())
+            }
+            let clean = sanitize_mcp_instruction_field(instructions)
+            if !clean.is_empty() {
+                w.field_str("instructions", clean)
+            }
+        }
+    }
+    w.finish()
+}
+
 pub fn format_mcp_empty_result(id: JsonRpcId) -> str {
     let w = std.json.Writer.new()
     w.object { mut w =>
@@ -2254,6 +2281,244 @@ priv fn write_tool_common_mut_props(mut w: std.json.Writer) {
     write_prop_bool(mut w, "dry_run", "Preview the command without executing on device (default false)")
 }
 
+priv fn write_tool_list_devices(mut w: std.json.Writer) {
+    w.object { mut w =>
+        w.field_str("name", "list_devices")
+        w.field_str("description", "Discover deduplicated local, wireless, sw, and peer mobile devices")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_prop_bool(mut w, "raw", "Include raw ungrouped target entries alongside devices")
+                write_prop_bool(mut w, "fresh", "Bypass short-lived peer iOS discovery cache and force live remote probe")
+            }
+            w.field_bool("additionalProperties", false)
+        }
+    }
+}
+
+priv fn write_tool_device_info(mut w: std.json.Writer) {
+    w.object { mut w =>
+        w.field_str("name", "device_info")
+        w.field_str("description", "Read detailed device metadata via hydraulics daemon or cradle describe")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                write_prop_str(mut w, "route", "Optional transport route filter")
+            }
+            let req: Vec<str> = ["target"]
+            write_required_array(mut w, req.view_of())
+            w.field_bool("additionalProperties", false)
+        }
+    }
+}
+
+priv fn write_tool_tap(mut w: std.json.Writer) {
+    w.object { mut w =>
+        w.field_str("name", "tap")
+        w.field_str("description", "Tap screen coordinates (requires --allow-control or dry_run)")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                write_prop_int_range(mut w, "x", "Non-negative X coordinate", 0i64, std.i32.MAX.to_i64())
+                write_prop_int_range(mut w, "y", "Non-negative Y coordinate", 0i64, std.i32.MAX.to_i64())
+                write_tool_common_mut_props(mut w)
+            }
+            let req: Vec<str> = ["target", "x", "y"]
+            write_required_array(mut w, req.view_of())
+            w.field_bool("additionalProperties", false)
+        }
+    }
+}
+
+priv fn write_tool_swipe(mut w: std.json.Writer) {
+    w.object { mut w =>
+        w.field_str("name", "swipe")
+        w.field_str("description", "Swipe between coordinates (requires --allow-control or dry_run)")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                write_prop_int_range(mut w, "x1", "Start X coordinate", 0i64, std.i32.MAX.to_i64())
+                write_prop_int_range(mut w, "y1", "Start Y coordinate", 0i64, std.i32.MAX.to_i64())
+                write_prop_int_range(mut w, "x2", "End X coordinate", 0i64, std.i32.MAX.to_i64())
+                write_prop_int_range(mut w, "y2", "End Y coordinate", 0i64, std.i32.MAX.to_i64())
+                write_prop_int_range(mut w, "duration_ms", "Swipe duration in milliseconds (default 300)", 1i64, 5000i64)
+                write_tool_common_mut_props(mut w)
+            }
+            let req: Vec<str> = ["target", "x1", "y1", "x2", "y2"]
+            write_required_array(mut w, req.view_of())
+            w.field_bool("additionalProperties", false)
+        }
+    }
+}
+
+priv fn write_tool_type_text(mut w: std.json.Writer) {
+    w.object { mut w =>
+        w.field_str("name", "type_text")
+        w.field_str("description", "Type text on target (requires --allow-control or dry_run)")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                write_prop_str(mut w, "text", "Non-empty text without NUL bytes")
+                write_tool_common_mut_props(mut w)
+            }
+            let req: Vec<str> = ["target", "text"]
+            write_required_array(mut w, req.view_of())
+            w.field_bool("additionalProperties", false)
+        }
+    }
+}
+
+priv fn write_tool_press_key(mut w: std.json.Writer) {
+    w.object { mut w =>
+        w.field_str("name", "press_key")
+        w.field_str("description", "Send a key name or numeric keycode (requires --allow-control or dry_run)")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                write_prop_str(mut w, "key", "Android key name or numeric keycode")
+                write_tool_common_mut_props(mut w)
+            }
+            let req: Vec<str> = ["target", "key"]
+            write_required_array(mut w, req.view_of())
+            w.field_bool("additionalProperties", false)
+        }
+    }
+}
+
+priv fn write_tool_open_url(mut w: std.json.Writer) {
+    w.object { mut w =>
+        w.field_str("name", "open_url")
+        w.field_str("description", "Open a URL or deep link on target (requires --allow-control or dry_run)")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                write_prop_str(mut w, "url", "Non-empty URL without control characters")
+                write_tool_common_mut_props(mut w)
+            }
+            let req: Vec<str> = ["target", "url"]
+            write_required_array(mut w, req.view_of())
+            w.field_bool("additionalProperties", false)
+        }
+    }
+}
+
+priv fn write_tool_launch_app(mut w: std.json.Writer) {
+    w.object { mut w =>
+        w.field_str("name", "launch_app")
+        w.field_str("description", "Launch an Android app package (requires --allow-control or dry_run)")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                write_prop_str(mut w, "package", "Valid Android package name")
+                write_prop_bool(mut w, "force_stop", "Force-stop package before launching")
+                write_tool_common_mut_props(mut w)
+            }
+            let req: Vec<str> = ["target", "package"]
+            write_required_array(mut w, req.view_of())
+            w.field_bool("additionalProperties", false)
+        }
+    }
+}
+
+priv fn write_tool_get_logs(mut w: std.json.Writer) {
+    w.object { mut w =>
+        w.field_str("name", "get_logs")
+        w.field_str("description", "Read bounded structured logcat entries via hydraulics daemon")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                write_prop_str(mut w, "route", "Optional transport route filter")
+                write_prop_str(mut w, "package", "Optional Android package name filter")
+                write_prop_int_range(mut w, "pid", "Optional process ID filter", 1i64, std.i32.MAX.to_i64())
+                write_prop_str(mut w, "tag", "Optional logcat tag filter")
+                let levels: Vec<str> = ["V", "D", "I", "W", "E", "F"]
+                write_prop_str_enum(mut w, "level", "Minimum logcat severity level", levels.view_of())
+                let buffers: Vec<str> = ["main", "system", "crash", "all"]
+                write_prop_str_enum(mut w, "buffer", "Logcat ring buffer (default main)", buffers.view_of())
+                write_prop_int_range(mut w, "lines", "Maximum log lines (default 200)", 1i64, 2000i64)
+                write_prop_int_range(mut w, "max_bytes", "Maximum byte budget (default 65536)", 1024i64, 524_288i64)
+                write_prop_int_range(mut w, "since_ms", "Optional lower bound timestamp in epoch ms", 0i64, std.i64.MAX)
+                write_prop_int_range_default(mut w, "timeout_ms", "Daemon logcat timeout in ms (default 3000)", LOGCAT_DEFAULT_TIMEOUT_MS.to_i64(), 500i64, 5000i64)
+            }
+            let req: Vec<str> = ["target"]
+            write_required_array(mut w, req.view_of())
+            w.field_bool("additionalProperties", false)
+        }
+    }
+}
+
+priv fn write_tool_app_state(mut w: std.json.Writer) {
+    w.object { mut w =>
+        w.field_str("name", "app_state")
+        w.field_str("description", "Inspect foreground activity, display, battery, thermal status, gfxinfo, and notifications via hydraulics daemon")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
+                write_prop_str(mut w, "route", "Optional transport route filter")
+                write_prop_str(mut w, "package", "Optional Android package name for gfxinfo/notification scoping")
+                write_prop_bool(mut w, "include_gfxinfo", "Include gfxinfo frame statistics (default true)")
+                write_prop_bool(mut w, "include_notifications", "Include active notifications (default true)")
+                write_prop_int_range_default(mut w, "timeout_ms", "Daemon app-state timeout in ms (default 3000)", APP_STATE_DEFAULT_TIMEOUT_MS.to_i64(), 500i64, 5000i64)
+            }
+            let req: Vec<str> = ["target"]
+            write_required_array(mut w, req.view_of())
+            w.field_bool("additionalProperties", false)
+        }
+    }
+}
+
+pub fn format_managed_mcp_tools_list_result(
+    id: JsonRpcId,
+    info: ManagedSessionInfo,
+    allow_control: bool,
+) -> str {
+    let has_observe = managed_session_has_cap(info, "observe")
+    let can_control = allow_control && managed_session_has_cap(info, "control")
+    let can_launch = allow_control && managed_session_has_cap(info, "app_lifecycle") && !info.allowed_packages.is_empty()
+    let can_open = allow_control && managed_session_has_cap(info, "open_action") && !info.allowed_open_prefixes.is_empty()
+
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        write_jsonrpc_id(mut w, id)
+        w.field_object("result") { mut w =>
+            w.field_array("tools") { mut w =>
+                // Always keep list_devices so the agent can discover its single leased target.
+                write_tool_list_devices(mut w)
+                if has_observe {
+                    write_tool_device_info(mut w)
+                }
+                if can_control {
+                    write_tool_tap(mut w)
+                    write_tool_swipe(mut w)
+                    write_tool_type_text(mut w)
+                    write_tool_press_key(mut w)
+                }
+                if can_open {
+                    write_tool_open_url(mut w)
+                }
+                if can_launch {
+                    write_tool_launch_app(mut w)
+                }
+                if has_observe {
+                    write_tool_get_logs(mut w)
+                    write_tool_app_state(mut w)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
 pub fn format_mcp_tools_list_result(id: JsonRpcId) -> str {
     let w = std.json.Writer.new()
     w.object { mut w =>
@@ -2262,33 +2527,9 @@ pub fn format_mcp_tools_list_result(id: JsonRpcId) -> str {
         w.field_object("result") { mut w =>
             w.field_array("tools") { mut w =>
                 // 1. list_devices
-                w.object { mut w =>
-                    w.field_str("name", "list_devices")
-                    w.field_str("description", "Discover deduplicated local, wireless, sw, and peer mobile devices")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_bool(mut w, "raw", "Include raw ungrouped target entries alongside devices")
-                            write_prop_bool(mut w, "fresh", "Bypass short-lived peer iOS discovery cache and force live remote probe")
-                        }
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
+                write_tool_list_devices(mut w)
                 // 2. device_info
-                w.object { mut w =>
-                    w.field_str("name", "device_info")
-                    w.field_str("description", "Read detailed device metadata via hydraulics daemon or cradle describe")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_str(mut w, "route", "Optional transport route filter")
-                        }
-                        let req: Vec<str> = ["target"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
+                write_tool_device_info(mut w)
                 // 3. ui_tree
                 w.object { mut w =>
                     w.field_str("name", "ui_tree")
@@ -2331,107 +2572,17 @@ pub fn format_mcp_tools_list_result(id: JsonRpcId) -> str {
                     }
                 }
                 // 5. tap
-                w.object { mut w =>
-                    w.field_str("name", "tap")
-                    w.field_str("description", "Tap screen coordinates (requires --allow-control or dry_run)")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_int_range(mut w, "x", "Non-negative X coordinate", 0i64, std.i32.MAX.to_i64())
-                            write_prop_int_range(mut w, "y", "Non-negative Y coordinate", 0i64, std.i32.MAX.to_i64())
-                            write_tool_common_mut_props(mut w)
-                        }
-                        let req: Vec<str> = ["target", "x", "y"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
+                write_tool_tap(mut w)
                 // 6. swipe
-                w.object { mut w =>
-                    w.field_str("name", "swipe")
-                    w.field_str("description", "Swipe between coordinates (requires --allow-control or dry_run)")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_int_range(mut w, "x1", "Start X coordinate", 0i64, std.i32.MAX.to_i64())
-                            write_prop_int_range(mut w, "y1", "Start Y coordinate", 0i64, std.i32.MAX.to_i64())
-                            write_prop_int_range(mut w, "x2", "End X coordinate", 0i64, std.i32.MAX.to_i64())
-                            write_prop_int_range(mut w, "y2", "End Y coordinate", 0i64, std.i32.MAX.to_i64())
-                            write_prop_int_range(mut w, "duration_ms", "Swipe duration in milliseconds (default 300)", 1i64, 5000i64)
-                            write_tool_common_mut_props(mut w)
-                        }
-                        let req: Vec<str> = ["target", "x1", "y1", "x2", "y2"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
+                write_tool_swipe(mut w)
                 // 7. type_text
-                w.object { mut w =>
-                    w.field_str("name", "type_text")
-                    w.field_str("description", "Type text on target (requires --allow-control or dry_run)")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_str(mut w, "text", "Non-empty text without NUL bytes")
-                            write_tool_common_mut_props(mut w)
-                        }
-                        let req: Vec<str> = ["target", "text"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
+                write_tool_type_text(mut w)
                 // 8. press_key
-                w.object { mut w =>
-                    w.field_str("name", "press_key")
-                    w.field_str("description", "Send a key name or numeric keycode (requires --allow-control or dry_run)")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_str(mut w, "key", "Android key name or numeric keycode")
-                            write_tool_common_mut_props(mut w)
-                        }
-                        let req: Vec<str> = ["target", "key"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
+                write_tool_press_key(mut w)
                 // 9. open_url
-                w.object { mut w =>
-                    w.field_str("name", "open_url")
-                    w.field_str("description", "Open a URL or deep link on target (requires --allow-control or dry_run)")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_str(mut w, "url", "Non-empty URL without control characters")
-                            write_tool_common_mut_props(mut w)
-                        }
-                        let req: Vec<str> = ["target", "url"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
+                write_tool_open_url(mut w)
                 // 10. launch_app
-                w.object { mut w =>
-                    w.field_str("name", "launch_app")
-                    w.field_str("description", "Launch an Android app package (requires --allow-control or dry_run)")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_str(mut w, "package", "Valid Android package name")
-                            write_prop_bool(mut w, "force_stop", "Force-stop package before launching")
-                            write_tool_common_mut_props(mut w)
-                        }
-                        let req: Vec<str> = ["target", "package"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
+                write_tool_launch_app(mut w)
                 // 11. act
                 w.object { mut w =>
                     w.field_str("name", "act")
@@ -2536,50 +2687,9 @@ pub fn format_mcp_tools_list_result(id: JsonRpcId) -> str {
                     }
                 }
                 // 16. get_logs
-                w.object { mut w =>
-                    w.field_str("name", "get_logs")
-                    w.field_str("description", "Read bounded structured logcat entries via hydraulics daemon")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_str(mut w, "route", "Optional transport route filter")
-                            write_prop_str(mut w, "package", "Optional Android package name filter")
-                            write_prop_int_range(mut w, "pid", "Optional process ID filter", 1i64, std.i32.MAX.to_i64())
-                            write_prop_str(mut w, "tag", "Optional logcat tag filter")
-                            let levels: Vec<str> = ["V", "D", "I", "W", "E", "F"]
-                            write_prop_str_enum(mut w, "level", "Minimum logcat severity level", levels.view_of())
-                            let buffers: Vec<str> = ["main", "system", "crash", "all"]
-                            write_prop_str_enum(mut w, "buffer", "Logcat ring buffer (default main)", buffers.view_of())
-                            write_prop_int_range(mut w, "lines", "Maximum log lines (default 200)", 1i64, 2000i64)
-                            write_prop_int_range(mut w, "max_bytes", "Maximum byte budget (default 65536)", 1024i64, 524_288i64)
-                            write_prop_int_range(mut w, "since_ms", "Optional lower bound timestamp in epoch ms", 0i64, std.i64.MAX)
-                            write_prop_int_range_default(mut w, "timeout_ms", "Daemon logcat timeout in ms (default 3000)", LOGCAT_DEFAULT_TIMEOUT_MS.to_i64(), 500i64, 5000i64)
-                        }
-                        let req: Vec<str> = ["target"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
+                write_tool_get_logs(mut w)
                 // 17. app_state
-                w.object { mut w =>
-                    w.field_str("name", "app_state")
-                    w.field_str("description", "Inspect foreground activity, display, battery, thermal status, gfxinfo, and notifications via hydraulics daemon")
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w =>
-                            write_prop_str(mut w, "target", "Target name, slug, serial, or alias")
-                            write_prop_str(mut w, "route", "Optional transport route filter")
-                            write_prop_str(mut w, "package", "Optional Android package name for gfxinfo/notification scoping")
-                            write_prop_bool(mut w, "include_gfxinfo", "Include gfxinfo frame statistics (default true)")
-                            write_prop_bool(mut w, "include_notifications", "Include active notifications (default true)")
-                            write_prop_int_range_default(mut w, "timeout_ms", "Daemon app-state timeout in ms (default 3000)", APP_STATE_DEFAULT_TIMEOUT_MS.to_i64(), 500i64, 5000i64)
-                        }
-                        let req: Vec<str> = ["target"]
-                        write_required_array(mut w, req.view_of())
-                        w.field_bool("additionalProperties", false)
-                    }
-                }
+                write_tool_app_state(mut w)
                 // 18. bundle_failure
                 w.object { mut w =>
                     w.field_str("name", "bundle_failure")
@@ -2730,15 +2840,74 @@ pub enum ManagedToolReply {
 
 @derive(Eq, Show)
 pub struct ManagedSessionInfo {
+    pub session_id: str = ""
     pub device_id: str
     pub serial: str
     pub name: str
     pub platform: str
     pub boot_id: str
     pub fence: u64
+    pub expires_at: str = ""
     pub capabilities: Vec<str>
     pub allowed_packages: Vec<str>
     pub allowed_open_prefixes: Vec<str>
+}
+
+pub fn sanitize_mcp_instruction_field(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 0x20u8 && b != 0x7fu8 {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    (out.to_str() ?? "").trim()
+}
+
+priv fn join_sanitized_tokens(items: [str]) -> str {
+    let clean: Vec<str> = Vec.with_capacity(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        let t = sanitize_mcp_instruction_field(items[i])
+        if !t.is_empty() {
+            clean.push(t)
+        }
+        i += 1u64
+    }
+    std.text.join(clean, ", ")
+}
+
+pub fn format_managed_mcp_instructions(info: ManagedSessionInfo, allow_control: bool) -> str {
+    let dev_id = sanitize_mcp_instruction_field(info.device_id)
+    let caps = join_sanitized_tokens(info.capabilities.view_of())
+    let caps_text = if caps.is_empty() { "none" } else { caps }
+    let pkgs = join_sanitized_tokens(info.allowed_packages.view_of())
+    let prefixes = join_sanitized_tokens(info.allowed_open_prefixes.view_of())
+    let expires = sanitize_mcp_instruction_field(info.expires_at)
+
+    let parts: Vec<str> = [
+        "Managed custody session active for leased target '${dev_id}'.",
+        "Pass '${dev_id}' as \"target\" on every device-targeted tool call (not \"device\"; list_devices requires no arguments and returns devices[0].id).",
+        "Granted capabilities: ${caps_text}.",
+    ]
+    if allow_control {
+        parts.push("Local --allow-control: enabled.")
+    } else {
+        parts.push("Local --allow-control: disabled (read-only; mutating tools are omitted from tools/list).")
+    }
+    if !pkgs.is_empty() {
+        parts.push("allowed_packages: ${pkgs}.")
+    }
+    if !prefixes.is_empty() {
+        parts.push("allowed_open_prefixes: ${prefixes}.")
+    }
+    if !expires.is_empty() {
+        parts.push("expires_at: ${expires}.")
+    }
+    parts.push("Standalone/fleet discovery is disabled (list_devices returns only this target; fleet_run is blocked). Pass dry_run: true to preview mutations without executing them.")
+    std.text.join(parts, " ")
 }
 
 pub fn is_valid_managed_session_socket(path: str) -> bool {
@@ -2913,6 +3082,14 @@ pub fn parse_managed_session_info(raw: str) -> Result<ManagedSessionInfo, (str, 
         return .Err(("SessionRevoked", "session_info has invalid zero fence"))
     }
 
+    let session_id = match opt_clean_str_field(root, "session_id", "") {
+        .Ok(v) => v
+        .Err(msg) => return .Err(("SessionUnavailable", msg))
+    }
+    let expires_at = match opt_clean_str_field(root, "expires_at", "") {
+        .Ok(v) => v
+        .Err(msg) => return .Err(("SessionUnavailable", msg))
+    }
     let device_id = match opt_clean_str_field(root, "device_id", serial) {
         .Ok(v) => v
         .Err(msg) => return .Err(("SessionUnavailable", msg))
@@ -2939,12 +3116,14 @@ pub fn parse_managed_session_info(raw: str) -> Result<ManagedSessionInfo, (str, 
     }
 
     .Ok(ManagedSessionInfo {
+        session_id,
         device_id,
         serial,
         name,
         platform,
         boot_id,
         fence,
+        expires_at,
         capabilities,
         allowed_packages,
         allowed_open_prefixes,

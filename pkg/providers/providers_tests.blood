@@ -7666,6 +7666,184 @@ test "handle_mcp_message_parallel blocks fleet_run in managed session mode" {
     std.sync.Shared.with_mutex(ipc_payloads, |v| { assert v.is_empty() })
 }
 
+test "managed initialize returns instructions and tools/list filters while keeping standalone unchanged and tools/call fail-closed" {
+    let sock = "/run/user/1000/sw-mobile-session.sock"
+    let obs_info = "{\"ok\":true,\"device_id\":\"local:emulator-5554\",\"serial\":\"emulator-5554\",\"name\":\"Managed Android\",\"platform\":\"android\",\"boot_id\":\"boot-1\",\"fence\":2,\"capabilities\":[\"observe\"],\"allowed_packages\":[],\"allowed_open_prefixes\":[]}"
+    let app_info = "{\"ok\":true,\"device_id\":\"local:emulator-5554\",\"serial\":\"emulator-5554\",\"name\":\"Managed Android\",\"platform\":\"android\",\"boot_id\":\"boot-2\",\"fence\":3,\"capabilities\":[\"observe\",\"app_lifecycle\"],\"allowed_packages\":[\"com.example.app\"],\"allowed_open_prefixes\":[]}"
+    let open_info = "{\"ok\":true,\"device_id\":\"local:emulator-5554\",\"serial\":\"emulator-5554\",\"name\":\"Managed Android\",\"platform\":\"android\",\"boot_id\":\"boot-3\",\"fence\":4,\"capabilities\":[\"observe\",\"open_action\"],\"allowed_packages\":[],\"allowed_open_prefixes\":[\"https://staging.example.test/\"]}"
+    let ctrl_info = "{\"ok\":true,\"device_id\":\"local:emulator-5554\",\"serial\":\"emulator-5554\",\"name\":\"Managed Android\",\"platform\":\"android\",\"boot_id\":\"boot-4\",\"fence\":5,\"capabilities\":[\"observe\",\"control\"],\"allowed_packages\":[],\"allowed_open_prefixes\":[]}"
+    let ok_reply = "{\"ok\":true,\"dispatched\":true,\"result\":\"broker-ok\"}"
+
+    let proc_calls = std.sync.Shared.new_atomic(0u64)
+    let ipc_payloads = std.sync.Shared.new_mutex(Vec.new<str>())
+    let ipc_sockets = std.sync.Shared.new_mutex(Vec.new<str>())
+    let ipc_timeouts = std.sync.Shared.new_mutex(Vec.new<u64>())
+    defer std.sync.Shared.release_atomic(move proc_calls)
+    defer std.sync.Shared.release_mutex(move ipc_payloads)
+    defer std.sync.Shared.release_mutex(move ipc_sockets)
+    defer std.sync.Shared.release_mutex(move ipc_timeouts)
+
+    let standalone_srv = McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control: false,
+        auto_mux: false,
+        managed_session_socket: "",
+    }
+    let managed_srv = McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control: true,
+        auto_mux: false,
+        managed_session_socket: sock.clone(),
+    }
+    let managed_ro_srv = McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control: false,
+        auto_mux: false,
+        managed_session_socket: sock,
+    }
+
+    // 1. Standalone initialize & tools/list remain unchanged.
+    provide { FakeManagedSessionRunner(.Some(obs_info), .Err("Unavailable"), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+        let .Some(s_init) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", standalone_srv) else { assert false; return }
+        assert !s_init.contains("\"instructions\"")
+        let .Some(s_list) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", standalone_srv) else { assert false; return }
+        assert s_list.contains("\"name\":\"fleet_run\"")
+        assert s_list.contains("\"name\":\"ui_tree\"")
+
+        // 2. Managed observe-only initialize includes instructions; read-only flag advertised when disabled.
+        let .Some(m_init_ro) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", managed_ro_srv) else { assert false; return }
+        assert m_init_ro.contains("Local --allow-control: disabled (read-only")
+        assert m_init_ro.contains("list_devices requires no arguments")
+        assert m_init_ro.contains("devices[0].id")
+
+        let .Some(m_init) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", managed_srv) else { assert false; return }
+        assert m_init.contains("\"instructions\"")
+        assert m_init.contains("local:emulator-5554")
+        assert m_init.contains("observe")
+        assert m_init.contains("Local --allow-control: enabled.")
+
+        let .Some(m_list) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}", managed_srv) else { assert false; return }
+        assert m_list.contains("\"name\":\"list_devices\"")
+        assert m_list.contains("\"name\":\"device_info\"")
+        assert m_list.contains("\"name\":\"get_logs\"")
+        assert m_list.contains("\"name\":\"app_state\"")
+        assert !m_list.contains("\"name\":\"tap\"")
+        assert !m_list.contains("\"name\":\"launch_app\"")
+        assert !m_list.contains("\"name\":\"open_url\"")
+        assert !m_list.contains("\"name\":\"fleet_run\"")
+
+        // Calling omitted tool directly fails closed with PolicyBlocked and zero tool_call dispatches.
+        std.sync.Shared.with_mutex(ipc_payloads, |mut v| { v.clear() })
+        let .Some(omitted_tap) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"local:emulator-5554\",\"x\":10,\"y\":20}}}", managed_srv) else { assert false; return }
+        assert omitted_tap.contains("\"isError\":true") && omitted_tap.contains("PolicyBlocked")
+        std.sync.Shared.with_mutex(ipc_payloads, |v| {
+            let i: u64 = 0u64
+            while i < v.len() {
+                assert !v[i].contains("\"op\":\"tool_call\"")
+                i += 1u64
+            }
+        })
+    }
+
+    // 3. observe + app_lifecycle (NO control) + allowed_packages + --allow-control:
+    //    launch_app IS advertised & permitted; tap/swipe/type_text/press_key/open_url/fleet_run are omitted & fail closed with ZERO dispatches.
+    provide { FakeManagedSessionRunner(.Some(app_info), .Ok(ok_reply.clone()), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+        let .Some(a_init) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", managed_srv) else { assert false; return }
+        assert a_init.contains("com.example.app")
+        assert a_init.contains("app_lifecycle")
+
+        let .Some(a_list) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}", managed_srv) else { assert false; return }
+        assert a_list.contains("\"name\":\"launch_app\"")
+        assert !a_list.contains("\"name\":\"tap\"")
+        assert !a_list.contains("\"name\":\"swipe\"")
+        assert !a_list.contains("\"name\":\"type_text\"")
+        assert !a_list.contains("\"name\":\"press_key\"")
+        assert !a_list.contains("\"name\":\"open_url\"")
+        assert !a_list.contains("\"name\":\"fleet_run\"")
+
+        std.sync.Shared.with_mutex(ipc_payloads, |mut v| { v.clear() })
+        let .Some(b_tap) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"local:emulator-5554\",\"x\":1,\"y\":2}}}", managed_srv) else { assert false; return }
+        let .Some(b_open) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"open_url\",\"arguments\":{\"target\":\"local:emulator-5554\",\"url\":\"https://staging.example.test/\"}}}", managed_srv) else { assert false; return }
+        let .Some(b_fleet) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet_run\",\"arguments\":{\"op\":\"ui\",\"all\":true}}}", managed_srv) else { assert false; return }
+        assert b_tap.contains("\"isError\":true") && b_tap.contains("PolicyBlocked")
+        assert b_open.contains("\"isError\":true") && b_open.contains("PolicyBlocked")
+        assert b_fleet.contains("\"isError\":true") && b_fleet.contains("PolicyBlocked")
+        std.sync.Shared.with_mutex(ipc_payloads, |v| {
+            let i: u64 = 0u64
+            while i < v.len() {
+                assert !v[i].contains("\"op\":\"tool_call\"")
+                i += 1u64
+            }
+        })
+
+        let .Some(ok_launch) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"launch_app\",\"arguments\":{\"target\":\"local:emulator-5554\",\"package\":\"com.example.app\"}}}", managed_srv) else { assert false; return }
+        assert ok_launch.contains("\"isError\":false") && ok_launch.contains("broker-ok")
+    }
+
+    // 4. observe + open_action (NO control) + allowed_open_prefixes + --allow-control:
+    //    open_url IS advertised & permitted; tap/launch_app/fleet_run are omitted & fail closed with ZERO dispatches.
+    provide { FakeManagedSessionRunner(.Some(open_info), .Ok(ok_reply.clone()), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+        let .Some(o_list) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/list\"}", managed_srv) else { assert false; return }
+        assert o_list.contains("\"name\":\"open_url\"")
+        assert !o_list.contains("\"name\":\"tap\"")
+        assert !o_list.contains("\"name\":\"launch_app\"")
+        assert !o_list.contains("\"name\":\"fleet_run\"")
+
+        std.sync.Shared.with_mutex(ipc_payloads, |mut v| { v.clear() })
+        let .Some(b_tap) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"local:emulator-5554\",\"x\":1,\"y\":2}}}", managed_srv) else { assert false; return }
+        let .Some(b_launch) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"launch_app\",\"arguments\":{\"target\":\"local:emulator-5554\",\"package\":\"com.example.app\"}}}", managed_srv) else { assert false; return }
+        let .Some(b_fleet) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet_run\",\"arguments\":{\"op\":\"ui\",\"all\":true}}}", managed_srv) else { assert false; return }
+        assert b_tap.contains("\"isError\":true") && b_tap.contains("PolicyBlocked")
+        assert b_launch.contains("\"isError\":true") && b_launch.contains("PolicyBlocked")
+        assert b_fleet.contains("\"isError\":true") && b_fleet.contains("PolicyBlocked")
+        std.sync.Shared.with_mutex(ipc_payloads, |v| {
+            let i: u64 = 0u64
+            while i < v.len() {
+                assert !v[i].contains("\"op\":\"tool_call\"")
+                i += 1u64
+            }
+        })
+
+        let .Some(ok_open) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"open_url\",\"arguments\":{\"target\":\"local:emulator-5554\",\"url\":\"https://staging.example.test/ok\"}}}", managed_srv) else { assert false; return }
+        assert ok_open.contains("\"isError\":false") && ok_open.contains("broker-ok")
+    }
+
+    // 5. observe + control only + --allow-control:
+    //    tap/swipe/type_text/press_key ARE advertised; launch_app/open_url are omitted & fail closed with PolicyBlocked.
+    provide { FakeManagedSessionRunner(.Some(ctrl_info), .Ok(ok_reply), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+        let .Some(c_list) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/list\"}", managed_srv) else { assert false; return }
+        assert c_list.contains("\"name\":\"tap\"")
+        assert c_list.contains("\"name\":\"swipe\"")
+        assert c_list.contains("\"name\":\"type_text\"")
+        assert c_list.contains("\"name\":\"press_key\"")
+        assert !c_list.contains("\"name\":\"launch_app\"")
+        assert !c_list.contains("\"name\":\"open_url\"")
+
+        std.sync.Shared.with_mutex(ipc_payloads, |mut v| { v.clear() })
+        let .Some(b_launch) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"launch_app\",\"arguments\":{\"target\":\"local:emulator-5554\",\"package\":\"com.example.app\"}}}", managed_srv) else { assert false; return }
+        let .Some(b_open) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"tools/call\",\"params\":{\"name\":\"open_url\",\"arguments\":{\"target\":\"local:emulator-5554\",\"url\":\"https://staging.example.test/\"}}}", managed_srv) else { assert false; return }
+        assert b_launch.contains("\"isError\":true") && b_launch.contains("PolicyBlocked")
+        assert b_open.contains("\"isError\":true") && b_open.contains("PolicyBlocked")
+        std.sync.Shared.with_mutex(ipc_payloads, |v| {
+            let i: u64 = 0u64
+            while i < v.len() {
+                assert !v[i].contains("\"op\":\"tool_call\"")
+                i += 1u64
+            }
+        })
+    }
+
+    // 6. Revoked/unavailable broker fails closed on initialize and tools/list.
+    provide { FakeManagedSessionRunner(.None, .Err("Unavailable"), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
+        let .Some(e_init) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", managed_srv) else { assert false; return }
+        assert e_init.contains("\"error\"") && e_init.contains("SessionUnavailable")
+        let .Some(e_list) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/list\"}", managed_srv) else { assert false; return }
+        assert e_list.contains("\"error\"") && e_list.contains("SessionUnavailable")
+    }
+
+    assert std.sync.Shared.with(proc_calls, |a| a.load(.SeqCst)) == 0u64
+}
+
 priv fn mock_adb_hex4(n: u64) -> str {
     let digits: [u8] = b"0123456789abcdef"
     let out = std.bytes.Bytes.with_capacity(4)

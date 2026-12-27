@@ -2540,6 +2540,286 @@ test "managed_tool_timeout_ms derives per-tool deadlines with floor and ceiling"
     }) == 120000u64
 }
 
+test "managed session wire-contract parity with somewhere swd::mobile_session" {
+    assert MANAGED_SESSION_SOCKET_MAX_BYTES == 103u64
+    assert MANAGED_SESSION_INFO_REQ == "{\"op\":\"session_info\"}\n"
+
+    // Exact baseline session_info payload emitted by somewhere's swd::mobile_session::policy::session_info_reply
+    // (no session_id or expires_at fields).
+    let golden_info = r#"{"ok":true,"device_id":"local:emulator-5554","serial":"emulator-5554","name":"Managed Android 15","platform":"android","boot_id":"boot-uuid-9999","fence":42,"capabilities":["observe","control","app_lifecycle","open_action"],"allowed_packages":["com.example.app"],"allowed_open_prefixes":["https://staging.example.test/"]}"#
+    let .Ok(parsed) = parse_managed_session_info(golden_info) else {
+        assert false
+        return
+    }
+    assert parsed.session_id.is_empty()
+    assert parsed.expires_at.is_empty()
+    assert parsed.device_id == "local:emulator-5554"
+    assert parsed.serial == "emulator-5554"
+    assert parsed.name == "Managed Android 15"
+    assert parsed.platform == "android"
+    assert parsed.boot_id == "boot-uuid-9999"
+    assert parsed.fence == 42u64
+    assert parsed.capabilities.len() == 4u64
+    assert parsed.allowed_packages[0] == "com.example.app"
+    assert parsed.allowed_open_prefixes[0] == "https://staging.example.test/"
+
+    // Baseline instructions omit expires_at when broker payload does not include it.
+    let base_instr = format_managed_mcp_instructions(parsed, true)
+    assert !base_instr.contains("expires_at:")
+    assert base_instr.contains("Local --allow-control: enabled.")
+
+    // Exact tool_call request envelope.
+    let req = format_managed_tool_call_request(parsed, .LaunchApp {
+        target: "local:emulator-5554", route: "", package_name: "com.example.app",
+        force_stop: true, force: false, dry_run: true,
+    })
+    assert req.ends_with("\n")
+    let req_c = std.json.Cursor.new(req.trim())
+    assert req_c.field("op")?.as_str()? == "tool_call"
+    assert req_c.field("tool")?.as_str()? == "launch_app"
+    assert req_c.field("device_id")?.as_str()? == "local:emulator-5554"
+    assert req_c.field("serial")?.as_str()? == "emulator-5554"
+    assert req_c.field("boot_id")?.as_str()? == "boot-uuid-9999"
+    assert req_c.field("fence")?.as_i64()? == 42i64
+    let body_c = req_c.field("request")?
+    assert body_c.field("target")?.as_str()? == "local:emulator-5554"
+    assert body_c.field("package")?.as_str()? == "com.example.app"
+    assert body_c.field("force_stop")?.as_bool()? == true
+    assert body_c.field("dry_run")?.as_bool()? == true
+
+    // All 5 swd::mobile_session error_kind strings round-trip verbatim.
+    let kinds: Vec<str> = [
+        "PolicyBlocked",
+        "SessionRevoked",
+        "AmbiguousDispatch",
+        "ToolUnsupported",
+        "ToolFailed",
+    ]
+    let i: u64 = 0u64
+    while i < kinds.len() {
+        let k = kinds[i]
+        let reply = "{\"ok\":false,\"error_kind\":\"${k}\",\"message\":\"detail-${k}\",\"dispatched\":false}\n"
+        let expected = reply.trim()
+        assert parse_managed_tool_reply(reply) == .StructuredErrorJson(expected)
+        i += 1u64
+    }
+
+    // 103-byte Unix sun_path limit parity.
+    let pad_98 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let p_103 = "/tmp/${pad_98}"
+    let p_104 = "${p_103}b"
+    assert p_103.len() == 103u64
+    assert p_104.len() == 104u64
+    assert is_valid_managed_session_socket(p_103)
+    assert !is_valid_managed_session_socket(p_104)
+}
+
+test "parse_managed_session_info supports optional session_id and expires_at extensions" {
+    let ext_info = r#"{"ok":true,"session_id":"mob-42-1","device_id":"local:emulator-5554","serial":"emulator-5554","name":"Managed Android 15","platform":"android","boot_id":"boot-uuid-9999","fence":42,"expires_at":"2026-12-27T17:00:00Z","capabilities":["observe"]}"#
+    let .Ok(parsed) = parse_managed_session_info(ext_info) else {
+        assert false
+        return
+    }
+    assert parsed.session_id == "mob-42-1"
+    assert parsed.expires_at == "2026-12-27T17:00:00Z"
+    let instr = format_managed_mcp_instructions(parsed, false)
+    assert instr.contains("expires_at: 2026-12-27T17:00:00Z.")
+    assert instr.contains("Local --allow-control: disabled (read-only")
+
+    // Reject control bytes in optional session_id / expires_at.
+    assert parse_managed_session_info(r#"{"ok":true,"session_id":"mob\n1","serial":"s","boot_id":"b","fence":1}"#) is .Err(("SessionUnavailable", _))
+    assert parse_managed_session_info(r#"{"ok":true,"expires_at":"2026\rZ","serial":"s","boot_id":"b","fence":1}"#) is .Err(("SessionUnavailable", _))
+}
+
+test "format_managed_mcp_instructions and initialize result sanitise control chars and leave standalone unchanged" {
+    let standalone = format_mcp_initialize_result(.Int(1), MCP_PROTOCOL_VERSION_2025)
+    assert !standalone.contains("\"instructions\"")
+
+    let info = ManagedSessionInfo {
+        session_id: "mob-1-1",
+        device_id: "local:emu\n-5554\r\t\x00\x7f",
+        serial: "emulator-5554",
+        name: "Managed Android",
+        platform: "android",
+        boot_id: "boot-1",
+        fence: 3u64,
+        expires_at: "2026-12-27T18:00:00Z\x07",
+        capabilities: ["observe", "control", "app_lifecycle"],
+        allowed_packages: ["com.example.app"],
+        allowed_open_prefixes: ["https://staging.example.test/"],
+    }
+    let instr = format_managed_mcp_instructions(info, true)
+    assert !has_ascii_ctl_byte(instr)
+    assert instr.contains("local:emu-5554")
+    assert instr.contains("\"target\"")
+    assert instr.contains("list_devices requires no arguments")
+    assert instr.contains("devices[0].id")
+    assert instr.contains("Local --allow-control: enabled.")
+    assert instr.contains("observe, control, app_lifecycle")
+    assert instr.contains("com.example.app")
+    assert instr.contains("https://staging.example.test/")
+    assert instr.contains("2026-12-27T18:00:00Z")
+    assert instr.contains("dry_run: true")
+    assert instr.contains("fleet_run")
+
+    let instr_ro = format_managed_mcp_instructions(info, false)
+    assert instr_ro.contains("Local --allow-control: disabled (read-only")
+
+    let init_json = format_mcp_initialize_result_with_instructions(.Int(2), MCP_PROTOCOL_VERSION_2025, instr)
+    assert is_valid_json_object(init_json)
+    let root = std.json.Cursor.new(init_json)
+    let got_instr = root.field("result")?.field("instructions")?.as_str()?
+    assert !has_ascii_ctl_byte(got_instr)
+    assert got_instr.contains("local:emu-5554")
+}
+
+test "format_managed_mcp_tools_list_result filters strictly by broker caps, allowlists, and allow_control" {
+    let obs_only = ManagedSessionInfo {
+        device_id: "local:emu-5554",
+        serial: "emulator-5554",
+        name: "Managed",
+        platform: "android",
+        boot_id: "b1",
+        fence: 1u64,
+        capabilities: ["observe"],
+        allowed_packages: [],
+        allowed_open_prefixes: [],
+    }
+    let obs_json = format_managed_mcp_tools_list_result(.Int(1), obs_only, true)
+    assert is_valid_json_object(obs_json)
+    assert obs_json.contains("\"name\":\"list_devices\"")
+    assert obs_json.contains("\"name\":\"device_info\"")
+    assert obs_json.contains("\"name\":\"get_logs\"")
+    assert obs_json.contains("\"name\":\"app_state\"")
+    assert !obs_json.contains("\"name\":\"tap\"")
+    assert !obs_json.contains("\"name\":\"swipe\"")
+    assert !obs_json.contains("\"name\":\"type_text\"")
+    assert !obs_json.contains("\"name\":\"press_key\"")
+    assert !obs_json.contains("\"name\":\"launch_app\"")
+    assert !obs_json.contains("\"name\":\"open_url\"")
+    assert !obs_json.contains("\"name\":\"fleet_run\"")
+    assert !obs_json.contains("\"name\":\"ui_tree\"")
+    assert !obs_json.contains("\"name\":\"screenshot\"")
+    assert !obs_json.contains("\"name\":\"run_batch\"")
+    assert !obs_json.contains("\"name\":\"replay_flow\"")
+
+    // observe + app_lifecycle (NO control) + allowed_packages + allow_control: launch_app IS advertised.
+    let app_only = ManagedSessionInfo {
+        device_id: "local:emu-5554",
+        serial: "emulator-5554",
+        name: "Managed",
+        platform: "android",
+        boot_id: "b1",
+        fence: 1u64,
+        capabilities: ["observe", "app_lifecycle"],
+        allowed_packages: ["com.example.app"],
+        allowed_open_prefixes: [],
+    }
+    let app_only_rw = format_managed_mcp_tools_list_result(.Int(2), app_only, true)
+    assert app_only_rw.contains("\"name\":\"list_devices\"")
+    assert app_only_rw.contains("\"name\":\"device_info\"")
+    assert app_only_rw.contains("\"name\":\"launch_app\"")
+    assert !app_only_rw.contains("\"name\":\"tap\"")
+    assert !app_only_rw.contains("\"name\":\"swipe\"")
+    assert !app_only_rw.contains("\"name\":\"type_text\"")
+    assert !app_only_rw.contains("\"name\":\"press_key\"")
+    assert !app_only_rw.contains("\"name\":\"open_url\"")
+    assert !app_only_rw.contains("\"name\":\"fleet_run\"")
+
+    // observe + open_action (NO control) + allowed_open_prefixes + allow_control: open_url IS advertised.
+    let open_only = ManagedSessionInfo {
+        device_id: "local:emu-5554",
+        serial: "emulator-5554",
+        name: "Managed",
+        platform: "android",
+        boot_id: "b1",
+        fence: 1u64,
+        capabilities: ["observe", "open_action"],
+        allowed_packages: [],
+        allowed_open_prefixes: ["https://staging.example.test/"],
+    }
+    let open_only_rw = format_managed_mcp_tools_list_result(.Int(3), open_only, true)
+    assert open_only_rw.contains("\"name\":\"open_url\"")
+    assert !open_only_rw.contains("\"name\":\"tap\"")
+    assert !open_only_rw.contains("\"name\":\"launch_app\"")
+    assert !open_only_rw.contains("\"name\":\"fleet_run\"")
+
+    // observe + control only (no app_lifecycle, no open_action) + allow_control: input tools only.
+    let ctrl_and_obs = ManagedSessionInfo {
+        device_id: "local:emu-5554",
+        serial: "emulator-5554",
+        name: "Managed",
+        platform: "android",
+        boot_id: "b1",
+        fence: 1u64,
+        capabilities: ["observe", "control"],
+        allowed_packages: ["com.example.app"],
+        allowed_open_prefixes: ["https://staging.example.test/"],
+    }
+    let ctrl_obs_json = format_managed_mcp_tools_list_result(.Int(4), ctrl_and_obs, true)
+    assert ctrl_obs_json.contains("\"name\":\"tap\"")
+    assert ctrl_obs_json.contains("\"name\":\"swipe\"")
+    assert ctrl_obs_json.contains("\"name\":\"type_text\"")
+    assert ctrl_obs_json.contains("\"name\":\"press_key\"")
+    assert !ctrl_obs_json.contains("\"name\":\"launch_app\"")
+    assert !ctrl_obs_json.contains("\"name\":\"open_url\"")
+
+    // allow_control = false omits ALL mutating tools even when broker grants all capabilities and allowlists.
+    let full_grant = ManagedSessionInfo {
+        device_id: "local:emu-5554",
+        serial: "emulator-5554",
+        name: "Managed",
+        platform: "android",
+        boot_id: "b1",
+        fence: 1u64,
+        capabilities: ["observe", "control", "app_lifecycle", "open_action"],
+        allowed_packages: ["com.example.app"],
+        allowed_open_prefixes: ["https://staging.example.test/"],
+    }
+    let full_ro = format_managed_mcp_tools_list_result(.Int(5), full_grant, false)
+    assert full_ro.contains("\"name\":\"list_devices\"")
+    assert full_ro.contains("\"name\":\"device_info\"")
+    assert !full_ro.contains("\"name\":\"tap\"")
+    assert !full_ro.contains("\"name\":\"launch_app\"")
+    assert !full_ro.contains("\"name\":\"open_url\"")
+
+    // Full caps with empty allowlists omit launch_app and open_url while keeping tap/swipe/press_key/type_text.
+    let empty_lists = ManagedSessionInfo {
+        device_id: "local:emu-5554",
+        serial: "emulator-5554",
+        name: "Managed",
+        platform: "android",
+        boot_id: "b1",
+        fence: 1u64,
+        capabilities: ["observe", "control", "app_lifecycle", "open_action"],
+        allowed_packages: [],
+        allowed_open_prefixes: [],
+    }
+    let empty_lists_json = format_managed_mcp_tools_list_result(.Int(6), empty_lists, true)
+    assert empty_lists_json.contains("\"name\":\"tap\"")
+    assert !empty_lists_json.contains("\"name\":\"launch_app\"")
+    assert !empty_lists_json.contains("\"name\":\"open_url\"")
+
+    // No observe still retains list_devices so agent can discover its single target.
+    let ctrl_only = ManagedSessionInfo {
+        device_id: "local:emu-5554",
+        serial: "emulator-5554",
+        name: "Managed",
+        platform: "android",
+        boot_id: "b1",
+        fence: 1u64,
+        capabilities: ["control"],
+        allowed_packages: [],
+        allowed_open_prefixes: [],
+    }
+    let ctrl_only_json = format_managed_mcp_tools_list_result(.Int(7), ctrl_only, true)
+    assert ctrl_only_json.contains("\"name\":\"list_devices\"")
+    assert ctrl_only_json.contains("\"name\":\"tap\"")
+    assert !ctrl_only_json.contains("\"name\":\"device_info\"")
+    assert !ctrl_only_json.contains("\"name\":\"get_logs\"")
+    assert !ctrl_only_json.contains("\"name\":\"app_state\"")
+}
+
 test "resolve_adb_tcp_endpoint handles defaults, ADB_SERVER_SOCKET, env vars, and rejections" {
     assert ADB_DEFAULT_HOST == "127.0.0.1"
     assert ADB_DEFAULT_PORT == 5037u16

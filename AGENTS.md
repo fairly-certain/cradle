@@ -18,3 +18,15 @@
 - Failed `--json` calls emit `{"ok":false,"error_kind":"...","message":"..."}` on stdout and exit non-zero (`NotFound`, `Ambiguous`, `BusyOwner`, `RouteConflict`, `Unsupported`, `NotInstalled`, `TimedOut`, `CommandFailed`, `ExecFailed`, `InvalidArgs`).
 - Never pass `--force` to override `BusyOwner` or `RouteConflict` without user approval.
 - Never commit private device serials, client names, or personal config values into tests or docs.
+
+## Managed Custody Mode (`swd`)
+
+- Start managed MCP mode with `cradle mcp --sw-session-socket <PATH>` (or `SW_MOBILE_SESSION_SOCKET=<PATH>`). Add `--allow-control` only when the `swd` lease grants mutating capabilities (`control`, `app_lifecycle`, `open_action`).
+- Open leases with `sw mobile session open` (Boat) or `sw mobile session open --local <serial>` (local/VPN emulator), and release them with `sw mobile session revoke <id>`.
+- Pass `"target"` (not `"device"`) on every device-targeted tool call. `list_devices` requires no arguments (does not accept `"target"`) and returns the single leased target's ID in `devices[0].id` (e.g. `local:emulator-5554`).
+- Security invariants:
+  - Single-device isolation (`list_devices` returns only the leased target; `fleet_run` is disabled).
+  - Strict capability and allowlist gating matching `swd` and `check_managed_mcp_policy`: `observe` (`device_info`, `get_logs`, `app_state`), `control` (`tap`, `swipe`, `type_text`, `press_key`), `app_lifecycle` + non-empty `allowed_packages` (`launch_app`), and `open_action` + non-empty `allowed_open_prefixes` (`open_url`) are distinct capabilities gated alongside local `--allow-control`. Reflected in MCP `initialize` `instructions` and filtered `tools/list`, with fail-closed `tools/call` enforcement.
+  - Side-effect-free `dry_run: true` previews for mutations.
+  - Zero fallback to ambient local `adb` or `hydraulics` (`auto_mux` is forced off).
+- Use generic examples only (such as `com.example.app` and `https://staging.example.test/`) in docs and tests.

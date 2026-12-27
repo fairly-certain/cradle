@@ -67,6 +67,32 @@ When any `--json` command fails, Cradle exits non-zero and writes a structured e
 {"ok":false,"error_kind":"NotFound","message":"no target matching 'pixel-99'"}
 ```
 
+### Managed Custody Mode (`swd`)
+
+When an Android device or emulator is leased exclusively through `swd`, run Cradle in managed custody mode so the agent only sees and operates on the single leased target:
+
+```bash
+# Open an exclusive Boat-backed managed session (or --local <serial> for a local/VPN emulator)
+sw mobile session open --target <instance/machine> --caps observe,control,app_lifecycle,open_action \
+  --allow-package com.example.app --allow-open-prefix https://staging.example.test/
+sw mobile session open --local emulator-5554 --caps observe
+
+# Start cradle mcp bound to the managed session socket (or set SW_MOBILE_SESSION_SOCKET=<PATH>)
+# Add --allow-control only when the swd lease grants mutating capabilities
+cradle mcp --sw-session-socket <PATH>
+cradle mcp --allow-control --sw-session-socket <PATH>
+
+# Revoke the session and release the exclusive Device lease when done
+sw mobile session revoke <session-id>
+```
+
+- **Parameter convention:** Device-targeted managed tools take `"target"` (not `"device"`). `list_devices` requires no arguments (does not accept `"target"`) and returns the leased target's ID in `devices[0].id` (for example `local:emulator-5554`).
+- **Security guarantees:**
+  - **Single-device isolation:** `list_devices` returns only the leased target; `fleet_run` is disabled and cross-target calls fail with `TargetNotAuthorized`.
+  - **Capability & allowlist gating:** `tools/list` matches `tools/call` policy and `swd`: `observe` gates `device_info`, `get_logs`, and `app_state`; `control` gates `tap`, `swipe`, `type_text`, and `press_key`; `app_lifecycle` (with non-empty `allowed_packages`) independently gates `launch_app`; `open_action` (with non-empty `allowed_open_prefixes`) independently gates `open_url`. Live mutating calls also require local `--allow-control` (without `--allow-control`, authorised mutations return `ControlDisabled` while `dry_run: true` remains permitted). Direct `tools/call` requests missing required capabilities or allowlist matches remain fail-closed (`PolicyBlocked`).
+  - **Dry-run previews:** Pass `dry_run: true` to preview mutations without executing them on the device.
+  - **No ambient fallback:** Managed mode disables `hydraulics-mux` auto-start and never falls back to ambient local `adb` or `hydraulics`.
+
 ### Full command reference
 
 ```bash
