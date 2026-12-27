@@ -55,8 +55,60 @@ priv struct HeadlessCheckReport {
     pub presented: u64
 }
 
+@budget(max_heap_allocs: 0)
+pub fn initial_scene_capacity(device_count: u64) -> u64 {
+    let est = 64u64.saturating_add(device_count.saturating_mul(12u64))
+    if est < 96u64 {
+        96u64
+    } else if est > 256u64 {
+        256u64
+    } else {
+        est
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WakeWatchState {
+    Ready
+    FallbackPoll
+}
+
+@budget(max_heap_allocs: 0)
+pub fn compute_idle_wait_ms(
+    wants_now: bool,
+    next_deadline_ns: Option<u64>,
+    now_ns: u64,
+    max_idle_ms: u64,
+    wake_state: WakeWatchState = .Ready,
+) -> u64 {
+    if wants_now {
+        return 16u64
+    }
+    let effective_max = match wake_state {
+        .Ready => max_idle_ms
+        .FallbackPoll => if max_idle_ms > GUI_FALLBACK_IDLE_WAIT_MS { GUI_FALLBACK_IDLE_WAIT_MS } else { max_idle_ms }
+    }
+    match next_deadline_ns {
+        .Some(due_ns) => {
+            if due_ns <= now_ns {
+                1u64
+            } else {
+                let delta_ms = (due_ns - now_ns).saturating_add(999_999u64) / 1_000_000u64
+                if delta_ms < 1u64 {
+                    1u64
+                } else if delta_ms > effective_max {
+                    effective_max
+                } else {
+                    delta_ms
+                }
+            }
+        }
+        .None => effective_max
+    }
+}
+
 priv fn run_headless_check(state: GuiState) -> u8 needs { std.sys.Stdio } {
-    let scene = ui.Scene.open<GuiMsg>(1024, 960.0, 640.0)
+    let scene = ui.Scene.open<GuiMsg>(initial_scene_capacity(state.devices.len()), 960.0, 640.0)
     let shell = ui.FakeShell {}
     let text = ui.OutlineText {}
     let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
@@ -79,7 +131,7 @@ priv fn render_offscreen_png(mut state: GuiState, out_path: str) -> u8 needs { u
         std.sys.Stdio.eprintln("cradle-gui: headless Vulkan/Metal window unavailable")
         return 2
     }
-    let scene = ui.Scene.open<GuiMsg>(1024, 960.0, 640.0)
+    let scene = ui.Scene.open<GuiMsg>(initial_scene_capacity(state.devices.len()), 960.0, 640.0)
     let tick: u64 = 0
     while tick < 20 {
         scene.input_with(
@@ -103,17 +155,33 @@ priv fn render_offscreen_png(mut state: GuiState, out_path: str) -> u8 needs { u
     }
 }
 
-const SUB_POLL_TIMEOUT_NS: u64 = 50_000_000u64
-const SUB_IDLE_WAIT_NS: u64 = 50_000_000u64
+const SUB_POLL_TIMEOUT_NS: u64 = 200_000_000u64
+const SUB_IDLE_WAIT_NS: u64 = 2_000_000_000u64
 const SUB_SEND_TIMEOUT_NS: u64 = 250_000_000u64
 const SUB_SEND_SLICE_NS: u64 = 50_000_000u64
 const SUB_ACK_TIMEOUT_NS: u64 = 1_500_000_000u64
 const SUB_INACTIVITY_TIMEOUT_NS: u64 = 4_000_000_000u64
 const SUB_RECONNECT_COOLDOWN_NS: u64 = 2_000_000_000u64
 const SUB_RECONCILE_SUBSCRIBED_NS: u64 = 5_000_000_000u64
-const SUB_RECONCILE_IDLE_NS: u64 = 1_000_000_000u64
+const SUB_RECONCILE_IDLE_NS: u64 = 2_000_000_000u64
 const SUB_MAX_LINE_BYTES: u64 = 8192u64
 const SUB_READ_CHUNK_BYTES: u64 = 1024u64
+const SUB_PENDING_RETRY_WAIT_NS: u64 = 20_000_000u64
+const GUI_MAX_IDLE_WAIT_MS: u64 = 2000u64
+const GUI_FALLBACK_IDLE_WAIT_MS: u64 = 100u64
+
+@derive(Copy, Eq, Show)
+pub enum LiveIpcRequest {
+    ForceReconcile
+    Stop
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiscoveryRequest {
+    pub gen: u64
+    pub fresh: bool = false
+    pub stop: bool = false
+}
 
 @derive(Copy, Eq, Show)
 pub struct LiveIpcConfig {
@@ -181,14 +249,18 @@ priv fn sub_deadline_remaining_ns(
     remaining_ns(deadline, now_ns)
 }
 
-priv fn drain_live_req(live_req: std.sync.Channel<bool>, mut force_reconcile: bool) -> bool {
+priv fn is_stop_set(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop, |a| a.load(.SeqCst))
+}
+
+priv fn drain_live_req(live_req: std.sync.Channel<LiveIpcRequest>, mut force_reconcile: bool) -> bool {
     while true {
         match live_req.try_recv() {
             .Ok { value } => {
-                if !value {
-                    return true
+                match value {
+                    .Stop => return true
+                    .ForceReconcile => force_reconcile = true
                 }
-                force_reconcile = true
             }
             .Err { error } => {
                 if error is .Closed {
@@ -201,9 +273,16 @@ priv fn drain_live_req(live_req: std.sync.Channel<bool>, mut force_reconcile: bo
     false
 }
 
-priv fn signal_stop_live_worker(live_req: std.sync.Channel<bool>) {
+priv fn request_live_force_reconcile(live_req: std.sync.Channel<LiveIpcRequest>) -> bool {
+    match live_req.try_send(.ForceReconcile) {
+        .Ok { .. } => true
+        .Err { error } => error is .Full { .. }
+    }
+}
+
+priv fn signal_stop_live_worker(live_req: std.sync.Channel<LiveIpcRequest>) {
     let _ = live_req.try_recv()
-    let _ = live_req.try_send(false)
+    let _ = live_req.try_send(.Stop)
     std.sync.Channel.close(live_req)
 }
 
@@ -247,7 +326,8 @@ priv fn wait_fd_writable(fd: std.os.BorrowedFd, wait_ns: u64) -> bool needs { st
 priv fn send_subscribe_req(
     fd: std.os.Fd,
     move req: str,
-    live_req: std.sync.Channel<bool>,
+    live_req: std.sync.Channel<LiveIpcRequest>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
     timeout_ns: u64,
     mut stop_out: bool,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -255,6 +335,10 @@ priv fn send_subscribe_req(
     let buf = std.text.into_bytes(move req)
     let sent: u64 = 0
     while sent < buf.len() {
+        if is_stop_set(stop) {
+            stop_out = true
+            return false
+        }
         let step: Result<u64, std.sys.IoError> = try {
             .Ok(std.sys.Net.send_from(fd, buf, sent)?)
         } catch {
@@ -266,7 +350,7 @@ priv fn send_subscribe_req(
             .Err(std.sys.IoError { kind, .. }) => {
                 if kind is .WouldBlock {
                     let ignored_reconcile = false
-                    if drain_live_req(live_req, mut ignored_reconcile) {
+                    if is_stop_set(stop) || drain_live_req(live_req, mut ignored_reconcile) {
                         stop_out = true
                         return false
                     }
@@ -292,15 +376,20 @@ priv fn try_open_sub_conn(
     token: u64,
     sess: cradle_core.HydraulicsSession,
     socket_path: str,
-    live_req: std.sync.Channel<bool>,
+    live_req: std.sync.Channel<LiveIpcRequest>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
     send_timeout_ns: u64,
     mut stop_out: bool,
 ) -> Option<SubConn> needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if is_stop_set(stop) {
+        stop_out = true
+        return .None
+    }
     let fd = std.os.unix_connect_nonblocking(socket_path) catch {
         std.os.Errno { .. } => return .None,
     }
     let req = cradle_core.format_hydraulics_subscribe_request()
-    if !send_subscribe_req(fd, move req, live_req, send_timeout_ns, mut stop_out) {
+    if !send_subscribe_req(fd, move req, live_req, stop, send_timeout_ns, mut stop_out) {
         std.sys.Net.close_quiet(move fd)
         return .None
     }
@@ -324,13 +413,63 @@ priv fn try_open_sub_conn(
     })
 }
 
+priv fn closing_already_queued(pending: [LiveIpcPush], serial: str, peer: str, pid: u32) -> bool {
+    let i: u64 = 0u64
+    while i < pending.len() {
+        if pending[i] is .Closing { serial: s, peer: p, pid: d } {
+            if s == serial && p == peer && d == pid {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn strip_session_from_pending_reconcile(
+    mut pending_reconcile_push: Option<(Vec<str>, Vec<str>, Vec<cradle_core.HydraulicsLiveStats>)>,
+    serial: str,
+    peer: str,
+) {
+    if pending_reconcile_push is .Some((_serials, session_keys, live_stats)) {
+        let target_key = session_stats_key(serial, peer)
+        let next_keys = Vec.with_capacity<str>(session_keys.len())
+        let next_serials = Vec.with_capacity<str>(session_keys.len())
+        let ki: u64 = 0u64
+        while ki < session_keys.len() {
+            let k = session_keys[ki]
+            if k != target_key {
+                next_keys.push(k.clone())
+                let s = session_key_serial(k)
+                if !s.is_empty() && !next_serials.contains(s) {
+                    next_serials.push(s)
+                }
+            }
+            ki += 1u64
+        }
+        let next_stats = Vec.with_capacity<cradle_core.HydraulicsLiveStats>(live_stats.len())
+        let si: u64 = 0u64
+        while si < live_stats.len() {
+            let st = live_stats[si]
+            if session_stats_key(st.serial, st.peer) != target_key {
+                next_stats.push(st.clone())
+            }
+            si += 1u64
+        }
+        pending_reconcile_push = .Some((next_serials, next_keys, next_stats))
+    }
+}
+
 priv fn drain_sub_conn(
     mut sub: SubConn,
     push_ch: std.sync.Channel<LiveIpcPush>,
     now_ns: u64,
-) -> (bool, bool) needs { std.sys.Net } {
+    mut pending_closing: Vec<LiveIpcPush>,
+    mut pending_reconcile_push: Option<(Vec<str>, Vec<str>, Vec<cradle_core.HydraulicsLiveStats>)>,
+) -> (bool, bool, bool) needs { std.sys.Net } {
     let alive = true
     let emitted_closing = false
+    let sent_any = false
     loop {
         if sub.rx.len() >= SUB_MAX_LINE_BYTES {
             sub.rx.clear()
@@ -371,13 +510,29 @@ priv fn drain_sub_conn(
                         .Stats(stats) => {
                             sub.acknowledged = true
                             sub.last_event_ns = now_ns
-                            let _ = push_ch.try_send(.Stats { stats })
+                            if push_ch.try_send(.Stats { stats }) is .Ok { .. } {
+                                sent_any = true
+                            }
                         }
                         .Closing { serial, peer, pid } => {
                             let use_serial = if serial.is_empty() { sub.serial.clone() } else { serial }
                             let use_peer = if peer.is_empty() { sub.peer.clone() } else { peer }
                             let use_pid = if pid == 0 { sub.pid } else { pid }
-                            let _ = push_ch.try_send(.Closing { serial: use_serial, peer: use_peer, pid: use_pid })
+                            strip_session_from_pending_reconcile(mut pending_reconcile_push, use_serial, use_peer)
+                            if pending_closing.is_empty() {
+                                match push_ch.try_send(.Closing { serial: use_serial, peer: use_peer, pid: use_pid }) {
+                                    .Ok { .. } => {
+                                        sent_any = true
+                                    }
+                                    .Err { error } => {
+                                        if error is .Full { item } {
+                                            pending_closing.push(move item)
+                                        }
+                                    }
+                                }
+                            } else if !closing_already_queued(pending_closing.view_of(), use_serial, use_peer, use_pid) {
+                                pending_closing.push(.Closing { serial: use_serial, peer: use_peer, pid: use_pid })
+                            }
                             emitted_closing = true
                             alive = false
                         }
@@ -397,7 +552,7 @@ priv fn drain_sub_conn(
         }
         sub.rx = move rem
     }
-    (alive, emitted_closing)
+    (alive, emitted_closing, sent_any)
 }
 
 priv fn has_socket_path(targets: [cradle_providers.LiveSessionSocket], sock_path: str) -> bool {
@@ -427,22 +582,384 @@ priv fn prune_cooldown_map(mut retry_after_ns: Map<str, u64>, discovered: [cradl
     retry_after_ns = next
 }
 
-pub fn run_live_ipc_worker_with_config(
-    live_req: std.sync.Channel<bool>,
+pub fn configure_wake_write_fd(raw_fd: i32) -> bool needs { std.os.Libc } {
+    if raw_fd < 0i32 {
+        return false
+    }
+    if std.os.target() is .MacOs {
+        let rc = std.os.Libc.setsockopt(
+            raw_fd,
+            std.os.SOL_SOCKET,
+            std.os.SO_NOSIGPIPE,
+            std.os.SockOpt { value: 1i32 },
+            4u32,
+        ) catch {
+            std.os.Errno { .. } => return false,
+        }
+        return rc == 0i32
+    }
+    true
+}
+
+pub fn signal_wake_fd(raw_fd: i32) -> bool needs { std.os.Libc } {
+    if raw_fd < 0i32 {
+        return false
+    }
+    let fd = std.os.from_raw(raw_fd)
+    defer {
+        let _ = std.os.into_raw(move fd)
+    }
+    let one: [u8; 1] = [1u8]
+    let attempts: u64 = 0u64
+    while attempts < 8u64 {
+        // std.os.send uses MSG_NOSIGNAL on Linux; macOS sockets have SO_NOSIGPIPE configured.
+        let res: Result<u64, std.os.Errno> = try {
+            .Ok(std.os.send(fd, one)?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(_) => return true
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EINTR {
+                    attempts += 1u64
+                    continue
+                }
+                // EAGAIN / EWOULDBLOCK on a full non-blocking wake socket means a wakeup is already pending.
+                if code == std.os.EAGAIN {
+                    return true
+                }
+                return false
+            }
+        }
+    }
+    false
+}
+
+priv fn signal_wake_fd_tracked(
+    raw_fd: i32,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.os.Libc } {
+    if raw_fd < 0i32 {
+        return false
+    }
+    let ok = signal_wake_fd(raw_fd)
+    if !ok {
+        std.sync.Shared.with(wake_pipe_ok, |a| { a.store(false, .SeqCst) })
+    }
+    ok
+}
+
+priv fn drain_wake_fd(raw_fd: i32) needs { std.os.Libc } {
+    if raw_fd < 0i32 {
+        return ()
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    while true {
+        let res: Result<i64, std.os.Errno> = try {
+            .Ok(std.os.Libc.read(raw_fd, mut buf)?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(n) => {
+                if n <= 0i64 {
+                    break
+                }
+            }
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn push_live_event(
+    push_ch: std.sync.Channel<LiveIpcPush>,
+    move ev: LiveIpcPush,
+    wake_fd: i32,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.os.Libc } {
+    if push_ch.try_send(move ev) is .Ok { .. } {
+        let _ = signal_wake_fd_tracked(wake_fd, wake_pipe_ok)
+        return true
+    }
+    false
+}
+
+priv fn enqueue_closing_event(
+    push_ch: std.sync.Channel<LiveIpcPush>,
+    serial: str,
+    peer: str,
+    pid: u32,
+    wake_fd: i32,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut pending_closing: Vec<LiveIpcPush>,
+    mut pending_reconcile_push: Option<(Vec<str>, Vec<str>, Vec<cradle_core.HydraulicsLiveStats>)>,
+) needs { std.os.Libc } {
+    strip_session_from_pending_reconcile(mut pending_reconcile_push, serial, peer)
+    if !pending_closing.is_empty() {
+        if !closing_already_queued(pending_closing.view_of(), serial, peer, pid) {
+            pending_closing.push(.Closing { serial: serial.clone(), peer: peer.clone(), pid })
+        }
+        return ()
+    }
+    match push_ch.try_send(.Closing { serial: serial.clone(), peer: peer.clone(), pid }) {
+        .Ok { .. } => {
+            let _ = signal_wake_fd_tracked(wake_fd, wake_pipe_ok)
+        }
+        .Err { error } => {
+            if error is .Full { item } {
+                pending_closing.push(move item)
+            }
+        }
+    }
+}
+
+priv fn flush_pending_live_pushes(
+    push_ch: std.sync.Channel<LiveIpcPush>,
+    wake_fd: i32,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut pending_closing: Vec<LiveIpcPush>,
+    mut pending_sub_push: Option<bool>,
+    mut pending_reconcile_push: Option<(Vec<str>, Vec<str>, Vec<cradle_core.HydraulicsLiveStats>)>,
+    mut pending_mux_push: Option<Option<cradle_core.MuxStatus>>,
+    mut last_sent_sub_active: bool,
+    mut had_delivered_reconcile: bool,
+    mut last_sent_reconcile_keys: Vec<str>,
+    mut last_sent_mux_status: Option<cradle_core.MuxStatus>,
+) needs { std.os.Libc } {
+    if !pending_closing.is_empty() {
+        let drained = std.mem.replace(mut pending_closing, Vec.new<LiveIpcPush>())
+        let blocked = false
+        drained.drain_with { move ev =>
+            if blocked {
+                pending_closing.push(move ev)
+            } else {
+                match push_ch.try_send(move ev) {
+                    .Ok { .. } => {
+                        let _ = signal_wake_fd_tracked(wake_fd, wake_pipe_ok)
+                    }
+                    .Err { error } => {
+                        if error is .Full { item } {
+                            blocked = true
+                            pending_closing.push(move item)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if pending_sub_push is .Some(active) {
+        if push_live_event(push_ch, .Subscribed { active }, wake_fd, wake_pipe_ok) {
+            last_sent_sub_active = active
+            pending_sub_push = .None
+        }
+    }
+    if pending_reconcile_push is .Some((serials, session_keys, live_stats)) {
+        if push_live_event(
+            push_ch,
+            .Reconcile {
+                live_serials: serials.clone(),
+                live_stats: live_stats.clone(),
+                live_session_keys: .Some(session_keys.clone()),
+            },
+            wake_fd,
+            wake_pipe_ok,
+        ) {
+            had_delivered_reconcile = true
+            last_sent_reconcile_keys = session_keys.clone()
+            pending_reconcile_push = .None
+        }
+    }
+    if pending_mux_push is .Some(status_opt) {
+        if push_live_event(push_ch, .MuxStatus { status: status_opt.clone() }, wake_fd, wake_pipe_ok) {
+            last_sent_mux_status = status_opt.clone()
+            pending_mux_push = .None
+        }
+    }
+}
+
+priv fn has_pending_live_pushes(
+    pending_closing: [LiveIpcPush],
+    pending_sub_push: Option<bool>,
+    pending_reconcile_push: Option<(Vec<str>, Vec<str>, Vec<cradle_core.HydraulicsLiveStats>)>,
+    pending_mux_push: Option<Option<cradle_core.MuxStatus>>,
+) -> bool {
+    !pending_closing.is_empty()
+        || pending_sub_push.is_some()
+        || pending_reconcile_push.is_some()
+        || pending_mux_push.is_some()
+}
+
+priv fn probe_mux_telemetry_if_enabled() -> Option<cradle_core.MuxStatus> needs { cradle_providers.Runner } {
+    if cradle_providers.Runner.env_var("HYDRAULICS_NO_MUX") == .Some("1") {
+        return .None
+    }
+    cradle_providers.probe_hydraulics_mux_status()
+}
+
+priv fn mux_telemetry_changed(prev: Option<cradle_core.MuxStatus>, next: Option<cradle_core.MuxStatus>) -> bool {
+    match (prev, next) {
+        (.None, .None) => false
+        (.Some(_), .None) => true
+        (.None, .Some(_)) => true
+        (.Some(a), .Some(b)) => {
+            a.running != b.running
+                || a.pid != b.pid
+                || a.connections != b.connections
+                || a.peer_tunnels != b.peer_tunnels
+        }
+    }
+}
+
+priv fn same_str_vec(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Fallback polling loop used when `std.sys.Poll.open()` fails (and tested directly).
+/// Runs an immediate initial reconcile + mux status snapshot, then loops on interruptible
+/// `live_req.recv_timeout(...)` for periodic + forced reconciliation until stopped.
+pub fn run_live_ipc_fallback_worker_with_config(
+    live_req: std.sync.Channel<LiveIpcRequest>,
     push_ch: std.sync.Channel<LiveIpcPush>,
     cfg: LiveIpcConfig,
+    wake_fd: i32,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { cradle_providers.Runner, std.os.Libc, std.sys.Clock } {
+    let last_sent_sub_active = false
+    let had_delivered_reconcile = false
+    let last_sent_reconcile_keys = Vec.new<str>()
+    let last_sent_mux_status: Option<cradle_core.MuxStatus> = .None
+    let pending_closing = Vec.new<LiveIpcPush>()
+    let pending_sub_push: Option<bool> = .None
+    let pending_reconcile_push: Option<(Vec<str>, Vec<str>, Vec<cradle_core.HydraulicsLiveStats>)> = .None
+    let pending_mux_push: Option<Option<cradle_core.MuxStatus>> = .None
+    let force_reconcile = true
+    let last_reconcile_ns: u64 = 0u64
+
+    while !is_stop_set(stop) {
+        if drain_live_req(live_req, mut force_reconcile) {
+            break
+        }
+        flush_pending_live_pushes(
+            push_ch,
+            wake_fd,
+            wake_pipe_ok,
+            mut pending_closing,
+            mut pending_sub_push,
+            mut pending_reconcile_push,
+            mut pending_mux_push,
+            mut last_sent_sub_active,
+            mut had_delivered_reconcile,
+            mut last_sent_reconcile_keys,
+            mut last_sent_mux_status,
+        )
+
+        let now_ns = std.sys.Clock.now()
+        if force_reconcile || last_reconcile_ns == 0u64 || now_ns >= last_reconcile_ns.saturating_add(cfg.reconcile_idle_ns) {
+            let was_forced = force_reconcile
+            force_reconcile = false
+            last_reconcile_ns = now_ns
+            let (sessions, live_stats) = cradle_providers.active_mirror_snapshot_sessions_cancel(stop)
+            if is_stop_set(stop) {
+                break
+            }
+            let live_serials = cradle_core.hydraulics_session_serials(sessions.view_of())
+            let session_keys = Vec.with_capacity<str>(sessions.len())
+            let si: u64 = 0u64
+            while si < sessions.len() {
+                let sk = session_stats_key(sessions[si].serial, sessions[si].peer)
+                if !session_keys.contains(sk) {
+                    session_keys.push(sk)
+                }
+                si += 1u64
+            }
+            let sessions_changed = !same_str_vec(last_sent_reconcile_keys.view_of(), session_keys.view_of())
+            if !had_delivered_reconcile || was_forced || sessions_changed || !live_stats.is_empty() || pending_reconcile_push.is_some() {
+                pending_reconcile_push = .Some((live_serials, session_keys, live_stats))
+            }
+            if !is_stop_set(stop) {
+                let next_mux = probe_mux_telemetry_if_enabled()
+                if mux_telemetry_changed(last_sent_mux_status, next_mux) || pending_mux_push.is_some() {
+                    pending_mux_push = .Some(next_mux)
+                }
+            }
+            flush_pending_live_pushes(
+                push_ch,
+                wake_fd,
+                wake_pipe_ok,
+                mut pending_closing,
+                mut pending_sub_push,
+                mut pending_reconcile_push,
+                mut pending_mux_push,
+                mut last_sent_sub_active,
+                mut had_delivered_reconcile,
+                mut last_sent_reconcile_keys,
+                mut last_sent_mux_status,
+            )
+        }
+
+        if is_stop_set(stop) {
+            break
+        }
+        if force_reconcile {
+            continue
+        }
+        let after_ns = std.sys.Clock.now()
+        let until_reconcile = remaining_ns(last_reconcile_ns.saturating_add(cfg.reconcile_idle_ns), after_ns)
+        let base_wait = min_u64(cfg.idle_wait_ns, until_reconcile)
+        let wait_ns = if has_pending_live_pushes(pending_closing.view_of(), pending_sub_push, pending_reconcile_push, pending_mux_push) {
+            min_u64(if base_wait == 0u64 { SUB_PENDING_RETRY_WAIT_NS } else { base_wait }, SUB_PENDING_RETRY_WAIT_NS)
+        } else {
+            min_u64(base_wait, cfg.poll_timeout_ns)
+        }
+        if wait_ns > 0u64 {
+            match std.sync.Channel.recv_timeout(live_req, wait_ns) {
+                .Ok { value } => {
+                    match value {
+                        .Stop => break
+                        .ForceReconcile => force_reconcile = true
+                    }
+                }
+                .Err { error } => {
+                    if error is .Closed {
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn run_live_ipc_worker_with_config_cancel(
+    live_req: std.sync.Channel<LiveIpcRequest>,
+    push_ch: std.sync.Channel<LiveIpcPush>,
+    cfg: LiveIpcConfig,
+    wake_fd: i32,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { cradle_providers.Runner, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    // Future Wave 4 extension hook: when `HYD1_STREAM_EVENTS` is locked, register the mux
+    // event-stream fd in `poller` alongside per-session push sockets and emit `LiveIpcPush`
+    // transitions without altering the GUI channel or event loop.
     let poller = std.sys.Poll.open() catch {
         std.sys.IoError { .. } => {
-            // Fallback polling loop if poller cannot open.
-            while true {
-                let req: Option<bool> = try { live_req.recv()? }
-                let .Some(should_scan) = req else { break }
-                if !should_scan { break }
-                let live_serials = cradle_providers.active_mirror_serials()
-                let live_stats = cradle_providers.active_mirror_stats()
-                let _ = push_ch.try_send(.Reconcile { live_serials, live_stats })
-            }
+            run_live_ipc_fallback_worker_with_config(live_req, push_ch, cfg, wake_fd, stop, wake_pipe_ok)
             return ()
         }
     }
@@ -452,13 +969,34 @@ pub fn run_live_ipc_worker_with_config(
     let next_token: u64 = 1u64
     let last_reconcile_ns: u64 = 0u64
     let last_discovered_count: u64 = 0u64
-    let last_sub_active = false
+    let sub_coverage_active = false
+    let last_sent_sub_active = false
     let pending_reconcile = false
+    let last_sent_reconcile_keys = Vec.new<str>()
+    let last_sent_mux_status: Option<cradle_core.MuxStatus> = .None
+    let had_delivered_reconcile = false
+    let pending_closing = Vec.new<LiveIpcPush>()
+    let pending_sub_push: Option<bool> = .None
+    let pending_reconcile_push: Option<(Vec<str>, Vec<str>, Vec<cradle_core.HydraulicsLiveStats>)> = .None
+    let pending_mux_push: Option<Option<cradle_core.MuxStatus>> = .None
 
-    while true {
+    while !is_stop_set(stop) {
         if drain_live_req(live_req, mut pending_reconcile) {
             break
         }
+        flush_pending_live_pushes(
+            push_ch,
+            wake_fd,
+            wake_pipe_ok,
+            mut pending_closing,
+            mut pending_sub_push,
+            mut pending_reconcile_push,
+            mut pending_mux_push,
+            mut last_sent_sub_active,
+            mut had_delivered_reconcile,
+            mut last_sent_reconcile_keys,
+            mut last_sent_mux_status,
+        )
 
         let now_ns = std.sys.Clock.now()
 
@@ -484,24 +1022,46 @@ pub fn run_live_ipc_worker_with_config(
         let ttl_emptied = std.mem.replace(mut subs, move kept_after_ttl)
         close_all_subs(mut poller, move ttl_emptied)
         let ttl_sub_active = last_discovered_count > 0u64 && ack_count == last_discovered_count
-        if ttl_sub_active != last_sub_active {
-            last_sub_active = ttl_sub_active
-            let _ = push_ch.try_send(.Subscribed { active: ttl_sub_active })
+        sub_coverage_active = ttl_sub_active
+        if ttl_sub_active != last_sent_sub_active || pending_sub_push.is_some() {
+            pending_sub_push = .Some(ttl_sub_active)
+            flush_pending_live_pushes(
+                push_ch,
+                wake_fd,
+                wake_pipe_ok,
+                mut pending_closing,
+                mut pending_sub_push,
+                mut pending_reconcile_push,
+                mut pending_mux_push,
+                mut last_sent_sub_active,
+                mut had_delivered_reconcile,
+                mut last_sent_reconcile_keys,
+                mut last_sent_mux_status,
+            )
         }
 
-        let interval_ns = if last_sub_active { cfg.reconcile_subscribed_ns } else { cfg.reconcile_idle_ns }
+        let interval_ns = if sub_coverage_active { cfg.reconcile_subscribed_ns } else { cfg.reconcile_idle_ns }
         if pending_reconcile || last_reconcile_ns == 0u64 || now_ns >= last_reconcile_ns.saturating_add(interval_ns) {
+            let was_forced = pending_reconcile
             pending_reconcile = false
             last_reconcile_ns = now_ns
-            let discovered = cradle_providers.active_mirror_session_sockets()
+            let discovered = cradle_providers.active_mirror_session_sockets_cancel(stop)
+            if is_stop_set(stop) {
+                break
+            }
             last_discovered_count = discovered.len()
             prune_cooldown_map(mut retry_after_ns, discovered.view_of())
             let serials = Vec.new<str>()
+            let session_keys = Vec.with_capacity<str>(discovered.len())
             let di: u64 = 0
             while di < discovered.len() {
-                let s = discovered[di].session.serial
-                if !serials.contains(s) {
-                    serials.push(s.clone())
+                let sess = discovered[di].session
+                if !serials.contains(sess.serial) {
+                    serials.push(sess.serial.clone())
+                }
+                let sk = session_stats_key(sess.serial, sess.peer)
+                if !session_keys.contains(sk) {
+                    session_keys.push(sk)
                 }
                 di += 1
             }
@@ -522,7 +1082,16 @@ pub fn run_live_ipc_worker_with_config(
                     kept.push_linear(move sub)
                 } else {
                     let _ = retry_after_ns.remove(sub.socket_path)
-                    let _ = push_ch.try_send(.Closing { serial: sub.serial.clone(), peer: sub.peer.clone(), pid: sub.pid })
+                    enqueue_closing_event(
+                        push_ch,
+                        sub.serial,
+                        sub.peer,
+                        sub.pid,
+                        wake_fd,
+                        wake_pipe_ok,
+                        mut pending_closing,
+                        mut pending_reconcile_push,
+                    )
                     close_sub_conn(mut poller, move sub)
                 }
             }
@@ -533,7 +1102,7 @@ pub fn run_live_ipc_worker_with_config(
             let stop_during_open = false
             let ni: u64 = 0
             while ni < discovered.len() {
-                if drain_live_req(live_req, mut pending_reconcile) {
+                if is_stop_set(stop) || drain_live_req(live_req, mut pending_reconcile) {
                     stop_during_open = true
                     break
                 }
@@ -547,7 +1116,7 @@ pub fn run_live_ipc_worker_with_config(
                         let _ = retry_after_ns.remove(item.socket_path)
                         let tok = next_token
                         next_token += 1u64
-                        if try_open_sub_conn(mut poller, tok, item.session, item.socket_path, live_req, cfg.send_timeout_ns, mut stop_during_open) is .Some(conn) {
+                        if try_open_sub_conn(mut poller, tok, item.session, item.socket_path, live_req, stop, cfg.send_timeout_ns, mut stop_during_open) is .Some(conn) {
                             subs.push_linear(move conn)
                         } else if stop_during_open {
                             break
@@ -558,7 +1127,7 @@ pub fn run_live_ipc_worker_with_config(
                 }
                 ni += 1
             }
-            if stop_during_open {
+            if stop_during_open || is_stop_set(stop) {
                 break
             }
 
@@ -573,12 +1142,43 @@ pub fn run_live_ipc_worker_with_config(
                 ui_idx += 1
             }
             let all_covered = discovered.len() > 0u64 && uncovered.is_empty()
-            if all_covered != last_sub_active {
-                last_sub_active = all_covered
-                let _ = push_ch.try_send(.Subscribed { active: all_covered })
+            sub_coverage_active = all_covered
+            if all_covered != last_sent_sub_active || pending_sub_push.is_some() {
+                pending_sub_push = .Some(all_covered)
             }
-            let live_stats = cradle_providers.active_mirror_stats_for_sockets(uncovered.view_of())
-            let _ = push_ch.try_send(.Reconcile { live_serials: serials, live_stats })
+            let live_stats = cradle_providers.active_mirror_stats_for_sockets_cancel(uncovered.view_of(), stop)
+            if is_stop_set(stop) {
+                break
+            }
+            let sessions_changed = !same_str_vec(last_sent_reconcile_keys.view_of(), session_keys.view_of())
+            if !had_delivered_reconcile || was_forced || sessions_changed || !live_stats.is_empty() || pending_reconcile_push.is_some() {
+                pending_reconcile_push = .Some((serials, session_keys, live_stats))
+            }
+
+            // Wave 2 in-process hydraulics-mux status telemetry (0 subprocess spawns; only pushes on change).
+            if !is_stop_set(stop) {
+                let next_mux = probe_mux_telemetry_if_enabled()
+                if mux_telemetry_changed(last_sent_mux_status, next_mux) || pending_mux_push.is_some() {
+                    pending_mux_push = .Some(next_mux)
+                }
+            }
+            flush_pending_live_pushes(
+                push_ch,
+                wake_fd,
+                wake_pipe_ok,
+                mut pending_closing,
+                mut pending_sub_push,
+                mut pending_reconcile_push,
+                mut pending_mux_push,
+                mut last_sent_sub_active,
+                mut had_delivered_reconcile,
+                mut last_sent_reconcile_keys,
+                mut last_sent_mux_status,
+            )
+        }
+
+        if is_stop_set(stop) {
+            break
         }
 
         if subs.len() == 0 {
@@ -587,14 +1187,19 @@ pub fn run_live_ipc_worker_with_config(
             }
             let after_ns = std.sys.Clock.now()
             let until_reconcile = remaining_ns(last_reconcile_ns.saturating_add(cfg.reconcile_idle_ns), after_ns)
-            let wait_ns = min_u64(cfg.idle_wait_ns, until_reconcile)
+            let base_wait = min_u64(cfg.idle_wait_ns, until_reconcile)
+            let wait_ns = if has_pending_live_pushes(pending_closing.view_of(), pending_sub_push, pending_reconcile_push, pending_mux_push) {
+                min_u64(if base_wait == 0u64 { SUB_PENDING_RETRY_WAIT_NS } else { base_wait }, SUB_PENDING_RETRY_WAIT_NS)
+            } else {
+                base_wait
+            }
             if wait_ns > 0u64 {
                 match std.sync.Channel.recv_timeout(live_req, wait_ns) {
                     .Ok { value } => {
-                        if !value {
-                            break
+                        match value {
+                            .Stop => break
+                            .ForceReconcile => pending_reconcile = true
                         }
-                        pending_reconcile = true
                     }
                     .Err { error } => {
                         if error is .Closed {
@@ -610,8 +1215,13 @@ pub fn run_live_ipc_worker_with_config(
             continue
         }
 
+        let poll_wait_ns = if has_pending_live_pushes(pending_closing.view_of(), pending_sub_push, pending_reconcile_push, pending_mux_push) {
+            min_u64(min_deadline_ns, SUB_PENDING_RETRY_WAIT_NS)
+        } else {
+            min_deadline_ns
+        }
         events.clear()
-        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(min_deadline_ns)) catch {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(poll_wait_ns)) catch {
             std.sys.IoError { .. } => 0u64,
         }
         if events.len() == 0 {
@@ -621,6 +1231,7 @@ pub fn run_live_ipc_worker_with_config(
         let next_subs = Vec.new_linear<SubConn>()
         ack_count = 0u64
         let old_subs = std.mem.replace(mut subs, Vec.new_linear<SubConn>())
+        let sent_push = false
         old_subs.drain_with { move sub =>
             let touched = false
             let hung_up = false
@@ -640,7 +1251,10 @@ pub fn run_live_ipc_worker_with_config(
                 }
                 next_subs.push_linear(move sub)
             } else {
-                let (ok, emitted_closing) = drain_sub_conn(mut sub, push_ch, drain_now_ns)
+                let (ok, emitted_closing, sent_any) = drain_sub_conn(mut sub, push_ch, drain_now_ns, mut pending_closing, mut pending_reconcile_push)
+                if sent_any {
+                    sent_push = true
+                }
                 if ok && !hung_up {
                     if sub.acknowledged {
                         ack_count += 1u64
@@ -657,12 +1271,30 @@ pub fn run_live_ipc_worker_with_config(
                 }
             }
         }
+        if sent_push {
+            let _ = signal_wake_fd_tracked(wake_fd, wake_pipe_ok)
+        }
         let emptied = std.mem.replace(mut subs, move next_subs)
         close_all_subs(mut poller, move emptied)
         let sub_active = last_discovered_count > 0u64 && ack_count == last_discovered_count
-        if sub_active != last_sub_active {
-            last_sub_active = sub_active
-            let _ = push_ch.try_send(.Subscribed { active: sub_active })
+        sub_coverage_active = sub_active
+        if sub_active != last_sent_sub_active || pending_sub_push.is_some() || !pending_closing.is_empty() {
+            if sub_active != last_sent_sub_active {
+                pending_sub_push = .Some(sub_active)
+            }
+            flush_pending_live_pushes(
+                push_ch,
+                wake_fd,
+                wake_pipe_ok,
+                mut pending_closing,
+                mut pending_sub_push,
+                mut pending_reconcile_push,
+                mut pending_mux_push,
+                mut last_sent_sub_active,
+                mut had_delivered_reconcile,
+                mut last_sent_reconcile_keys,
+                mut last_sent_mux_status,
+            )
         }
     }
 
@@ -672,33 +1304,138 @@ pub fn run_live_ipc_worker_with_config(
     }
 }
 
-priv fn run_live_ipc_worker(
-    live_req: std.sync.Channel<bool>,
+priv fn run_live_ipc_worker_waking(
+    live_req: std.sync.Channel<LiveIpcRequest>,
     push_ch: std.sync.Channel<LiveIpcPush>,
+    wake_fd: i32,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { cradle_providers.Runner, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    run_live_ipc_worker_with_config(live_req, push_ch, default_live_ipc_config())
+    run_live_ipc_worker_with_config_cancel(live_req, push_ch, default_live_ipc_config(), wake_fd, stop, wake_pipe_ok)
 }
 
-fn run_startup_discovery_early(
-    cfg: cradle_core.CradleConfig,
-) -> (DiscoveryBatch, cradle_providers.PrefetchedLocalAdb) needs { cradle_providers.Runner } {
-    let (local, prefetched) = cradle_providers.discover_local_android_with_prefetch(cfg)
-    let live_local = if std.os.target() is .Linux {
-        cradle_providers.active_mirror_serials()
-    } else {
-        Vec.new<str>()
+priv fn send_discovery_batch(
+    results: std.sync.Channel<DiscoveryBatch>,
+    move batch: DiscoveryBatch,
+    wake_fd: i32,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    if !batch.is_final {
+        if results.try_send(move batch) is .Ok { .. } {
+            let _ = signal_wake_fd_tracked(wake_fd, wake_pipe_ok)
+            return true
+        }
+        return false
     }
-    let early = DiscoveryBatch { list: move local, live_serials: move live_local, is_final: false, gen: 0 }
-    (early, prefetched)
+    // Never silently drop a final (`is_final == true`) discovery batch on a full channel;
+    // evict stale earlier batches or retry boundedly until accepted or stopped/closed.
+    let pending: Option<DiscoveryBatch> = .Some(move batch)
+    let deadline_ns = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+    while !is_stop_set(stop) {
+        let .Some(cur) = std.mem.replace(mut pending, .None) else { return true }
+        match results.try_send(move cur) {
+            .Ok { .. } => {
+                let _ = signal_wake_fd_tracked(wake_fd, wake_pipe_ok)
+                return true
+            }
+            .Err { error } => {
+                match error {
+                    .Full { item } => {
+                        let evicted = match results.try_recv() {
+                            .Ok { .. } => true
+                            .Err { .. } => false
+                        }
+                        pending = .Some(move item)
+                        if !evicted {
+                            if std.sys.Clock.now() >= deadline_ns {
+                                return false
+                            }
+                            std.tasks.sleep(std.time.millis(5)) catch {
+                                std.tasks.Cancelled { .. } => return false,
+                            }
+                        }
+                    }
+                    .Closed { .. } => return false
+                }
+            }
+        }
+    }
+    false
 }
 
-fn run_startup_discovery_with_shared_runner(
+fn run_startup_discovery_with_shared_runner_cancel(
     cfg: cradle_core.CradleConfig,
     results: std.sync.Channel<DiscoveryBatch>,
-) needs { cradle_providers.SharedRunner, cradle_providers.Runner, std.tasks.Tasks } {
-    let (early, prefetched) = run_startup_discovery_early(cfg)
-    let live_mid = early.live_serials.clone()
-    let _ = results.try_send(move early)
+    gen: u64,
+    fresh: bool,
+    wake_fd: i32,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { cradle_providers.SharedRunner, cradle_providers.Runner, std.tasks.Tasks, std.os.Libc, std.sys.Clock } {
+    if is_stop_set(stop) {
+        return ()
+    }
+    let prefetched_opt: Option<cradle_providers.PrefetchedLocalAdb> = .None
+    let live_mid = Vec.new<str>()
+    if gen == 0u64 {
+        // Read zero-spawn local AVD `.ini` files FIRST (< 0.2 ms) so slow ADB never blocks Frame 1.
+        let (avd_list_opt, avd_prefetch) = cradle_providers.discover_local_avd_inis(cfg)
+        if avd_list_opt is .Some(avd_list) {
+            let _ = send_discovery_batch(
+                results,
+                DiscoveryBatch { list: move avd_list, live_serials: Vec.new<str>(), is_final: false, gen: 0u64 },
+                wake_fd,
+                stop,
+                wake_pipe_ok,
+            )
+            if is_stop_set(stop) {
+                return ()
+            }
+            // Fast TCP-only local ADB probe (200 ms max, cancellable in 25 ms slices, zero CLI spawn).
+            let (adb_fast_opt, prefetched) = cradle_providers.discover_local_adb_tcp_fast_with_avds_cancel(cfg, avd_prefetch, 200u64, stop)
+            if is_stop_set(stop) {
+                return ()
+            }
+            if std.os.target() is .Linux {
+                live_mid = cradle_providers.active_mirror_serials_cancel(stop)
+            }
+            if adb_fast_opt is .Some(adb_list) {
+                let _ = send_discovery_batch(
+                    results,
+                    DiscoveryBatch { list: move adb_list, live_serials: live_mid.clone(), is_final: false, gen: 0u64 },
+                    wake_fd,
+                    stop,
+                    wake_pipe_ok,
+                )
+            }
+            prefetched_opt = .Some(prefetched)
+        } else {
+            if is_stop_set(stop) {
+                return ()
+            }
+            let (local, prefetched) = cradle_providers.discover_local_android_with_avd_prefetch_cancel(cfg, avd_prefetch, stop)
+            if is_stop_set(stop) {
+                return ()
+            }
+            if std.os.target() is .Linux {
+                live_mid = cradle_providers.active_mirror_serials_cancel(stop)
+            }
+            let _ = send_discovery_batch(
+                results,
+                DiscoveryBatch { list: move local, live_serials: live_mid.clone(), is_final: false, gen: 0u64 },
+                wake_fd,
+                stop,
+                wake_pipe_ok,
+            )
+            prefetched_opt = .Some(prefetched)
+        }
+    } else if std.os.target() is .Linux {
+        live_mid = cradle_providers.active_mirror_serials_cancel(stop)
+    }
+    if is_stop_set(stop) {
+        return ()
+    }
     let emit_mid = cfg.peers.len() > 0u64 || (std.os.target() is .MacOs)
     let mid_ch = std.sync.Channel.new<cradle_core.ListOutput>(1)
     defer std.sync.Channel.release(move mid_ch)
@@ -709,26 +1446,137 @@ fn run_startup_discovery_with_shared_runner(
     }
     scope {
         let fwd = fork {
+            let stop_fwd = std.sync.Shared.share(stop)
+            let wake_ok_fwd = std.sync.Shared.share(wake_pipe_ok)
+            defer std.sync.Shared.release_atomic(move stop_fwd)
+            defer std.sync.Shared.release_atomic(move wake_ok_fwd)
             if (try mid_ch.recv()) is .Ok(mid_list) {
-                let _ = results.try_send(DiscoveryBatch {
-                    list: move mid_list,
-                    live_serials: live_mid.clone(),
-                    is_final: false,
-                    gen: 0,
-                })
+                if !is_stop_set(stop_fwd) {
+                    let _ = send_discovery_batch(
+                        results,
+                        DiscoveryBatch {
+                            list: move mid_list,
+                            live_serials: live_mid.clone(),
+                            is_final: false,
+                            gen,
+                        },
+                        wake_fd,
+                        stop_fwd,
+                        wake_ok_fwd,
+                    )
+                }
             }
         }
-        found = cradle_providers.discover_all_parallel_progressive_with_shared_runner(
+        found = cradle_providers.discover_all_parallel_progressive_with_shared_runner_cancel(
             cfg,
-            .Some(prefetched),
-            cradle_providers.ParallelDiscoveryOptions { fresh: false, emit_mid_batch: emit_mid },
+            prefetched_opt,
+            cradle_providers.ParallelDiscoveryOptions { fresh, emit_mid_batch: emit_mid },
             mid_ch,
+            stop,
         )
         std.sync.Channel.close(mid_ch)
         std.tasks.Task.join_ok(move fwd)
     }
-    let live = cradle_providers.active_mirror_serials()
-    let _ = results.try_send(DiscoveryBatch { list: move found, live_serials: move live, is_final: true, gen: 0 })
+    if is_stop_set(stop) {
+        return ()
+    }
+    let live = cradle_providers.active_mirror_serials_cancel(stop)
+    if is_stop_set(stop) {
+        return ()
+    }
+    let _ = send_discovery_batch(
+        results,
+        DiscoveryBatch { list: move found, live_serials: move live, is_final: true, gen },
+        wake_fd,
+        stop,
+        wake_pipe_ok,
+    )
+}
+
+priv fn signal_stop_discovery_worker(disc_req: std.sync.Channel<DiscoveryRequest>) {
+    let _ = disc_req.try_recv()
+    let _ = disc_req.try_send(DiscoveryRequest { gen: 0u64, fresh: false, stop: true })
+    std.sync.Channel.close(disc_req)
+}
+
+priv fn drain_background_channels(
+    mut state: GuiState,
+    results: std.sync.Channel<DiscoveryBatch>,
+    live_push: std.sync.Channel<LiveIpcPush>,
+) -> bool {
+    let changed = false
+    while true {
+        match results.try_recv() {
+            .Ok { value } => {
+                apply_discovery_batch(mut state, move value)
+                changed = true
+            }
+            .Err { .. } => break
+        }
+    }
+    while true {
+        match live_push.try_recv() {
+            .Ok { value } => {
+                match value {
+                    .Reconcile { .. } => state.live_poll_inflight = false
+                    .Stats { .. } => state.live_poll_inflight = false
+                    _ => ()
+                }
+                apply_live_ipc_push(mut state, move value)
+                changed = true
+            }
+            .Err { .. } => break
+        }
+    }
+    changed
+}
+
+fn handle_gui_msg_with_workers(
+    mut s: GuiState,
+    move msg: GuiMsg,
+    mut cmds: ui.Cmds<GuiMsg>,
+    disc_req: std.sync.Channel<DiscoveryRequest>,
+    live_req: std.sync.Channel<LiveIpcRequest>,
+) needs { cradle_providers.Runner } {
+    on_gui_msg(mut s, move msg, mut cmds)
+    if s.pending_op == .Refresh {
+        s.pending_op = .None
+        s.discovery_gen += 1u64
+        s.refreshing_remotes = true
+        s.loading = s.devices.is_empty()
+        let _ = disc_req.try_recv()
+        let _ = disc_req.try_send(DiscoveryRequest { gen: s.discovery_gen, fresh: true, stop: false })
+    } else if s.pending_op == .RefreshLiveSessions {
+        s.pending_op = .None
+        if !s.loading {
+            if request_live_force_reconcile(live_req) {
+                s.live_poll_inflight = true
+            }
+        }
+    } else if s.pending_op != .None {
+        let was_mirror = s.pending_op == .Mirror
+        let prev_live_len = s.live_serials.len()
+        let prev_keys_len = match s.live_session_keys {
+            .Some(ks) => ks.len()
+            .None => 0u64
+        }
+        execute_pending(mut s)
+        if was_mirror && !s.dry_run && s.action_error.is_empty() {
+            // Force an authoritative live-session reconciliation right after any mirror / Somewhere
+            // Desktop launch, plus a short follow-up if optimistic live state was added, so failed or
+            // non-hydraulics launches can never leave a stuck "Mirroring" / "Show mirror" badge.
+            if request_live_force_reconcile(live_req) {
+                s.live_poll_inflight = true
+            }
+            let next_keys_len = match s.live_session_keys {
+                .Some(ks) => ks.len()
+                .None => 0u64
+            }
+            if s.live_serials.len() > prev_live_len || next_keys_len > prev_keys_len {
+                cmds.after(std.time.millis(1500), .ReconcileLiveAfterLaunch)
+            }
+        }
+    }
 }
 
 pub fn main() -> u8 {
@@ -745,19 +1593,17 @@ pub fn main() -> u8 {
 
         if has_flag(args.view_of(), "--headless-check") {
             let discovered = cradle_providers.discover_all_parallel(cfg)
-            let live = cradle_providers.active_mirror_serials()
-            let stats = cradle_providers.active_mirror_stats()
-            let state = new_gui_state(move cfg, move discovered, move live, dry_run)
-            apply_live_ipc_push(mut state, .Reconcile { live_serials: state.live_serials.clone(), live_stats: stats })
+            let (live, stats) = cradle_providers.active_mirror_snapshot()
+            let mux_st = probe_mux_telemetry_if_enabled()
+            let state = new_gui_state(move cfg, move discovered, move live, dry_run, move stats, move mux_st)
             return run_headless_check(state)
         }
 
         if flag_value(args.view_of(), "--screenshot") is .Some(out_path) {
             let discovered = cradle_providers.discover_all_parallel(cfg)
-            let live = cradle_providers.active_mirror_serials()
-            let stats = cradle_providers.active_mirror_stats()
-            let state = new_gui_state(move cfg, move discovered, move live, dry_run)
-            apply_live_ipc_push(mut state, .Reconcile { live_serials: state.live_serials.clone(), live_stats: stats })
+            let (live, stats) = cradle_providers.active_mirror_snapshot()
+            let mux_st = probe_mux_telemetry_if_enabled()
+            let state = new_gui_state(move cfg, move discovered, move live, dry_run, move stats, move mux_st)
             if has_flag(args.view_of(), "--pair") {
                 state.pending_op = .StartPairQr
                 execute_pending(mut state)
@@ -771,113 +1617,171 @@ pub fn main() -> u8 {
         let worker_cfg = cfg.clone()
 
         let results = std.sync.Channel.new<DiscoveryBatch>(8)
-        let live_req = std.sync.Channel.new<bool>(1)
+        let disc_req = std.sync.Channel.new<DiscoveryRequest>(1)
+        let live_req = std.sync.Channel.new<LiveIpcRequest>(1)
         let live_push = std.sync.Channel.new<LiveIpcPush>(32)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        let (wake_r_fd, wake_w_fd): (i32, i32) = match try { std.os.unix_pair_nonblocking()? } {
+            .Ok((r, w)) => (std.os.into_raw(move r), std.os.into_raw(move w))
+            .Err(_) => (-1i32, -1i32)
+        }
+        let wake_write_ok = configure_wake_write_fd(wake_w_fd)
+        let wake_pipe_ok = std.sync.Shared.new_atomic(wake_r_fd >= 0i32 && wake_w_fd >= 0i32 && wake_write_ok)
+        defer {
+            std.sync.Shared.release_atomic(move stop_flag)
+            std.sync.Shared.release_atomic(move wake_pipe_ok)
+            if wake_r_fd >= 0i32 {
+                std.sys.Net.close_quiet(std.os.from_raw(wake_r_fd))
+            }
+            if wake_w_fd >= 0i32 {
+                std.sys.Net.close_quiet(std.os.from_raw(wake_w_fd))
+            }
+        }
         let state = new_loading_state(move cfg, dry_run)
 
         scope {
-            let initial_job = fork {
+            // Single persistent discovery worker handles initial progressive startup (gen 0)
+            // and subsequent non-blocking manual refreshes, sleeping at 0% CPU between runs.
+            let disc_job = fork {
+                let disc_stop = std.sync.Shared.share(stop_flag)
+                let disc_wake_ok = std.sync.Shared.share(wake_pipe_ok)
+                defer std.sync.Shared.release_atomic(move disc_stop)
+                defer std.sync.Shared.release_atomic(move disc_wake_ok)
                 let initial_runner_env = worker_env.clone()
                 provide { cradle_providers.SharedRunner.Worker(worker_env), cradle_providers.Runner.Worker(initial_runner_env) } {
-                    run_startup_discovery_with_shared_runner(worker_cfg, results)
+                    run_startup_discovery_with_shared_runner_cancel(worker_cfg, results, 0u64, false, wake_w_fd, disc_stop, disc_wake_ok)
+                    while !is_stop_set(disc_stop) {
+                        let req_opt: Option<DiscoveryRequest> = try { disc_req.recv()? }
+                        let .Some(req) = req_opt else { break }
+                        if req.stop || is_stop_set(disc_stop) {
+                            break
+                        }
+                        run_startup_discovery_with_shared_runner_cancel(worker_cfg, results, req.gen, req.fresh, wake_w_fd, disc_stop, disc_wake_ok)
+                    }
                 }
             }
 
             let live_job = fork {
+                let live_stop = std.sync.Shared.share(stop_flag)
+                let live_wake_ok = std.sync.Shared.share(wake_pipe_ok)
+                defer std.sync.Shared.release_atomic(move live_stop)
+                defer std.sync.Shared.release_atomic(move live_wake_ok)
                 provide { cradle_providers.Runner.Worker(live_worker_env) } {
-                    run_live_ipc_worker(live_req, live_push)
+                    run_live_ipc_worker_waking(live_req, live_push, wake_w_fd, live_stop, live_wake_ok)
                 }
             }
 
+            // On Linux, Blood 0.0.25 pkg/ui uses native Wayland with zxdg_decoration_manager_v1
+            // when advertised by the compositor; Makefile's desktop entry falls back to XWayland
+            // only on GNOME/Mutter where server-side decorations and CSD move/resize APIs are absent.
             let mode = ui.SurfaceMode.Standard {
                 min_w_pt: 760.0,
                 min_h_pt: 480.0,
             }
             let sh = ui.Window.open(960.0, 640.0, "Cradle", ui.tokens.Theme.Dark, mode)
             if !sh.is_open() {
+                std.sync.Shared.with(stop_flag, |a| { a.store(true, .SeqCst) })
                 signal_stop_live_worker(live_req)
+                signal_stop_discovery_worker(disc_req)
                 std.tasks.Task.join_ok(move live_job)
-                std.tasks.Task.join_ok(move initial_job)
+                std.tasks.Task.join_ok(move disc_job)
                 std.sync.Channel.release(move results)
+                std.sync.Channel.release(move disc_req)
                 std.sync.Channel.release(move live_req)
                 std.sync.Channel.release(move live_push)
                 return 2
             }
             let _ = sh.set_min_size(760.0, 480.0)
-            let scene = ui.Scene.open<GuiMsg>(1024, 960.0, 640.0)
+            let wake_watch: Option<ui.FdWake> = if wake_r_fd >= 0i32 { sh.watch_fd(wake_r_fd, 0u32) } else { .None }
+            let wake_watcher_ok = wake_watch.is_some()
+            let scene = ui.Scene.open<GuiMsg>(initial_scene_capacity(8u64), 960.0, 640.0)
 
-            // Kick off startup worker polling timer so the window paints immediately (~70ms).
-            ui.dispatch_with(
-                mut scene,
-                mut state,
-                .BeginPoll,
-                |s, mut v| draw_gui(s, mut v),
-                |mut s, move msg, move cmds| {
-                    on_gui_msg(mut s, move msg, mut cmds)
-                    cmds
-                },
+            let text = ui.OutlineText {}
+            let ev_buf = std.buf.filled<ui.engine.HostEvent>(
+                32u64,
+                ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
             )
+            let host_active = false
 
-            sh.run_with(
-                mut scene,
-                mut state,
-                16u64,
-                |s, mut v| draw_gui(s, mut v),
-                |mut s, move msg, move cmds| {
-                    on_gui_msg(mut s, move msg, mut cmds)
-                    if s.pending_op == .RefreshLiveSessions {
-                        s.pending_op = .None
-                        if !s.loading && !s.live_poll_inflight {
-                            match live_req.try_send(true) {
-                                .Ok { .. } => {
-                                    s.live_poll_inflight = true
-                                    if !s.refreshing_remotes {
-                                        cmds.after(std.time.millis(33), .PollWorker)
-                                    }
-                                }
-                                .Err { .. } => ()
-                            }
-                        }
-                    } else if s.pending_op != .None {
-                        provide { std.sys.Host, std.os.Libc } {
-                            provide { std.sys.Env.Snapshot, cradle_providers.Runner.Live } {
-                                execute_pending(mut s)
-                            }
-                        }
+            while !scene.quit {
+                // Drain wake pipe BEFORE re-arming & draining channels (eliminates lost-wake race).
+                drain_wake_fd(wake_r_fd)
+                if wake_watch is .Some(w) {
+                    if !w.rearm() {
+                        wake_watcher_ok = false
                     }
-                    while true {
-                        match results.try_recv() {
-                            .Ok { value } => apply_discovery_batch(mut s, move value)
-                            .Err { .. } => break
-                        }
+                }
+                if drain_background_channels(mut state, results, live_push) {
+                    scene.invalidate()
+                }
+                let step_kind = scene.step_host_with(state, mut sh, |s, mut v| draw_gui(s, mut v))
+                let wants_now = scene.wants_frame_now()
+                if !(step_kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || wants_now || host_active {
+                    let _ = sh.present(mut scene, step_kind, wants_now)
+                    host_active = wants_now
+                }
+                if scene.quit {
+                    break
+                }
+                let wake_healthy = wake_watcher_ok && std.sync.Shared.with(wake_pipe_ok, |a| a.load(.SeqCst))
+                let wake_state = if wake_healthy { WakeWatchState.Ready } else { WakeWatchState.FallbackPoll }
+                let max_wait = if !wake_healthy && (state.loading || state.refreshing_remotes || state.live_poll_inflight) {
+                    50u64
+                } else {
+                    GUI_MAX_IDLE_WAIT_MS
+                }
+                let wait_ms = compute_idle_wait_ms(
+                    wants_now,
+                    scene.next_deadline_ns(),
+                    ui.WindowHost.now_ns(),
+                    max_wait,
+                    wake_state,
+                )
+                let ev_slice: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+                let alive = sh.poll_inputs_with(
+                    wait_ms,
+                    mut ev_slice,
+                    mut scene,
+                    mut state,
+                    text,
+                    |s, mut v| draw_gui(s, mut v),
+                    |mut s, move msg, move cmds| {
+                        handle_gui_msg_with_workers(mut s, move msg, mut cmds, disc_req, live_req)
+                        cmds
+                    },
+                )
+                if !alive {
+                    break
+                }
+                // Advance scene clock when a Cmds.after deadline elapsed during an idle poll wait.
+                let after_ns = ui.WindowHost.now_ns()
+                if scene.next_deadline_ns() is .Some(due_ns) {
+                    if due_ns <= after_ns {
+                        scene.input_with(
+                            mut state,
+                            .Tick { now_ns: after_ns },
+                            |s, mut v| draw_gui(s, mut v),
+                            |mut s, move msg, move cmds| {
+                                handle_gui_msg_with_workers(mut s, move msg, mut cmds, disc_req, live_req)
+                                cmds
+                            },
+                        )
                     }
-                    while true {
-                        match live_push.try_recv() {
-                            .Ok { value } => {
-                                match value {
-                                    .Reconcile { .. } => s.live_poll_inflight = false
-                                    .Stats { .. } => s.live_poll_inflight = false
-                                    _ => ()
-                                }
-                                apply_live_ipc_push(mut s, move value)
-                                if s.live_subscribed && !s.live_push_poll_active {
-                                    s.live_push_poll_active = true
-                                    cmds.after(std.time.millis(500), .PollLivePush)
-                                }
-                            }
-                            .Err { .. } => break
-                        }
-                    }
-                    cmds
-                },
-            )
+                }
+            }
 
+            if move wake_watch is .Some(w) {
+                w.close()
+            }
             sh.close()
+            std.sync.Shared.with(stop_flag, |a| { a.store(true, .SeqCst) })
             signal_stop_live_worker(live_req)
+            signal_stop_discovery_worker(disc_req)
             std.tasks.Task.join_ok(move live_job)
-            std.tasks.Task.join_ok(move initial_job)
+            std.tasks.Task.join_ok(move disc_job)
         }
         std.sync.Channel.release(move results)
+        std.sync.Channel.release(move disc_req)
         std.sync.Channel.release(move live_req)
         std.sync.Channel.release(move live_push)
         0

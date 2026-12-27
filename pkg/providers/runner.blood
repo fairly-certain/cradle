@@ -160,6 +160,9 @@ priv fn worker_env_var(env: WorkerEnv, key: str) -> Option<str> {
 
 pub service Runner {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult
+    fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult {
+        Runner.run(program, move args, timeout_ms)
+    }
     fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError }
     fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError }
     fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult
@@ -185,6 +188,9 @@ pub service Runner {
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str>
+    fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> {
+        Runner.adb_tcp_query(host, port, service_cmd, timeout_ms)
+    }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>>
     fn read_private_cache(path: str) -> Option<str>
     fn write_private_cache(path: str, content: str) -> bool
@@ -193,6 +199,9 @@ pub service Runner {
 /// Shareable worker-safe counterpart of `Runner` that can cross `fork { ... }` boundaries.
 pub shareable service SharedRunner {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult
+    fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult {
+        SharedRunner.run(program, move args, timeout_ms)
+    }
     fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError }
     fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError }
     fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult
@@ -217,12 +226,16 @@ pub shareable service SharedRunner {
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str>
+    fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> {
+        SharedRunner.adb_tcp_query(host, port, service_cmd, timeout_ms)
+    }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>>
     fn read_private_cache(path: str) -> Option<str>
     fn write_private_cache(path: str, content: str) -> bool
 }
 
 const UNIX_IPC_POLL_TOKEN: u64 = 1
+const ADB_TCP_CANCEL_SLICE_NS: u64 = 25_000_000u64
 const UNIX_IPC_MAX_REPLY_BYTES: u64 = 131_072
 const UNIX_IPC_READ_CHUNK_BYTES: u64 = 65_536
 const MAX_SYMLINK_HOPS: u32 = 32u32
@@ -699,14 +712,24 @@ priv fn sys_unix_roundtrip(
     }
 }
 
+priv fn sys_adb_tcp_cancelled(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop, |a| a.load(.SeqCst))
+}
+
+priv fn adb_tcp_wait_slice_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    let rem = remaining_ns(deadline_ns, now_ns)
+    if rem > ADB_TCP_CANCEL_SLICE_NS { ADB_TCP_CANCEL_SLICE_NS } else { rem }
+}
+
 priv fn sys_adb_tcp_query_fd(
     move fd: std.os.Fd,
     in_progress: bool,
     move req_str: str,
     deadline_ns: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     defer std.sys.Net.close_quiet(move fd)
-    if std.sys.Clock.now() >= deadline_ns {
+    if sys_adb_tcp_cancelled(stop) || std.sys.Clock.now() >= deadline_ns {
         return .None
     }
     let poller = std.sys.Poll.open() catch {
@@ -723,13 +746,19 @@ priv fn sys_adb_tcp_query_fd(
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
     if in_progress {
         loop {
+            if sys_adb_tcp_cancelled(stop) {
+                return .None
+            }
             let now_ns = std.sys.Clock.now()
             if now_ns >= deadline_ns {
                 return .None
             }
             events.clear()
-            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns))) catch {
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(adb_tcp_wait_slice_ns(deadline_ns, now_ns))) catch {
                 std.sys.IoError { .. } => return .None,
+            }
+            if sys_adb_tcp_cancelled(stop) {
+                return .None
             }
             let ready = for i in 0u64..events.len() {
                 if events[i].token.raw == UNIX_IPC_POLL_TOKEN && (events[i].writable || events[i].error || events[i].hangup) {
@@ -742,6 +771,9 @@ priv fn sys_adb_tcp_query_fd(
                 break
             }
         }
+        if sys_adb_tcp_cancelled(stop) {
+            return .None
+        }
         if (try std.sys.Net.connect_finish(fd)) is .Err(_) {
             return .None
         }
@@ -750,7 +782,7 @@ priv fn sys_adb_tcp_query_fd(
     let req: [u8] = req_str
     let sent: u64 = 0
     while sent < req.len() {
-        if std.sys.Clock.now() >= deadline_ns {
+        if sys_adb_tcp_cancelled(stop) || std.sys.Clock.now() >= deadline_ns {
             return .None
         }
         let step: Result<u64, std.sys.IoError> = try {
@@ -763,12 +795,15 @@ priv fn sys_adb_tcp_query_fd(
             .Ok(n) => sent += n
             .Err(std.sys.IoError { kind, .. }) => {
                 if kind is .WouldBlock {
+                    if sys_adb_tcp_cancelled(stop) {
+                        return .None
+                    }
                     let now_ns = std.sys.Clock.now()
                     if now_ns >= deadline_ns {
                         return .None
                     }
                     events.clear()
-                    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns))) catch {
+                    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(adb_tcp_wait_slice_ns(deadline_ns, now_ns))) catch {
                         std.sys.IoError { .. } => return .None,
                     }
                 } else {
@@ -787,6 +822,9 @@ priv fn sys_adb_tcp_query_fd(
     let reply = std.bytes.Bytes.with_capacity(4096)
     let expected_total: Option<u64> = .None
     loop {
+        if sys_adb_tcp_cancelled(stop) || std.sys.Clock.now() >= deadline_ns {
+            return .None
+        }
         if expected_total is .Some(tot) {
             if reply.len() >= tot {
                 break
@@ -830,12 +868,15 @@ priv fn sys_adb_tcp_query_fd(
             }
             .Err(std.sys.IoError { kind, .. }) => {
                 if kind is .WouldBlock {
+                    if sys_adb_tcp_cancelled(stop) {
+                        return .None
+                    }
                     let now_ns = std.sys.Clock.now()
                     if now_ns >= deadline_ns {
                         return .None
                     }
                     events.clear()
-                    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns))) catch {
+                    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(adb_tcp_wait_slice_ns(deadline_ns, now_ns))) catch {
                         std.sys.IoError { .. } => return .None,
                     }
                 } else {
@@ -855,23 +896,28 @@ priv fn sys_adb_tcp_query_core(
     addr: std.sys.SocketAddr,
     move req_str: str,
     deadline_ns: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if sys_adb_tcp_cancelled(stop) {
+        return .None
+    }
     let start = std.sys.Net.connect_start(addr) catch {
         std.sys.IoError { .. } => return .None,
     }
     match move start {
-        .Connected { fd } => sys_adb_tcp_query_fd(move fd, false, move req_str, deadline_ns)
-        .InProgress { fd } => sys_adb_tcp_query_fd(move fd, true, move req_str, deadline_ns)
+        .Connected { fd } => sys_adb_tcp_query_fd(move fd, false, move req_str, deadline_ns, stop)
+        .InProgress { fd } => sys_adb_tcp_query_fd(move fd, true, move req_str, deadline_ns, stop)
     }
 }
 
-priv fn sys_adb_tcp_query(
+pub fn sys_adb_tcp_query_cancel(
     host: str,
     port: u16,
     service_cmd: str,
     timeout_ms: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    if host.is_empty() || port == 0u16 || service_cmd.is_empty() || timeout_ms == 0u64 {
+    if sys_adb_tcp_cancelled(stop) || host.is_empty() || port == 0u16 || service_cmd.is_empty() || timeout_ms == 0u64 {
         return .None
     }
     let addr = match try std.sys.SocketAddr.parse_ip(host, port) {
@@ -882,13 +928,24 @@ priv fn sys_adb_tcp_query(
     try {
         with_timeout(std.time.millis(timeout_ms.to_i64())) {
             match cradle_core.format_adb_host_request(service_cmd) {
-                .Some(req_str) => sys_adb_tcp_query_core(addr, move req_str, deadline_ns)
+                .Some(req_str) => sys_adb_tcp_query_core(addr, move req_str, deadline_ns, stop)
                 .None => .None
             }
         }
     } catch {
         std.tasks.Timeout {} => .None
     }
+}
+
+priv fn sys_adb_tcp_query(
+    host: str,
+    port: u16,
+    service_cmd: str,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    sys_adb_tcp_query_cancel(host, port, service_cmd, timeout_ms, no_stop)
 }
 
 priv fn is_linux_proc_stat_hydraulics_alive(stat: str) -> bool {
@@ -1585,6 +1642,195 @@ priv fn sys_run_cmd(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdRe
     }
 }
 
+const RUN_CANCEL_SLICE_NS: u64 = 25_000_000u64
+const RUN_CANCEL_QUICK_NS: u64 = 1_000_000u64
+
+priv fn is_run_stop_set(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop, |a| a.load(.SeqCst))
+}
+
+priv fn sys_run_cmd_cancel(
+    program: str,
+    move args: Vec<str>,
+    timeout_ms: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> CmdResult needs { std.sys.Process, std.sys.Clock } {
+    if is_run_stop_set(stop) {
+        return CmdResult { exit_code: 124, stdout: "", stderr: "cancelled", timed_out: true, missing: false }
+    }
+    let cmd = new_cmd(program, move args, timeout_ms)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .NotFound {
+                return CmdResult { exit_code: 127, stdout: "", stderr: "not found: $path", timed_out: false, missing: true }
+            } else if kind == .TimedOut {
+                return CmdResult { exit_code: 124, stdout: "", stderr: "timed out: $path", timed_out: true, missing: false }
+            } else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "io error running $path", timed_out: false, missing: false }
+            }
+        }
+    }
+
+    let has_timeout = timeout_ms > 0u64
+    let deadline_ns = if has_timeout {
+        std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    } else {
+        0u64
+    }
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let out_eof = false
+    let err_eof = false
+    let last_got_out = false
+    let last_got_err = false
+    let exit_opt: Option<std.sys.Exit> = .None
+
+    loop {
+        if is_run_stop_set(stop) {
+            std.sys.IoChild.abort(move child)
+            return CmdResult { exit_code: 124, stdout: "", stderr: "cancelled", timed_out: true, missing: false }
+        }
+        let now_ns = std.sys.Clock.now()
+        if has_timeout && now_ns >= deadline_ns {
+            std.sys.IoChild.abort(move child)
+            let out_s = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out_buf))
+            let err_s = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move err_buf))
+            return CmdResult { exit_code: 124, stdout: out_s, stderr: err_s, timed_out: true, missing: false }
+        }
+        let slice_ns = if has_timeout {
+            let rem = deadline_ns - now_ns
+            if rem < RUN_CANCEL_SLICE_NS { rem } else { RUN_CANCEL_SLICE_NS }
+        } else {
+            RUN_CANCEL_SLICE_NS
+        }
+        let half_ns = if slice_ns > 2_000_000u64 { slice_ns / 2u64 } else { slice_ns }
+
+        if !out_eof && !err_eof {
+            let out_wait = if last_got_err && !last_got_out { RUN_CANCEL_QUICK_NS } else { half_ns }
+            last_got_out = false
+            let r_out: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.IoChild.read_stdout_within(mut child, mut out_buf, out_wait)?)
+            } catch {
+                e => .Err(e),
+            }
+            match r_out {
+                .Ok(0) => out_eof = true
+                .Ok(_) => last_got_out = true
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind != .TimedOut && kind != .WouldBlock {
+                        out_eof = true
+                    }
+                }
+            }
+            if is_run_stop_set(stop) {
+                std.sys.IoChild.abort(move child)
+                return CmdResult { exit_code: 124, stdout: "", stderr: "cancelled", timed_out: true, missing: false }
+            }
+            let err_wait = if last_got_out { RUN_CANCEL_QUICK_NS } else { half_ns }
+            last_got_err = false
+            let r_err: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.IoChild.read_stderr_within(mut child, mut err_buf, err_wait)?)
+            } catch {
+                e => .Err(e),
+            }
+            match r_err {
+                .Ok(0) => err_eof = true
+                .Ok(_) => last_got_err = true
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind != .TimedOut && kind != .WouldBlock {
+                        err_eof = true
+                    }
+                }
+            }
+        } else if !out_eof {
+            let r_out: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.IoChild.read_stdout_within(mut child, mut out_buf, slice_ns)?)
+            } catch {
+                e => .Err(e),
+            }
+            match r_out {
+                .Ok(0) => out_eof = true
+                .Ok(_) => ()
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind != .TimedOut && kind != .WouldBlock {
+                        out_eof = true
+                    }
+                }
+            }
+        } else if !err_eof {
+            let r_err: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.IoChild.read_stderr_within(mut child, mut err_buf, slice_ns)?)
+            } catch {
+                e => .Err(e),
+            }
+            match r_err {
+                .Ok(0) => err_eof = true
+                .Ok(_) => ()
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind != .TimedOut && kind != .WouldBlock {
+                        err_eof = true
+                    }
+                }
+            }
+        } else {
+            let w: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                .Ok(std.sys.IoChild.wait_within(mut child, slice_ns)?)
+            } catch {
+                e => .Err(e),
+            }
+            match w {
+                .Ok(.Some(ex)) => {
+                    exit_opt = .Some(ex)
+                    break
+                }
+                .Ok(.None) => ()
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind != .TimedOut && kind != .WouldBlock {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let out_prefix = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out_buf))
+    let err_prefix = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move err_buf))
+    try {
+        let final_out = std.sys.IoChild.close(move child)?
+        let full_out = if final_out.stdout.is_empty() { out_prefix } else { "${out_prefix}${final_out.stdout}" }
+        let full_err = if final_out.stderr.is_empty() { err_prefix } else { "${err_prefix}${final_out.stderr}" }
+        CmdResult {
+            exit_code: exit_to_i32(final_out.status),
+            stdout: full_out,
+            stderr: full_err,
+            timed_out: final_out.timed_out,
+            missing: false,
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut {
+                CmdResult { exit_code: 124, stdout: out_prefix, stderr: err_prefix, timed_out: true, missing: false }
+            } else {
+                let code = match exit_opt {
+                    .Some(ex) => exit_to_i32(ex)
+                    .None => 1
+                }
+                CmdResult { exit_code: code, stdout: out_prefix, stderr: err_prefix, timed_out: false, missing: false }
+            }
+        }
+    }
+}
+
 priv fn sys_spawn_detached_cmd(program: str, move args: Vec<str>) -> u32 needs { std.sys.Process } fails { ProviderError } {
     let cmd = new_cmd(program, move args, 0)
     let opts = std.sys.SpawnOptions {
@@ -1714,6 +1960,7 @@ priv fn sys_random_bytes(count: u64) -> Vec<u8> needs { std.sys.Random } {
 
 pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult { sys_run_cmd(program, move args, timeout_ms) }
+    fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult { sys_run_cmd_cancel(program, move args, timeout_ms, stop) }
     fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError } { sys_spawn_detached_cmd(program, move args)? }
     fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError } { sys_run_inherit_cmd(program, move args)? }
     fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult { sys_run_to_file_cmd(program, move args, out_path, timeout_ms) }
@@ -1739,6 +1986,7 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { sys_adb_tcp_query(host, port, service_cmd, timeout_ms) }
+    fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> { sys_adb_tcp_query_cancel(host, port, service_cmd, timeout_ms, stop) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
     fn read_private_cache(path: str) -> Option<str> { fs_read_private_cache(path) }
     fn write_private_cache(path: str, content: str) -> bool { fs_write_private_cache(path, content) }
@@ -1747,6 +1995,7 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
 /// Worker-safe Runner layer that does not require `std.sys.Env`, suitable inside `fork { ... }`.
 pub layer Runner.Worker(env: WorkerEnv): Runner needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult { sys_run_cmd(program, move args, timeout_ms) }
+    fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult { sys_run_cmd_cancel(program, move args, timeout_ms, stop) }
     fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError } { sys_spawn_detached_cmd(program, move args)? }
     fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError } { sys_run_inherit_cmd(program, move args)? }
     fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult { sys_run_to_file_cmd(program, move args, out_path, timeout_ms) }
@@ -1772,6 +2021,7 @@ pub layer Runner.Worker(env: WorkerEnv): Runner needs { std.sys.Process, std.sys
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { sys_adb_tcp_query(host, port, service_cmd, timeout_ms) }
+    fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> { sys_adb_tcp_query_cancel(host, port, service_cmd, timeout_ms, stop) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
     fn read_private_cache(path: str) -> Option<str> { fs_read_private_cache(path) }
     fn write_private_cache(path: str, content: str) -> bool { fs_write_private_cache(path, content) }
@@ -1780,6 +2030,7 @@ pub layer Runner.Worker(env: WorkerEnv): Runner needs { std.sys.Process, std.sys
 /// Shareable worker-safe layer backing `SharedRunner` across `fork { ... }` tasks.
 pub layer SharedRunner.Worker(env: WorkerEnv): SharedRunner needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult { sys_run_cmd(program, move args, timeout_ms) }
+    fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult { sys_run_cmd_cancel(program, move args, timeout_ms, stop) }
     fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError } { sys_spawn_detached_cmd(program, move args)? }
     fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError } { sys_run_inherit_cmd(program, move args)? }
     fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult { sys_run_to_file_cmd(program, move args, out_path, timeout_ms) }
@@ -1804,6 +2055,7 @@ pub layer SharedRunner.Worker(env: WorkerEnv): SharedRunner needs { std.sys.Proc
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { sys_adb_tcp_query(host, port, service_cmd, timeout_ms) }
+    fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> { sys_adb_tcp_query_cancel(host, port, service_cmd, timeout_ms, stop) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
     fn read_private_cache(path: str) -> Option<str> { fs_read_private_cache(path) }
     fn write_private_cache(path: str, content: str) -> bool { fs_write_private_cache(path, content) }
@@ -1812,6 +2064,7 @@ pub layer SharedRunner.Worker(env: WorkerEnv): SharedRunner needs { std.sys.Proc
 /// Adapts a `SharedRunner` into `Runner` inside worker tasks and tests.
 pub layer Runner.FromShared: Runner needs { SharedRunner } {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult { SharedRunner.run(program, move args, timeout_ms) }
+    fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult { SharedRunner.run_cancel(program, move args, timeout_ms, stop) }
     fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError } { SharedRunner.spawn_detached(program, move args)? }
     fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError } { SharedRunner.run_inherit(program, move args)? }
     fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult { SharedRunner.run_to_file(program, move args, out_path, timeout_ms) }
@@ -1837,6 +2090,7 @@ pub layer Runner.FromShared: Runner needs { SharedRunner } {
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { SharedRunner.unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { SharedRunner.unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { SharedRunner.adb_tcp_query(host, port, service_cmd, timeout_ms) }
+    fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> { SharedRunner.adb_tcp_query_cancel(host, port, service_cmd, timeout_ms, stop) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { SharedRunner.list_avd_inis(dir_path) }
     fn read_private_cache(path: str) -> Option<str> { SharedRunner.read_private_cache(path) }
     fn write_private_cache(path: str, content: str) -> bool { SharedRunner.write_private_cache(path, content) }

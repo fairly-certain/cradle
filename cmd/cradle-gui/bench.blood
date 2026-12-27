@@ -1,0 +1,224 @@
+namespace cradle_gui
+
+priv fn bench_gui_fixture_state(with_live: bool, with_logs: bool) -> GuiState {
+    let aliases = Map.new<str, str>()
+    aliases.insert("SERUSB01", "Pixel 9")
+    aliases.insert("SERUSB02", "Moto Edge")
+    aliases.insert("00008130-0000000000000001", "Desk iPhone")
+
+    let adb_raw = """
+List of devices attached
+SERUSB01               device usb:1-2 product:panther model:Pixel_9 device:panther transport_id:1
+adb-SERUSB01-00S9VW._adb-tls-connect._tcp device product:panther model:Pixel_9 device:panther transport_id:2
+198.51.100.42:37891    device product:OP594DL1 model:OnePlus_12 device:OP594DL1 transport_id:3
+emulator-5554          device product:sdk_gphone64_x86_64 model:Pixel_Tablet_API_35 device:emu64xa transport_id:4
+SERUSB02               unauthorized usb:1-4 transport_id:5
+"""
+    let peer_adb_raw = """
+List of devices attached
+SERUSB03               device usb:1314 model:motorola_edge_30_neo device:miami transport_id:1
+"""
+    let peer_ios_raw = """
+Name                  Hostname                       Identifier                                    State                Model                              Reality
+-------------------   ----------------------------   -------------------------------------------   ------------------   --------------------------------   ---------
+Desk's iPhone         desk-iphone.coredevice.local   00008130-0000000000000001 (UDID)              available (paired)   iPhone 15 Pro (iPhone16,1)         physical
+Lab's iPad            lab-ipad.coredevice.local      00008030-0000000000000002 (UDID)              connected            iPad (9th generation) (iPad12,1)   physical
+"""
+    let sw_raw = r#"{"sessions":[{"platform":"android","target":"qa-box","provider":"boat-android-emu","emulators":[{"id":"emu-5554","platform":"android","serial":"emulator-5554","state":"ready","controller":"idle","app_package":"com.example.app"}]}]}"#
+
+    let targets = cradle_core.parse_adb_devices(adb_raw, "", "")
+    let avds = cradle_core.parse_avd_list("Pixel_8a\nPixel_Tablet\n")
+    let peer_adb = cradle_core.parse_adb_devices(peer_adb_raw, "mac", "")
+    let peer_ios = cradle_core.parse_devicectl_table(peer_ios_raw, "mac")
+    let sw_targets = cradle_core.parse_sw_mobile_status(sw_raw)
+
+    let i: u64 = 0u64
+    while i < avds.len() { targets.push(avds[i].clone()); i += 1u64 }
+    let j: u64 = 0u64
+    while j < peer_adb.len() { targets.push(peer_adb[j].clone()); j += 1u64 }
+    let k: u64 = 0u64
+    while k < peer_ios.len() { targets.push(peer_ios[k].clone()); k += 1u64 }
+    let m: u64 = 0u64
+    while m < sw_targets.len() { targets.push(sw_targets[m].clone()); m += 1u64 }
+
+    cradle_core.apply_aliases(mut targets, aliases)
+    cradle_core.assign_unique_slugs(mut targets)
+    let devices = cradle_core.group_devices(targets.view_of(), aliases)
+    assert targets.len() == 11u64
+    assert devices.len() == 10u64
+    let cfg = cradle_core.default_config()
+    cfg.peers.push("mac")
+    cfg.aliases = aliases
+    let live: Vec<str> = if with_live { ["SERUSB01"] } else { [] }
+    let state = new_gui_state(move cfg, cradle_core.ListOutput { devices, targets, warnings: [] }, move live, true)
+    if with_live {
+        let st = cradle_core.HydraulicsLiveStats {
+            serial: "SERUSB01",
+            peer: "",
+            pid: 4242u32,
+            width: 1080u32,
+            height: 2340u32,
+            codec: "h264",
+            fps: 59.8,
+            bitrate_bps: 8_000_000u64,
+            decode_p50_us: 210u64,
+            present_p50_us: 165u64,
+            total_p50_us: 380u64,
+            dropped: 0u64,
+            suspended: false,
+            recording: false,
+            audio: true,
+        }
+        apply_live_ipc_push(mut state, .Stats { stats: st })
+    }
+    if with_logs {
+        state.logs_open = true
+        state.logs_device = "pixel-9"
+        let lines = Vec.with_capacity<str>(40u64)
+        let li: u64 = 0u64
+        while li < 40u64 {
+            lines.push("12-27 15:00:00.123  1234  5678 I/CradleApp: sample log line #${li}")
+            li += 1u64
+        }
+        state.logs_text = std.text.join(lines, "\n")
+        refresh_logs_cache(mut state)
+    }
+    state
+}
+
+pub fn bench_draw_gui_warm(mut b: std.perf.Bencher) -> u64 {
+    let state = bench_gui_fixture_state(true, false)
+    let scene = ui.Scene.open<GuiMsg>(512, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    // Warm up slab capacity so measurement reflects steady-state draw_gui frames.
+    let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+    scene.invalidate()
+    let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+
+    let acc: u64 = 0u64
+    while b.step() {
+        scene.invalidate()
+        let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+        acc = acc.wrapping_add(shell.quads).wrapping_add(shell.runs)
+    }
+    acc.black_box()
+}
+
+pub fn bench_draw_gui_logs_open(mut b: std.perf.Bencher) -> u64 {
+    let state = bench_gui_fixture_state(true, true)
+    let scene = ui.Scene.open<GuiMsg>(512, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+    scene.invalidate()
+    let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+
+    let acc: u64 = 0u64
+    while b.step() {
+        scene.invalidate()
+        let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+        acc = acc.wrapping_add(shell.quads).wrapping_add(shell.runs)
+    }
+    acc.black_box()
+}
+
+pub fn bench_gui_recompute_visible(mut b: std.perf.Bencher) -> u64 {
+    let state = bench_gui_fixture_state(true, false)
+    let acc: u64 = 0u64
+    while b.step() {
+        state.query = ""
+        recompute_visible(mut state)
+        acc = acc.wrapping_add(state.visible_devices.len())
+        state.query = "pixel"
+        recompute_visible(mut state)
+        acc = acc.wrapping_add(state.visible_devices.len())
+    }
+    acc.black_box()
+}
+
+const FNV1A_OFFSET_BASIS: u64 = 14695981039346656037u64
+const FNV1A_PRIME: u64 = 1099511628211u64
+
+priv fn fnv1a_byte(hash: u64, b: u8) -> u64 {
+    (hash ^ b.to_u64()).wrapping_mul(FNV1A_PRIME)
+}
+
+priv fn fnv1a_u64(hash: u64, v: u64) -> u64 {
+    (hash ^ v).wrapping_mul(FNV1A_PRIME)
+}
+
+priv fn fnv1a_str(hash: u64, s: str) -> u64 {
+    let bytes: [u8] = s
+    let h = fnv1a_u64(hash, bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = fnv1a_byte(h, bytes[i])
+        i += 1u64
+    }
+    h
+}
+
+priv fn bench_wire_str(w: cradle_core.Wire) -> str {
+    match w {
+        .Usb => "usb"
+        .Wifi => "wifi"
+        .Paired => "paired"
+        .Virtual => "virtual"
+        .Cloud => "cloud"
+    }
+}
+
+pub fn bench_gui_view_cache_rebuild(mut b: std.perf.Bencher) -> u64 {
+    let state = bench_gui_fixture_state(true, false)
+    let acc: u64 = FNV1A_OFFSET_BASIS
+    while b.step() {
+        rebuild_device_vms(mut state)
+        let vms = state.view_cache.devices_vm
+        acc = fnv1a_u64(acc, vms.len())
+        let i: u64 = 0u64
+        while i < vms.len() {
+            let vm = vms[i]
+            acc = fnv1a_str(acc, vm.row_key)
+            acc = fnv1a_u64(acc, vm.active_route_idx)
+            acc = fnv1a_u64(acc, if vm.is_live { 1u64 } else { 0u64 })
+            acc = fnv1a_str(acc, vm.active_wire_label)
+            acc = fnv1a_u64(acc, vm.alt_wires.len())
+            let aw: u64 = 0u64
+            while aw < vm.alt_wires.len() {
+                acc = fnv1a_str(acc, bench_wire_str(vm.alt_wires[aw]))
+                aw += 1u64
+            }
+            acc = fnv1a_str(acc, vm.live_badge_label)
+            acc = fnv1a_str(acc, vm.inspector_live_line)
+            acc = fnv1a_str(acc, vm.mux_warm_label)
+            let r: u64 = 0u64
+            while r < vm.route_labels.len() {
+                acc = fnv1a_str(acc, vm.route_labels[r])
+                r += 1u64
+            }
+            let rk: u64 = 0u64
+            while rk < vm.route_keys.len() {
+                acc = fnv1a_str(acc, vm.route_keys[rk])
+                rk += 1u64
+            }
+            i += 1u64
+        }
+        if selected_device_index(state) is .Some(idx) {
+            acc = fnv1a_u64(acc, idx)
+        }
+        if selected_active_target_index(state) is .Some(tidx) {
+            acc = fnv1a_u64(acc, tidx)
+        }
+        let (sel_top, sel_h, has_sel) = selected_geometry_cached(state)
+        acc = fnv1a_u64(acc, std.f32.to_bits(sel_top).to_u64())
+        acc = fnv1a_u64(acc, std.f32.to_bits(sel_h).to_u64())
+        acc = fnv1a_u64(acc, if has_sel { 1u64 } else { 0u64 })
+        let si: u64 = 0u64
+        while si < state.view_cache.visible_sections.len() {
+            acc = fnv1a_u64(acc, state.view_cache.visible_sections[si])
+            si += 1u64
+        }
+    }
+    acc.black_box()
+}

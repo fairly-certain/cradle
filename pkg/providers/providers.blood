@@ -315,15 +315,30 @@ priv fn clone_peer_ios_probe(p: PeerIosProbe) -> PeerIosProbe {
     }
 }
 
-priv fn probe_ssh_peer_android_with_port(peer: str, timeout_ms: u64, warm_port: Option<u16>) -> PeerAndroidProbe needs { Runner } {
+priv fn is_stop_cancelled(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop, |a| a.load(.SeqCst))
+}
+
+priv fn probe_ssh_peer_android_with_port_cancel(
+    peer: str,
+    timeout_ms: u64,
+    warm_port: Option<u16>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> PeerAndroidProbe needs { Runner } {
+    if is_stop_cancelled(stop) {
+        return PeerAndroidProbe { peer: peer.clone(), reachable: false, adb_targets: Vec.new<cradle_core.Target>(), mdns_raw: "", warnings: Vec.new<str>() }
+    }
     let warm_adb_targets: Option<Vec<cradle_core.Target>> = .None
     if warm_port is .Some(port) {
         if port > 0u16 {
             let query_ms = std.num.min(timeout_ms, 1000u64)
-            if Runner.adb_tcp_query("127.0.0.1", port, "host:devices-l", query_ms) is .Some(adb_body) {
+            if Runner.adb_tcp_query_cancel("127.0.0.1", port, "host:devices-l", query_ms, stop) is .Some(adb_body) {
                 let adb_targets = cradle_core.parse_adb_devices(adb_body, "", peer)
+                if is_stop_cancelled(stop) {
+                    return PeerAndroidProbe { peer: peer.clone(), reachable: true, adb_targets, mdns_raw: "", warnings: Vec.new<str>() }
+                }
                 let mdns_ms = std.num.min(timeout_ms, 800u64)
-                if Runner.adb_tcp_query("127.0.0.1", port, "host:mdns:services", mdns_ms) is .Some(mdns_raw) {
+                if Runner.adb_tcp_query_cancel("127.0.0.1", port, "host:mdns:services", mdns_ms, stop) is .Some(mdns_raw) {
                     return PeerAndroidProbe {
                         peer: peer.clone(),
                         reachable: true,
@@ -336,6 +351,12 @@ priv fn probe_ssh_peer_android_with_port(peer: str, timeout_ms: u64, warm_port: 
             }
         }
     }
+    if is_stop_cancelled(stop) {
+        if warm_adb_targets is .Some(adb_targets) {
+            return PeerAndroidProbe { peer: peer.clone(), reachable: true, adb_targets, mdns_raw: "", warnings: Vec.new<str>() }
+        }
+        return PeerAndroidProbe { peer: peer.clone(), reachable: false, adb_targets: Vec.new<cradle_core.Target>(), mdns_raw: "", warnings: Vec.new<str>() }
+    }
     let ctl_dir = ssh_control_dir()
     let args = Vec.new<str>()
     push_ssh_base_args(mut args, "2", ctl_dir)
@@ -343,7 +364,7 @@ priv fn probe_ssh_peer_android_with_port(peer: str, timeout_ms: u64, warm_port: 
     args.push(peer.clone())
     let script = "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; tmp=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/cradle-probe.XXXXXX\")\" || exit 1; trap 'rm -rf \"$$tmp\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; adb devices -l >\"$$tmp/adb\" 2>/dev/null || true & p1=$$!; adb mdns services >\"$$tmp/mdns\" 2>/dev/null || true & p2=$$!; wait \"$$p1\" \"$$p2\" 2>/dev/null || true; printf '__CRADLE_ADB__\\n'; cat \"$$tmp/adb\" 2>/dev/null || true; printf '__CRADLE_MDNS__\\n'; cat \"$$tmp/mdns\" 2>/dev/null || true"
     args.push(script)
-    let res = Runner.run("ssh", move args, timeout_ms)
+    let res = Runner.run_cancel("ssh", move args, timeout_ms, stop)
     let warnings = Vec.new<str>()
     if res.missing {
         if warm_adb_targets is .Some(adb_targets) {
@@ -377,7 +398,21 @@ priv fn probe_ssh_peer_android_with_port(peer: str, timeout_ms: u64, warm_port: 
     PeerAndroidProbe { peer: peer.clone(), reachable: true, adb_targets, mdns_raw, warnings }
 }
 
-priv fn probe_ssh_peer_ios(peer: str, timeout_ms: u64, fresh: bool) -> PeerIosProbe needs { Runner } {
+priv fn probe_ssh_peer_android_with_port(peer: str, timeout_ms: u64, warm_port: Option<u16>) -> PeerAndroidProbe needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    probe_ssh_peer_android_with_port_cancel(peer, timeout_ms, warm_port, no_stop)
+}
+
+priv fn probe_ssh_peer_ios_cancel(
+    peer: str,
+    timeout_ms: u64,
+    fresh: bool,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> PeerIosProbe needs { Runner } {
+    if is_stop_cancelled(stop) {
+        return PeerIosProbe { peer: peer.clone(), from_cache: false, ios_targets: Vec.new<cradle_core.Target>(), warnings: Vec.new<str>() }
+    }
     let cached_opt: Option<cradle_core.PeerIosCacheEntry> = if !fresh {
         if peer_ios_cache_path(peer) is .Some(cpath) {
             if Runner.read_private_cache(cpath) is .Some(raw) {
@@ -405,6 +440,9 @@ priv fn probe_ssh_peer_ios(peer: str, timeout_ms: u64, fresh: bool) -> PeerIosPr
             warnings: Vec.new<str>(),
         }
     }
+    if is_stop_cancelled(stop) {
+        return PeerIosProbe { peer: peer.clone(), from_cache: false, ios_targets: Vec.new<cradle_core.Target>(), warnings: Vec.new<str>() }
+    }
 
     let ctl_dir = ssh_control_dir()
     let args = Vec.new<str>()
@@ -413,9 +451,9 @@ priv fn probe_ssh_peer_ios(peer: str, timeout_ms: u64, fresh: bool) -> PeerIosPr
     args.push(peer.clone())
     let script = "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; printf '__CRADLE_DEVICECTL__\\n'; xcrun devicectl list devices 2>/dev/null; rc=$$?; printf '\\n__CRADLE_DEVICECTL_RC__\\n%s\\n' \"$$rc\""
     args.push(script)
-    let res = Runner.run("ssh", move args, timeout_ms)
+    let res = Runner.run_cancel("ssh", move args, timeout_ms, stop)
     let warnings = Vec.new<str>()
-    if res.missing {
+    if res.missing || is_stop_cancelled(stop) {
         return PeerIosProbe { peer: peer.clone(), from_cache: false, ios_targets: Vec.new<cradle_core.Target>(), warnings }
     }
     if res.timed_out {
@@ -431,7 +469,7 @@ priv fn probe_ssh_peer_ios(peer: str, timeout_ms: u64, fresh: bool) -> PeerIosPr
     }
     let dev_out = extract_section(res.stdout, "__CRADLE_DEVICECTL__", "__CRADLE_DEVICECTL_RC__")
     let ios_targets = cradle_core.parse_devicectl_table(dev_out, peer)
-    if dev_out.len() <= cradle_core.PEER_IOS_CACHE_MAX_BYTES {
+    if dev_out.len() <= cradle_core.PEER_IOS_CACHE_MAX_BYTES && !is_stop_cancelled(stop) {
         if peer_ios_cache_path(peer) is .Some(cpath) {
             let now_ns = Runner.now_ns()
             if now_ns > 0u64 {
@@ -443,6 +481,12 @@ priv fn probe_ssh_peer_ios(peer: str, timeout_ms: u64, fresh: bool) -> PeerIosPr
         }
     }
     PeerIosProbe { peer: peer.clone(), from_cache: false, ios_targets, warnings }
+}
+
+priv fn probe_ssh_peer_ios(peer: str, timeout_ms: u64, fresh: bool) -> PeerIosProbe needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    probe_ssh_peer_ios_cancel(peer, timeout_ms, fresh, no_stop)
 }
 
 priv fn combine_peer_probes(
@@ -477,9 +521,26 @@ priv fn combine_peer_probes(
     }
 }
 
+pub enum AvdPrefetch {
+    NotAttempted
+    IniFound { targets: Vec<cradle_core.Target>, warnings: Vec<str> }
+    IniUnavailable
+}
+
+priv fn clone_avd_prefetch(p: AvdPrefetch) -> AvdPrefetch {
+    match p {
+        .NotAttempted => .NotAttempted
+        .IniFound { targets, warnings } => .IniFound { targets: targets.clone(), warnings: warnings.clone() }
+        .IniUnavailable => .IniUnavailable
+    }
+}
+
 pub struct PrefetchedLocalAdb {
     pub targets: Option<Vec<cradle_core.Target>>
     pub warnings: Vec<str>
+    pub adb_attempted: bool = true
+    pub adb_tcp_failed: bool = false
+    pub avd_prefetch: AvdPrefetch = .NotAttempted
 }
 
 priv fn resolve_local_adb_endpoint() -> Option<cradle_core.AdbTcpEndpoint> needs { Runner } {
@@ -490,15 +551,39 @@ priv fn resolve_local_adb_endpoint() -> Option<cradle_core.AdbTcpEndpoint> needs
     )
 }
 
-priv fn scan_local_adb_raw() -> (Option<Vec<cradle_core.Target>>, Vec<str>) needs { Runner } {
-    let warnings = Vec.new<str>()
+priv fn scan_local_adb_tcp_fast_cancel(
+    timeout_ms: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Option<Vec<cradle_core.Target>> needs { Runner } {
+    if is_stop_cancelled(stop) {
+        return .None
+    }
     if resolve_local_adb_endpoint() is .Some(ep) {
-        if Runner.adb_tcp_query(ep.host, ep.port, "host:devices-l", 1000u64) is .Some(body) {
-            return (.Some(cradle_core.parse_adb_devices(body, "", "")), warnings)
+        if Runner.adb_tcp_query_cancel(ep.host, ep.port, "host:devices-l", timeout_ms, stop) is .Some(body) {
+            return .Some(cradle_core.parse_adb_devices(body, "", ""))
         }
     }
+    .None
+}
+
+priv fn scan_local_adb_tcp_fast(timeout_ms: u64) -> Option<Vec<cradle_core.Target>> needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    scan_local_adb_tcp_fast_cancel(timeout_ms, no_stop)
+}
+
+priv fn scan_local_adb_cli_only_cancel(
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> (Option<Vec<cradle_core.Target>>, Vec<str>) needs { Runner } {
+    let warnings = Vec.new<str>()
+    if is_stop_cancelled(stop) {
+        return (.None, warnings)
+    }
     let adb_args: Vec<str> = ["devices", "-l"]
-    let adb_res = Runner.run(resolve_adb_bin(), move adb_args, 2500)
+    let adb_res = Runner.run_cancel(resolve_adb_bin(), move adb_args, 2500, stop)
+    if is_stop_cancelled(stop) {
+        return (.None, warnings)
+    }
     if adb_res.missing {
         warnings.push("adb not found on PATH; skipped local Android discovery")
         return (.None, warnings)
@@ -515,18 +600,61 @@ priv fn scan_local_adb_raw() -> (Option<Vec<cradle_core.Target>>, Vec<str>) need
     (.Some(cradle_core.parse_adb_devices(adb_res.stdout, "", "")), warnings)
 }
 
-priv fn scan_local_mdns_raw(already_connected: [cradle_core.Target]) -> Vec<cradle_core.Target> needs { Runner } {
+priv fn scan_local_adb_cli_only() -> (Option<Vec<cradle_core.Target>>, Vec<str>) needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    scan_local_adb_cli_only_cancel(no_stop)
+}
+
+priv fn scan_local_adb_raw_cancel(
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> (Option<Vec<cradle_core.Target>>, Vec<str>) needs { Runner } {
+    let warnings = Vec.new<str>()
+    if is_stop_cancelled(stop) {
+        return (.None, warnings)
+    }
+    if scan_local_adb_tcp_fast_cancel(1000u64, stop) is .Some(parsed) {
+        return (.Some(parsed), warnings)
+    }
+    if is_stop_cancelled(stop) {
+        return (.None, warnings)
+    }
+    scan_local_adb_cli_only_cancel(stop)
+}
+
+priv fn scan_local_adb_raw() -> (Option<Vec<cradle_core.Target>>, Vec<str>) needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    scan_local_adb_raw_cancel(no_stop)
+}
+
+priv fn scan_local_mdns_raw_cancel(
+    already_connected: [cradle_core.Target],
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Vec<cradle_core.Target> needs { Runner } {
+    if is_stop_cancelled(stop) {
+        return Vec.new<cradle_core.Target>()
+    }
     if resolve_local_adb_endpoint() is .Some(ep) {
-        if Runner.adb_tcp_query(ep.host, ep.port, "host:mdns:services", 800u64) is .Some(body) {
+        if Runner.adb_tcp_query_cancel(ep.host, ep.port, "host:mdns:services", 800u64, stop) is .Some(body) {
             return cradle_core.parse_adb_mdns_services(body, "", already_connected)
         }
     }
+    if is_stop_cancelled(stop) {
+        return Vec.new<cradle_core.Target>()
+    }
     let mdns_args: Vec<str> = ["mdns", "services"]
-    let mdns_res = Runner.run(resolve_adb_bin(), move mdns_args, 1500)
-    if !mdns_res.missing && !mdns_res.timed_out && mdns_res.exit_code == 0 {
+    let mdns_res = Runner.run_cancel(resolve_adb_bin(), move mdns_args, 1500, stop)
+    if !is_stop_cancelled(stop) && !mdns_res.missing && !mdns_res.timed_out && mdns_res.exit_code == 0 {
         return cradle_core.parse_adb_mdns_services(mdns_res.stdout, "", already_connected)
     }
     Vec.new<cradle_core.Target>()
+}
+
+priv fn scan_local_mdns_raw(already_connected: [cradle_core.Target]) -> Vec<cradle_core.Target> needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    scan_local_mdns_raw_cancel(already_connected, no_stop)
 }
 
 priv fn resolve_avd_dir() -> Option<str> needs { Runner } {
@@ -539,18 +667,30 @@ priv fn resolve_avd_dir() -> Option<str> needs { Runner } {
     )
 }
 
-priv fn scan_local_avds() -> (Vec<cradle_core.Target>, Vec<str>) needs { Runner } {
-    let warnings = Vec.new<str>()
+priv fn scan_local_avds_fast_only() -> AvdPrefetch needs { Runner } {
     if resolve_avd_dir() is .Some(dir) {
         if Runner.list_avd_inis(dir) is .Some(names) {
             if !names.is_empty() {
-                return (cradle_core.avd_names_to_targets(names.view_of()), warnings)
+                return .IniFound {
+                    targets: cradle_core.avd_names_to_targets(names.view_of()),
+                    warnings: Vec.new<str>(),
+                }
             }
         }
     }
+    .IniUnavailable
+}
+
+priv fn scan_local_avds_emulator_only_cancel(
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> (Vec<cradle_core.Target>, Vec<str>) needs { Runner } {
+    let warnings = Vec.new<str>()
+    if is_stop_cancelled(stop) {
+        return (Vec.new<cradle_core.Target>(), warnings)
+    }
     let emu_args: Vec<str> = ["-list-avds"]
-    let emu_res = Runner.run(resolve_emulator_bin(), move emu_args, 2000)
-    if !emu_res.missing {
+    let emu_res = Runner.run_cancel(resolve_emulator_bin(), move emu_args, 2000, stop)
+    if !is_stop_cancelled(stop) && !emu_res.missing {
         if emu_res.timed_out {
             warnings.push("emulator -list-avds timed out after 2s")
         } else if emu_res.exit_code == 0 {
@@ -560,39 +700,106 @@ priv fn scan_local_avds() -> (Vec<cradle_core.Target>, Vec<str>) needs { Runner 
     (Vec.new<cradle_core.Target>(), warnings)
 }
 
-priv fn scan_local_ios() -> Vec<cradle_core.Target> needs { Runner } {
-    if !(std.os.target() is .MacOs) {
+priv fn scan_local_avds_emulator_only() -> (Vec<cradle_core.Target>, Vec<str>) needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    scan_local_avds_emulator_only_cancel(no_stop)
+}
+
+priv fn scan_local_avds_cancel(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> (Vec<cradle_core.Target>, Vec<str>) needs { Runner } {
+    if is_stop_cancelled(stop) {
+        return (Vec.new<cradle_core.Target>(), Vec.new<str>())
+    }
+    match scan_local_avds_fast_only() {
+        .IniFound { targets, warnings } => (targets, warnings)
+        .IniUnavailable => scan_local_avds_emulator_only_cancel(stop)
+        .NotAttempted => scan_local_avds_emulator_only_cancel(stop)
+    }
+}
+
+priv fn scan_local_avds() -> (Vec<cradle_core.Target>, Vec<str>) needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    scan_local_avds_cancel(no_stop)
+}
+
+priv fn scan_local_avds_with_prefetch_cancel(
+    prefetch: AvdPrefetch,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> (Vec<cradle_core.Target>, Vec<str>) needs { Runner } {
+    if is_stop_cancelled(stop) {
+        return (Vec.new<cradle_core.Target>(), Vec.new<str>())
+    }
+    match prefetch {
+        .IniFound { targets, warnings } => (targets.clone(), warnings.clone())
+        .IniUnavailable => scan_local_avds_emulator_only_cancel(stop)
+        .NotAttempted => scan_local_avds_cancel(stop)
+    }
+}
+
+priv fn scan_local_avds_with_prefetch(prefetch: AvdPrefetch) -> (Vec<cradle_core.Target>, Vec<str>) needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    scan_local_avds_with_prefetch_cancel(prefetch, no_stop)
+}
+
+priv fn scan_local_ios_cancel(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<cradle_core.Target> needs { Runner } {
+    if !(std.os.target() is .MacOs) || is_stop_cancelled(stop) {
         return Vec.new<cradle_core.Target>()
     }
     let xc_args: Vec<str> = ["devicectl", "list", "devices"]
-    let xc_res = Runner.run("xcrun", move xc_args, 2500)
-    if !xc_res.missing && !xc_res.timed_out && xc_res.exit_code == 0 {
+    let xc_res = Runner.run_cancel("xcrun", move xc_args, 2500, stop)
+    if !is_stop_cancelled(stop) && !xc_res.missing && !xc_res.timed_out && xc_res.exit_code == 0 {
         return cradle_core.parse_devicectl_table(xc_res.stdout, "")
     }
     Vec.new<cradle_core.Target>()
 }
 
-priv fn scan_sw_mobile(enable_sw: bool) -> Vec<cradle_core.Target> needs { Runner } {
-    if !enable_sw {
+priv fn scan_local_ios() -> Vec<cradle_core.Target> needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    scan_local_ios_cancel(no_stop)
+}
+
+priv fn scan_sw_mobile_cancel(enable_sw: bool, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<cradle_core.Target> needs { Runner } {
+    if !enable_sw || is_stop_cancelled(stop) {
         return Vec.new<cradle_core.Target>()
     }
     let sw_args: Vec<str> = ["mobile", "status", "-o", "json"]
-    let sw_res = Runner.run("sw", move sw_args, 2000)
-    if !sw_res.missing && !sw_res.timed_out && sw_res.exit_code == 0 {
+    let sw_res = Runner.run_cancel("sw", move sw_args, 2000, stop)
+    if !is_stop_cancelled(stop) && !sw_res.missing && !sw_res.timed_out && sw_res.exit_code == 0 {
         return cradle_core.parse_sw_mobile_status(sw_res.stdout)
     }
     Vec.new<cradle_core.Target>()
 }
 
-priv fn scan_local_android_bundle(
+priv fn scan_sw_mobile(enable_sw: bool) -> Vec<cradle_core.Target> needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    scan_sw_mobile_cancel(enable_sw, no_stop)
+}
+
+priv fn scan_local_android_bundle_cancel(
     wireless: [str],
     prefetched: Option<PrefetchedLocalAdb>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> (Vec<cradle_core.Target>, Vec<str>) needs { Runner } {
     let targets = Vec.new<cradle_core.Target>()
     let warnings = Vec.new<str>()
+    if is_stop_cancelled(stop) {
+        return (targets, warnings)
+    }
     let (raw_adb_opt, adb_warnings) = match prefetched {
-        .Some(p) => (p.targets.clone(), p.warnings.clone())
-        .None => scan_local_adb_raw()
+        .Some(p) => {
+            if p.adb_attempted {
+                (p.targets.clone(), p.warnings.clone())
+            } else if p.adb_tcp_failed {
+                scan_local_adb_cli_only_cancel(stop)
+            } else {
+                scan_local_adb_raw_cancel(stop)
+            }
+        }
+        .None => scan_local_adb_raw_cancel(stop)
     }
     let aw: u64 = 0
     while aw < adb_warnings.len() {
@@ -605,11 +812,13 @@ priv fn scan_local_android_bundle(
             targets.push(parsed[i].clone())
             i += 1
         }
-        let mdns_found = scan_local_mdns_raw(targets.view_of())
-        let m: u64 = 0
-        while m < mdns_found.len() {
-            targets.push(mdns_found[m].clone())
-            m += 1
+        if !is_stop_cancelled(stop) {
+            let mdns_found = scan_local_mdns_raw_cancel(targets.view_of(), stop)
+            let m: u64 = 0
+            while m < mdns_found.len() {
+                targets.push(mdns_found[m].clone())
+                m += 1
+            }
         }
     }
     let cfg_wifi = cradle_core.parse_configured_wireless(wireless, targets.view_of())
@@ -619,6 +828,15 @@ priv fn scan_local_android_bundle(
         cw += 1
     }
     (targets, warnings)
+}
+
+priv fn scan_local_android_bundle(
+    wireless: [str],
+    prefetched: Option<PrefetchedLocalAdb>,
+) -> (Vec<cradle_core.Target>, Vec<str>) needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    scan_local_android_bundle_cancel(wireless, prefetched, no_stop)
 }
 
 priv fn append_targets_and_warnings(
@@ -639,25 +857,37 @@ priv fn append_targets_and_warnings(
     }
 }
 
-priv fn finalize_discovery(
+priv fn finalize_discovery_cancel(
     config: cradle_core.CradleConfig,
     move targets: Vec<cradle_core.Target>,
     move warnings: Vec<str>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> cradle_core.ListOutput needs { Runner } {
-    enrich_hardware_ids(mut targets)
+    enrich_hardware_ids_cancel(mut targets, stop)
     cradle_core.apply_aliases(mut targets, config.aliases)
     cradle_core.assign_unique_slugs(mut targets)
     let devices = cradle_core.group_devices(targets.view_of(), config.aliases)
     cradle_core.ListOutput { devices, targets, warnings }
 }
 
-pub fn assemble_discovery_canonical(
+priv fn finalize_discovery(
+    config: cradle_core.CradleConfig,
+    move targets: Vec<cradle_core.Target>,
+    move warnings: Vec<str>,
+) -> cradle_core.ListOutput needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    finalize_discovery_cancel(config, move targets, move warnings, no_stop)
+}
+
+priv fn assemble_discovery_canonical_cancel(
     config: cradle_core.CradleConfig,
     local_android: (Vec<cradle_core.Target>, Vec<str>),
     local_avds: (Vec<cradle_core.Target>, Vec<str>),
     local_ios: Vec<cradle_core.Target>,
     sw_targets: Vec<cradle_core.Target>,
     peer_slots: [PeerDiscoverySlot],
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> cradle_core.ListOutput needs { Runner } {
     let targets = Vec.new<cradle_core.Target>()
     let warnings = Vec.new<str>()
@@ -692,7 +922,20 @@ pub fn assemble_discovery_canonical(
         }
         p += 1
     }
-    finalize_discovery(config, move targets, move warnings)
+    finalize_discovery_cancel(config, move targets, move warnings, stop)
+}
+
+pub fn assemble_discovery_canonical(
+    config: cradle_core.CradleConfig,
+    local_android: (Vec<cradle_core.Target>, Vec<str>),
+    local_avds: (Vec<cradle_core.Target>, Vec<str>),
+    local_ios: Vec<cradle_core.Target>,
+    sw_targets: Vec<cradle_core.Target>,
+    peer_slots: [PeerDiscoverySlot],
+) -> cradle_core.ListOutput needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    assemble_discovery_canonical_cancel(config, local_android, local_avds, local_ios, sw_targets, peer_slots, no_stop)
 }
 
 priv fn discover_all_with_prefetched_and_fresh(
@@ -700,8 +943,12 @@ priv fn discover_all_with_prefetched_and_fresh(
     prefetched: Option<PrefetchedLocalAdb>,
     fresh: bool,
 ) -> cradle_core.ListOutput needs { Runner } {
+    let avd_prefetch = match prefetched {
+        .Some(p) => clone_avd_prefetch(p.avd_prefetch)
+        .None => AvdPrefetch.NotAttempted
+    }
+    let local_avds = scan_local_avds_with_prefetch(avd_prefetch)
     let local_android = scan_local_android_bundle(config.wireless.view_of(), prefetched)
-    let local_avds = scan_local_avds()
     let local_ios = scan_local_ios()
     let sw_targets = scan_sw_mobile(config.enable_sw)
     let peer_slots = Vec.with_capacity<PeerDiscoverySlot>(config.peers.len())
@@ -743,19 +990,27 @@ pub struct ParallelDiscoveryOptions {
     pub emit_mid_batch: bool = false
 }
 
-pub fn discover_all_parallel_progressive_with_shared_runner(
+pub fn discover_all_parallel_progressive_with_shared_runner_cancel(
     config: cradle_core.CradleConfig,
     prefetched: Option<PrefetchedLocalAdb>,
     options: ParallelDiscoveryOptions,
     mid_ch: std.sync.Channel<cradle_core.ListOutput>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> cradle_core.ListOutput needs { SharedRunner, std.tasks.Tasks } {
+    if is_stop_cancelled(stop) {
+        return cradle_core.ListOutput {
+            devices: Vec.new<cradle_core.Device>(),
+            targets: Vec.new<cradle_core.Target>(),
+            warnings: Vec.new<str>(),
+        }
+    }
     let peer_count = config.peers.len()
     let warm_peer_ports = Vec.with_capacity<u16>(peer_count)
     if peer_count > 0u64 {
         provide { Runner.FromShared } {
             let _ = ssh_control_dir()
             let _ = peer_ios_cache_dir()
-            let mux_st: Option<cradle_core.MuxStatus> = if Runner.env_var("HYDRAULICS_NO_MUX") != .Some("1") {
+            let mux_st: Option<cradle_core.MuxStatus> = if !is_stop_cancelled(stop) && Runner.env_var("HYDRAULICS_NO_MUX") != .Some("1") {
                 probe_hydraulics_mux_status()
             } else {
                 .None
@@ -768,6 +1023,13 @@ pub fn discover_all_parallel_progressive_with_shared_runner(
             }
         }
     }
+    if is_stop_cancelled(stop) {
+        return cradle_core.ListOutput {
+            devices: Vec.new<cradle_core.Device>(),
+            targets: Vec.new<cradle_core.Target>(),
+            warnings: Vec.new<str>(),
+        }
+    }
     let peer_workers = std.num.min(peer_count, 8u64)
     let peer_timeout_ms = config.peer_timeout_ms
     let enable_sw = config.enable_sw
@@ -777,11 +1039,18 @@ pub fn discover_all_parallel_progressive_with_shared_runner(
     let owned_wireless = config.wireless.clone()
     let owned_peers = config.peers.clone()
     let prefetched_owned: Option<PrefetchedLocalAdb> = match prefetched {
-        .Some(v) => .Some(PrefetchedLocalAdb { targets: v.targets.clone(), warnings: v.warnings.clone() })
+        .Some(v) => .Some(PrefetchedLocalAdb {
+            targets: v.targets.clone(),
+            warnings: v.warnings.clone(),
+            adb_attempted: v.adb_attempted,
+            adb_tcp_failed: v.adb_tcp_failed,
+            avd_prefetch: clone_avd_prefetch(v.avd_prefetch),
+        })
         .None => .None
     }
     let shared_wireless = std.sync.Shared.new(move owned_wireless)
     let shared_prefetched = std.sync.Shared.new(move prefetched_owned)
+    let shared_prefetched_avds = std.sync.Shared.share(shared_prefetched)
     let shared_peers_android = std.sync.Shared.new(move owned_peers)
     let shared_peers_ios = std.sync.Shared.share(shared_peers_android)
     let shared_peer_ports = std.sync.Shared.new(move warm_peer_ports)
@@ -795,6 +1064,7 @@ pub fn discover_all_parallel_progressive_with_shared_runner(
     let peer_ios_collected = std.sync.Shared.new_mutex(Vec.with_capacity<(u64, PeerIosProbe)>(peer_count))
     defer std.sync.Shared.release(move shared_wireless)
     defer std.sync.Shared.release(move shared_prefetched)
+    defer std.sync.Shared.release(move shared_prefetched_avds)
     defer std.sync.Shared.release(move shared_peers_android)
     defer std.sync.Shared.release(move shared_peers_ios)
     defer std.sync.Shared.release(move shared_peer_ports)
@@ -819,38 +1089,64 @@ pub fn discover_all_parallel_progressive_with_shared_runner(
             let sw = std.sync.Shared.share(shared_wireless)
             let sp = std.sync.Shared.share(shared_prefetched)
             let sa = std.sync.Shared.share(local_android_slot)
+            let sf = std.sync.Shared.share(stop)
             defer std.sync.Shared.release(move sw)
             defer std.sync.Shared.release(move sp)
             defer std.sync.Shared.release_mutex(move sa)
+            defer std.sync.Shared.release_atomic(move sf)
             provide { Runner.FromShared } {
-                let wifi = std.sync.Shared.with(sw, |w| w.clone())
-                let pf: Option<PrefetchedLocalAdb> = std.sync.Shared.with(sp, |p| {
-                    match p {
-                        .Some(v) => Option.Some(PrefetchedLocalAdb { targets: v.targets.clone(), warnings: v.warnings.clone() })
-                        .None => Option.None
-                    }
-                })
-                let res = scan_local_android_bundle(wifi.view_of(), pf)
-                std.sync.Shared.with_mutex(sa, |mut vec| { vec.push(move res) })
+                if !is_stop_cancelled(sf) {
+                    let wifi = std.sync.Shared.with(sw, |w| w.clone())
+                    let pf: Option<PrefetchedLocalAdb> = std.sync.Shared.with(sp, |p| {
+                        match p {
+                            .Some(v) => Option.Some(PrefetchedLocalAdb {
+                                targets: v.targets.clone(),
+                                warnings: v.warnings.clone(),
+                                adb_attempted: v.adb_attempted,
+                                adb_tcp_failed: v.adb_tcp_failed,
+                                avd_prefetch: AvdPrefetch.NotAttempted,
+                            })
+                            .None => Option.None
+                        }
+                    })
+                    let res = scan_local_android_bundle_cancel(wifi.view_of(), pf, sf)
+                    std.sync.Shared.with_mutex(sa, |mut vec| { vec.push(move res) })
+                }
             }
         }
         fast_handles.push_linear(move h_android)
         let h_avds = fork {
+            let sp = std.sync.Shared.share(shared_prefetched_avds)
             let sa = std.sync.Shared.share(local_avds_slot)
+            let sf = std.sync.Shared.share(stop)
+            defer std.sync.Shared.release(move sp)
             defer std.sync.Shared.release_mutex(move sa)
+            defer std.sync.Shared.release_atomic(move sf)
             provide { Runner.FromShared } {
-                let res = scan_local_avds()
-                std.sync.Shared.with_mutex(sa, |mut vec| { vec.push(move res) })
+                if !is_stop_cancelled(sf) {
+                    let avd_pf: AvdPrefetch = std.sync.Shared.with(sp, |p| {
+                        match p {
+                            .Some(v) => clone_avd_prefetch(v.avd_prefetch)
+                            .None => AvdPrefetch.NotAttempted
+                        }
+                    })
+                    let res = scan_local_avds_with_prefetch_cancel(avd_pf, sf)
+                    std.sync.Shared.with_mutex(sa, |mut vec| { vec.push(move res) })
+                }
             }
         }
         fast_handles.push_linear(move h_avds)
         if enable_sw {
             let h_sw = fork {
                 let ss = std.sync.Shared.share(sw_slot)
+                let sf = std.sync.Shared.share(stop)
                 defer std.sync.Shared.release_mutex(move ss)
+                defer std.sync.Shared.release_atomic(move sf)
                 provide { Runner.FromShared } {
-                    let res = scan_sw_mobile(true)
-                    std.sync.Shared.with_mutex(ss, |mut vec| { vec.push(move res) })
+                    if !is_stop_cancelled(sf) {
+                        let res = scan_sw_mobile_cancel(true, sf)
+                        std.sync.Shared.with_mutex(ss, |mut vec| { vec.push(move res) })
+                    }
                 }
             }
             fast_handles.push_linear(move h_sw)
@@ -862,20 +1158,28 @@ pub fn discover_all_parallel_progressive_with_shared_runner(
                 let spp = std.sync.Shared.share(shared_peer_ports)
                 let ni = std.sync.Shared.share(peer_android_next_idx)
                 let pc = std.sync.Shared.share(peer_android_collected)
+                let sf = std.sync.Shared.share(stop)
                 defer std.sync.Shared.release(move sp)
                 defer std.sync.Shared.release(move spp)
                 defer std.sync.Shared.release_atomic(move ni)
                 defer std.sync.Shared.release_mutex(move pc)
+                defer std.sync.Shared.release_atomic(move sf)
                 provide { Runner.FromShared } {
                     loop {
+                        if is_stop_cancelled(sf) {
+                            break
+                        }
                         let idx = std.sync.Shared.with(ni, |a| a.fetch_add(1u64, .SeqCst))
                         if idx >= peer_count {
+                            break
+                        }
+                        if is_stop_cancelled(sf) {
                             break
                         }
                         let peer = std.sync.Shared.with(sp, |ps| ps[idx].clone())
                         let port_u16 = std.sync.Shared.with(spp, |ps| if idx < ps.len() { ps[idx] } else { 0u16 })
                         let warm_port: Option<u16> = if port_u16 > 0u16 { .Some(port_u16) } else { .None }
-                        let res = probe_ssh_peer_android_with_port(peer, peer_timeout_ms, warm_port)
+                        let res = probe_ssh_peer_android_with_port_cancel(peer, peer_timeout_ms, warm_port, sf)
                         std.sync.Shared.with_mutex(pc, |mut vec| { vec.push((idx, move res)) })
                     }
                 }
@@ -888,10 +1192,14 @@ pub fn discover_all_parallel_progressive_with_shared_runner(
         if is_macos {
             let h_ios = fork {
                 let si = std.sync.Shared.share(local_ios_slot)
+                let sf = std.sync.Shared.share(stop)
                 defer std.sync.Shared.release_mutex(move si)
+                defer std.sync.Shared.release_atomic(move sf)
                 provide { Runner.FromShared } {
-                    let res = scan_local_ios()
-                    std.sync.Shared.with_mutex(si, |mut vec| { vec.push(move res) })
+                    if !is_stop_cancelled(sf) {
+                        let res = scan_local_ios_cancel(sf)
+                        std.sync.Shared.with_mutex(si, |mut vec| { vec.push(move res) })
+                    }
                 }
             }
             slow_handles.push_linear(move h_ios)
@@ -902,17 +1210,25 @@ pub fn discover_all_parallel_progressive_with_shared_runner(
                 let sp = std.sync.Shared.share(shared_peers_ios)
                 let ni = std.sync.Shared.share(peer_ios_next_idx)
                 let pc = std.sync.Shared.share(peer_ios_collected)
+                let sf = std.sync.Shared.share(stop)
                 defer std.sync.Shared.release(move sp)
                 defer std.sync.Shared.release_atomic(move ni)
                 defer std.sync.Shared.release_mutex(move pc)
+                defer std.sync.Shared.release_atomic(move sf)
                 provide { Runner.FromShared } {
                     loop {
+                        if is_stop_cancelled(sf) {
+                            break
+                        }
                         let idx = std.sync.Shared.with(ni, |a| a.fetch_add(1u64, .SeqCst))
                         if idx >= peer_count {
                             break
                         }
+                        if is_stop_cancelled(sf) {
+                            break
+                        }
                         let peer = std.sync.Shared.with(sp, |ps| ps[idx].clone())
-                        let res = probe_ssh_peer_ios(peer, peer_timeout_ms, fresh)
+                        let res = probe_ssh_peer_ios_cancel(peer, peer_timeout_ms, fresh, sf)
                         std.sync.Shared.with_mutex(pc, |mut vec| { vec.push((idx, move res)) })
                     }
                 }
@@ -924,80 +1240,93 @@ pub fn discover_all_parallel_progressive_with_shared_runner(
         // Join fast Android/AVD/sw probes first so callers can emit a progressive batch before iOS finishes.
         fast_handles.drain_with { move h => std.tasks.Task.join_ok(move h) }
 
-        local_android = std.sync.Shared.with_mutex(local_android_slot, |vec| {
-            if vec.len() > 0u64 {
-                (vec[0].0.clone(), vec[0].1.clone())
-            } else {
-                (Vec.new<cradle_core.Target>(), Vec.new<str>())
-            }
-        })
-        local_avds = std.sync.Shared.with_mutex(local_avds_slot, |vec| {
-            if vec.len() > 0u64 {
-                (vec[0].0.clone(), vec[0].1.clone())
-            } else {
-                (Vec.new<cradle_core.Target>(), Vec.new<str>())
-            }
-        })
-        sw_targets = std.sync.Shared.with_mutex(sw_slot, |vec| {
-            if vec.len() > 0u64 {
-                vec[0].clone()
-            } else {
-                Vec.new<cradle_core.Target>()
-            }
-        })
-        let oi_a: u64 = 0u64
-        while oi_a < peer_count {
-            let found_a: Option<PeerAndroidProbe> = std.sync.Shared.with_mutex(peer_android_collected, |vec| {
-                let k: u64 = 0u64
-                while k < vec.len() {
-                    if vec[k].0 == oi_a {
-                        return Option.Some(clone_peer_android_probe(vec[k].1))
-                    }
-                    k += 1u64
+        if !is_stop_cancelled(stop) {
+            local_android = std.sync.Shared.with_mutex(local_android_slot, |vec| {
+                if vec.len() > 0u64 {
+                    (vec[0].0.clone(), vec[0].1.clone())
+                } else {
+                    (Vec.new<cradle_core.Target>(), Vec.new<str>())
                 }
-                Option.None
             })
-            if found_a is .Some(pa) {
-                ordered_peer_android.push(move pa)
-            } else {
-                let empty_w = Vec.new<str>()
-                empty_w.push("worker did not produce result for peer '${config.peers[oi_a]}'")
-                ordered_peer_android.push(PeerAndroidProbe {
-                    peer: config.peers[oi_a].clone(),
-                    reachable: false,
-                    adb_targets: Vec.new<cradle_core.Target>(),
-                    mdns_raw: "",
-                    warnings: empty_w,
+            local_avds = std.sync.Shared.with_mutex(local_avds_slot, |vec| {
+                if vec.len() > 0u64 {
+                    (vec[0].0.clone(), vec[0].1.clone())
+                } else {
+                    (Vec.new<cradle_core.Target>(), Vec.new<str>())
+                }
+            })
+            sw_targets = std.sync.Shared.with_mutex(sw_slot, |vec| {
+                if vec.len() > 0u64 {
+                    vec[0].clone()
+                } else {
+                    Vec.new<cradle_core.Target>()
+                }
+            })
+            let oi_a: u64 = 0u64
+            while oi_a < peer_count {
+                let found_a: Option<PeerAndroidProbe> = std.sync.Shared.with_mutex(peer_android_collected, |vec| {
+                    let k: u64 = 0u64
+                    while k < vec.len() {
+                        if vec[k].0 == oi_a {
+                            return Option.Some(clone_peer_android_probe(vec[k].1))
+                        }
+                        k += 1u64
+                    }
+                    Option.None
                 })
+                if found_a is .Some(pa) {
+                    ordered_peer_android.push(move pa)
+                } else {
+                    let empty_w = Vec.new<str>()
+                    empty_w.push("worker did not produce result for peer '${config.peers[oi_a]}'")
+                    ordered_peer_android.push(PeerAndroidProbe {
+                        peer: config.peers[oi_a].clone(),
+                        reachable: false,
+                        adb_targets: Vec.new<cradle_core.Target>(),
+                        mdns_raw: "",
+                        warnings: empty_w,
+                    })
+                }
+                oi_a += 1u64
             }
-            oi_a += 1u64
-        }
 
-        if emit_mid_batch && (peer_count > 0u64 || is_macos) {
-            let mid_peer_slots = Vec.with_capacity<PeerDiscoverySlot>(peer_count)
-            let mp: u64 = 0u64
-            while mp < peer_count {
-                mid_peer_slots.push(combine_peer_probes(
-                    config.peers[mp],
-                    clone_peer_android_probe(ordered_peer_android[mp]),
-                    .None,
-                ))
-                mp += 1u64
+            if emit_mid_batch && (peer_count > 0u64 || is_macos) && !is_stop_cancelled(stop) {
+                let mid_peer_slots = Vec.with_capacity<PeerDiscoverySlot>(peer_count)
+                let mp: u64 = 0u64
+                while mp < peer_count {
+                    mid_peer_slots.push(combine_peer_probes(
+                        config.peers[mp],
+                        clone_peer_android_probe(ordered_peer_android[mp]),
+                        .None,
+                    ))
+                    mp += 1u64
+                }
+                let mid_list = provide { Runner.FromShared } {
+                    assemble_discovery_canonical_cancel(
+                        config,
+                        (local_android.0.clone(), local_android.1.clone()),
+                        (local_avds.0.clone(), local_avds.1.clone()),
+                        Vec.new<cradle_core.Target>(),
+                        sw_targets.clone(),
+                        mid_peer_slots.view_of(),
+                        stop,
+                    )
+                }
+                if !is_stop_cancelled(stop) {
+                    let _ = mid_ch.try_send(move mid_list)
+                }
             }
-            let mid_list = provide { Runner.FromShared } {
-                assemble_discovery_canonical(
-                    config,
-                    (local_android.0.clone(), local_android.1.clone()),
-                    (local_avds.0.clone(), local_avds.1.clone()),
-                    Vec.new<cradle_core.Target>(),
-                    sw_targets.clone(),
-                    mid_peer_slots.view_of(),
-                )
-            }
-            let _ = mid_ch.try_send(move mid_list)
         }
 
         slow_handles.drain_with { move h => std.tasks.Task.join_ok(move h) }
+    }
+
+    if is_stop_cancelled(stop) {
+        return cradle_core.ListOutput {
+            devices: Vec.new<cradle_core.Device>(),
+            targets: Vec.new<cradle_core.Target>(),
+            warnings: Vec.new<str>(),
+        }
     }
 
     let local_ios = std.sync.Shared.with_mutex(local_ios_slot, |vec| {
@@ -1028,8 +1357,19 @@ pub fn discover_all_parallel_progressive_with_shared_runner(
         oi += 1u64
     }
     provide { Runner.FromShared } {
-        assemble_discovery_canonical(config, local_android, local_avds, local_ios, sw_targets, peer_slots.view_of())
+        assemble_discovery_canonical_cancel(config, local_android, local_avds, local_ios, sw_targets, peer_slots.view_of(), stop)
     }
+}
+
+pub fn discover_all_parallel_progressive_with_shared_runner(
+    config: cradle_core.CradleConfig,
+    prefetched: Option<PrefetchedLocalAdb>,
+    options: ParallelDiscoveryOptions,
+    mid_ch: std.sync.Channel<cradle_core.ListOutput>,
+) -> cradle_core.ListOutput needs { SharedRunner, std.tasks.Tasks } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    discover_all_parallel_progressive_with_shared_runner_cancel(config, prefetched, options, mid_ch, no_stop)
 }
 
 pub fn discover_all_parallel_with_shared_runner(
@@ -1559,11 +1899,14 @@ pub fn run_doctor_parallel(
     }
 }
 
-priv fn enrich_hardware_ids(mut targets: Vec<cradle_core.Target>) needs { Runner } {
+priv fn enrich_hardware_ids_cancel(mut targets: Vec<cradle_core.Target>, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { Runner } {
     // Only query ro.serialno for ready Android IP:port targets when another ready Android
     // target shares the same model (so single distinct phones pay zero extra ADB calls).
     let i: u64 = 0
     while i < targets.len() {
+        if is_stop_cancelled(stop) {
+            break
+        }
         let t = targets[i]
         if t.platform == "android" && t.state == "ready" && t.transport == "wifi" && t.hardware_id.is_empty() {
             let has_sibling = false
@@ -1576,9 +1919,12 @@ priv fn enrich_hardware_ids(mut targets: Vec<cradle_core.Target>) needs { Runner
                 j += 1
             }
             if has_sibling {
+                if is_stop_cancelled(stop) {
+                    break
+                }
                 let sub: Vec<str> = ["shell", "getprop", "ro.serialno"]
-                let res = run_adb_for(t, sub.view_of(), 1200)
-                if !res.missing && !res.timed_out && res.exit_code == 0 {
+                let res = run_adb_for_cancel(t, sub.view_of(), 1200, stop)
+                if !is_stop_cancelled(stop) && !res.missing && !res.timed_out && res.exit_code == 0 {
                     let hw = res.stdout.trim()
                     if !hw.is_empty() && !hw.contains(" ") {
                         targets[i].hardware_id = hw
@@ -1588,6 +1934,12 @@ priv fn enrich_hardware_ids(mut targets: Vec<cradle_core.Target>) needs { Runner
         }
         i += 1
     }
+}
+
+priv fn enrich_hardware_ids(mut targets: Vec<cradle_core.Target>) needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    enrich_hardware_ids_cancel(mut targets, no_stop)
 }
 
 fn resolve_hydraulics_sessions_dir() -> Option<str> needs { Runner } {
@@ -1839,12 +2191,21 @@ pub struct LiveSessionSocket {
     pub socket_path: str
 }
 
-priv fn list_hydraulics_sessions_in_dir(dir: str) -> Vec<cradle_core.HydraulicsSession> needs { Runner } {
+priv fn list_hydraulics_sessions_in_dir_cancel(
+    dir: str,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Vec<cradle_core.HydraulicsSession> needs { Runner } {
     let use_proc = Runner.file_exists("/proc/self/stat")
     let out = Vec.new<cradle_core.HydraulicsSession>()
+    if is_stop_cancelled(stop) {
+        return out
+    }
     let names = Runner.list_dir(dir)
     let i: u64 = 0
     while i < names.len() {
+        if is_stop_cancelled(stop) {
+            break
+        }
         let name = names[i]
         if name.starts_with("session-")
             && name.ends_with(".json")
@@ -1858,8 +2219,11 @@ priv fn list_hydraulics_sessions_in_dir(dir: str) -> Vec<cradle_core.HydraulicsS
                     } else if !Runner.pid_alive(sess.pid) {
                         false
                     } else if cradle_core.hydraulics_session_socket_path(dir, sess.serial, sess.pid) is .Some(sock_path) {
+                        if is_stop_cancelled(stop) {
+                            break
+                        }
                         let first_reply = Runner.unix_roundtrip(sock_path, "ping\n", HYDRAULICS_PING_TIMEOUT_MS)
-                        let final_reply = if first_reply.is_none() {
+                        let final_reply = if first_reply.is_none() && !is_stop_cancelled(stop) {
                             Runner.unix_roundtrip(sock_path, "ping\n", HYDRAULICS_PING_TIMEOUT_MS)
                         } else {
                             first_reply
@@ -1883,16 +2247,41 @@ priv fn list_hydraulics_sessions_in_dir(dir: str) -> Vec<cradle_core.HydraulicsS
     out
 }
 
-pub fn list_hydraulics_sessions() -> Vec<cradle_core.HydraulicsSession> needs { Runner } {
+priv fn list_hydraulics_sessions_in_dir(dir: str) -> Vec<cradle_core.HydraulicsSession> needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    list_hydraulics_sessions_in_dir_cancel(dir, no_stop)
+}
+
+pub fn list_hydraulics_sessions_cancel(
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Vec<cradle_core.HydraulicsSession> needs { Runner } {
+    if is_stop_cancelled(stop) {
+        return Vec.new<cradle_core.HydraulicsSession>()
+    }
     if resolve_hydraulics_sessions_dir() is .Some(dir) {
-        return list_hydraulics_sessions_in_dir(dir)
+        return list_hydraulics_sessions_in_dir_cancel(dir, stop)
     }
     let args: Vec<str> = ["sessions", "--json"]
-    let res = Runner.run("hydraulics", move args, 1500)
-    if res.missing || res.timed_out || res.exit_code != 0 {
+    let res = Runner.run_cancel("hydraulics", move args, 1500, stop)
+    if is_stop_cancelled(stop) || res.missing || res.timed_out || res.exit_code != 0 {
         return Vec.new<cradle_core.HydraulicsSession>()
     }
     cradle_core.parse_hydraulics_sessions_json(res.stdout)
+}
+
+pub fn list_hydraulics_sessions() -> Vec<cradle_core.HydraulicsSession> needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    list_hydraulics_sessions_cancel(no_stop)
+}
+
+pub fn active_mirror_serials_cancel(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<str> needs { Runner } {
+    if is_stop_cancelled(stop) {
+        return Vec.new<str>()
+    }
+    let sessions = list_hydraulics_sessions_cancel(stop)
+    cradle_core.hydraulics_session_serials(sessions.view_of())
 }
 
 pub fn active_mirror_serials() -> Vec<str> needs { Runner } {
@@ -1900,12 +2289,15 @@ pub fn active_mirror_serials() -> Vec<str> needs { Runner } {
     cradle_core.hydraulics_session_serials(sessions.view_of())
 }
 
-pub fn active_mirror_session_sockets() -> Vec<LiveSessionSocket> needs { Runner } {
+pub fn active_mirror_session_sockets_cancel(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<LiveSessionSocket> needs { Runner } {
     let out = Vec.new<LiveSessionSocket>()
+    if is_stop_cancelled(stop) {
+        return out
+    }
     let .Some(dir) = resolve_hydraulics_sessions_dir() else {
         return out
     }
-    let sessions = list_hydraulics_sessions_in_dir(dir)
+    let sessions = list_hydraulics_sessions_in_dir_cancel(dir, stop)
     let i: u64 = 0
     while i < sessions.len() {
         let sess = sessions[i]
@@ -1917,14 +2309,26 @@ pub fn active_mirror_session_sockets() -> Vec<LiveSessionSocket> needs { Runner 
     out
 }
 
-pub fn active_mirror_stats_for_sockets(sockets: [LiveSessionSocket]) -> Vec<cradle_core.HydraulicsLiveStats> needs { Runner } {
+pub fn active_mirror_session_sockets() -> Vec<LiveSessionSocket> needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    active_mirror_session_sockets_cancel(no_stop)
+}
+
+pub fn active_mirror_stats_for_sockets_cancel(
+    sockets: [LiveSessionSocket],
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Vec<cradle_core.HydraulicsLiveStats> needs { Runner } {
     let out = Vec.new<cradle_core.HydraulicsLiveStats>()
-    if sockets.is_empty() {
+    if sockets.is_empty() || is_stop_cancelled(stop) {
         return out
     }
     let req = cradle_core.format_hydraulics_stats_request()
     let i: u64 = 0
     while i < sockets.len() {
+        if is_stop_cancelled(stop) {
+            break
+        }
         if Runner.unix_roundtrip(sockets[i].socket_path, req, HYDRAULICS_STATS_TIMEOUT_MS) is .Some(raw) {
             if cradle_core.parse_hydraulics_stats_reply(raw) is .Some(stats) {
                 out.push(stats)
@@ -1935,9 +2339,65 @@ pub fn active_mirror_stats_for_sockets(sockets: [LiveSessionSocket]) -> Vec<crad
     out
 }
 
+pub fn active_mirror_stats_for_sockets(sockets: [LiveSessionSocket]) -> Vec<cradle_core.HydraulicsLiveStats> needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    active_mirror_stats_for_sockets_cancel(sockets, no_stop)
+}
+
 pub fn active_mirror_stats() -> Vec<cradle_core.HydraulicsLiveStats> needs { Runner } {
     let sockets = active_mirror_session_sockets()
     active_mirror_stats_for_sockets(sockets.view_of())
+}
+
+/// Captures active mirror sessions (preserving `(serial, peer)`) and live stats in a single
+/// sessions-directory scan, checking cancellation between sequential IPC calls.
+pub fn active_mirror_snapshot_sessions_cancel(
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> (Vec<cradle_core.HydraulicsSession>, Vec<cradle_core.HydraulicsLiveStats>) needs { Runner } {
+    if is_stop_cancelled(stop) {
+        return (Vec.new<cradle_core.HydraulicsSession>(), Vec.new<cradle_core.HydraulicsLiveStats>())
+    }
+    if resolve_hydraulics_sessions_dir() is .Some(dir) {
+        let sessions = list_hydraulics_sessions_in_dir_cancel(dir, stop)
+        if is_stop_cancelled(stop) {
+            return (Vec.new<cradle_core.HydraulicsSession>(), Vec.new<cradle_core.HydraulicsLiveStats>())
+        }
+        let sockets = Vec.with_capacity<LiveSessionSocket>(sessions.len())
+        let i: u64 = 0u64
+        while i < sessions.len() {
+            let sess = sessions[i]
+            if cradle_core.hydraulics_session_socket_path(dir, sess.serial, sess.pid) is .Some(sock_path) {
+                sockets.push(LiveSessionSocket { session: sess.clone(), socket_path: sock_path })
+            }
+            i += 1u64
+        }
+        let stats = active_mirror_stats_for_sockets_cancel(sockets.view_of(), stop)
+        return (sessions, stats)
+    }
+    let sessions = list_hydraulics_sessions_cancel(stop)
+    (sessions, Vec.new<cradle_core.HydraulicsLiveStats>())
+}
+
+pub fn active_mirror_snapshot_sessions() -> (Vec<cradle_core.HydraulicsSession>, Vec<cradle_core.HydraulicsLiveStats>) needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    active_mirror_snapshot_sessions_cancel(no_stop)
+}
+
+/// Captures both active mirror serials and live stats in a single sessions-directory scan,
+/// checking cancellation between sequential IPC calls.
+pub fn active_mirror_snapshot_cancel(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> (Vec<str>, Vec<cradle_core.HydraulicsLiveStats>) needs { Runner } {
+    let (sessions, stats) = active_mirror_snapshot_sessions_cancel(stop)
+    (cradle_core.hydraulics_session_serials(sessions.view_of()), stats)
+}
+
+/// Captures both active mirror serials and live stats in a single sessions-directory scan,
+/// avoiding redundant directory listings and liveness pings.
+pub fn active_mirror_snapshot() -> (Vec<str>, Vec<cradle_core.HydraulicsLiveStats>) needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    active_mirror_snapshot_cancel(no_stop)
 }
 
 priv fn find_live_hydraulics_socket(serial: str, peer: str) -> Option<(cradle_core.HydraulicsSession, str)> needs { Runner } {
@@ -1998,6 +2458,159 @@ pub fn try_focus_running_mirror(_config: cradle_core.CradleConfig, query: str, r
         }
         .Unavailable => .None
     }
+}
+
+/// Zero-spawn (< 0.2 ms) local AVD `.ini` discovery for Frame 1 GUI startup.
+/// Runs BEFORE ADB so slow or unresponsive ADB never delays painting local AVDs.
+pub fn discover_local_avd_inis(config: cradle_core.CradleConfig) -> (Option<cradle_core.ListOutput>, AvdPrefetch) needs { Runner } {
+    let avd_prefetch = scan_local_avds_fast_only()
+    match avd_prefetch {
+        .IniFound { targets, warnings } => {
+            if targets.is_empty() {
+                return (.None, .IniUnavailable)
+            }
+            let list_targets = targets.clone()
+            let list_warnings = warnings.clone()
+            cradle_core.apply_aliases(mut list_targets, config.aliases)
+            cradle_core.assign_unique_slugs(mut list_targets)
+            let devices = cradle_core.group_devices(list_targets.view_of(), config.aliases)
+            (
+                .Some(cradle_core.ListOutput { devices, targets: list_targets, warnings: list_warnings }),
+                .IniFound { targets, warnings },
+            )
+        }
+        .IniUnavailable => (.None, .IniUnavailable)
+        .NotAttempted => (.None, .IniUnavailable)
+    }
+}
+
+/// Cancellable fast TCP-only local ADB probe paired with previously prefetched local AVDs.
+pub fn discover_local_adb_tcp_fast_with_avds_cancel(
+    config: cradle_core.CradleConfig,
+    avd_prefetch: AvdPrefetch,
+    timeout_ms: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> (Option<cradle_core.ListOutput>, PrefetchedLocalAdb) needs { Runner } {
+    let raw_opt = scan_local_adb_tcp_fast_cancel(timeout_ms, stop)
+    match raw_opt {
+        .Some(raw_adb) => {
+            let prefetched = PrefetchedLocalAdb {
+                targets: .Some(raw_adb.clone()),
+                warnings: Vec.new<str>(),
+                adb_attempted: true,
+                avd_prefetch: clone_avd_prefetch(avd_prefetch),
+            }
+            if raw_adb.is_empty() {
+                return (.None, prefetched)
+            }
+            let targets = Vec.new<cradle_core.Target>()
+            let i: u64 = 0u64
+            while i < raw_adb.len() {
+                targets.push(raw_adb[i].clone())
+                i += 1u64
+            }
+            if avd_prefetch is .IniFound { targets: avds, .. } {
+                let a: u64 = 0u64
+                while a < avds.len() {
+                    targets.push(avds[a].clone())
+                    a += 1u64
+                }
+            }
+            cradle_core.apply_aliases(mut targets, config.aliases)
+            cradle_core.assign_unique_slugs(mut targets)
+            let devices = cradle_core.group_devices(targets.view_of(), config.aliases)
+            (.Some(cradle_core.ListOutput { devices, targets, warnings: Vec.new<str>() }), prefetched)
+        }
+        .None => (
+            .None,
+            PrefetchedLocalAdb {
+                targets: .None,
+                warnings: Vec.new<str>(),
+                adb_attempted: false,
+                adb_tcp_failed: !is_stop_cancelled(stop),
+                avd_prefetch: clone_avd_prefetch(avd_prefetch),
+            },
+        ),
+    }
+}
+
+/// Fast TCP-only local ADB probe (`host:devices-l`, short timeout, zero `adb` CLI spawn)
+/// paired with previously prefetched local AVDs. If TCP ADB is unavailable or slow,
+/// sets `adb_attempted: false` so background discovery runs the CLI fallback in parallel.
+pub fn discover_local_adb_tcp_fast_with_avds(
+    config: cradle_core.CradleConfig,
+    avd_prefetch: AvdPrefetch,
+    timeout_ms: u64 = 200u64,
+) -> (Option<cradle_core.ListOutput>, PrefetchedLocalAdb) needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    discover_local_adb_tcp_fast_with_avds_cancel(config, avd_prefetch, timeout_ms, no_stop)
+}
+
+/// Local Android discovery reusing an already-attempted `AvdPrefetch` (avoids rescanning `.ini`).
+pub fn discover_local_android_with_avd_prefetch_cancel(
+    config: cradle_core.CradleConfig,
+    avd_prefetch: AvdPrefetch,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> (cradle_core.ListOutput, PrefetchedLocalAdb) needs { Runner } {
+    let (raw_opt, adb_warnings) = scan_local_adb_raw_cancel(stop)
+    let targets = Vec.new<cradle_core.Target>()
+    if raw_opt is .Some(raw) {
+        let i: u64 = 0
+        while i < raw.len() {
+            targets.push(raw[i].clone())
+            i += 1
+        }
+    }
+    if avd_prefetch is .IniFound { targets: avds, .. } {
+        let a: u64 = 0
+        while a < avds.len() {
+            targets.push(avds[a].clone())
+            a += 1
+        }
+    }
+    let list_warnings = Vec.new<str>()
+    let w: u64 = 0
+    while w < adb_warnings.len() {
+        list_warnings.push(adb_warnings[w].clone())
+        w += 1
+    }
+    cradle_core.apply_aliases(mut targets, config.aliases)
+    cradle_core.assign_unique_slugs(mut targets)
+    let devices = cradle_core.group_devices(targets.view_of(), config.aliases)
+    (
+        cradle_core.ListOutput { devices, targets, warnings: list_warnings },
+        PrefetchedLocalAdb {
+            targets: raw_opt,
+            warnings: adb_warnings,
+            adb_attempted: true,
+            avd_prefetch: clone_avd_prefetch(avd_prefetch),
+        },
+    )
+}
+
+pub fn discover_local_android_with_avd_prefetch(
+    config: cradle_core.CradleConfig,
+    avd_prefetch: AvdPrefetch,
+) -> (cradle_core.ListOutput, PrefetchedLocalAdb) needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    discover_local_android_with_avd_prefetch_cancel(config, avd_prefetch, no_stop)
+}
+
+/// Fast initial local AVD + Android discovery for Frame 1 GUI startup.
+/// Reads local AVD `.ini` files first without spawning `emulator -list-avds`; when AVDs
+/// exist, runs only fast TCP ADB (`host:devices-l`, 200 ms) and defers slow CLI fallback.
+pub fn discover_local_fast_with_prefetch(config: cradle_core.CradleConfig) -> (cradle_core.ListOutput, PrefetchedLocalAdb) needs { Runner } {
+    let (avd_list_opt, avd_prefetch) = discover_local_avd_inis(config)
+    if avd_list_opt is .Some(avd_list) {
+        let (combined_opt, prefetched) = discover_local_adb_tcp_fast_with_avds(config, avd_prefetch, 200u64)
+        match combined_opt {
+            .Some(combined) => return (combined, prefetched)
+            .None => return (avd_list, prefetched)
+        }
+    }
+    discover_local_android_with_avd_prefetch(config, avd_prefetch)
 }
 
 pub fn discover_local_android_with_prefetch(config: cradle_core.CradleConfig) -> (cradle_core.ListOutput, PrefetchedLocalAdb) needs { Runner } {
@@ -2132,7 +2745,15 @@ pub fn discover_all() -> cradle_core.ListOutput needs { Runner } {
     discover_all_with(cradle_core.default_config())
 }
 
-priv fn run_adb_for(t: cradle_core.Target, adb_subargs: [str], timeout_ms: u64) -> CmdResult needs { Runner } {
+priv fn run_adb_for_cancel(
+    t: cradle_core.Target,
+    adb_subargs: [str],
+    timeout_ms: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> CmdResult needs { Runner } {
+    if is_stop_cancelled(stop) {
+        return CmdResult { exit_code: 124, stdout: "", stderr: "cancelled", timed_out: true, missing: false }
+    }
     if t.peer.is_empty() {
         let args = Vec.new<str>()
         args.push("-s")
@@ -2142,7 +2763,7 @@ priv fn run_adb_for(t: cradle_core.Target, adb_subargs: [str], timeout_ms: u64) 
             args.push(adb_subargs[i].clone())
             i += 1
         }
-        return Runner.run(resolve_adb_bin(), move args, timeout_ms)
+        return Runner.run_cancel(resolve_adb_bin(), move args, timeout_ms, stop)
     }
     // Peer-hosted Android device: run adb on peer over SSH with POSIX-quoted argv.
     let remote_argv = Vec.new<str>()
@@ -2160,7 +2781,13 @@ priv fn run_adb_for(t: cradle_core.Target, adb_subargs: [str], timeout_ms: u64) 
     args.push("--")
     args.push(t.peer.clone())
     args.push(join_ssh_argv(remote_argv.view_of()))
-    Runner.run("ssh", move args, timeout_ms)
+    Runner.run_cancel("ssh", move args, timeout_ms, stop)
+}
+
+priv fn run_adb_for(t: cradle_core.Target, adb_subargs: [str], timeout_ms: u64) -> CmdResult needs { Runner } {
+    let no_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    run_adb_for_cancel(t, adb_subargs, timeout_ms, no_stop)
 }
 
 pub fn list_routes(t: cradle_core.Target) -> Vec<cradle_core.PortRoute> needs { Runner } fails { ProviderError, cradle_core.TargetError } {

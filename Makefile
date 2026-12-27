@@ -36,22 +36,30 @@ install: build-all
 ifeq ($(UNAME_S),Linux)
 	mkdir -p "$(XDG_DATA_HOME)/icons/hicolor/scalable/apps" "$(XDG_DATA_HOME)/applications"
 	install -m 644 docs/assets/icon.svg "$(XDG_DATA_HOME)/icons/hicolor/scalable/apps/cradle-gui.svg"
+	# Blood 0.0.25 pkg/ui uses zxdg_decoration_manager_v1 (SSD) on native Wayland and lacks
+	# libdecor / xdg_toplevel_{move,resize,set_minimized,set_maximized} CSD primitives.
+	# Run natively on Wayland on compositors with xdg-decoration (KDE, Sway, Hyprland, etc.);
+	# fall back to XWayland on GNOME/Mutter unless CRADLE_WAYLAND=1 so window controls,
+	# drag-move, edge-resize, and taskbar icon stay intact.
+	# Desktop ID `cradle.desktop` matches pkg/ui's Wayland app_id ("cradle"), and
+	# `StartupWMClass=cradle-gui` matches pkg/ui's X11 WM_CLASS ("cradle-gui").
 	exec_bin="$(PREFIX)/cradle-gui"; \
 	exec_bin_esc=$$(printf '%s' "$$exec_bin" | sed 's/\\/\\\\\\\\/g; s/"/\\\\"/g; s/\$$/\\\\$$/g; s/`/\\\\`/g; s/%/%%/g'); \
+	rm -f "$(XDG_DATA_HOME)/applications/cradle-gui.desktop"; \
 	printf '%s\n' \
 		'[Desktop Entry]' \
 		'Type=Application' \
 		'Name=Cradle' \
 		'Comment=Native mobile device launcher for Android, iOS, and emulators' \
-		'Exec=/bin/sh -c "if [ -n \\"\\$${DISPLAY:-}\\" ]; then unset WAYLAND_DISPLAY; fi; exec \\"\\$$1\\"" sh "'"$$exec_bin_esc"'"' \
+		'Exec=/bin/sh -c "if [ \\"\\$${CRADLE_WAYLAND:-}\\" != \\"1\\" ] && [ -n \\"\\$${DISPLAY:-}\\" ]; then case \\":\\$${XDG_CURRENT_DESKTOP:-}:\\$${DESKTOP_SESSION:-}:\\" in *[Gg][Nn][Oo][Mm][Ee]*|*[Mm][Uu][Tt][Tt][Ee][Rr]*) unset WAYLAND_DISPLAY ;; esac; fi; exec \\"\\$$@\\"" cradle-gui "'"$$exec_bin_esc"'" %U' \
 		'Icon=cradle-gui' \
 		'Terminal=false' \
-		'Categories=Development;Utility;' \
+		'Categories=Development;' \
 		'Keywords=android;ios;hydraulics;scrcpy;adb;mobile;emulator;simulator;cradle;' \
-		'StartupWMClass=cradle' \
+		'StartupWMClass=cradle-gui' \
 		'StartupNotify=false' \
-		> "$(XDG_DATA_HOME)/applications/cradle-gui.desktop"
-	chmod 644 "$(XDG_DATA_HOME)/applications/cradle-gui.desktop"
+		> "$(XDG_DATA_HOME)/applications/cradle.desktop"
+	chmod 644 "$(XDG_DATA_HOME)/applications/cradle.desktop"
 	-gtk-update-icon-cache -f -t "$(XDG_DATA_HOME)/icons/hicolor" 2>/dev/null || true
 	-update-desktop-database "$(XDG_DATA_HOME)/applications" 2>/dev/null || true
 endif
