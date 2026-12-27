@@ -1,35 +1,78 @@
 BLOOD ?= $(HOME)/.blood/bin/blood
+BLOOD_OPT ?= 2
+BLOOD_LTO ?= off
+.DEFAULT_GOAL := typecheck
 PREFIX ?= $(HOME)/.local/bin
 XDG_DATA_HOME ?= $(HOME)/.local/share
 UNAME_S := $(shell uname -s)
 
-.PHONY: check typecheck lint test test-vm test-release build build-gui build-all install clean
+.PHONY: check pre-push fast smoke typecheck lint test test-dev test-vm test-release test-scripts daemon-start daemon-stop daemon-status build-dev build-gui-dev build-all-dev build build-gui build-all build-dist build-gui-dist build-all-dist install clean
+
+fast:
+	@BLOOD="$(BLOOD)" $(if $(BASE),BASE="$(BASE)",) $(if $(PLAN),PLAN="$(PLAN)",) $(if $(CRADLE_SKIP_GUI_TESTS),CRADLE_SKIP_GUI_TESTS="$(CRADLE_SKIP_GUI_TESTS)",) bash scripts/check-tier.sh fast
+
+smoke:
+	@BLOOD="$(BLOOD)" $(if $(BASE),BASE="$(BASE)",) $(if $(PLAN),PLAN="$(PLAN)",) $(if $(CRADLE_SKIP_GUI_TESTS),CRADLE_SKIP_GUI_TESTS="$(CRADLE_SKIP_GUI_TESTS)",) bash scripts/check-tier.sh smoke
 
 typecheck:
-	$(BLOOD) check --all-errors
+	"$(BLOOD)" check --all-errors
 
 lint:
-	$(BLOOD) lint
+	"$(BLOOD)" lint
+
+daemon-start:
+	"$(BLOOD)" daemon start
+
+daemon-stop:
+	"$(BLOOD)" daemon stop
+
+daemon-status:
+	"$(BLOOD)" daemon status
+
+test-dev:
+	"$(BLOOD)" test
+
+test-scripts:
+	bash scripts/test-check-tier.sh
 
 test-vm:
-	$(BLOOD) test --engine vm
+	"$(BLOOD)" test --engine vm
 
 test-release:
-	$(BLOOD) test --release
+	"$(BLOOD)" test --release
 
-test: test-vm test-release
+# Default `test` uses cached --dev verdicts; run `test-release`, `test-vm`, or `pre-push` for full verification.
+test: test-dev
 
-check: typecheck lint test-release
+check: typecheck lint test-scripts test-dev
+
+pre-push: typecheck lint test-scripts test-release build-all-dist
+
+build-dev:
+	"$(BLOOD)" build --dev cradle.main -o cradle
+
+build-gui-dev:
+	"$(BLOOD)" build --dev cradle_gui.main -o cradle-gui
+
+build-all-dev: build-dev build-gui-dev
 
 build:
-	$(BLOOD) build --release --opt 3 --lto thin cradle.main -o cradle
+	"$(BLOOD)" build --release --opt $(BLOOD_OPT) --lto $(BLOOD_LTO) cradle.main -o cradle
 
 build-gui:
-	$(BLOOD) build --release --opt 3 --lto thin cradle_gui.main -o cradle-gui
+	"$(BLOOD)" build --release --opt $(BLOOD_OPT) --lto $(BLOOD_LTO) cradle_gui.main -o cradle-gui
 
 build-all: build build-gui
 
-install: build-all
+build-dist:
+	"$(BLOOD)" build --release --opt 3 --lto thin cradle.main -o cradle
+
+build-gui-dist:
+	"$(BLOOD)" build --release --opt 3 --lto thin cradle_gui.main -o cradle-gui
+
+build-all-dist: build-dist build-gui-dist
+
+install: build-all-dist
 	mkdir -p "$(PREFIX)"
 	install -m 755 cradle "$(PREFIX)/cradle"
 	install -m 755 cradle-gui "$(PREFIX)/cradle-gui"

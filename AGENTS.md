@@ -6,7 +6,17 @@
 - **Effect-typed providers (`pkg/providers`, `cradle_providers`):** All host commands go through `service Runner`. Invokes Hydraulics v2 subcommands (`mirror`, `sessions --json`, `focus <serial>`, `doctor --json`, plus daemon RPCs). Keep `Runner.Live` and worker-safe `Runner.Worker` (no `std.sys.Env`) in sync so background `fork` discovery works cleanly and tests swap in `FakeRunner` with zero real subprocesses.
 - **Clean-room licence boundary:** Cradle is Apache-2.0. Never link, embed, or vendor GPL tools (such as `pymobiledevice3` or `ios-pilot`). Invoke them strictly as optional external subprocesses on `PATH` when present.
 - **Subprocess safety:** Never shell-interpolate untrusted serials, URLs, or peer names into `sh -c` strings. Pass remote SSH arguments through `posix_single_quote` / `join_ssh_argv` and check every subprocess exit code explicitly.
-- **Mandatory gate before committing:** Run `make check` (`blood check --all-errors`, `blood lint`, `blood test --release`). Keep `blood lint` at **0 findings**.
+- **Mandatory gate before committing:** Run `make check` (`blood check --all-errors`, `blood lint`, `test-scripts`, cached `--dev` `blood test`). Run `make pre-push` for the full release gate (`typecheck`, `lint`, `test-scripts`, `test-release`, `build-all-dist`). Keep `blood lint` at **0 findings**.
+
+## Dev-loop targets
+
+- `make fast` runs `check-tier.sh fast` on changed packages only (no lint, no dependants). Pass `PLAN=1` to preview commands without executing, and `BASE=HEAD` to diff only the working tree (ignoring committed branch edits).
+- `make smoke` runs `check-tier.sh smoke` on changed packages plus direct/transitive dependants, including `blood lint`. Set `CRADLE_SKIP_GUI_TESTS=1` to skip only `cradle_gui` tests on headless hosts without `wgpu-native`.
+- `make check` runs `typecheck`, `lint`, `test-scripts`, and cached `--dev` `blood test`.
+- `make build-dev` / `make build-gui-dev` / `make build-all-dev` build `--dev` binaries for fast iteration. `make build` / `make build-gui` / `make build-all` build `--release --opt $(BLOOD_OPT) --lto $(BLOOD_LTO)` (defaults `BLOOD_OPT=2`, `BLOOD_LTO=off`). `make build-dist` / `make build-gui-dist` / `make build-all-dist` build `--release --opt 3 --lto thin` (used by `make install` and `make pre-push`).
+- `make test-release` runs `blood test --release`; `make test-vm` runs `blood test --engine vm`.
+- `make pre-push` runs `typecheck`, `lint`, `test-scripts`, `test-release`, and `build-all-dist`.
+- Set `BLOOD_DAEMON=1` to reuse the persistent Blood daemon, managed with `make daemon-start`, `make daemon-status`, and `make daemon-stop`.
 
 ## Agent CLI contracts
 

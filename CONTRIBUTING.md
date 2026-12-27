@@ -5,13 +5,13 @@ Contributions are welcome. Keep pull requests focused and tested.
 ## Development workflow
 
 1. Install [Blood](https://github.com/anomalyco/blood) `0.0.23`.
-2. Run the full verification gate before opening a PR:
+2. Run the verification gate before opening a PR:
 
    ```bash
    make check
    ```
 
-   This runs `blood check --all-errors`, `blood lint`, and `blood test --release`. All three must pass with zero lint findings.
+   This runs `blood check --all-errors`, `blood lint`, `test-scripts`, and cached `--dev` `blood test`. Keep `blood lint` at zero findings. For the full release gate (`--release` tests and `--opt 3 --lto thin` dist builds, also used by `make install`), run `make pre-push` (or `make test-release` for release tests alone).
 
 ## Architectural guidelines
 

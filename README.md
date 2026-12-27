@@ -146,8 +146,9 @@ cradle launch <device> <package> [--force-stop] [--force] [--dry-run] [--json]
 git clone https://github.com/fairly-certain/cradle.git
 cd cradle
 blood pkg fetch
-make check    # blood check --all-errors, blood lint, blood test --release
-make install  # installs ~/.local/bin/cradle and ~/.local/bin/cradle-gui
+make check    # blood check --all-errors, blood lint, test-scripts, cached --dev blood test
+make pre-push # full release gate: typecheck, lint, test-scripts, test-release, build-all-dist
+make install  # builds --opt 3 --lto thin dist binaries and installs to ~/.local/bin
 cradle init   # creates ~/.config/cradle/config.toml
 cradle doctor # verifies installed tools, Hydraulics, and SSH peers
 ```

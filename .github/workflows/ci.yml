@@ -27,18 +27,30 @@ jobs:
     with:
       blood-version: v0.0.25
       macos-size: small
-      # Coreload Linux runs `blood check --all-errors` and `blood lint` across the entire
-      # workspace (including `cradle_gui`), while `cradle_gui` runtime tests depend on `wgpu-native`
-      # and execute on macOS CI and Boat.
+      # Coreload Linux runs `blood check --all-errors`, `blood lint`, and `scripts/test-check-tier.sh`
+      # across the entire workspace (including `cradle_gui`), while `cradle_gui` runtime tests depend
+      # on `wgpu-native` and execute on macOS CI and Boat. PR runs use cached `--dev` tests and
+      # `--opt 2 --lto off` builds; `main` and `workflow_dispatch` run `--release` tests and
+      # `--opt 3 --lto thin` dist builds.
       linux-command: |
         blood check --all-errors
         blood lint
-        blood test --release -k cradle_core. -k cradle_providers. -k cradle.
-        make build
+        bash scripts/test-check-tier.sh
+        if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+          blood test -k cradle_core. -k cradle_providers. -k cradle.
+          make build
+        else
+          blood test --release -k cradle_core. -k cradle_providers. -k cradle.
+          make build-dist
+        fi
         ./cradle --version
         ./cradle doctor --json || true
       macos-command: |
-        make check
-        make build-all
+        if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+          make check
+          make build-all
+        else
+          make pre-push
+        fi
         ./cradle --version
         ./cradle-gui --help
