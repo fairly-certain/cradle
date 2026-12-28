@@ -48,9 +48,27 @@ Empirical memory hill-climb for `cradle` and `cradle-gui` on **macOS (Apple Sili
   - Mac `cradle-gui` Physical Footprint drops from `65 MB` to `< 40 MB` (target `~28-36 MB`), with `Malloc Small` down from `16-18 MB` to `< 8 MB` and `IOSurface` down from `29 MB` to `9.7-19 MB`.
   - `blood lint` reports `0 lint findings`, `make pre-push` passes, and new `cmd/cradle-gui/memory_opt_tests.blood` passes (all new files `<= 750` lines).
 
-### Phase 3 (Wave 3): Live Linux & Mac Re-Measurement, Reinstall & Push `main`
-- Run Astra `high` review on Wave 1 and Wave 2 (critically filtering real bugs vs pure nitpicks).
-- Rebuild and reinstall (`make install`) on Linux and Apple Silicon Mac, record before/after measurements on both hosts (including 20s idle stability and `cradle list --json` speed), push to `main`, and verify GitHub CI green.
+### Phase 3 (Wave 3): Live Linux & Mac Re-Measurement, Reinstall & Push `main` — COMPLETED
+- Both Wave 1 (`61bfe37`) and Wave 2 (`00d5f37`) passed Astra `high` review, `make pre-push` (`293/293` release tests on both Linux and Apple Silicon macOS, `0` lint findings, `0` hygiene findings, `56/56` script tests), and GitHub CI (`main`).
+- Rebuilt and reinstalled (`make install`, `--release --opt 3 --lto thin`) into `~/.local/bin/cradle` and `~/.local/bin/cradle-gui` on both Linux and Apple Silicon macOS.
+
+## 3. Verified Before / After Results (`fd3b69e` -> `00d5f37`, installed `--opt 3 --lto thin`)
+
+| Platform & Process | Metric | Baseline (`fd3b69e`) | After (`00d5f37`) | Delta |
+|---|---|---:|---:|---:|
+| **macOS Apple Silicon** `cradle-gui` (3 cold launches, `t=6s` & `t=20s`) | Physical Footprint | **`65 MB`** (peak `256-274 MB`) | **`52 MB`** (peak `238.8 MB`, 0 B growth `6s -> 20s`) | **`-13 MB` (`-20%`)** |
+| **macOS Apple Silicon** `cradle-gui` | `IOSurface` dirty | **`29 MB`** (3 Retina drawables) | **`19 MB`** (2 Retina drawables, all 3 runs) | **`-10 MB` (`-34%`)** |
+| **macOS Apple Silicon** `cradle-gui` | `1024 KB` Blood `PoolTasks` arenas | **`10`** (`10.2 MB`) | **`3`** (`3.1 MB`) | **`-7.1 MB` (`-70%`)** |
+| **macOS Apple Silicon** `cradle-gui` | `Owned graphics` (Metal textures) | **`8.3 MB`** | **`6.3 MB`** (`6,432 KB`) | **`-2.0 MB` (`-24%`)** |
+| **macOS Apple Silicon** `cradle-gui` | Threads / Leaks | **`23` threads**, `46-54` leaks (`~21 KB`) | **`8` threads** at `t=20s` (`11` at `6s`), `27` leaks (`17 KB`) | **`-65%` threads** |
+| **Linux x86-64 Wayland** `cradle-gui` (`t=3s` & `t=20s`) | `VmRSS` / `Pss` | **`108.5 MiB` RSS** / **`88.2 MiB` PSS** | **`94.6 MiB` RSS** / **`58.8 MiB` PSS** (0 B growth `3s -> 20s`) | **`-13.9 MiB` RSS / `-29.4 MiB` PSS** |
+| **Linux x86-64 Wayland** `cradle-gui` | `RssAnon` / `Threads` | **`23.2 MiB` Anon** / **`20` threads** | **`18.9 MiB` Anon** / **`6` threads** | **`-4.3 MiB` Anon / `-70%` threads** |
+| **Linux x86-64** `cradle mcp` (after `list_devices`) | `VmRSS` / `RssAnon` / `Threads` | **`6.2 MiB` RSS** / **`864 KiB` Anon** / **`10` threads** | **`5.6 MiB` RSS** / **`488 KiB` Anon** / **`4` threads** | **`-43.5%` Anon / `-60%` threads** |
+| **CLI latency** `cradle list --json` | Wall-clock (3 runs) | unchanged | **`0.06-0.10 s`** Linux (17 devs) / **`0.21-0.46 s`** Mac (7 devs) | No regression |
+| **Workspace** `blood lint` | Findings | `3` advice | **`0` findings** | Clean |
 
 ## What's Next
-- Execute Phase 1 (Wave 1) in Cradle using Helium subagents, verify locally (and/or Boat for full release suite), then run Astra `high` review.
+- Remaining steady-state memory on both platforms is now dominated by the OS/GUI framework floor rather than Cradle application code:
+  - **macOS (`52 MB`):** `19 MB` double-buffered Retina `IOSurface`s + `~10 MB` AppKit/CoreUI/SwiftUI/Metal ObjC heap + `6.3 MB` `pkg/ui` Metal atlases + `~9.6 MB` dyld/OS dirty data + `3.1 MB` for 3 Blood runtime arenas.
+  - **Linux (`94.6 MiB` RSS / `18.9 MiB` `RssAnon`):** `4.0 MiB` `pkg/ui` CPU glyph atlas + `2.2 MiB` `libLLVM` RELRO + `~7.3 MiB` glibc `[heap]` (wgpu/RADV/fontconfig/scene).
+- Further major reductions would require upstream `pkg/ui` work (e.g. smaller or lazy-grown `ATLAS_SIZE` / `COLOR_ATLAS_SIZE` / `ICON_ATLAS`, and Vulkan-only `wgpuCreateInstance` instance backend flag on Linux).
