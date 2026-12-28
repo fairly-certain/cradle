@@ -1,0 +1,160 @@
+namespace cradle_providers
+
+pub shareable extern service LinuxEnvSys {
+    @target(os = "linux") fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 fails { std.os.Errno } = "setenv";
+}
+
+priv fn lower_ascii_str(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+        i += 1u64
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn bytes_have_nul(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` iff any filename in `icd_filenames` (trimmed, ASCII-lowercased) ends with `.json`.
+pub fn has_vulkan_icd_manifests(icd_filenames: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < icd_filenames.len() {
+        let name = lower_ascii_str(icd_filenames[i].trim())
+        if name.ends_with(".json") {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Converts raw environment `(key, value)` byte pairs into `"KEY=VALUE"` strings suitable for
+/// `std.sys.Command.env`, rejecting the entire snapshot (`.None`) if any key or value is invalid
+/// UTF-8, contains a NUL byte, or has an empty key or a key containing `'='`.
+///
+/// Drops any existing `__EGL_VENDOR_LIBRARY_FILENAMES` entry so child processes never inherit the
+/// parent's Linux EGL-disable override.
+pub fn build_clean_child_env_entries(raw_pairs: [(Vec<u8>, Vec<u8>)]) -> Option<Vec<str>> {
+    let out = Vec.with_capacity<str>(raw_pairs.len())
+    let i: u64 = 0u64
+    while i < raw_pairs.len() {
+        let pair = raw_pairs[i]
+        let k_bytes = pair.0.view_of()
+        let v_bytes = pair.1.view_of()
+        if bytes_have_nul(k_bytes) || bytes_have_nul(v_bytes) {
+            return .None
+        }
+        let k_str = std.bytes.Bytes.from_vec(pair.0.clone()).to_str() catch {
+            std.Malformed { .. } => return .None,
+        }
+        if k_str.is_empty() || k_str.contains("=") {
+            return .None
+        }
+        let v_str = std.bytes.Bytes.from_vec(pair.1.clone()).to_str() catch {
+            std.Malformed { .. } => return .None,
+        }
+        if k_str == "__EGL_VENDOR_LIBRARY_FILENAMES" {
+            i += 1u64
+            continue
+        }
+        out.push("$k_str=$v_str")
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn env_entries_bytes_to_pairs(move entries: Vec<std.sys.EnvEntryBytes>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let pairs = Vec.with_capacity<(Vec<u8>, Vec<u8>)>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        pairs.push((
+            std.bytes.Bytes.into_vec(e.key.clone()),
+            std.bytes.Bytes.into_vec(e.value.clone()),
+        ))
+        i += 1u64
+    }
+    pairs
+}
+
+priv fn dir_has_vulkan_icds(dir_path: str) -> bool needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { std.sys.Fs.list(dir_path)? }
+    let .Some(entries) = entries_opt else {
+        return false
+    }
+    let names = Vec.with_capacity<str>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        names.push(entries[i].name.clone())
+        i += 1u64
+    }
+    has_vulkan_icd_manifests(names.view_of())
+}
+
+priv fn linux_has_vulkan_icds() -> bool needs { std.sys.Fs } {
+    dir_has_vulkan_icds("/usr/share/vulkan/icd.d") || dir_has_vulkan_icds("/etc/vulkan/icd.d")
+}
+
+priv fn linux_setenv_if_unset(key: str, val: str) -> bool needs { LinuxEnvSys } {
+    if !(std.os.target() is .Linux) {
+        return false
+    }
+    provide { std.mem.Arena } {
+        let c_key = std.ffi.CStr.from_str(key) catch {
+            std.Malformed { .. } => return false,
+        }
+        let c_val = std.ffi.CStr.from_str(val) catch {
+            std.Malformed { .. } => return false,
+        }
+        let res: Result<i32, std.os.Errno> = try {
+            .Ok(LinuxEnvSys.setenv(c_key, c_val, 0i32)?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(rc) => rc == 0i32
+            .Err(_) => false
+        }
+    }
+}
+
+/// Sets `__EGL_VENDOR_LIBRARY_FILENAMES=/dev/null` on Linux before `ui.Window.open(...)` while the
+/// process is still strictly single-threaded so Mesa/EGL vendor probing does not bloat RSS.
+///
+/// Never calls `unsetenv`. Instead, captures and validates the pre-`setenv` environment (without
+/// `__EGL_VENDOR_LIBRARY_FILENAMES`) and returns it so callers pass a clean `cmd.env` to every
+/// spawned child process.
+///
+/// Returns `.None` on non-Linux, when `__EGL_VENDOR_LIBRARY_FILENAMES` is already set by the user,
+/// when neither `/usr/share/vulkan/icd.d` nor `/etc/vulkan/icd.d` contains a `.json` manifest, or
+/// when any environment entry cannot be represented strictly in UTF-8 without NUL bytes.
+pub fn enter_linux_egl_env() -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs, LinuxEnvSys } {
+    if !(std.os.target() is .Linux) {
+        return .None
+    }
+    if std.sys.Env.var_bytes("__EGL_VENDOR_LIBRARY_FILENAMES").is_some() {
+        return .None
+    }
+    if !linux_has_vulkan_icds() {
+        return .None
+    }
+    let pairs = env_entries_bytes_to_pairs(std.sys.Env.vars_bytes())
+    let .Some(clean_entries) = build_clean_child_env_entries(pairs.view_of()) else {
+        return .None
+    }
+    if !linux_setenv_if_unset("__EGL_VENDOR_LIBRARY_FILENAMES", "/dev/null") {
+        return .None
+    }
+    .Some(clean_entries)
+}

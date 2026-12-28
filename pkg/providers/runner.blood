@@ -80,6 +80,22 @@ pub struct WorkerEnv {
     pub hydraulics_server_jar: str = ""
     pub hydraulics_server_path: str = ""
     pub cradle_config: str = ""
+    pub child_env: Option<Vec<str>> = .None
+}
+
+pub fn clone_opt_str_vec(src: Option<Vec<str>>) -> Option<Vec<str>> {
+    match src {
+        .Some(items) => {
+            let out = Vec.with_capacity<str>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+            .Some(out)
+        }
+        .None => .None
+    }
 }
 
 pub fn capture_worker_env() -> WorkerEnv needs { Runner } {
@@ -102,7 +118,14 @@ pub fn capture_worker_env() -> WorkerEnv needs { Runner } {
         hydraulics_server_jar: Runner.env_var("HYDRAULICS_SERVER_JAR") ?? "",
         hydraulics_server_path: Runner.env_var("HYDRAULICS_SERVER_PATH") ?? "",
         cradle_config: Runner.env_var("CRADLE_CONFIG") ?? "",
+        child_env: Runner.child_env(),
     }
+}
+
+pub fn capture_worker_env_with_child_env(move child_env: Option<Vec<str>>) -> WorkerEnv needs { Runner } {
+    let w = capture_worker_env()
+    w.child_env = move child_env
+    w
 }
 
 priv fn worker_env_var(env: WorkerEnv, key: str) -> Option<str> {
@@ -160,6 +183,17 @@ priv fn worker_env_var(env: WorkerEnv, key: str) -> Option<str> {
     if key == "CRADLE_CONFIG" && !env.cradle_config.is_empty() {
         return .Some(env.cradle_config.clone())
     }
+    if env.child_env is .Some(entries) {
+        let prefix = "$key="
+        let i: u64 = 0u64
+        while i < entries.len() {
+            let e = entries[i]
+            if e.starts_with(prefix) {
+                return .Some(e[prefix.len()..e.len()].clone())
+            }
+            i += 1u64
+        }
+    }
     .None
 }
 
@@ -168,6 +202,8 @@ pub service Runner {
     fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult {
         Runner.run(program, move args, timeout_ms)
     }
+    fn supports_multiplexed_batch() -> bool { false }
+    fn child_env() -> Option<Vec<str>> { .None }
     fn run_bounded_stdout(program: str, move args: Vec<str>, timeout_ms: u64, max_stdout_bytes: u64) -> (CmdResult, bool) {
         let res = Runner.run(program, move args, timeout_ms)
         if max_stdout_bytes > 0u64 && res.stdout.len() > max_stdout_bytes {
@@ -257,6 +293,8 @@ pub shareable service SharedRunner {
     fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult {
         SharedRunner.run(program, move args, timeout_ms)
     }
+    fn supports_multiplexed_batch() -> bool { false }
+    fn child_env() -> Option<Vec<str>> { .None }
     fn run_bounded_stdout(program: str, move args: Vec<str>, timeout_ms: u64, max_stdout_bytes: u64) -> (CmdResult, bool) {
         let res = SharedRunner.run(program, move args, timeout_ms)
         if max_stdout_bytes > 0u64 && res.stdout.len() > max_stdout_bytes {
@@ -650,7 +688,7 @@ priv fn sys_unix_roundtrip_core(
         return .Err("IoError")
     }
 
-    let reply = std.bytes.Bytes.with_capacity(4096)
+    let reply = std.bytes.Bytes.with_capacity(if max_bytes < 1024u64 { max_bytes } else { 1024u64 })
     let read_limit = if strict_bounded { max_bytes.saturating_add(2u64) } else { max_bytes }
     let newline_pos: Option<u64> = .None
     loop {
@@ -829,13 +867,7 @@ priv fn sys_unix_roundtrip_bounded(
         return .Err("ConnectUnavailable")
     }
     let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
-    try {
-        with_timeout(std.time.millis(timeout_ms.to_i64())) {
-            sys_unix_roundtrip_core(socket_path, payload, deadline_ns, max_bytes, true, false, false, false)
-        }
-    } catch {
-        std.tasks.Timeout {} => .Err("Timeout")
-    }
+    sys_unix_roundtrip_core(socket_path, payload, deadline_ns, max_bytes, true, false, false, false)
 }
 
 priv fn sys_unix_roundtrip_private_until(
@@ -848,19 +880,10 @@ priv fn sys_unix_roundtrip_private_until(
     if socket_path.is_empty() || max_bytes == 0u64 {
         return .Err("SecurityRejected")
     }
-    let now_ns = std.sys.Clock.now()
-    if now_ns >= deadline_ns {
+    if std.sys.Clock.now() >= deadline_ns {
         return .Err("Timeout")
     }
-    let rem_ns = deadline_ns - now_ns
-    let cap_ns = if rem_ns > 86_400_000_000_000u64 { 86_400_000_000_000u64 } else { rem_ns }
-    try {
-        with_timeout(std.time.nanos(cap_ns)) {
-            sys_unix_roundtrip_core(socket_path, payload, deadline_ns, max_bytes, true, true, require_parent_0700, true)
-        }
-    } catch {
-        std.tasks.Timeout {} => .Err("Timeout")
-    }
+    sys_unix_roundtrip_core(socket_path, payload, deadline_ns, max_bytes, true, true, require_parent_0700, true)
 }
 
 priv fn sys_unix_roundtrip_private(
@@ -886,13 +909,7 @@ priv fn sys_unix_roundtrip(
         return .None
     }
     let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
-    let res = try {
-        with_timeout(std.time.millis(timeout_ms.to_i64())) {
-            sys_unix_roundtrip_core(socket_path, payload, deadline_ns, UNIX_IPC_MAX_REPLY_BYTES, false, false, false, false)
-        }
-    } catch {
-        std.tasks.Timeout {} => .Err("Timeout")
-    }
+    let res = sys_unix_roundtrip_core(socket_path, payload, deadline_ns, UNIX_IPC_MAX_REPLY_BYTES, false, false, false, false)
     match res {
         .Ok(text) => .Some(text)
         .Err(_) => .None
@@ -1006,7 +1023,7 @@ priv fn sys_adb_tcp_query_fd(
     }
 
     let max_limit = cradle_core.ADB_TCP_MAX_REPLY_BYTES
-    let reply = std.bytes.Bytes.with_capacity(4096)
+    let reply = std.bytes.Bytes.with_capacity(1024)
     let expected_total: Option<u64> = .None
     loop {
         if sys_adb_tcp_cancelled(stop) || std.sys.Clock.now() >= deadline_ns {
@@ -1112,15 +1129,9 @@ pub fn sys_adb_tcp_query_cancel(
         .Err(_) => return .None
     }
     let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
-    try {
-        with_timeout(std.time.millis(timeout_ms.to_i64())) {
-            match cradle_core.format_adb_host_request(service_cmd) {
-                .Some(req_str) => sys_adb_tcp_query_core(addr, move req_str, deadline_ns, stop)
-                .None => .None
-            }
-        }
-    } catch {
-        std.tasks.Timeout {} => .None
+    match cradle_core.format_adb_host_request(service_cmd) {
+        .Some(req_str) => sys_adb_tcp_query_core(addr, move req_str, deadline_ns, stop)
+        .None => .None
     }
 }
 
@@ -1900,15 +1911,20 @@ priv fn exit_to_i32(status: std.sys.Exit) -> i32 {
     }
 }
 
-priv fn new_cmd(program: str, move args: Vec<str>, timeout_ms: u64) -> std.sys.Command {
+priv fn new_cmd_with_env(program: str, move args: Vec<str>, timeout_ms: u64, move child_env: Option<Vec<str>>) -> std.sys.Command {
     let cmd = std.sys.command(program)
     cmd.args = move args
     cmd.timeout_ns = timeout_ms * 1_000_000u64
+    cmd.env = move child_env
     cmd
 }
 
-priv fn sys_run_cmd(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult needs { std.sys.Process } {
-    let cmd = new_cmd(program, move args, timeout_ms)
+priv fn new_cmd(program: str, move args: Vec<str>, timeout_ms: u64) -> std.sys.Command {
+    new_cmd_with_env(program, move args, timeout_ms, .None)
+}
+
+priv fn sys_run_cmd(program: str, move args: Vec<str>, timeout_ms: u64, move child_env: Option<Vec<str>> = .None) -> CmdResult needs { std.sys.Process } {
+    let cmd = new_cmd_with_env(program, move args, timeout_ms, move child_env)
     try {
         let out = std.sys.Process.run(cmd)?
         CmdResult {
@@ -1942,88 +1958,6 @@ const RUN_CANCEL_SLICE_NS: u64 = 25_000_000u64
 const RUN_CANCEL_QUICK_NS: u64 = 1_000_000u64
 const RUN_BOUNDED_STDERR_CAP_BYTES: u64 = 262_144u64
 
-priv struct BoundedTailBuf {
-    pub limit: u64
-    pub data: Vec<u8>
-    pub write_pos: u64
-    pub wrapped: bool
-}
-
-priv fn bounded_tail_new(limit: u64) -> BoundedTailBuf {
-    BoundedTailBuf {
-        limit,
-        data: Vec.new<u8>(),
-        write_pos: 0u64,
-        wrapped: false,
-    }
-}
-
-priv fn bounded_tail_push(mut buf: BoundedTailBuf, src: [u8]) {
-    if src.is_empty() || buf.limit == 0u64 {
-        return ()
-    }
-    if !buf.wrapped && buf.data.len() + src.len() <= buf.limit {
-        let i: u64 = 0u64
-        while i < src.len() {
-            buf.data.push(src[i])
-            i += 1u64
-        }
-        return ()
-    }
-    buf.wrapped = true
-    if src.len() >= buf.limit {
-        let start = src.len() - buf.limit
-        if buf.data.len() != buf.limit {
-            let fresh = Vec.with_capacity<u8>(buf.limit)
-            let i = start
-            while i < src.len() {
-                fresh.push(src[i])
-                i += 1u64
-            }
-            buf.data = move fresh
-        } else {
-            let i: u64 = 0u64
-            while i < buf.limit {
-                buf.data[i] = src[start + i]
-                i += 1u64
-            }
-        }
-        buf.write_pos = 0u64
-        return ()
-    }
-    let si: u64 = 0u64
-    while buf.data.len() < buf.limit && si < src.len() {
-        buf.data.push(src[si])
-        si += 1u64
-    }
-    while si < src.len() {
-        buf.data[buf.write_pos] = src[si]
-        buf.write_pos += 1u64
-        if buf.write_pos >= buf.limit {
-            buf.write_pos = 0u64
-        }
-        si += 1u64
-    }
-}
-
-priv fn bounded_tail_into_vec(move buf: BoundedTailBuf) -> Vec<u8> {
-    if !buf.wrapped || buf.write_pos == 0u64 || buf.data.len() < buf.limit {
-        return buf.data
-    }
-    let out = Vec.with_capacity<u8>(buf.limit)
-    let i = buf.write_pos
-    while i < buf.limit {
-        out.push(buf.data[i])
-        i += 1u64
-    }
-    let j: u64 = 0u64
-    while j < buf.write_pos {
-        out.push(buf.data[j])
-        j += 1u64
-    }
-    out
-}
-
 /// Runs `program` with `spawn_io` while bounding captured `stdout` to `max_stdout_bytes` (keeping
 /// the newest tail bytes in a rolling ring buffer) DURING reading so unbounded subprocess output
 /// is never buffered in full. Returns `(CmdResult, stdout_was_truncated)`.
@@ -2032,11 +1966,12 @@ pub fn sys_run_cmd_bounded_stdout(
     move args: Vec<str>,
     timeout_ms: u64,
     max_stdout_bytes: u64,
+    move child_env: Option<Vec<str>> = .None,
 ) -> (CmdResult, bool) needs { std.sys.Process, std.sys.Clock } {
     if max_stdout_bytes == 0u64 {
-        return (sys_run_cmd(program, move args, timeout_ms), false)
+        return (sys_run_cmd(program, move args, timeout_ms, move child_env), false)
     }
-    let cmd = new_cmd(program, move args, timeout_ms)
+    let cmd = new_cmd_with_env(program, move args, timeout_ms, move child_env)
     let opts = std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .Capture,
@@ -2067,8 +2002,8 @@ pub fn sys_run_cmd_bounded_stdout(
     }
     let out_ring = bounded_tail_new(max_stdout_bytes)
     let err_ring = bounded_tail_new(RUN_BOUNDED_STDERR_CAP_BYTES)
-    let out_chunk = std.bytes.Bytes.with_capacity(65_536u64)
-    let err_chunk = std.bytes.Bytes.with_capacity(16_384u64)
+    let out_chunk = std.bytes.Bytes.with_capacity(4_096u64)
+    let err_chunk = std.bytes.Bytes.with_capacity(1_024u64)
     let out_eof = false
     let err_eof = false
     let last_got_out = false
@@ -2233,11 +2168,12 @@ priv fn sys_run_cmd_cancel(
     move args: Vec<str>,
     timeout_ms: u64,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move child_env: Option<Vec<str>> = .None,
 ) -> CmdResult needs { std.sys.Process, std.sys.Clock } {
     if is_run_stop_set(stop) {
         return CmdResult { exit_code: 124, stdout: "", stderr: "cancelled", timed_out: true, missing: false }
     }
-    let cmd = new_cmd(program, move args, timeout_ms)
+    let cmd = new_cmd_with_env(program, move args, timeout_ms, move child_env)
     let opts = std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .Capture,
@@ -2410,8 +2346,8 @@ priv fn sys_run_cmd_cancel(
     }
 }
 
-priv fn sys_spawn_detached_cmd(program: str, move args: Vec<str>) -> u32 needs { std.sys.Process } fails { ProviderError } {
-    let cmd = new_cmd(program, move args, 0)
+priv fn sys_spawn_detached_cmd(program: str, move args: Vec<str>, move child_env: Option<Vec<str>> = .None) -> u32 needs { std.sys.Process } fails { ProviderError } {
+    let cmd = new_cmd_with_env(program, move args, 0, move child_env)
     let opts = std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .Null,
@@ -2440,8 +2376,8 @@ priv fn sys_spawn_detached_cmd(program: str, move args: Vec<str>) -> u32 needs {
     }
 }
 
-priv fn sys_run_inherit_cmd(program: str, move args: Vec<str>) -> i32 needs { std.sys.Process } fails { ProviderError } {
-    let cmd = new_cmd(program, move args, 0)
+priv fn sys_run_inherit_cmd(program: str, move args: Vec<str>, move child_env: Option<Vec<str>> = .None) -> i32 needs { std.sys.Process } fails { ProviderError } {
+    let cmd = new_cmd_with_env(program, move args, 0, move child_env)
     cmd.stdout = .Inherit
     cmd.stderr = .Inherit
     try {
@@ -2458,8 +2394,8 @@ priv fn sys_run_inherit_cmd(program: str, move args: Vec<str>) -> i32 needs { st
     }
 }
 
-priv fn sys_run_to_file_cmd(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult needs { std.sys.Process } {
-    let cmd = new_cmd(program, move args, timeout_ms)
+priv fn sys_run_to_file_cmd(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64, move child_env: Option<Vec<str>> = .None) -> CmdResult needs { std.sys.Process } {
+    let cmd = new_cmd_with_env(program, move args, timeout_ms, move child_env)
     cmd.stdout = .File { path: out_path.clone(), append: false }
     try {
         let out = std.sys.Process.run(cmd)?
@@ -2550,6 +2486,7 @@ priv fn sys_random_bytes(count: u64) -> Vec<u8> needs { std.sys.Random } {
 pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, RenameNoClobberSys } {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult { sys_run_cmd(program, move args, timeout_ms) }
     fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult { sys_run_cmd_cancel(program, move args, timeout_ms, stop) }
+    fn supports_multiplexed_batch() -> bool { true }
     fn run_bounded_stdout(program: str, move args: Vec<str>, timeout_ms: u64, max_stdout_bytes: u64) -> (CmdResult, bool) { sys_run_cmd_bounded_stdout(program, move args, timeout_ms, max_stdout_bytes) }
     fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError } { sys_spawn_detached_cmd(program, move args)? }
     fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError } { sys_run_inherit_cmd(program, move args)? }
@@ -2590,12 +2527,14 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
 
 /// Worker-safe Runner layer that does not require `std.sys.Env`, suitable inside `fork { ... }`.
 pub layer Runner.Worker(env: WorkerEnv): Runner needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, RenameNoClobberSys } {
-    fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult { sys_run_cmd(program, move args, timeout_ms) }
-    fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult { sys_run_cmd_cancel(program, move args, timeout_ms, stop) }
-    fn run_bounded_stdout(program: str, move args: Vec<str>, timeout_ms: u64, max_stdout_bytes: u64) -> (CmdResult, bool) { sys_run_cmd_bounded_stdout(program, move args, timeout_ms, max_stdout_bytes) }
-    fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError } { sys_spawn_detached_cmd(program, move args)? }
-    fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError } { sys_run_inherit_cmd(program, move args)? }
-    fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult { sys_run_to_file_cmd(program, move args, out_path, timeout_ms) }
+    fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult { sys_run_cmd(program, move args, timeout_ms, clone_opt_str_vec(env.child_env)) }
+    fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult { sys_run_cmd_cancel(program, move args, timeout_ms, stop, clone_opt_str_vec(env.child_env)) }
+    fn supports_multiplexed_batch() -> bool { true }
+    fn child_env() -> Option<Vec<str>> { clone_opt_str_vec(env.child_env) }
+    fn run_bounded_stdout(program: str, move args: Vec<str>, timeout_ms: u64, max_stdout_bytes: u64) -> (CmdResult, bool) { sys_run_cmd_bounded_stdout(program, move args, timeout_ms, max_stdout_bytes, clone_opt_str_vec(env.child_env)) }
+    fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError } { sys_spawn_detached_cmd(program, move args, clone_opt_str_vec(env.child_env))? }
+    fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError } { sys_run_inherit_cmd(program, move args, clone_opt_str_vec(env.child_env))? }
+    fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult { sys_run_to_file_cmd(program, move args, out_path, timeout_ms, clone_opt_str_vec(env.child_env)) }
     fn env_var(key: str) -> Option<str> { worker_env_var(env, key) }
     fn file_exists(path: str) -> bool { std.sys.Fs.exists(path) ?? false }
     fn read_file(path: str) -> Option<str> { try { std.sys.Fs.read_text(path)? } }
@@ -2632,12 +2571,14 @@ pub layer Runner.Worker(env: WorkerEnv): Runner needs { std.sys.Process, std.sys
 
 /// Shareable worker-safe layer backing `SharedRunner` across `fork { ... }` tasks.
 pub layer SharedRunner.Worker(env: WorkerEnv): SharedRunner needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, RenameNoClobberSys } {
-    fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult { sys_run_cmd(program, move args, timeout_ms) }
-    fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult { sys_run_cmd_cancel(program, move args, timeout_ms, stop) }
-    fn run_bounded_stdout(program: str, move args: Vec<str>, timeout_ms: u64, max_stdout_bytes: u64) -> (CmdResult, bool) { sys_run_cmd_bounded_stdout(program, move args, timeout_ms, max_stdout_bytes) }
-    fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError } { sys_spawn_detached_cmd(program, move args)? }
-    fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError } { sys_run_inherit_cmd(program, move args)? }
-    fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult { sys_run_to_file_cmd(program, move args, out_path, timeout_ms) }
+    fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult { sys_run_cmd(program, move args, timeout_ms, clone_opt_str_vec(env.child_env)) }
+    fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult { sys_run_cmd_cancel(program, move args, timeout_ms, stop, clone_opt_str_vec(env.child_env)) }
+    fn supports_multiplexed_batch() -> bool { true }
+    fn child_env() -> Option<Vec<str>> { clone_opt_str_vec(env.child_env) }
+    fn run_bounded_stdout(program: str, move args: Vec<str>, timeout_ms: u64, max_stdout_bytes: u64) -> (CmdResult, bool) { sys_run_cmd_bounded_stdout(program, move args, timeout_ms, max_stdout_bytes, clone_opt_str_vec(env.child_env)) }
+    fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError } { sys_spawn_detached_cmd(program, move args, clone_opt_str_vec(env.child_env))? }
+    fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError } { sys_run_inherit_cmd(program, move args, clone_opt_str_vec(env.child_env))? }
+    fn run_to_file(program: str, move args: Vec<str>, out_path: str, timeout_ms: u64) -> CmdResult { sys_run_to_file_cmd(program, move args, out_path, timeout_ms, clone_opt_str_vec(env.child_env)) }
     fn env_var(key: str) -> Option<str> { worker_env_var(env, key) }
     fn file_exists(path: str) -> bool { std.sys.Fs.exists(path) ?? false }
     fn read_file(path: str) -> Option<str> { try { std.sys.Fs.read_text(path)? } }
@@ -2675,6 +2616,8 @@ pub layer SharedRunner.Worker(env: WorkerEnv): SharedRunner needs { std.sys.Proc
 pub layer Runner.FromShared: Runner needs { SharedRunner } {
     fn run(program: str, move args: Vec<str>, timeout_ms: u64) -> CmdResult { SharedRunner.run(program, move args, timeout_ms) }
     fn run_cancel(program: str, move args: Vec<str>, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> CmdResult { SharedRunner.run_cancel(program, move args, timeout_ms, stop) }
+    fn supports_multiplexed_batch() -> bool { SharedRunner.supports_multiplexed_batch() }
+    fn child_env() -> Option<Vec<str>> { SharedRunner.child_env() }
     fn run_bounded_stdout(program: str, move args: Vec<str>, timeout_ms: u64, max_stdout_bytes: u64) -> (CmdResult, bool) { SharedRunner.run_bounded_stdout(program, move args, timeout_ms, max_stdout_bytes) }
     fn spawn_detached(program: str, move args: Vec<str>) -> u32 fails { ProviderError } { SharedRunner.spawn_detached(program, move args)? }
     fn run_inherit(program: str, move args: Vec<str>) -> i32 fails { ProviderError } { SharedRunner.run_inherit(program, move args)? }

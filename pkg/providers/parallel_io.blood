@@ -1,0 +1,673 @@
+namespace cradle_providers
+
+pub struct BatchCmdSpec {
+    pub program: str
+    pub args: Vec<str>
+    pub timeout_ms: u64
+    pub stage: u8
+}
+
+pub struct BatchCmdOutcome {
+    pub result: CmdResult
+    pub stdout_truncated: bool
+    pub stderr_truncated: bool
+}
+
+pub struct BoundedTailBuf {
+    pub limit: u64
+    pub data: Vec<u8>
+    pub write_pos: u64
+    pub wrapped: bool
+}
+
+pub fn bounded_tail_new(limit: u64) -> BoundedTailBuf {
+    BoundedTailBuf {
+        limit,
+        data: Vec.new<u8>(),
+        write_pos: 0u64,
+        wrapped: false,
+    }
+}
+
+pub fn bounded_tail_push(mut buf: BoundedTailBuf, src: [u8]) {
+    if src.is_empty() || buf.limit == 0u64 {
+        return ()
+    }
+    if !buf.wrapped && buf.data.len() + src.len() <= buf.limit {
+        let i: u64 = 0u64
+        while i < src.len() {
+            buf.data.push(src[i])
+            i += 1u64
+        }
+        return ()
+    }
+    buf.wrapped = true
+    if src.len() >= buf.limit {
+        let start = src.len() - buf.limit
+        if buf.data.len() != buf.limit {
+            let fresh = Vec.with_capacity<u8>(buf.limit)
+            let i = start
+            while i < src.len() {
+                fresh.push(src[i])
+                i += 1u64
+            }
+            buf.data = move fresh
+        } else {
+            let i: u64 = 0u64
+            while i < buf.limit {
+                buf.data[i] = src[start + i]
+                i += 1u64
+            }
+        }
+        buf.write_pos = 0u64
+        return ()
+    }
+    let si: u64 = 0u64
+    while buf.data.len() < buf.limit && si < src.len() {
+        buf.data.push(src[si])
+        si += 1u64
+    }
+    while si < src.len() {
+        buf.data[buf.write_pos] = src[si]
+        buf.write_pos += 1u64
+        if buf.write_pos >= buf.limit {
+            buf.write_pos = 0u64
+        }
+        si += 1u64
+    }
+}
+
+pub fn bounded_tail_into_vec(move buf: BoundedTailBuf) -> Vec<u8> {
+    if !buf.wrapped || buf.write_pos == 0u64 || buf.data.len() < buf.limit {
+        return buf.data
+    }
+    let out = Vec.with_capacity<u8>(buf.limit)
+    let i = buf.write_pos
+    while i < buf.limit {
+        out.push(buf.data[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < buf.write_pos {
+        out.push(buf.data[j])
+        j += 1u64
+    }
+    out
+}
+
+pub const MAX_CONCURRENT_BATCH_CHILDREN: u64 = 8u64
+
+const MUX_CMD_STDOUT_CAP_BYTES: u64 = 4_194_304u64
+const MUX_CMD_STDERR_CAP_BYTES: u64 = 262_144u64
+const MUX_CMD_WAIT_SLICE_NS: u64 = 4_000_000u64
+const MUX_CMD_OUT_CHUNK_CAP: u64 = 4_096u64
+const MUX_CMD_ERR_CHUNK_CAP: u64 = 1_024u64
+const MUX_CMD_MAX_READS_PER_PASS: u32 = 4u32
+
+linear struct ActiveBatchChild {
+    pub idx: u64
+    pub stage: u8
+    pub has_timeout: bool
+    pub deadline_ns: u64
+    pub child: std.sys.IoChild
+    pub out_ring: BoundedTailBuf
+    pub err_ring: BoundedTailBuf
+    pub out_eof: bool
+    pub err_eof: bool
+    pub exit_opt: Option<std.sys.Exit>
+}
+
+priv fn batch_stop_set(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop, |a| a.load(.SeqCst))
+}
+
+priv fn batch_empty_outcome() -> BatchCmdOutcome {
+    BatchCmdOutcome {
+        result: CmdResult { exit_code: 1, stdout: "", stderr: "", timed_out: false, missing: false },
+        stdout_truncated: false,
+        stderr_truncated: false,
+    }
+}
+
+priv fn batch_cancelled_outcome() -> BatchCmdOutcome {
+    BatchCmdOutcome {
+        result: CmdResult { exit_code: 124, stdout: "", stderr: "cancelled", timed_out: true, missing: false },
+        stdout_truncated: false,
+        stderr_truncated: false,
+    }
+}
+
+priv fn cancel_remaining_pending(
+    pending: [u64],
+    pending_pos: u64,
+    mut outcomes: Vec<BatchCmdOutcome>,
+) {
+    let pi = pending_pos
+    while pi < pending.len() {
+        outcomes[pending[pi]] = batch_cancelled_outcome()
+        pi += 1u64
+    }
+}
+
+priv fn abort_batch_queue(
+    move queue: Vec<ActiveBatchChild>,
+    mut outcomes: Vec<BatchCmdOutcome>,
+) needs { std.sys.Process } {
+    queue.drain_with { move slot =>
+        let ActiveBatchChild { idx, stage: _, has_timeout: _, deadline_ns: _, child, out_ring: _, err_ring: _, out_eof: _, err_eof: _, exit_opt: _ } = move slot
+        std.sys.IoChild.abort(move child)
+        outcomes[idx] = batch_cancelled_outcome()
+    }
+}
+
+priv fn finish_timed_out_slot(
+    move slot: ActiveBatchChild,
+    mut outcomes: Vec<BatchCmdOutcome>,
+) needs { std.sys.Process } {
+    let ActiveBatchChild { idx, stage: _, has_timeout: _, deadline_ns: _, child, out_ring, err_ring, out_eof: _, err_eof: _, exit_opt: _ } = move slot
+    std.sys.IoChild.abort(move child)
+    let out_trunc = out_ring.wrapped
+    let err_trunc = err_ring.wrapped
+    let out_s = std.sys.decode_utf8_lossy(bounded_tail_into_vec(move out_ring))
+    let err_s = std.sys.decode_utf8_lossy(bounded_tail_into_vec(move err_ring))
+    outcomes[idx] = BatchCmdOutcome {
+        result: CmdResult {
+            exit_code: 124,
+            stdout: out_s,
+            stderr: err_s,
+            timed_out: true,
+            missing: false,
+        },
+        stdout_truncated: out_trunc,
+        stderr_truncated: err_trunc,
+    }
+}
+
+priv fn finish_exited_slot(
+    move slot: ActiveBatchChild,
+    mut outcomes: Vec<BatchCmdOutcome>,
+) needs { std.sys.Process } {
+    let ActiveBatchChild { idx, stage: _, has_timeout: _, deadline_ns: _, child, out_ring, err_ring, out_eof: _, err_eof: _, exit_opt } = move slot
+    let out_trunc = out_ring.wrapped
+    let err_trunc = err_ring.wrapped
+    let out_s = std.sys.decode_utf8_lossy(bounded_tail_into_vec(move out_ring))
+    let err_s = std.sys.decode_utf8_lossy(bounded_tail_into_vec(move err_ring))
+    let res = try {
+        let ex = std.sys.IoChild.close_exit(move child)?
+        CmdResult {
+            exit_code: exit_to_i32(ex),
+            stdout: out_s,
+            stderr: err_s,
+            timed_out: false,
+            missing: false,
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut {
+                CmdResult { exit_code: 124, stdout: out_s, stderr: err_s, timed_out: true, missing: false }
+            } else {
+                let code = match exit_opt {
+                    .Some(ex) => exit_to_i32(ex)
+                    .None => 1
+                }
+                CmdResult { exit_code: code, stdout: out_s, stderr: err_s, timed_out: false, missing: false }
+            }
+        }
+    }
+    outcomes[idx] = BatchCmdOutcome {
+        result: move res,
+        stdout_truncated: out_trunc,
+        stderr_truncated: err_trunc,
+    }
+}
+
+priv fn is_transient_read_err(kind: std.sys.IoKind) -> bool {
+    if kind == .TimedOut || kind == .WouldBlock {
+        return true
+    }
+    if kind is .Other { code } && code == std.os.EINTR {
+        return true
+    }
+    false
+}
+
+priv fn slot_wait_ns(slot_has_timeout: bool, slot_deadline_ns: u64, now_ns: u64) -> u64 {
+    if !slot_has_timeout {
+        return MUX_CMD_WAIT_SLICE_NS
+    }
+    if now_ns >= slot_deadline_ns {
+        return 0u64
+    }
+    let rem = slot_deadline_ns - now_ns
+    if rem < MUX_CMD_WAIT_SLICE_NS { rem } else { MUX_CMD_WAIT_SLICE_NS }
+}
+
+priv fn drain_slot_stdout(
+    mut slot: ActiveBatchChild,
+    mut chunk: std.bytes.Bytes,
+    wait_ns: u64,
+) -> bool {
+    let progressed = false
+    let reads: u32 = 0u32
+    let first_wait = wait_ns
+    while !slot.out_eof && reads < MUX_CMD_MAX_READS_PER_PASS {
+        chunk.clear()
+        let r: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.read_stdout_within(mut slot.child, mut chunk, first_wait)?)
+        } catch {
+            e => .Err(e),
+        }
+        first_wait = 0u64
+        match r {
+            .Ok(0) => {
+                slot.out_eof = true
+                progressed = true
+                break
+            }
+            .Ok(_) => {
+                bounded_tail_push(mut slot.out_ring, chunk.view_of())
+                chunk.clear()
+                progressed = true
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_transient_read_err(kind) {
+                    break
+                }
+                slot.out_eof = true
+                progressed = true
+                break
+            }
+        }
+        reads += 1u32
+    }
+    progressed
+}
+
+priv fn drain_slot_stderr(
+    mut slot: ActiveBatchChild,
+    mut chunk: std.bytes.Bytes,
+    wait_ns: u64,
+) -> bool {
+    let progressed = false
+    let reads: u32 = 0u32
+    let first_wait = wait_ns
+    while !slot.err_eof && reads < MUX_CMD_MAX_READS_PER_PASS {
+        chunk.clear()
+        let r: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.read_stderr_within(mut slot.child, mut chunk, first_wait)?)
+        } catch {
+            e => .Err(e),
+        }
+        first_wait = 0u64
+        match r {
+            .Ok(0) => {
+                slot.err_eof = true
+                progressed = true
+                break
+            }
+            .Ok(_) => {
+                bounded_tail_push(mut slot.err_ring, chunk.view_of())
+                chunk.clear()
+                progressed = true
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_transient_read_err(kind) {
+                    break
+                }
+                slot.err_eof = true
+                progressed = true
+                break
+            }
+        }
+        reads += 1u32
+    }
+    progressed
+}
+
+priv fn spawn_pending_up_to_cap(
+    specs: [BatchCmdSpec],
+    pending: [u64],
+    mut pending_pos: u64,
+    child_env: Option<Vec<str>>,
+    mut active: Vec<ActiveBatchChild>,
+    mut outcomes: Vec<BatchCmdOutcome>,
+    mut stage0_remaining: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    while pending_pos < pending.len() && active.len_linear() < MAX_CONCURRENT_BATCH_CHILDREN {
+        if batch_stop_set(stop) {
+            cancel_remaining_pending(pending, pending_pos, mut outcomes)
+            pending_pos = pending.len()
+            return ()
+        }
+        let si = pending[pending_pos]
+        pending_pos += 1u64
+        let spec = specs[si]
+        let cmd = new_cmd_with_env(spec.program, spec.args.clone(), 0u64, clone_opt_str_vec(child_env))
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+            .Ok(std.sys.spawn_io(cmd, opts)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move spawned {
+            .Ok(child) => {
+                let has_timeout = spec.timeout_ms > 0u64
+                let deadline_ns = if has_timeout {
+                    std.sys.Clock.now().saturating_add(spec.timeout_ms.saturating_mul(1_000_000u64))
+                } else {
+                    0u64
+                }
+                active.push_linear(ActiveBatchChild {
+                    idx: si,
+                    stage: spec.stage,
+                    has_timeout,
+                    deadline_ns,
+                    child: move child,
+                    out_ring: bounded_tail_new(MUX_CMD_STDOUT_CAP_BYTES),
+                    err_ring: bounded_tail_new(MUX_CMD_STDERR_CAP_BYTES),
+                    out_eof: false,
+                    err_eof: false,
+                    exit_opt: .None,
+                })
+            }
+            .Err(std.sys.IoError { kind, path }) => {
+                let res = if kind == .NotFound {
+                    CmdResult { exit_code: 127, stdout: "", stderr: "not found: $path", timed_out: false, missing: true }
+                } else if kind == .TimedOut {
+                    CmdResult { exit_code: 124, stdout: "", stderr: "timed out: $path", timed_out: true, missing: false }
+                } else {
+                    CmdResult { exit_code: 1, stdout: "", stderr: "io error running $path", timed_out: false, missing: false }
+                }
+                outcomes[si] = BatchCmdOutcome { result: move res, stdout_truncated: false, stderr_truncated: false }
+                if spec.stage == 0u8 && stage0_remaining > 0u64 {
+                    stage0_remaining -= 1u64
+                }
+            }
+        }
+    }
+}
+
+/// Runs all commands in `specs` on the SINGLE calling thread using `std.sys.spawn_io` (zero extra
+/// `PoolTasks` worker threads), capping active children at `MAX_CONCURRENT_BATCH_CHILDREN` (8).
+///
+/// Stage-0 commands are queued ahead of non-zero stage commands. Deadlines start when each child
+/// is actually spawned. Outputs are drained and `try_wait` checked BEFORE declaring timeout so a
+/// fast-finishing child is never falsely killed after callback or scheduler delay.
+///
+/// Invokes `on_fast_done` once every `stage == 0` command has completed (and `stop` is not set).
+pub fn run_cmds_multiplexed_staged_outcomes_cancel(
+    move specs: Vec<BatchCmdSpec>,
+    child_env: Option<Vec<str>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    on_fast_done: |[BatchCmdOutcome]| -> () from { on_fast_done },
+) -> Vec<BatchCmdOutcome> needs { std.sys.Process, std.sys.Clock } {
+    let total = specs.len()
+    let outcomes = Vec.with_capacity<BatchCmdOutcome>(total)
+    let ri: u64 = 0u64
+    while ri < total {
+        outcomes.push(batch_empty_outcome())
+        ri += 1u64
+    }
+    if total == 0u64 {
+        if !batch_stop_set(stop) {
+            on_fast_done(outcomes.view_of())
+        }
+        return outcomes
+    }
+    if batch_stop_set(stop) {
+        let ci: u64 = 0u64
+        while ci < total {
+            outcomes[ci] = batch_cancelled_outcome()
+            ci += 1u64
+        }
+        return outcomes
+    }
+
+    let pending = Vec.with_capacity<u64>(total)
+    let stage0_remaining: u64 = 0u64
+    let i0: u64 = 0u64
+    while i0 < total {
+        if specs[i0].stage == 0u8 {
+            pending.push(i0)
+            stage0_remaining += 1u64
+        }
+        i0 += 1u64
+    }
+    let i1: u64 = 0u64
+    while i1 < total {
+        if specs[i1].stage != 0u8 {
+            pending.push(i1)
+        }
+        i1 += 1u64
+    }
+
+    let active = Vec.new_linear<ActiveBatchChild>()
+    let next_active = Vec.new_linear<ActiveBatchChild>()
+    let pending_pos: u64 = 0u64
+
+    spawn_pending_up_to_cap(
+        specs.view_of(),
+        pending.view_of(),
+        mut pending_pos,
+        child_env,
+        mut active,
+        mut outcomes,
+        mut stage0_remaining,
+        stop,
+    )
+
+    if batch_stop_set(stop) {
+        cancel_remaining_pending(pending.view_of(), pending_pos, mut outcomes)
+        abort_batch_queue(move active, mut outcomes)
+        abort_batch_queue(move next_active, mut outcomes)
+        return outcomes
+    }
+
+    let fast_notified = false
+    if stage0_remaining == 0u64 {
+        fast_notified = true
+        on_fast_done(outcomes.view_of())
+    }
+
+    let out_chunk = std.bytes.Bytes.with_capacity(MUX_CMD_OUT_CHUNK_CAP)
+    let err_chunk = std.bytes.Bytes.with_capacity(MUX_CMD_ERR_CHUNK_CAP)
+    let sleep_first = false
+
+    while !active.is_empty_linear() || pending_pos < pending.len() {
+        if batch_stop_set(stop) {
+            cancel_remaining_pending(pending.view_of(), pending_pos, mut outcomes)
+            abort_batch_queue(move active, mut outcomes)
+            abort_batch_queue(move next_active, mut outcomes)
+            return outcomes
+        }
+        let made_progress = false
+        while !active.is_empty_linear() {
+            let pop_res: Result<ActiveBatchChild, std.NotFound> = try {
+                .Ok(active.pop_linear()?)
+            } catch {
+                e => .Err(e),
+            }
+            match move pop_res {
+                .Err(_) => break
+                .Ok(slot) => {
+                    if batch_stop_set(stop) {
+                        let ActiveBatchChild { idx, stage: _, has_timeout: _, deadline_ns: _, child, out_ring: _, err_ring: _, out_eof: _, err_eof: _, exit_opt: _ } = move slot
+                        std.sys.IoChild.abort(move child)
+                        outcomes[idx] = batch_cancelled_outcome()
+                        cancel_remaining_pending(pending.view_of(), pending_pos, mut outcomes)
+                        abort_batch_queue(move active, mut outcomes)
+                        abort_batch_queue(move next_active, mut outcomes)
+                        return outcomes
+                    }
+                    let now_ns = std.sys.Clock.now()
+                    let past_deadline = slot.has_timeout && now_ns >= slot.deadline_ns
+                    let wait_ns = if sleep_first && !past_deadline {
+                        sleep_first = false
+                        slot_wait_ns(slot.has_timeout, slot.deadline_ns, now_ns)
+                    } else {
+                        0u64
+                    }
+                    let out_wait = if !slot.out_eof { wait_ns } else { 0u64 }
+                    let err_wait = if slot.out_eof && !slot.err_eof { wait_ns } else { 0u64 }
+                    let p_out = if !slot.out_eof {
+                        drain_slot_stdout(mut slot, mut out_chunk, out_wait)
+                    } else {
+                        false
+                    }
+                    let p_err = if !slot.err_eof {
+                        drain_slot_stderr(mut slot, mut err_chunk, err_wait)
+                    } else {
+                        false
+                    }
+                    if p_out || p_err {
+                        made_progress = true
+                    }
+                    if slot.exit_opt.is_none() {
+                        let w_res: Result<Option<std.sys.Exit>, std.sys.IoError> = if slot.out_eof && slot.err_eof && wait_ns > 0u64 {
+                            try {
+                                .Ok(std.sys.IoChild.wait_within(mut slot.child, wait_ns)?)
+                            } catch {
+                                e => .Err(e),
+                            }
+                        } else {
+                            try {
+                                .Ok(std.sys.IoChild.try_wait(mut slot.child)?)
+                            } catch {
+                                e => .Err(e),
+                            }
+                        }
+                        match w_res {
+                            .Ok(.Some(ex)) => {
+                                slot.exit_opt = .Some(ex)
+                                made_progress = true
+                            }
+                            .Ok(.None) => ()
+                            .Err(std.sys.IoError { kind, .. }) => {
+                                if !is_transient_read_err(kind) {
+                                    slot.exit_opt = .Some(std.sys.Exit.Unknown)
+                                    made_progress = true
+                                }
+                            }
+                        }
+                    }
+                    if slot.exit_opt.is_some() && (!slot.out_eof || !slot.err_eof) {
+                        let extra_passes: u64 = 0u64
+                        while (!slot.out_eof || !slot.err_eof) && extra_passes < 1024u64 && !batch_stop_set(stop) {
+                            let eo = if !slot.out_eof {
+                                drain_slot_stdout(mut slot, mut out_chunk, 0u64)
+                            } else {
+                                false
+                            }
+                            let ee = if !slot.err_eof {
+                                drain_slot_stderr(mut slot, mut err_chunk, 0u64)
+                            } else {
+                                false
+                            }
+                            if eo || ee {
+                                made_progress = true
+                                extra_passes += 1u64
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                    if slot.out_eof && slot.err_eof && slot.exit_opt.is_some() {
+                        let was_fast = slot.stage == 0u8
+                        finish_exited_slot(move slot, mut outcomes)
+                        if was_fast && stage0_remaining > 0u64 {
+                            stage0_remaining -= 1u64
+                        }
+                        made_progress = true
+                    } else if slot.has_timeout && now_ns >= slot.deadline_ns {
+                        let was_fast = slot.stage == 0u8
+                        finish_timed_out_slot(move slot, mut outcomes)
+                        if was_fast && stage0_remaining > 0u64 {
+                            stage0_remaining -= 1u64
+                        }
+                        made_progress = true
+                    } else {
+                        next_active.push_linear(move slot)
+                    }
+                }
+            }
+        }
+        let tmp_q = move active
+        active = move next_active
+        next_active = move tmp_q
+
+        if pending_pos < pending.len() && active.len_linear() < MAX_CONCURRENT_BATCH_CHILDREN {
+            let before = pending_pos
+            spawn_pending_up_to_cap(
+                specs.view_of(),
+                pending.view_of(),
+                mut pending_pos,
+                child_env,
+                mut active,
+                mut outcomes,
+                mut stage0_remaining,
+                stop,
+            )
+            if pending_pos > before {
+                made_progress = true
+            }
+        }
+
+        if !fast_notified && stage0_remaining == 0u64 && !batch_stop_set(stop) {
+            fast_notified = true
+            on_fast_done(outcomes.view_of())
+        }
+        if !made_progress && !active.is_empty_linear() {
+            sleep_first = true
+        }
+    }
+
+    abort_batch_queue(move active, mut outcomes)
+    abort_batch_queue(move next_active, mut outcomes)
+    outcomes
+}
+
+priv fn outcomes_to_results(outcomes: [BatchCmdOutcome]) -> Vec<CmdResult> {
+    let out = Vec.with_capacity<CmdResult>(outcomes.len())
+    let i: u64 = 0u64
+    while i < outcomes.len() {
+        let r = outcomes[i].result
+        out.push(CmdResult {
+            exit_code: r.exit_code,
+            stdout: r.stdout.clone(),
+            stderr: r.stderr.clone(),
+            timed_out: r.timed_out,
+            missing: r.missing,
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Wrapper returning `CmdResult` values (without truncation flags) using the inherited environment.
+pub fn run_cmds_multiplexed_staged_cancel(
+    move specs: Vec<BatchCmdSpec>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    on_fast_done: |[CmdResult]| -> () from { on_fast_done },
+) -> Vec<CmdResult> needs { std.sys.Process, std.sys.Clock } {
+    let outcomes = run_cmds_multiplexed_staged_outcomes_cancel(move specs, .None, stop, |fast_outcomes| {
+        let fast_res = outcomes_to_results(fast_outcomes)
+        on_fast_done(fast_res.view_of())
+    })
+    outcomes_to_results(outcomes.view_of())
+}
+
+/// Convenience wrapper for single-thread concurrent execution of subprocesses without a fast-stage callback.
+pub fn run_cmds_multiplexed_cancel(
+    move specs: Vec<BatchCmdSpec>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Vec<CmdResult> needs { std.sys.Process, std.sys.Clock } {
+    run_cmds_multiplexed_staged_cancel(move specs, stop, |_res| ())
+}

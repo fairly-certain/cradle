@@ -1,0 +1,633 @@
+namespace cradle_providers
+
+priv fn empty_list_output() -> cradle_core.ListOutput {
+    cradle_core.ListOutput {
+        devices: Vec.new<cradle_core.Device>(),
+        targets: Vec.new<cradle_core.Target>(),
+        warnings: Vec.new<str>(),
+    }
+}
+
+priv fn make_ssh_peer_android_spec(peer: str, timeout_ms: u64, ctl_dir: Option<str>) -> BatchCmdSpec {
+    let args = Vec.new<str>()
+    push_ssh_base_args(mut args, "2", ctl_dir)
+    args.push("--")
+    args.push(peer.clone())
+    let script = "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; tmp=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/cradle-probe.XXXXXX\")\" || exit 1; trap 'rm -rf \"$$tmp\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; adb devices -l >\"$$tmp/adb\" 2>/dev/null || true & p1=$$!; adb mdns services >\"$$tmp/mdns\" 2>/dev/null || true & p2=$$!; wait \"$$p1\" \"$$p2\" 2>/dev/null || true; printf '__CRADLE_ADB__\\n'; cat \"$$tmp/adb\" 2>/dev/null || true; printf '__CRADLE_MDNS__\\n'; cat \"$$tmp/mdns\" 2>/dev/null || true"
+    args.push(script)
+    BatchCmdSpec { program: "ssh", args, timeout_ms, stage: 0u8 }
+}
+
+priv fn make_ssh_peer_ios_spec(peer: str, timeout_ms: u64, ctl_dir: Option<str>) -> BatchCmdSpec {
+    let args = Vec.new<str>()
+    push_ssh_base_args(mut args, "2", ctl_dir)
+    args.push("--")
+    args.push(peer.clone())
+    let script = "export PATH=/opt/homebrew/bin:$$HOME/.local/bin:$$HOME/Library/Android/sdk/platform-tools:$$PATH; printf '__CRADLE_DEVICECTL__\\n'; xcrun devicectl list devices 2>/dev/null; rc=$$?; printf '\\n__CRADLE_DEVICECTL_RC__\\n%s\\n' \"$$rc\""
+    args.push(script)
+    BatchCmdSpec { program: "ssh", args, timeout_ms, stage: 1u8 }
+}
+
+priv fn parse_peer_android_cmd_outcome(
+    peer: str,
+    timeout_ms: u64,
+    warm_adb_targets: Option<Vec<cradle_core.Target>>,
+    outcome: BatchCmdOutcome,
+) -> PeerAndroidProbe {
+    let res = outcome.result
+    let warnings = Vec.new<str>()
+    if outcome.stdout_truncated {
+        warnings.push("peer '$peer' Android probe output truncated (>4 MiB)")
+        if warm_adb_targets is .Some(adb_targets) {
+            return PeerAndroidProbe { peer: peer.clone(), reachable: true, adb_targets: adb_targets.clone(), mdns_raw: "", warnings }
+        }
+        return PeerAndroidProbe { peer: peer.clone(), reachable: false, adb_targets: Vec.new<cradle_core.Target>(), mdns_raw: "", warnings }
+    }
+    if res.missing {
+        if warm_adb_targets is .Some(adb_targets) {
+            return PeerAndroidProbe { peer: peer.clone(), reachable: true, adb_targets: adb_targets.clone(), mdns_raw: "", warnings }
+        }
+        warnings.push("ssh not found on PATH; skipped peer '$peer'")
+        return PeerAndroidProbe { peer: peer.clone(), reachable: false, adb_targets: Vec.new<cradle_core.Target>(), mdns_raw: "", warnings }
+    }
+    if res.timed_out {
+        if warm_adb_targets is .Some(adb_targets) {
+            return PeerAndroidProbe { peer: peer.clone(), reachable: true, adb_targets: adb_targets.clone(), mdns_raw: "", warnings }
+        }
+        warnings.push("peer '$peer' timed out after ${timeout_ms}ms")
+        return PeerAndroidProbe { peer: peer.clone(), reachable: false, adb_targets: Vec.new<cradle_core.Target>(), mdns_raw: "", warnings }
+    }
+    if res.exit_code != 0 {
+        if warm_adb_targets is .Some(adb_targets) {
+            return PeerAndroidProbe { peer: peer.clone(), reachable: true, adb_targets: adb_targets.clone(), mdns_raw: "", warnings }
+        }
+        let msg = res.stderr.trim()
+        warnings.push("peer '$peer' unreachable: $msg")
+        return PeerAndroidProbe { peer: peer.clone(), reachable: false, adb_targets: Vec.new<cradle_core.Target>(), mdns_raw: "", warnings }
+    }
+    let adb_targets = if warm_adb_targets is .Some(existing) {
+        existing.clone()
+    } else {
+        let adb_out = extract_section(res.stdout, "__CRADLE_ADB__", "__CRADLE_MDNS__")
+        cradle_core.parse_adb_devices(adb_out, "", peer)
+    }
+    let mdns_raw = extract_section(res.stdout, "__CRADLE_MDNS__", "__CRADLE_DEVICECTL__")
+    PeerAndroidProbe { peer: peer.clone(), reachable: true, adb_targets, mdns_raw, warnings }
+}
+
+priv fn parse_peer_ios_cmd_outcome(
+    peer: str,
+    timeout_ms: u64,
+    outcome: BatchCmdOutcome,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> PeerIosProbe needs { Runner } {
+    let res = outcome.result
+    let warnings = Vec.new<str>()
+    if res.missing || is_stop_cancelled(stop) {
+        return PeerIosProbe { peer: peer.clone(), from_cache: false, ios_targets: Vec.new<cradle_core.Target>(), warnings }
+    }
+    if outcome.stdout_truncated {
+        warnings.push("peer '$peer' iOS probe output truncated (>4 MiB)")
+        return PeerIosProbe { peer: peer.clone(), from_cache: false, ios_targets: Vec.new<cradle_core.Target>(), warnings }
+    }
+    if res.timed_out {
+        warnings.push("peer '$peer' iOS probe timed out after ${timeout_ms}ms")
+        return PeerIosProbe { peer: peer.clone(), from_cache: false, ios_targets: Vec.new<cradle_core.Target>(), warnings }
+    }
+    if res.exit_code != 0 {
+        return PeerIosProbe { peer: peer.clone(), from_cache: false, ios_targets: Vec.new<cradle_core.Target>(), warnings }
+    }
+    let dev_rc = extract_section(res.stdout, "__CRADLE_DEVICECTL_RC__", "").trim()
+    if dev_rc != "0" {
+        return PeerIosProbe { peer: peer.clone(), from_cache: false, ios_targets: Vec.new<cradle_core.Target>(), warnings }
+    }
+    let dev_out = extract_section(res.stdout, "__CRADLE_DEVICECTL__", "__CRADLE_DEVICECTL_RC__")
+    let ios_targets = cradle_core.parse_devicectl_table(dev_out, peer)
+    if dev_out.len() <= cradle_core.PEER_IOS_CACHE_MAX_BYTES && !is_stop_cancelled(stop) {
+        if peer_ios_cache_path(peer) is .Some(cpath) {
+            let now_ns = Runner.now_ns()
+            if now_ns > 0u64 {
+                let _ = Runner.write_private_cache(
+                    cpath,
+                    cradle_core.format_peer_ios_cache_entry(peer, now_ns, dev_out),
+                )
+            }
+        }
+    }
+    PeerIosProbe { peer: peer.clone(), from_cache: false, ios_targets, warnings }
+}
+
+priv fn build_local_android_from_batch(
+    wireless: [str],
+    adb_tcp_targets: Option<Vec<cradle_core.Target>>,
+    adb_warnings_in: Vec<str>,
+    mdns_tcp_raw: Option<str>,
+    adb_cli_idx: Option<u64>,
+    mdns_cli_idx: Option<u64>,
+    outcomes: [BatchCmdOutcome],
+) -> (Vec<cradle_core.Target>, Vec<str>) {
+    let targets = Vec.new<cradle_core.Target>()
+    let warnings = adb_warnings_in.clone()
+    let raw_adb_opt: Option<Vec<cradle_core.Target>> = match adb_tcp_targets {
+        .Some(parsed) => .Some(parsed.clone())
+        .None => match adb_cli_idx {
+            .Some(idx) => {
+                let adb_out = outcomes[idx]
+                let adb_res = adb_out.result
+                if adb_out.stdout_truncated {
+                    warnings.push("adb devices output truncated (>4 MiB)")
+                    .None
+                } else if adb_res.missing {
+                    warnings.push("adb not found on PATH; skipped local Android discovery")
+                    .None
+                } else if adb_res.timed_out {
+                    warnings.push("adb devices timed out after 2.5s")
+                    .None
+                } else if adb_res.exit_code != 0 {
+                    let msg = adb_res.stderr.trim()
+                    warnings.push("adb devices failed (exit ${adb_res.exit_code}): $msg")
+                    .None
+                } else {
+                    .Some(cradle_core.parse_adb_devices(adb_res.stdout, "", ""))
+                }
+            }
+            .None => .None
+        }
+    }
+    if raw_adb_opt is .Some(parsed) {
+        let i: u64 = 0u64
+        while i < parsed.len() {
+            targets.push(parsed[i].clone())
+            i += 1u64
+        }
+        if mdns_tcp_raw is .Some(raw) {
+            let mdns_found = cradle_core.parse_adb_mdns_services(raw, "", targets.view_of())
+            let m: u64 = 0u64
+            while m < mdns_found.len() {
+                targets.push(mdns_found[m].clone())
+                m += 1u64
+            }
+        } else if mdns_cli_idx is .Some(midx) {
+            let mdns_out = outcomes[midx]
+            let mdns_res = mdns_out.result
+            if mdns_out.stdout_truncated {
+                warnings.push("adb mdns services output truncated (>4 MiB)")
+            } else if !mdns_res.missing && !mdns_res.timed_out && mdns_res.exit_code == 0 {
+                let mdns_found = cradle_core.parse_adb_mdns_services(mdns_res.stdout, "", targets.view_of())
+                let m: u64 = 0u64
+                while m < mdns_found.len() {
+                    targets.push(mdns_found[m].clone())
+                    m += 1u64
+                }
+            }
+        }
+    }
+    let cfg_wifi = cradle_core.parse_configured_wireless(wireless, targets.view_of())
+    let cw: u64 = 0u64
+    while cw < cfg_wifi.len() {
+        targets.push(cfg_wifi[cw].clone())
+        cw += 1u64
+    }
+    (targets, warnings)
+}
+
+priv fn build_local_avds_from_batch(
+    avd_inline: Option<(Vec<cradle_core.Target>, Vec<str>)>,
+    emu_cli_idx: Option<u64>,
+    outcomes: [BatchCmdOutcome],
+) -> (Vec<cradle_core.Target>, Vec<str>) {
+    if avd_inline is .Some(pair) {
+        return (pair.0.clone(), pair.1.clone())
+    }
+    let warnings = Vec.new<str>()
+    if emu_cli_idx is .Some(idx) {
+        let emu_out = outcomes[idx]
+        let emu_res = emu_out.result
+        if emu_out.stdout_truncated {
+            warnings.push("emulator -list-avds output truncated (>4 MiB)")
+        } else if !emu_res.missing {
+            if emu_res.timed_out {
+                warnings.push("emulator -list-avds timed out after 2s")
+            } else if emu_res.exit_code == 0 {
+                return (cradle_core.parse_avd_list(emu_res.stdout), warnings)
+            }
+        }
+    }
+    (Vec.new<cradle_core.Target>(), warnings)
+}
+
+priv fn build_sw_from_batch(
+    sw_cli_idx: Option<u64>,
+    outcomes: [BatchCmdOutcome],
+    mut warnings: Vec<str>,
+) -> Vec<cradle_core.Target> {
+    if sw_cli_idx is .Some(idx) {
+        let sw_out = outcomes[idx]
+        let sw_res = sw_out.result
+        if sw_out.stdout_truncated {
+            warnings.push("sw mobile status output truncated (>4 MiB)")
+        } else if !sw_res.missing && !sw_res.timed_out && sw_res.exit_code == 0 {
+            return cradle_core.parse_sw_mobile_status(sw_res.stdout)
+        }
+    }
+    Vec.new<cradle_core.Target>()
+}
+
+priv fn build_peer_android_probes_from_batch(
+    peers: [str],
+    peer_timeout_ms: u64,
+    inline_probes: [Option<PeerAndroidProbe>],
+    warm_partial: [Option<Vec<cradle_core.Target>>],
+    ssh_indices: [Option<u64>],
+    outcomes: [BatchCmdOutcome],
+) -> Vec<PeerAndroidProbe> {
+    let out = Vec.with_capacity<PeerAndroidProbe>(peers.len())
+    let pi: u64 = 0u64
+    while pi < peers.len() {
+        let peer = peers[pi]
+        if inline_probes[pi] is .Some(p) {
+            out.push(clone_peer_android_probe(p))
+        } else if ssh_indices[pi] is .Some(idx) {
+            let warm_opt: Option<Vec<cradle_core.Target>> = match warm_partial[pi] {
+                .Some(ws) => .Some(ws.clone())
+                .None => .None
+            }
+            out.push(parse_peer_android_cmd_outcome(peer, peer_timeout_ms, warm_opt, outcomes[idx]))
+        } else {
+            out.push(PeerAndroidProbe {
+                peer: peer.clone(),
+                reachable: false,
+                adb_targets: Vec.new<cradle_core.Target>(),
+                mdns_raw: "",
+                warnings: Vec.new<str>(),
+            })
+        }
+        pi += 1u64
+    }
+    out
+}
+
+/// Executes full discovery on a SINGLE thread by running local AVD `.ini` / ADB TCP / warm peer
+/// mux TCP (concurrently via `probe_warm_peers_multiplexed_cancel`) / peer iOS cache checks inline
+/// and multiplexing ALL required external subprocesses concurrently with
+/// `run_cmds_multiplexed_staged_outcomes_cancel` (zero `PoolTasks` worker threads).
+///
+/// Falls back transparently to the `fork`-based `discover_all_parallel_progressive_with_shared_runner_cancel`
+/// when `SharedRunner.supports_multiplexed_batch()` is `false` (test mock layers), delivering
+/// `on_mid` concurrently while the slow iOS phase is still running.
+pub fn discover_all_multiplexed_cancel(
+    config: cradle_core.CradleConfig,
+    prefetched: Option<PrefetchedLocalAdb>,
+    options: ParallelDiscoveryOptions,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    on_mid: |move cradle_core.ListOutput| -> () from { on_mid },
+) -> cradle_core.ListOutput needs { SharedRunner, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    if is_stop_cancelled(stop) {
+        return empty_list_output()
+    }
+    if !SharedRunner.supports_multiplexed_batch() {
+        let mid_ch = std.sync.Channel.new<cradle_core.ListOutput>(1)
+        defer std.sync.Channel.release(move mid_ch)
+        let out = empty_list_output()
+        scope {
+            let disc_task = fork {
+                let d_stop = std.sync.Shared.share(stop)
+                defer std.sync.Shared.release_atomic(move d_stop)
+                let res = discover_all_parallel_progressive_with_shared_runner_cancel(config, prefetched, options, mid_ch, d_stop)
+                std.sync.Channel.close(mid_ch)
+                res
+            }
+            if !is_stop_cancelled(stop) {
+                if (try mid_ch.recv()) is .Ok(mid_list) && !is_stop_cancelled(stop) {
+                    on_mid(move mid_list)
+                }
+            }
+            out = std.tasks.Task.join_ok(move disc_task)
+        }
+        return out
+    }
+
+    let child_env = SharedRunner.child_env()
+    let peer_count = config.peers.len()
+    let is_macos = std.os.target() is .MacOs
+    let specs = Vec.new<BatchCmdSpec>()
+
+    let avd_inline: Option<(Vec<cradle_core.Target>, Vec<str>)> = .None
+    let emu_cli_idx: Option<u64> = .None
+    let adb_tcp_targets: Option<Vec<cradle_core.Target>> = .None
+    let adb_warnings = Vec.new<str>()
+    let mdns_tcp_raw: Option<str> = .None
+    let adb_cli_idx: Option<u64> = .None
+    let mdns_cli_idx: Option<u64> = .None
+    let sw_cli_idx: Option<u64> = .None
+    let local_ios_idx: Option<u64> = .None
+    let ctl_dir: Option<str> = .None
+    let peer_android_inline = Vec.with_capacity<Option<PeerAndroidProbe>>(peer_count)
+    let peer_android_warm_partial = Vec.with_capacity<Option<Vec<cradle_core.Target>>>(peer_count)
+    let peer_android_ssh_idx = Vec.with_capacity<Option<u64>>(peer_count)
+    let peer_ios_inline = Vec.with_capacity<Option<PeerIosProbe>>(peer_count)
+    let peer_ios_ssh_idx = Vec.with_capacity<Option<u64>>(peer_count)
+
+    provide { Runner.FromShared } {
+        let avd_pf = match prefetched {
+            .Some(p) => clone_avd_prefetch(p.avd_prefetch)
+            .None => AvdPrefetch.NotAttempted
+        }
+        let resolved_avd = match avd_pf {
+            .IniFound { targets, warnings } => AvdPrefetch.IniFound { targets, warnings }
+            .IniUnavailable => AvdPrefetch.IniUnavailable
+            .NotAttempted => scan_local_avds_fast_only()
+        }
+        match resolved_avd {
+            .IniFound { targets, warnings } => avd_inline = .Some((targets, warnings))
+            _ => {
+                let emu_args: Vec<str> = ["-list-avds"]
+                emu_cli_idx = .Some(specs.len())
+                specs.push(BatchCmdSpec { program: resolve_emulator_bin(), args: emu_args, timeout_ms: 2000u64, stage: 0u8 })
+            }
+        }
+
+        let adb_need_cli = true
+        let adb_has_targets = false
+        match prefetched {
+            .Some(p) => {
+                if p.adb_attempted {
+                    adb_need_cli = false
+                    adb_warnings = p.warnings.clone()
+                    if p.targets is .Some(ts) {
+                        adb_tcp_targets = .Some(ts.clone())
+                        adb_has_targets = true
+                    }
+                } else if !p.adb_tcp_failed {
+                    if scan_local_adb_tcp_fast_cancel(1000u64, stop) is .Some(ts) {
+                        adb_tcp_targets = .Some(ts)
+                        adb_need_cli = false
+                        adb_has_targets = true
+                    }
+                }
+            }
+            .None => {
+                if scan_local_adb_tcp_fast_cancel(1000u64, stop) is .Some(ts) {
+                    adb_tcp_targets = .Some(ts)
+                    adb_need_cli = false
+                    adb_has_targets = true
+                }
+            }
+        }
+        if is_stop_cancelled(stop) {
+            return empty_list_output()
+        }
+        let adb_bin = ""
+        if adb_need_cli {
+            adb_bin = resolve_adb_bin()
+            let adb_args: Vec<str> = ["devices", "-l"]
+            adb_cli_idx = .Some(specs.len())
+            specs.push(BatchCmdSpec { program: adb_bin.clone(), args: adb_args, timeout_ms: 2500u64, stage: 0u8 })
+        }
+        let need_mdns_cli = false
+        if adb_has_targets || adb_need_cli {
+            if resolve_local_adb_endpoint() is .Some(ep) {
+                if Runner.adb_tcp_query_cancel(ep.host, ep.port, "host:mdns:services", 800u64, stop) is .Some(body) {
+                    mdns_tcp_raw = .Some(body)
+                } else {
+                    need_mdns_cli = true
+                }
+            } else {
+                need_mdns_cli = true
+            }
+        }
+        if is_stop_cancelled(stop) {
+            return empty_list_output()
+        }
+        if need_mdns_cli {
+            if adb_bin.is_empty() {
+                adb_bin = resolve_adb_bin()
+            }
+            let mdns_args: Vec<str> = ["mdns", "services"]
+            mdns_cli_idx = .Some(specs.len())
+            specs.push(BatchCmdSpec { program: adb_bin, args: mdns_args, timeout_ms: 1500u64, stage: 0u8 })
+        }
+
+        if config.enable_sw {
+            let sw_args: Vec<str> = ["mobile", "status", "-o", "json"]
+            sw_cli_idx = .Some(specs.len())
+            specs.push(BatchCmdSpec { program: "sw", args: sw_args, timeout_ms: 2000u64, stage: 0u8 })
+        }
+        if is_macos {
+            let xc_args: Vec<str> = ["devicectl", "list", "devices"]
+            local_ios_idx = .Some(specs.len())
+            specs.push(BatchCmdSpec { program: "xcrun", args: xc_args, timeout_ms: 2500u64, stage: 1u8 })
+        }
+
+        if peer_count > 0u64 {
+            ctl_dir = ssh_control_dir()
+            let _ = peer_ios_cache_dir()
+            let mux_st: Option<cradle_core.MuxStatus> = if !is_stop_cancelled(stop) && !effective_mux_disabled(options.no_mux) {
+                probe_hydraulics_mux_status(options.no_mux)
+            } else {
+                .None
+            }
+            let warm_targets = Vec.new<WarmPeerTarget>()
+            let wp_i: u64 = 0u64
+            while wp_i < peer_count {
+                let port = lookup_mux_peer_port_in_status(mux_st, config.peers[wp_i]) ?? 0u16
+                if port > 0u16 {
+                    warm_targets.push(WarmPeerTarget { peer_idx: wp_i, port, timeout_ms: config.peer_timeout_ms })
+                }
+                wp_i += 1u64
+            }
+            let warm_results = probe_warm_peers_multiplexed_cancel(warm_targets.view_of(), stop)
+            if is_stop_cancelled(stop) {
+                return empty_list_output()
+            }
+            let pi: u64 = 0u64
+            while pi < peer_count {
+                let peer = config.peers[pi]
+                let a_inline: Option<PeerAndroidProbe> = .None
+                let a_warm: Option<Vec<cradle_core.Target>> = .None
+                let a_ssh: Option<u64> = .None
+                let wr_i: u64 = 0u64
+                while wr_i < warm_results.len() {
+                    if warm_results[wr_i].peer_idx == pi {
+                        if warm_results[wr_i].adb_body is .Some(adb_body) {
+                            let adb_ts = cradle_core.parse_adb_devices(adb_body, "", peer)
+                            if warm_results[wr_i].mdns_body is .Some(mraw) {
+                                a_inline = .Some(PeerAndroidProbe {
+                                    peer: peer.clone(),
+                                    reachable: true,
+                                    adb_targets: adb_ts,
+                                    mdns_raw: mraw.clone(),
+                                    warnings: Vec.new<str>(),
+                                })
+                            } else {
+                                a_warm = .Some(adb_ts)
+                            }
+                        }
+                        break
+                    }
+                    wr_i += 1u64
+                }
+                if a_inline.is_none() {
+                    a_ssh = .Some(specs.len())
+                    specs.push(make_ssh_peer_android_spec(peer, config.peer_timeout_ms, ctl_dir))
+                }
+                peer_android_inline.push(a_inline)
+                peer_android_warm_partial.push(a_warm)
+                peer_android_ssh_idx.push(a_ssh)
+
+                let i_inline: Option<PeerIosProbe> = .None
+                let i_ssh: Option<u64> = .None
+                if !options.fresh {
+                    if peer_ios_cache_path(peer) is .Some(cpath) {
+                        if Runner.read_private_cache(cpath) is .Some(raw) {
+                            if cradle_core.parse_peer_ios_cache_entry(
+                                raw,
+                                peer,
+                                Runner.now_ns(),
+                                cradle_core.PEER_IOS_CACHE_TTL_NS,
+                            ) is .Some(entry) {
+                                i_inline = .Some(PeerIosProbe {
+                                    peer: peer.clone(),
+                                    from_cache: true,
+                                    ios_targets: cradle_core.parse_devicectl_table(entry.devicectl_output, peer),
+                                    warnings: Vec.new<str>(),
+                                })
+                            }
+                        }
+                    }
+                }
+                if i_inline.is_none() {
+                    i_ssh = .Some(specs.len())
+                    specs.push(make_ssh_peer_ios_spec(peer, config.peer_timeout_ms, ctl_dir))
+                }
+                peer_ios_inline.push(i_inline)
+                peer_ios_ssh_idx.push(i_ssh)
+                pi += 1u64
+            }
+        }
+    }
+
+    if is_stop_cancelled(stop) {
+        return empty_list_output()
+    }
+
+    let emit_mid = options.emit_mid_batch && (peer_count > 0u64 || is_macos)
+    let all_outcomes = run_cmds_multiplexed_staged_outcomes_cancel(move specs, child_env, stop, |fast_outcomes| {
+        if emit_mid && !is_stop_cancelled(stop) {
+            let mid_android = build_local_android_from_batch(
+                config.wireless.view_of(),
+                adb_tcp_targets,
+                adb_warnings,
+                mdns_tcp_raw,
+                adb_cli_idx,
+                mdns_cli_idx,
+                fast_outcomes,
+            )
+            let mid_avds = build_local_avds_from_batch(avd_inline, emu_cli_idx, fast_outcomes)
+            let mid_sw = build_sw_from_batch(sw_cli_idx, fast_outcomes, mut mid_android.1)
+            let mid_peer_android = build_peer_android_probes_from_batch(
+                config.peers.view_of(),
+                config.peer_timeout_ms,
+                peer_android_inline.view_of(),
+                peer_android_warm_partial.view_of(),
+                peer_android_ssh_idx.view_of(),
+                fast_outcomes,
+            )
+            let mid_peer_slots = Vec.with_capacity<PeerDiscoverySlot>(peer_count)
+            let mp: u64 = 0u64
+            while mp < peer_count {
+                mid_peer_slots.push(combine_peer_probes(
+                    config.peers[mp],
+                    clone_peer_android_probe(mid_peer_android[mp]),
+                    .None,
+                ))
+                mp += 1u64
+            }
+            // Do not run blocking `adb shell getprop ro.serialno` inside the multiplexer callback.
+            let mid_list = provide { Runner.FromShared } {
+                assemble_discovery_canonical_cancel(
+                    config,
+                    mid_android,
+                    mid_avds,
+                    Vec.new<cradle_core.Target>(),
+                    mid_sw,
+                    mid_peer_slots.view_of(),
+                    stop,
+                    false,
+                )
+            }
+            if !is_stop_cancelled(stop) {
+                on_mid(move mid_list)
+            }
+        }
+    })
+
+    if is_stop_cancelled(stop) {
+        return empty_list_output()
+    }
+
+    let final_android = build_local_android_from_batch(
+        config.wireless.view_of(),
+        adb_tcp_targets,
+        adb_warnings,
+        mdns_tcp_raw,
+        adb_cli_idx,
+        mdns_cli_idx,
+        all_outcomes.view_of(),
+    )
+    let final_avds = build_local_avds_from_batch(avd_inline, emu_cli_idx, all_outcomes.view_of())
+    let final_sw = build_sw_from_batch(sw_cli_idx, all_outcomes.view_of(), mut final_android.1)
+    let final_local_ios = match local_ios_idx {
+        .Some(idx) => {
+            let xc_out = all_outcomes[idx]
+            let xc_res = xc_out.result
+            if xc_out.stdout_truncated {
+                final_android.1.push("xcrun devicectl output truncated (>4 MiB)")
+                Vec.new<cradle_core.Target>()
+            } else if !xc_res.missing && !xc_res.timed_out && xc_res.exit_code == 0 {
+                cradle_core.parse_devicectl_table(xc_res.stdout, "")
+            } else {
+                Vec.new<cradle_core.Target>()
+            }
+        }
+        .None => Vec.new<cradle_core.Target>()
+    }
+    let final_peer_android = build_peer_android_probes_from_batch(
+        config.peers.view_of(),
+        config.peer_timeout_ms,
+        peer_android_inline.view_of(),
+        peer_android_warm_partial.view_of(),
+        peer_android_ssh_idx.view_of(),
+        all_outcomes.view_of(),
+    )
+    let peer_slots = Vec.with_capacity<PeerDiscoverySlot>(peer_count)
+    provide { Runner.FromShared } {
+        let oi: u64 = 0u64
+        while oi < peer_count {
+            let peer = config.peers[oi]
+            let ios_probe_opt: Option<PeerIosProbe> = if peer_ios_inline[oi] is .Some(p) {
+                .Some(clone_peer_ios_probe(p))
+            } else if peer_ios_ssh_idx[oi] is .Some(idx) {
+                .Some(parse_peer_ios_cmd_outcome(peer, config.peer_timeout_ms, all_outcomes[idx], stop))
+            } else {
+                .None
+            }
+            peer_slots.push(combine_peer_probes(
+                peer,
+                clone_peer_android_probe(final_peer_android[oi]),
+                ios_probe_opt,
+            ))
+            oi += 1u64
+        }
+        assemble_discovery_canonical_cancel(
+            config,
+            final_android,
+            final_avds,
+            final_local_ios,
+            final_sw,
+            peer_slots.view_of(),
+            stop,
+            true,
+        )
+    }
+}

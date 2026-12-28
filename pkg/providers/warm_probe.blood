@@ -1,0 +1,479 @@
+namespace cradle_providers
+
+pub const MAX_CONCURRENT_WARM_PROBES: u64 = 8u64
+const WARM_PROBE_POLL_SLICE_NS: u64 = 25_000_000u64
+const WARM_PROBE_READ_CHUNK_BYTES: u64 = 4_096u64
+const WARM_PHASE_CONNECTING: u8 = 0u8
+const WARM_PHASE_SENDING: u8 = 1u8
+const WARM_PHASE_READING: u8 = 2u8
+
+pub struct WarmPeerTarget {
+    pub peer_idx: u64
+    pub port: u16
+    pub timeout_ms: u64
+}
+
+pub struct WarmPeerProbeResult {
+    pub peer_idx: u64
+    pub adb_body: Option<str>
+    pub mdns_body: Option<str>
+}
+
+linear struct ActiveWarmSlot {
+    pub out_idx: u64
+    pub token_raw: u64
+    pub fd: std.os.Fd
+    pub phase: u8
+    pub deadline_ns: u64
+    pub req_bytes: Vec<u8>
+    pub sent: u64
+    pub reply: std.bytes.Bytes
+    pub expected_total: Option<u64>
+}
+
+priv fn warm_stop_set(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop, |a| a.load(.SeqCst))
+}
+
+priv fn close_warm_slot_fd(
+    mut poller: std.sys.Poller,
+    move fd: std.os.Fd,
+) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn abort_warm_queue(
+    move queue: Vec<ActiveWarmSlot>,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    queue.drain_with { move slot =>
+        let ActiveWarmSlot { out_idx: _, token_raw: _, fd, phase: _, deadline_ns: _, req_bytes: _, sent: _, reply: _, expected_total: _ } = move slot
+        close_warm_slot_fd(mut poller, move fd)
+    }
+}
+
+priv fn str_to_byte_vec(s: str) -> Vec<u8> {
+    let src: [u8] = s
+    let out = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn find_event_for_token(events: [std.sys.PollEvent], token_raw: u64) -> Option<std.sys.PollEvent> {
+    let i: u64 = 0u64
+    while i < events.len() {
+        if events[i].token.raw == token_raw {
+            return .Some(events[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn warm_try_send_and_transition(
+    mut slot: ActiveWarmSlot,
+    mut poller: std.sys.Poller,
+    now_ns: u64,
+) -> i8 needs { std.sys.Net, std.sys.Poll } {
+    // Returns: 0 = keep waiting (WouldBlock), 1 = transitioned to reading, -1 = failed/closed.
+    while slot.sent < slot.req_bytes.len() {
+        if now_ns >= slot.deadline_ns {
+            return -1i8
+        }
+        let req = slot.req_bytes.view_of()
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_vectored2(slot.fd, req[slot.sent..req.len()], b"")?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => return -1i8
+            .Ok(n) => slot.sent += n
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    return 0i8
+                }
+                return -1i8
+            }
+        }
+    }
+    let read_interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.modify_fd(mut poller, slot.fd.borrow(), std.sys.Token { raw: slot.token_raw }, read_interest)) is .Err(_) {
+        return -1i8
+    }
+    slot.phase = WARM_PHASE_READING
+    1i8
+}
+
+priv fn warm_try_recv(
+    mut slot: ActiveWarmSlot,
+    mut out_bodies: Vec<Option<str>>,
+) -> i8 needs { std.sys.Net } {
+    // Returns: 0 = keep waiting (WouldBlock), 1 = finished (parsed), -1 = failed.
+    let max_limit = cradle_core.ADB_TCP_MAX_REPLY_BYTES
+    loop {
+        if slot.expected_total is .Some(tot) {
+            if slot.reply.len() >= tot {
+                break
+            }
+        } else if slot.reply.len() >= max_limit {
+            return -1i8
+        }
+        let cur_limit = match slot.expected_total {
+            .Some(tot) => tot
+            .None => max_limit
+        }
+        let rem = cur_limit - slot.reply.len()
+        let want = if rem > WARM_PROBE_READ_CHUNK_BYTES { WARM_PROBE_READ_CHUNK_BYTES } else { rem }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(slot.fd, mut slot.reply, want)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => break
+            .Ok(_) => {
+                if slot.expected_total.is_none() && slot.reply.len() >= 8u64 {
+                    let raw = slot.reply.view_of()
+                    let ok_hdr = raw[0] == 'O' && raw[1] == 'K' && raw[2] == 'A' && raw[3] == 'Y'
+                    let fail_hdr = raw[0] == 'F' && raw[1] == 'A' && raw[2] == 'I' && raw[3] == 'L'
+                    if !ok_hdr && !fail_hdr {
+                        return -1i8
+                    }
+                    let .Some(payload_len) = cradle_core.parse_adb_hex4(raw[4..8]) else {
+                        return -1i8
+                    }
+                    if payload_len > max_limit || max_limit - payload_len < 8u64 {
+                        return -1i8
+                    }
+                    let total = 8u64 + payload_len
+                    slot.expected_total = .Some(total)
+                    if slot.reply.len() >= total {
+                        break
+                    }
+                }
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    return 0i8
+                }
+                return -1i8
+            }
+        }
+    }
+    match cradle_core.parse_adb_host_reply(slot.reply.view_of()) {
+        .Ok(body) => {
+            out_bodies[slot.out_idx] = .Some(body)
+            1i8
+        }
+        .Fail(_) => -1i8
+        .Invalid(_) => -1i8
+    }
+}
+
+priv fn update_min_deadline(mut cur: u64, candidate: u64) {
+    if cur == 0u64 || candidate < cur {
+        cur = candidate
+    }
+}
+
+priv fn step_warm_slot(
+    move slot: ActiveWarmSlot,
+    mut poller: std.sys.Poller,
+    mut next_active: Vec<ActiveWarmSlot>,
+    mut next_min_deadline: u64,
+    mut out_bodies: Vec<Option<str>>,
+    now_ns: u64,
+    ev_opt: Option<std.sys.PollEvent>,
+) needs { std.sys.Net, std.sys.Poll } {
+    if now_ns >= slot.deadline_ns {
+        let ActiveWarmSlot { out_idx: _, token_raw: _, fd, phase: _, deadline_ns: _, req_bytes: _, sent: _, reply: _, expected_total: _ } = move slot
+        close_warm_slot_fd(mut poller, move fd)
+        return ()
+    }
+    if ev_opt is .Some(ev) {
+        if slot.phase == WARM_PHASE_CONNECTING {
+            if !(ev.writable || ev.error || ev.hangup) {
+                update_min_deadline(mut next_min_deadline, slot.deadline_ns)
+                next_active.push_linear(move slot)
+                return ()
+            }
+            if (try std.sys.Net.connect_finish(slot.fd)) is .Err(_) {
+                let ActiveWarmSlot { out_idx: _, token_raw: _, fd, phase: _, deadline_ns: _, req_bytes: _, sent: _, reply: _, expected_total: _ } = move slot
+                close_warm_slot_fd(mut poller, move fd)
+                return ()
+            }
+            slot.phase = WARM_PHASE_SENDING
+        }
+        if slot.phase == WARM_PHASE_SENDING {
+            let sr = warm_try_send_and_transition(mut slot, mut poller, now_ns)
+            if sr < 0i8 {
+                let ActiveWarmSlot { out_idx: _, token_raw: _, fd, phase: _, deadline_ns: _, req_bytes: _, sent: _, reply: _, expected_total: _ } = move slot
+                close_warm_slot_fd(mut poller, move fd)
+                return ()
+            }
+            if sr == 0i8 {
+                update_min_deadline(mut next_min_deadline, slot.deadline_ns)
+                next_active.push_linear(move slot)
+                return ()
+            }
+        }
+        if slot.phase == WARM_PHASE_READING {
+            let rr = warm_try_recv(mut slot, mut out_bodies)
+            if rr != 0i8 {
+                let ActiveWarmSlot { out_idx: _, token_raw: _, fd, phase: _, deadline_ns: _, req_bytes: _, sent: _, reply: _, expected_total: _ } = move slot
+                close_warm_slot_fd(mut poller, move fd)
+                return ()
+            }
+        }
+    }
+    update_min_deadline(mut next_min_deadline, slot.deadline_ns)
+    next_active.push_linear(move slot)
+}
+
+priv fn spawn_warm_up_to_cap(
+    targets: [WarmPeerTarget],
+    mut next_idx: u64,
+    mut next_token: u64,
+    req_bytes: [u8],
+    max_timeout_ms: u64,
+    mut poller: std.sys.Poller,
+    mut active: Vec<ActiveWarmSlot>,
+    mut min_deadline: u64,
+    mut out_bodies: Vec<Option<str>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while next_idx < targets.len() && active.len_linear() < MAX_CONCURRENT_WARM_PROBES {
+        if warm_stop_set(stop) {
+            return ()
+        }
+        let idx = next_idx
+        next_idx += 1u64
+        let t = targets[idx]
+        let eff_ms = std.num.min(t.timeout_ms, max_timeout_ms)
+        if t.port == 0u16 || eff_ms == 0u64 {
+            continue
+        }
+        let addr = match try std.sys.SocketAddr.parse_ip("127.0.0.1", t.port) {
+            .Ok(parsed) => parsed
+            .Err(_) => continue
+        }
+        let start = std.sys.Net.connect_start(addr) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let (fd, connected_now) = match move start {
+            .Connected { fd } => (move fd, true)
+            .InProgress { fd } => (move fd, false)
+        }
+        let tok_raw = next_token
+        next_token += 1u64
+        let write_interest = std.sys.Interest.of(.Writable)
+        if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: tok_raw }, write_interest)) is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let now_ns = std.sys.Clock.now()
+        let deadline_ns = now_ns.saturating_add(eff_ms.saturating_mul(1_000_000u64))
+        let req_copy = Vec.with_capacity<u8>(req_bytes.len())
+        let ri: u64 = 0u64
+        while ri < req_bytes.len() {
+            req_copy.push(req_bytes[ri])
+            ri += 1u64
+        }
+        let slot = ActiveWarmSlot {
+            out_idx: idx,
+            token_raw: tok_raw,
+            fd: move fd,
+            phase: if connected_now { WARM_PHASE_SENDING } else { WARM_PHASE_CONNECTING },
+            deadline_ns,
+            req_bytes: req_copy,
+            sent: 0u64,
+            reply: std.bytes.Bytes.with_capacity(1024u64),
+            expected_total: .None,
+        }
+        if connected_now {
+            let sr = warm_try_send_and_transition(mut slot, mut poller, now_ns)
+            if sr < 0i8 {
+                let ActiveWarmSlot { out_idx: _, token_raw: _, fd: d_fd, phase: _, deadline_ns: _, req_bytes: _, sent: _, reply: _, expected_total: _ } = move slot
+                close_warm_slot_fd(mut poller, move d_fd)
+                continue
+            }
+            if sr > 0i8 {
+                let rr = warm_try_recv(mut slot, mut out_bodies)
+                if rr != 0i8 {
+                    let ActiveWarmSlot { out_idx: _, token_raw: _, fd: d_fd, phase: _, deadline_ns: _, req_bytes: _, sent: _, reply: _, expected_total: _ } = move slot
+                    close_warm_slot_fd(mut poller, move d_fd)
+                    continue
+                }
+            }
+        }
+        update_min_deadline(mut min_deadline, slot.deadline_ns)
+        active.push_linear(move slot)
+    }
+}
+
+priv fn probe_warm_batch_cancel(
+    targets: [WarmPeerTarget],
+    service_cmd: str,
+    max_timeout_ms: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Vec<Option<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = targets.len()
+    let out_bodies = Vec.with_capacity<Option<str>>(total)
+    let oi: u64 = 0u64
+    while oi < total {
+        out_bodies.push(.None)
+        oi += 1u64
+    }
+    if total == 0u64 || warm_stop_set(stop) {
+        return out_bodies
+    }
+    let .Some(req_str) = cradle_core.format_adb_host_request(service_cmd) else {
+        return out_bodies
+    }
+    let req_bytes = str_to_byte_vec(req_str)
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return out_bodies,
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+
+    let active = Vec.new_linear<ActiveWarmSlot>()
+    let next_active = Vec.new_linear<ActiveWarmSlot>()
+    let min_deadline: u64 = 0u64
+    let next_idx: u64 = 0u64
+    let next_token: u64 = 1u64
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16u64)
+
+    while !active.is_empty_linear() || next_idx < total {
+        if warm_stop_set(stop) {
+            abort_warm_queue(move active, mut poller)
+            abort_warm_queue(move next_active, mut poller)
+            return out_bodies
+        }
+        spawn_warm_up_to_cap(
+            targets,
+            mut next_idx,
+            mut next_token,
+            req_bytes.view_of(),
+            max_timeout_ms,
+            mut poller,
+            mut active,
+            mut min_deadline,
+            mut out_bodies,
+            stop,
+        )
+        if active.is_empty_linear() {
+            min_deadline = 0u64
+            continue
+        }
+        let now_ns = std.sys.Clock.now()
+        let wait_ns = if min_deadline > 0u64 {
+            if now_ns >= min_deadline {
+                0u64
+            } else {
+                std.num.min(WARM_PROBE_POLL_SLICE_NS, min_deadline - now_ns)
+            }
+        } else {
+            WARM_PROBE_POLL_SLICE_NS
+        }
+        events.clear()
+        if wait_ns > 0u64 {
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns)) catch {
+                std.sys.IoError { .. } => {
+                    abort_warm_queue(move active, mut poller)
+                    abort_warm_queue(move next_active, mut poller)
+                    return out_bodies
+                }
+            }
+        }
+        let step_now = std.sys.Clock.now()
+        let next_min_deadline: u64 = 0u64
+        let ev_view = events.view_of()
+        while !active.is_empty_linear() {
+            let pop_res: Result<ActiveWarmSlot, std.NotFound> = try {
+                .Ok(active.pop_linear()?)
+            } catch {
+                e => .Err(e),
+            }
+            match move pop_res {
+                .Err(_) => break
+                .Ok(slot) => {
+                    let ev_opt = find_event_for_token(ev_view, slot.token_raw)
+                    step_warm_slot(move slot, mut poller, mut next_active, mut next_min_deadline, mut out_bodies, step_now, ev_opt)
+                }
+            }
+        }
+        let tmp_q = move active
+        active = move next_active
+        next_active = move tmp_q
+        min_deadline = next_min_deadline
+    }
+
+    abort_warm_queue(move active, mut poller)
+    abort_warm_queue(move next_active, mut poller)
+    out_bodies
+}
+
+/// Concurrently probes warm-peer ADB TCP ports on the calling thread using non-blocking
+/// `std.sys.Poll` multiplexing (capped at `MAX_CONCURRENT_WARM_PROBES` active sockets).
+///
+/// Phase A probes `"host:devices-l"` (capped at 1000 ms). Phase B probes `"host:mdns:services"`
+/// (capped at 800 ms) only for peers that succeeded in Phase A.
+pub fn probe_warm_peers_multiplexed_cancel(
+    targets: [WarmPeerTarget],
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Vec<WarmPeerProbeResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = targets.len()
+    let results = Vec.with_capacity<WarmPeerProbeResult>(total)
+    if total == 0u64 {
+        return results
+    }
+    let adb_bodies = probe_warm_batch_cancel(targets, "host:devices-l", 1000u64, stop)
+
+    let mdns_targets = Vec.new<WarmPeerTarget>()
+    let mdns_map = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < total {
+        if adb_bodies[i].is_some() {
+            mdns_targets.push(WarmPeerTarget {
+                peer_idx: targets[i].peer_idx,
+                port: targets[i].port,
+                timeout_ms: targets[i].timeout_ms,
+            })
+            mdns_map.push(i)
+        }
+        i += 1u64
+    }
+    let mdns_bodies = Vec.with_capacity<Option<str>>(total)
+    let mi: u64 = 0u64
+    while mi < total {
+        mdns_bodies.push(.None)
+        mi += 1u64
+    }
+    if !mdns_targets.is_empty() && !warm_stop_set(stop) {
+        let probed_mdns = probe_warm_batch_cancel(mdns_targets.view_of(), "host:mdns:services", 800u64, stop)
+        let k: u64 = 0u64
+        while k < probed_mdns.len() {
+            mdns_bodies[mdns_map[k]] = probed_mdns[k].clone()
+            k += 1u64
+        }
+    }
+
+    let oi: u64 = 0u64
+    while oi < total {
+        results.push(WarmPeerProbeResult {
+            peer_idx: targets[oi].peer_idx,
+            adb_body: adb_bodies[oi].clone(),
+            mdns_body: mdns_bodies[oi].clone(),
+        })
+        oi += 1u64
+    }
+    results
+}

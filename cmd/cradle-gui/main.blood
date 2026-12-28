@@ -125,7 +125,8 @@ priv fn run_headless_check(state: GuiState) -> u8 needs { std.sys.Stdio } {
     if report.ok { 0 } else { 1 }
 }
 
-priv fn render_offscreen_png(mut state: GuiState, out_path: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+priv fn render_offscreen_png(mut state: GuiState, out_path: str) -> u8 needs { ui.WindowHost, std.sys.Stdio, std.sys.Env, std.sys.Fs, cradle_providers.LinuxEnvSys } {
+    let _ = cradle_providers.enter_linux_egl_env()
     let sh = ui.Window.open(960.0, 640.0, "Cradle", .Dark, .Headless { scale: .Retina2x, min_w_pt: 0.0, min_h_pt: 0.0 })
     if !sh.is_open() {
         std.sys.Stdio.eprintln("cradle-gui: headless Vulkan/Metal window unavailable")
@@ -1876,7 +1877,7 @@ fn run_startup_discovery_with_shared_runner_cancel(
     wake_fd: i32,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { cradle_providers.SharedRunner, cradle_providers.Runner, std.tasks.Tasks, std.os.Libc, std.sys.Clock } {
+) needs { cradle_providers.SharedRunner, cradle_providers.Runner, std.tasks.Tasks, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll } {
     if is_stop_set(stop) {
         return ()
     }
@@ -1941,46 +1942,12 @@ fn run_startup_discovery_with_shared_runner_cancel(
         return ()
     }
     let emit_mid = cfg.peers.len() > 0u64 || (std.os.target() is .MacOs)
-    let mid_ch = std.sync.Channel.new<cradle_core.ListOutput>(1)
-    defer std.sync.Channel.release(move mid_ch)
-    let found = cradle_core.ListOutput {
-        devices: Vec.new<cradle_core.Device>(),
-        targets: Vec.new<cradle_core.Target>(),
-        warnings: Vec.new<str>(),
-    }
-    scope {
-        let fwd = fork {
-            let stop_fwd = std.sync.Shared.share(stop)
-            let wake_ok_fwd = std.sync.Shared.share(wake_pipe_ok)
-            defer std.sync.Shared.release_atomic(move stop_fwd)
-            defer std.sync.Shared.release_atomic(move wake_ok_fwd)
-            if (try mid_ch.recv()) is .Ok(mid_list) {
-                if !is_stop_set(stop_fwd) {
-                    let _ = send_discovery_batch(
-                        results,
-                        DiscoveryBatch {
-                            list: move mid_list,
-                            live_serials: live_mid.clone(),
-                            is_final: false,
-                            gen,
-                        },
-                        wake_fd,
-                        stop_fwd,
-                        wake_ok_fwd,
-                    )
-                }
-            }
+    let opts = cradle_providers.ParallelDiscoveryOptions { fresh, emit_mid_batch: emit_mid }
+    let found = cradle_providers.discover_all_multiplexed_cancel(cfg, prefetched_opt, opts, stop, |move mid_list| {
+        if !is_stop_set(stop) {
+            let _ = send_discovery_batch(results, DiscoveryBatch { list: move mid_list, live_serials: live_mid.clone(), is_final: false, gen }, wake_fd, stop, wake_pipe_ok)
         }
-        found = cradle_providers.discover_all_parallel_progressive_with_shared_runner_cancel(
-            cfg,
-            prefetched_opt,
-            cradle_providers.ParallelDiscoveryOptions { fresh, emit_mid_batch: emit_mid },
-            mid_ch,
-            stop,
-        )
-        std.sync.Channel.close(mid_ch)
-        std.tasks.Task.join_ok(move fwd)
-    }
+    })
     if is_stop_set(stop) {
         return ()
     }
@@ -2084,7 +2051,7 @@ fn handle_gui_msg_with_workers(
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, std.os.Libc, cradle_providers.RenameNoClobberSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, std.os.Libc, cradle_providers.RenameNoClobberSys, cradle_providers.LinuxEnvSys } {
         provide { std.sys.Env.Snapshot, cradle_providers.Runner.Live } {
         let args = std.os.args()
         if has_flag(args.view_of(), "--help") || has_flag(args.view_of(), "-h") {
@@ -2117,7 +2084,6 @@ pub fn main() -> u8 {
 
         // Capture env vars on main thread so background workers need no std.sys.Env.
         let worker_env = cradle_providers.capture_worker_env()
-        let live_worker_env = worker_env.clone()
         let worker_cfg = cfg.clone()
 
         let results = std.sync.Channel.new<DiscoveryBatch>(8)
@@ -2143,6 +2109,26 @@ pub fn main() -> u8 {
         }
         let state = new_loading_state(move cfg, dry_run)
 
+        // Open window while strictly single-threaded; pass clean pre-setenv env to children
+        // instead of calling unsetenv after ui.Window.open.
+        let clean_child_env = cradle_providers.enter_linux_egl_env()
+        let has_clean_env = clean_child_env.is_some()
+        worker_env.child_env = cradle_providers.clone_opt_str_vec(clean_child_env)
+        let live_worker_env = worker_env.clone()
+        let main_worker_env = worker_env.clone()
+        let mode = ui.SurfaceMode.Standard {
+            min_w_pt: 760.0,
+            min_h_pt: 480.0,
+        }
+        let sh = ui.Window.open(960.0, 640.0, "Cradle", ui.tokens.Theme.Dark, mode)
+        if !sh.is_open() {
+            std.sync.Channel.release(move results)
+            std.sync.Channel.release(move disc_req)
+            std.sync.Channel.release(move live_req)
+            std.sync.Channel.release(move live_push)
+            return 2
+        }
+        let _ = sh.set_min_size(760.0, 480.0)
         scope {
             // Single persistent discovery worker handles initial progressive startup (gen 0)
             // and subsequent non-blocking manual refreshes, sleeping at 0% CPU between runs.
@@ -2175,27 +2161,6 @@ pub fn main() -> u8 {
                 }
             }
 
-            // On Linux, Blood 0.0.25 pkg/ui uses native Wayland with zxdg_decoration_manager_v1
-            // when advertised by the compositor; Makefile's desktop entry falls back to XWayland
-            // only on GNOME/Mutter where server-side decorations and CSD move/resize APIs are absent.
-            let mode = ui.SurfaceMode.Standard {
-                min_w_pt: 760.0,
-                min_h_pt: 480.0,
-            }
-            let sh = ui.Window.open(960.0, 640.0, "Cradle", ui.tokens.Theme.Dark, mode)
-            if !sh.is_open() {
-                std.sync.Shared.with(stop_flag, |a| { a.store(true, .SeqCst) })
-                signal_stop_live_worker(live_req)
-                signal_stop_discovery_worker(disc_req)
-                std.tasks.Task.join_ok(move live_job)
-                std.tasks.Task.join_ok(move disc_job)
-                std.sync.Channel.release(move results)
-                std.sync.Channel.release(move disc_req)
-                std.sync.Channel.release(move live_req)
-                std.sync.Channel.release(move live_push)
-                return 2
-            }
-            let _ = sh.set_min_size(760.0, 480.0)
             let wake_watch: Option<ui.FdWake> = if wake_r_fd >= 0i32 { sh.watch_fd(wake_r_fd, 0u32) } else { .None }
             let wake_watcher_ok = wake_watch.is_some()
             let scene = ui.Scene.open<GuiMsg>(initial_scene_capacity(8u64), 960.0, 640.0)
@@ -2250,7 +2215,13 @@ pub fn main() -> u8 {
                     text,
                     |s, mut v| draw_gui(s, mut v),
                     |mut s, move msg, move cmds| {
-                        handle_gui_msg_with_workers(mut s, move msg, mut cmds, disc_req, live_req)
+                        if has_clean_env {
+                            provide { cradle_providers.Runner.Worker(main_worker_env) } {
+                                handle_gui_msg_with_workers(mut s, move msg, mut cmds, disc_req, live_req)
+                            }
+                        } else {
+                            handle_gui_msg_with_workers(mut s, move msg, mut cmds, disc_req, live_req)
+                        }
                         cmds
                     },
                 )
@@ -2266,7 +2237,13 @@ pub fn main() -> u8 {
                             .Tick { now_ns: after_ns },
                             |s, mut v| draw_gui(s, mut v),
                             |mut s, move msg, move cmds| {
-                                handle_gui_msg_with_workers(mut s, move msg, mut cmds, disc_req, live_req)
+                                if has_clean_env {
+                                    provide { cradle_providers.Runner.Worker(main_worker_env) } {
+                                        handle_gui_msg_with_workers(mut s, move msg, mut cmds, disc_req, live_req)
+                                    }
+                                } else {
+                                    handle_gui_msg_with_workers(mut s, move msg, mut cmds, disc_req, live_req)
+                                }
                                 cmds
                             },
                         )

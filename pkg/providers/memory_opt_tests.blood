@@ -1,0 +1,732 @@
+namespace cradle_providers
+
+priv fn make_sh_cmd(script: str, timeout_ms: u64, stage: u8) -> BatchCmdSpec {
+    let args: Vec<str> = ["-c", script.clone()]
+    BatchCmdSpec { program: "sh", args, timeout_ms, stage }
+}
+
+priv fn make_adb_ok_reply(body: str) -> str {
+    let b: [u8] = body
+    let n = b.len()
+    let hex_digits = "0123456789abcdef"
+    let d0 = hex_digits.byte((n >> 12u64) & 15u64)
+    let d1 = hex_digits.byte((n >> 8u64) & 15u64)
+    let d2 = hex_digits.byte((n >> 4u64) & 15u64)
+    let d3 = hex_digits.byte(n & 15u64)
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_byte('O')
+    hdr.push_byte('K')
+    hdr.push_byte('A')
+    hdr.push_byte('Y')
+    hdr.push_byte(d0)
+    hdr.push_byte(d1)
+    hdr.push_byte(d2)
+    hdr.push_byte(d3)
+    let hs = hdr.to_str() ?? "OKAY0000"
+    "$hs$body"
+}
+
+priv fn push_raw_bytes(mut out: Vec<u8>, src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+}
+
+priv fn make_byte_pair(k: [u8], v: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let kv = Vec.new<u8>()
+    let vv = Vec.new<u8>()
+    push_raw_bytes(mut kv, k)
+    push_raw_bytes(mut vv, v)
+    (kv, vv)
+}
+
+test "has_vulkan_icd_manifests detects json manifests case-insensitively" {
+    let empty: Vec<str> = []
+    assert !has_vulkan_icd_manifests(empty.view_of())
+
+    let non_json: Vec<str> = ["README.txt", "icd.yaml", ""]
+    assert !has_vulkan_icd_manifests(non_json.view_of())
+
+    let with_lvp: Vec<str> = ["notes.txt", "  LVP_ICD.X86_64.JSON  "]
+    assert has_vulkan_icd_manifests(with_lvp.view_of())
+}
+
+test "build_clean_child_env_entries strips EGL override and rejects malformed entries" {
+    let pairs = Vec.new<(Vec<u8>, Vec<u8>)>()
+    pairs.push(make_byte_pair(b"PATH", b"/usr/bin:/bin"))
+    pairs.push(make_byte_pair(b"__EGL_VENDOR_LIBRARY_FILENAMES", b"/dev/null"))
+    pairs.push(make_byte_pair(b"FOO", b"bar=baz"))
+
+    let .Some(clean) = build_clean_child_env_entries(pairs.view_of()) else {
+        assert false
+        return ()
+    }
+    assert clean.len() == 2u64
+    assert clean[0] == "PATH=/usr/bin:/bin"
+    assert clean[1] == "FOO=bar=baz"
+
+    let bad_utf8_v = Vec.new<(Vec<u8>, Vec<u8>)>()
+    let inv: [u8] = [0xffu8, 0xfeu8]
+    bad_utf8_v.push(make_byte_pair(b"BAD", inv))
+    assert build_clean_child_env_entries(bad_utf8_v.view_of()).is_none()
+
+    let bad_utf8_k = Vec.new<(Vec<u8>, Vec<u8>)>()
+    bad_utf8_k.push(make_byte_pair(inv, b"ok"))
+    assert build_clean_child_env_entries(bad_utf8_k.view_of()).is_none()
+
+    let bad_nul = Vec.new<(Vec<u8>, Vec<u8>)>()
+    let with_nul: [u8] = [97u8, 0u8, 98u8]
+    bad_nul.push(make_byte_pair(b"K", with_nul))
+    assert build_clean_child_env_entries(bad_nul.view_of()).is_none()
+
+    let bad_empty_k = Vec.new<(Vec<u8>, Vec<u8>)>()
+    bad_empty_k.push(make_byte_pair(b"", b"val"))
+    assert build_clean_child_env_entries(bad_empty_k.view_of()).is_none()
+
+    let bad_eq_k = Vec.new<(Vec<u8>, Vec<u8>)>()
+    bad_eq_k.push(make_byte_pair(b"A=B", b"val"))
+    assert build_clean_child_env_entries(bad_eq_k.view_of()).is_none()
+}
+
+@tag("uncached")
+test "Runner.Worker with child_env passes exact override environment to child process" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } {
+        let env_entries: Vec<str> = [
+            "PATH=/usr/bin:/bin",
+            "CRADLE_W1_ENV_PROBE=clean_ok",
+        ]
+        let wenv = WorkerEnv { child_env: .Some(env_entries) }
+        provide { Runner.Worker(wenv) } {
+            assert Runner.env_var("CRADLE_W1_ENV_PROBE") == .Some("clean_ok")
+            assert Runner.env_var("__EGL_VENDOR_LIBRARY_FILENAMES").is_none()
+            let args: Vec<str> = ["-c", "printf '%s|%s' \"$${CRADLE_W1_ENV_PROBE:-}\" \"$${__EGL_VENDOR_LIBRARY_FILENAMES:-unset}\""]
+            let res = Runner.run("sh", args, 2000u64)
+            assert res.exit_code == 0
+            assert res.stdout == "clean_ok|unset"
+        }
+    }
+}
+
+@tag("uncached")
+test "run_cmds_multiplexed_cancel runs 3 commands concurrently on one thread with stdout stderr timeout and missing handling" {
+    provide { std.sys.Host } {
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let specs = Vec.new<BatchCmdSpec>()
+        specs.push(make_sh_cmd("sleep 0.15; printf 'A'", 2000u64, 0u8))
+        specs.push(make_sh_cmd("sleep 0.15; printf 'B'; printf 'errB' >&2", 2000u64, 0u8))
+        specs.push(make_sh_cmd("sleep 0.15; printf 'C'", 2000u64, 0u8))
+
+        let t0 = std.sys.Clock.now()
+        let out = run_cmds_multiplexed_cancel(move specs, stop)
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+
+        assert out.len() == 3u64
+        assert out[0].exit_code == 0 && !out[0].timed_out && !out[0].missing && out[0].stdout == "A"
+        assert out[1].exit_code == 0 && out[1].stdout == "B" && out[1].stderr == "errB"
+        assert out[2].exit_code == 0 && out[2].stdout == "C"
+        assert elapsed_ms < 400u64
+
+        let mixed = Vec.new<BatchCmdSpec>()
+        mixed.push(make_sh_cmd("printf 'ok'", 2000u64, 0u8))
+        mixed.push(make_sh_cmd("exec sleep 5", 120u64, 0u8))
+        mixed.push(BatchCmdSpec {
+            program: "/nonexistent/cradle-missing-bin-w1",
+            args: Vec.new<str>(),
+            timeout_ms: 2000u64,
+            stage: 0u8,
+        })
+        let t1 = std.sys.Clock.now()
+        let mres = run_cmds_multiplexed_cancel(move mixed, stop)
+        let m_ms = (std.sys.Clock.now() - t1) / 1_000_000u64
+
+        assert mres.len() == 3u64
+        assert mres[0].exit_code == 0 && mres[0].stdout == "ok"
+        assert mres[1].exit_code == 124 && mres[1].timed_out
+        assert mres[2].exit_code == 127 && mres[2].missing
+        assert m_ms < 1000u64
+
+        let empty = Vec.new<BatchCmdSpec>()
+        assert run_cmds_multiplexed_cancel(move empty, stop).is_empty()
+    }
+}
+
+@tag("uncached")
+test "run_cmds_multiplexed_staged_cancel fires on_fast_done before slow command finishes" {
+    provide { std.sys.Host } {
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let specs = Vec.new<BatchCmdSpec>()
+        specs.push(make_sh_cmd("printf 'fast'", 2000u64, 0u8))
+        specs.push(make_sh_cmd("sleep 0.25; printf 'slow'", 2000u64, 1u8))
+
+        let fast_fired = false
+        let fast_stdout = ""
+        let fast_ms: u64 = 0u64
+        let t0 = std.sys.Clock.now()
+        let out = run_cmds_multiplexed_staged_cancel(move specs, stop, |cur| {
+            fast_fired = true
+            fast_stdout = cur[0].stdout.clone()
+            fast_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        })
+        let total_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+
+        assert fast_fired
+        assert fast_stdout == "fast"
+        assert out.len() == 2u64
+        assert out[0].exit_code == 0 && out[0].stdout == "fast"
+        assert out[1].exit_code == 0 && out[1].stdout == "slow"
+        assert fast_ms + 80u64 < total_ms
+    }
+}
+
+@tag("uncached")
+test "B1 slow on_fast_done callback does not falsely time out already-exited stage-1 child" {
+    provide { std.sys.Host } {
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let specs = Vec.new<BatchCmdSpec>()
+        specs.push(make_sh_cmd("printf 'fast'", 2000u64, 0u8))
+        specs.push(make_sh_cmd("sleep 0.02; printf 'ios-ok'", 120u64, 1u8))
+
+        let fast_fired = false
+        let outcomes = run_cmds_multiplexed_staged_outcomes_cancel(move specs, .None, stop, |_cur| {
+            fast_fired = true
+            std.time.sleep(std.time.millis(200))
+        })
+        assert fast_fired
+        assert outcomes.len() == 2u64
+        assert outcomes[0].result.exit_code == 0
+        assert outcomes[1].result.exit_code == 0
+        assert !outcomes[1].result.timed_out
+        assert outcomes[1].result.stdout == "ios-ok"
+    }
+}
+
+priv layer EnrichCountRunner(getprop_calls: std.sync.Shared<std.sync.Atomic<u64>>): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 3u64 && args[args.len() - 1u64] == "ro.serialno" {
+            std.sync.Shared.with(getprop_calls, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+            return CmdResult { exit_code: 0, stdout: "HW123\n", stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn spawn_detached(_p: str, move _a: Vec<str>) -> u32 fails { ProviderError } { 1u32 }
+    fn run_inherit(_p: str, move _a: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_p: str, move _a: Vec<str>, _o: str, _t: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(_k: str) -> Option<str> { .None }
+    fn file_exists(_p: str) -> bool { false }
+    fn read_file(_p: str) -> Option<str> { .None }
+    fn list_dir(_p: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_p: str) -> bool { false }
+    fn write_file(_p: str, _c: str) fails { ProviderError } {}
+    fn write_file_bytes(_p: str, move _d: Vec<u8>) fails { ProviderError } {}
+    fn write_private_file_no_clobber(_p: str, _c: str) fails { ProviderError } {}
+    fn random_bytes(n: u64) -> Vec<u8> { Vec.filled(n, 0u8) }
+    fn now_ns() -> u64 { 1_000_000_000u64 }
+    fn lstat_exists(_p: str) -> bool { false }
+    fn lstat_is_regular(_p: str) -> bool { false }
+    fn canonicalize_dir(_p: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_s: str, _d: str) fails { ProviderError } {}
+    fn remove_file_quiet(_p: str) {}
+    fn sleep_ms(_ms: u64) {}
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_s: str, _p: str, _t: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_s: str, _p: str, _t: u64, _m: u64) -> Result<str, str> { .Err("n/a") }
+    fn unix_roundtrip_private(_s: str, _p: str, _t: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("n/a") }
+    fn unix_roundtrip_private_until(_s: str, _p: str, _d: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("n/a") }
+    fn adb_tcp_query(_h: str, _p: u16, _c: str, _t: u64) -> Option<str> { .None }
+    fn list_avd_inis(_d: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_p: str) -> Option<str> { .None }
+    fn write_private_cache(_p: str, _c: str) -> bool { false }
+}
+
+@tag("uncached")
+test "B1 assemble_discovery_canonical_cancel skips ro.serialno when enrich_hw is false" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move calls)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let adb_raw = "List of devices attached\nUSB123 device model:Pixel_8 device:shiba\n192.168.1.50:5555 device model:Pixel_8 device:shiba\n"
+        let android_ts = cradle_core.parse_adb_devices(adb_raw, "", "")
+        let cfg = cradle_core.default_config()
+        let empty_slots = Vec.new<PeerDiscoverySlot>()
+
+        provide { EnrichCountRunner(calls) } {
+            let _ = assemble_discovery_canonical_cancel(
+                cfg,
+                (android_ts.clone(), Vec.new<str>()),
+                (Vec.new<cradle_core.Target>(), Vec.new<str>()),
+                Vec.new<cradle_core.Target>(),
+                Vec.new<cradle_core.Target>(),
+                empty_slots.view_of(),
+                stop,
+                false,
+            )
+            assert std.sync.Shared.with(calls, |a| a.load(.SeqCst)) == 0u64
+
+            let _ = assemble_discovery_canonical_cancel(
+                cfg,
+                (android_ts, Vec.new<str>()),
+                (Vec.new<cradle_core.Target>(), Vec.new<str>()),
+                Vec.new<cradle_core.Target>(),
+                Vec.new<cradle_core.Target>(),
+                empty_slots.view_of(),
+                stop,
+                true,
+            )
+            assert std.sync.Shared.with(calls, |a| a.load(.SeqCst)) >= 1u64
+        }
+    }
+}
+
+@tag("uncached")
+test "M1 run_cmds_multiplexed_staged_outcomes_cancel caps active children at 8 and finishes all 12" {
+    provide { std.sys.Host } {
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let dir = "/tmp/cradle-m1-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return ()
+            }
+        }
+        defer fs_remove_dir_tree_quiet(dir)
+
+        let specs = Vec.new<BatchCmdSpec>()
+        let i: u64 = 0u64
+        while i < 12u64 {
+            let stage: u8 = if i < 10u64 { 0u8 } else { 1u8 }
+            let script = "touch '$dir/a_$i'; n=$$(ls -1 '$dir'/a_* 2>/dev/null | wc -l); echo \"$$n\" >> '$dir/samples'; sleep 0.06; rm -f '$dir/a_$i'; printf 'ok$i'"
+            specs.push(make_sh_cmd(script, 3000u64, stage))
+            i += 1u64
+        }
+        let outcomes = run_cmds_multiplexed_staged_outcomes_cancel(move specs, .None, stop, |_fast| ())
+        assert outcomes.len() == 12u64
+        let j: u64 = 0u64
+        while j < 12u64 {
+            assert outcomes[j].result.exit_code == 0
+            assert !outcomes[j].result.timed_out
+            assert outcomes[j].result.stdout == "ok$j"
+            j += 1u64
+        }
+        let samples = std.sys.Fs.read_text("$dir/samples") ?? ""
+        let lines = std.text.lines(samples)
+        let max_seen: u64 = 0u64
+        let li: u64 = 0u64
+        while li < lines.len() {
+            let t = lines[li].trim()
+            if !t.is_empty() {
+                let v_opt: Option<u64> = try { std.text.parse_u64(t)? }
+                if v_opt is .Some(v) {
+                    if v > max_seen {
+                        max_seen = v
+                    }
+                }
+            }
+            li += 1u64
+        }
+        assert max_seen >= 2u64
+        assert max_seen <= MAX_CONCURRENT_BATCH_CHILDREN
+    }
+}
+
+@tag("uncached")
+test "run_cmds_multiplexed_cancel aborts running children promptly when stop is set" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let specs = Vec.new<BatchCmdSpec>()
+        specs.push(make_sh_cmd("exec sleep 10", 10_000u64, 0u8))
+        specs.push(make_sh_cmd("exec sleep 10", 10_000u64, 1u8))
+
+        let cancel_elapsed_ms: u64 = 9999u64
+        let job_res: Vec<CmdResult> = Vec.new<CmdResult>()
+        scope {
+            let stop_trigger = fork {
+                let sf = std.sync.Shared.share(stop)
+                defer std.sync.Shared.release_atomic(move sf)
+                std.time.sleep(std.time.millis(80))
+                std.sync.Shared.with(sf, |a| { a.store(true, .SeqCst) })
+            }
+            let t0 = std.sys.Clock.now()
+            job_res = run_cmds_multiplexed_cancel(move specs, stop)
+            cancel_elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+            std.tasks.Task.join_ok(move stop_trigger)
+        }
+        assert job_res.len() == 2u64
+        assert job_res[0].timed_out && job_res[0].exit_code == 124
+        assert job_res[1].timed_out && job_res[1].exit_code == 124
+        assert cancel_elapsed_ms < 500u64
+    }
+}
+
+@tag("uncached")
+test "M2 probe_warm_peers_multiplexed_cancel overlaps silent timeouts and reads mock ADB replies" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16) catch {
+            _ => {
+                assert false
+                return ()
+            }
+        }
+        let l1 = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) catch { _ => { assert false; return () } }
+        defer std.sys.Net.close_quiet(move l1)
+        let l2 = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) catch { _ => { assert false; return () } }
+        defer std.sys.Net.close_quiet(move l2)
+        let l3 = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) catch { _ => { assert false; return () } }
+        defer std.sys.Net.close_quiet(move l3)
+        let p1 = std.sys.Net.local_port(l1) catch { _ => { assert false; return () } }
+        let p2 = std.sys.Net.local_port(l2) catch { _ => { assert false; return () } }
+        let p3 = std.sys.Net.local_port(l3) catch { _ => { assert false; return () } }
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let silent_targets: Vec<WarmPeerTarget> = [
+            WarmPeerTarget { peer_idx: 0u64, port: p1, timeout_ms: 250u64 },
+            WarmPeerTarget { peer_idx: 1u64, port: p2, timeout_ms: 250u64 },
+            WarmPeerTarget { peer_idx: 2u64, port: p3, timeout_ms: 250u64 },
+        ]
+        let t0 = std.sys.Clock.now()
+        let sres = probe_warm_peers_multiplexed_cancel(silent_targets.view_of(), stop)
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert sres.len() == 3u64
+        assert sres[0].adb_body.is_none() && sres[1].adb_body.is_none() && sres[2].adb_body.is_none()
+        assert elapsed_ms < 600u64
+
+        // Responding mock ADB server for Phase A (devices-l) and Phase B (mdns:services).
+        let mock_l = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) catch { _ => { assert false; return () } }
+        defer std.sys.Net.close_quiet(move mock_l)
+        let mock_port = std.sys.Net.local_port(mock_l) catch { _ => { assert false; return () } }
+        let dev_body = "emulator-5554\tdevice model:Pixel_8\n"
+        let mdns_body = "adb-123\t_adb-tls-connect._tcp.\t192.168.1.9:44444\n"
+        let probed = Vec.new<WarmPeerProbeResult>()
+        scope {
+            let srv = fork {
+                let req_buf = std.bytes.Bytes.with_capacity(128u64)
+                let r1 = make_adb_ok_reply(dev_body)
+                if (try std.sys.Net.accept(mock_l)) is .Ok(c1) {
+                    let _ = try std.sys.Net.recv_upto(c1, mut req_buf, 64u64)
+                    let _ = try std.sys.Net.send(c1, r1)
+                    std.sys.Net.close_quiet(move c1)
+                }
+                req_buf.clear()
+                let r2 = make_adb_ok_reply(mdns_body)
+                if (try std.sys.Net.accept(mock_l)) is .Ok(c2) {
+                    let _ = try std.sys.Net.recv_upto(c2, mut req_buf, 64u64)
+                    let _ = try std.sys.Net.send(c2, r2)
+                    std.sys.Net.close_quiet(move c2)
+                }
+            }
+            let live_targets: Vec<WarmPeerTarget> = [
+                WarmPeerTarget { peer_idx: 7u64, port: mock_port, timeout_ms: 1000u64 },
+            ]
+            probed = probe_warm_peers_multiplexed_cancel(live_targets.view_of(), stop)
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert probed.len() == 1u64
+        assert probed[0].peer_idx == 7u64
+        assert probed[0].adb_body == .Some(dev_body)
+        assert probed[0].mdns_body == .Some(mdns_body)
+    }
+}
+
+priv layer CacheWriteTrackerRunner(writes: std.sync.Shared<std.sync.Atomic<u64>>): Runner {
+    fn run(_p: str, move _a: Vec<str>, _t: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn spawn_detached(_p: str, move _a: Vec<str>) -> u32 fails { ProviderError } { 1u32 }
+    fn run_inherit(_p: str, move _a: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_p: str, move _a: Vec<str>, _o: str, _t: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/tmp/cradle-m3-cache-test") }
+        .None
+    }
+    fn file_exists(_p: str) -> bool { false }
+    fn read_file(_p: str) -> Option<str> { .None }
+    fn list_dir(_p: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_p: str) -> bool { true }
+    fn write_file(_p: str, _c: str) fails { ProviderError } {}
+    fn write_file_bytes(_p: str, move _d: Vec<u8>) fails { ProviderError } {}
+    fn write_private_file_no_clobber(_p: str, _c: str) fails { ProviderError } {}
+    fn random_bytes(n: u64) -> Vec<u8> { Vec.filled(n, 0u8) }
+    fn now_ns() -> u64 { 1_000_000_000u64 }
+    fn lstat_exists(_p: str) -> bool { false }
+    fn lstat_is_regular(_p: str) -> bool { false }
+    fn canonicalize_dir(_p: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_s: str, _d: str) fails { ProviderError } {}
+    fn remove_file_quiet(_p: str) {}
+    fn sleep_ms(_ms: u64) {}
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_s: str, _p: str, _t: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_s: str, _p: str, _t: u64, _m: u64) -> Result<str, str> { .Err("n/a") }
+    fn unix_roundtrip_private(_s: str, _p: str, _t: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("n/a") }
+    fn unix_roundtrip_private_until(_s: str, _p: str, _d: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("n/a") }
+    fn adb_tcp_query(_h: str, _p: u16, _c: str, _t: u64) -> Option<str> { .None }
+    fn list_avd_inis(_d: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_p: str) -> Option<str> { .None }
+    fn write_private_cache(_p: str, _c: str) -> bool {
+        std.sync.Shared.with(writes, |a| { let _ = a.fetch_add(1u64, .SeqCst) })
+        true
+    }
+}
+
+@tag("uncached")
+test "M3 truncated >4 MiB peer iOS stdout is flagged and never overwrites cache" {
+    provide { std.sys.Host } {
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let writes = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move writes)
+
+        let script = "head -c 4300000 /dev/zero | tr '\\0' 'x'; printf '\\n__CRADLE_DEVICECTL__\\nName\\n__CRADLE_DEVICECTL_RC__\\n0\\n'"
+        let specs: Vec<BatchCmdSpec> = [make_sh_cmd(script, 5000u64, 0u8)]
+        let outcomes = run_cmds_multiplexed_staged_outcomes_cancel(move specs, .None, stop, |_fast| ())
+        assert outcomes.len() == 1u64
+        assert outcomes[0].result.exit_code == 0
+        assert outcomes[0].stdout_truncated
+
+        provide { CacheWriteTrackerRunner(writes) } {
+            let probe = parse_peer_ios_cmd_outcome("mac", 5000u64, outcomes[0], stop)
+            assert probe.ios_targets.is_empty()
+            assert !probe.warnings.is_empty()
+            assert std.sync.Shared.with(writes, |a| a.load(.SeqCst)) == 0u64
+        }
+    }
+}
+
+priv layer MockFallbackSharedRunner(
+    mid_seen: std.sync.Shared<std.sync.Atomic<bool>>,
+    mock_saw_mid: std.sync.Shared<std.sync.Atomic<bool>>,
+): SharedRunner needs { std.sys.Clock } {
+    fn supports_multiplexed_batch() -> bool { false }
+    fn run(program: str, move args: Vec<str>, _t: u64) -> CmdResult {
+        if program == "adb" {
+            if args.len() >= 1u64 && args[0] == "devices" {
+                return CmdResult { exit_code: 0, stdout: "List of devices attached\nEMU1 device model:Pixel_8\n", stderr: "", timed_out: false, missing: false }
+            }
+            return CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+        }
+        if program == "ssh" {
+            let script = if args.len() > 0u64 { args[args.len() - 1u64] } else { "" }
+            if script.contains("__CRADLE_DEVICECTL__") {
+                // Block until on_mid executes on the caller thread (bounded 500 ms safety cap).
+                let waits: u64 = 0u64
+                while waits < 50u64 {
+                    if std.sync.Shared.with(mid_seen, |a| a.load(.SeqCst)) {
+                        std.sync.Shared.with(mock_saw_mid, |a| { a.store(true, .SeqCst) })
+                        break
+                    }
+                    std.time.sleep(std.time.millis(10))
+                    waits += 1u64
+                }
+                let ok_ios = "__CRADLE_DEVICECTL__\nName                  Hostname   Identifier                                    State                Model                              Reality  \n-------------------   --------   -------------------------------------------   ------------------   --------------------------------   ---------\nDesk iPad                        00008030-0000000000000001 (UDID)              available (paired)   iPad (9th generation) (iPad12,1)   physical \n__CRADLE_DEVICECTL_RC__\n0\n"
+                return CmdResult { exit_code: 0, stdout: ok_ios, stderr: "", timed_out: false, missing: false }
+            }
+            return CmdResult { exit_code: 0, stdout: "__CRADLE_ADB__\nList of devices attached\n__CRADLE_MDNS__\n", stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "missing", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_p: str, move _a: Vec<str>) -> u32 fails { ProviderError } { 1u32 }
+    fn run_inherit(_p: str, move _a: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_p: str, move _a: Vec<str>, _o: str, _t: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(_k: str) -> Option<str> { .None }
+    fn file_exists(_p: str) -> bool { false }
+    fn read_file(_p: str) -> Option<str> { .None }
+    fn list_dir(_p: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_p: str) -> bool { false }
+    fn write_file(_p: str, _c: str) fails { ProviderError } {}
+    fn write_file_bytes(_p: str, move _d: Vec<u8>) fails { ProviderError } {}
+    fn write_private_file_no_clobber(_p: str, _c: str) fails { ProviderError } {}
+    fn random_bytes(n: u64) -> Vec<u8> { Vec.filled(n, 0u8) }
+    fn now_ns() -> u64 { 1_000_000_000u64 }
+    fn lstat_exists(_p: str) -> bool { false }
+    fn lstat_is_regular(_p: str) -> bool { false }
+    fn canonicalize_dir(_p: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_s: str, _d: str) fails { ProviderError } {}
+    fn remove_file_quiet(_p: str) {}
+    fn sleep_ms(_ms: u64) {}
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip_bounded(_s: str, _p: str, _t: u64, _m: u64) -> Result<str, str> { .Err("n/a") }
+    fn unix_roundtrip_private(_s: str, _p: str, _t: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("n/a") }
+    fn unix_roundtrip_private_until(_s: str, _p: str, _d: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("n/a") }
+    fn adb_tcp_query(_h: str, _p: u16, _c: str, _t: u64) -> Option<str> { .None }
+    fn list_avd_inis(_d: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_p: str) -> Option<str> { .None }
+    fn write_private_cache(_p: str, _c: str) -> bool { false }
+}
+
+@tag("uncached")
+test "M4 discover_all_multiplexed_cancel fallback delivers on_mid while slow iOS probe waits on it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let mid_seen = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move mid_seen)
+        let mock_saw_mid = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move mock_saw_mid)
+
+        let cfg = cradle_core.default_config()
+        cfg.enable_sw = false
+        cfg.peers = ["mac"]
+        let opts = ParallelDiscoveryOptions { fresh: true, emit_mid_batch: true, no_mux: true }
+
+        let mid_targets: u64 = 0u64
+        let final_out = provide { MockFallbackSharedRunner(mid_seen, mock_saw_mid) } {
+            discover_all_multiplexed_cancel(cfg, .None, opts, stop, |move mid_list| {
+                mid_targets = mid_list.targets.len()
+                std.sync.Shared.with(mid_seen, |a| { a.store(true, .SeqCst) })
+            })
+        }
+        assert std.sync.Shared.with(mid_seen, |a| a.load(.SeqCst))
+        assert std.sync.Shared.with(mock_saw_mid, |a| a.load(.SeqCst))
+        assert mid_targets >= 1u64
+        assert final_out.targets.len() >= 2u64
+    }
+}
+
+@tag("uncached")
+test "B1 exited child with 32 KiB stdout and 16 KiB stderr survives slow callback past deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let specs = Vec.new<BatchCmdSpec>()
+        let a0: Vec<str> = ["-c", "echo fast"]
+        let a1: Vec<str> = ["-c", "head -c 32768 /dev/zero | tr '\\0' 'A'; head -c 16384 /dev/zero | tr '\\0' 'E' >&2"]
+        specs.push(BatchCmdSpec { program: "/bin/sh", args: a0, timeout_ms: 2000u64, stage: 0u8 })
+        specs.push(BatchCmdSpec { program: "/bin/sh", args: a1, timeout_ms: 120u64, stage: 1u8 })
+        let outcomes = run_cmds_multiplexed_staged_outcomes_cancel(move specs, .None, stop, |_fast| {
+            std.time.sleep(std.time.millis(200))
+        })
+        assert outcomes.len() == 2u64
+        assert !outcomes[1].result.timed_out
+        assert outcomes[1].result.exit_code == 0
+        assert outcomes[1].result.stdout.len() == 32768u64
+        assert outcomes[1].result.stderr.len() == 16384u64
+    }
+}
+
+@tag("uncached")
+test "M2 warm probe rejects reply arriving after deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16) catch {
+            _ => {
+                assert false
+                return ()
+            }
+        }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return ()
+            }
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return ()
+            }
+        }
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let res_vec = Vec.new<WarmPeerProbeResult>()
+        scope {
+            let srv = fork {
+                if (try std.sys.Net.accept(listener)) is .Ok(fd) {
+                    defer std.sys.Net.close_quiet(move fd)
+                    let req = std.bytes.Bytes.with_capacity(64u64)
+                    let _ = try std.sys.Net.recv_upto(fd, mut req, 64u64)
+                    // Reply after the 100 ms deadline has elapsed.
+                    std.time.sleep(std.time.millis(140))
+                    let reply = make_adb_ok_reply("SER1\tdevice model:Pixel_8\n")
+                    let _ = try std.sys.Net.send(fd, reply)
+                }
+            }
+            let targets = Vec.new<WarmPeerTarget>()
+            targets.push(WarmPeerTarget { peer_idx: 0u64, port, timeout_ms: 100u64 })
+            res_vec = probe_warm_peers_multiplexed_cancel(targets.view_of(), stop)
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert res_vec.len() == 1u64
+        assert res_vec[0].adb_body.is_none()
+        assert res_vec[0].mdns_body.is_none()
+    }
+}
+
+@tag("uncached")
+test "unix_roundtrip_bounded and sys_adb_tcp_query_cancel preserve timeout and cancel without with_timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } {
+        provide { std.sys.Env.Snapshot, Runner.Live } {
+        let tcp_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16) catch {
+            _ => {
+                assert false
+                return ()
+            }
+        }
+        let listener = std.sys.Net.listen(tcp_addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return ()
+            }
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let bound_port = std.sys.Net.local_port(listener) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return ()
+            }
+        }
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let t0 = std.sys.Clock.now()
+        let res = Runner.adb_tcp_query_cancel("127.0.0.1", bound_port, "host:devices-l", 120u64, stop)
+        let tcp_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert res.is_none()
+        assert tcp_ms < 600u64
+
+        let pre_stop = std.sync.Shared.new_atomic(true)
+        defer std.sync.Shared.release_atomic(move pre_stop)
+        assert Runner.adb_tcp_query_cancel("127.0.0.1", bound_port, "host:devices-l", 5000u64, pre_stop).is_none()
+
+        let nonce = "${std.sys.Clock.now()}"
+        let sock_path = "/tmp/cradle-w1-rt-$nonce.sock"
+        let u_listener = std.sys.Unix.listen(sock_path, 4) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return ()
+            }
+        }
+        defer {
+            std.sys.Net.close_quiet(move u_listener)
+            Runner.remove_file_quiet(sock_path)
+        }
+        let t1 = std.sys.Clock.now()
+        let ures = Runner.unix_roundtrip_bounded(sock_path, "ping\n", 120u64, 1024u64)
+        let unix_ms = (std.sys.Clock.now() - t1) / 1_000_000u64
+        match ures {
+            .Err(msg) => assert msg == "Timeout"
+            .Ok(_) => assert false
+        }
+        assert unix_ms < 600u64
+        assert Runner.unix_roundtrip("/tmp/cradle-w1-missing-$nonce.sock", "ping\n", 100u64).is_none()
+        }
+    }
+}

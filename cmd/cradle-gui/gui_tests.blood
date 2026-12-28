@@ -1004,7 +1004,7 @@ priv fn run_startup_discovery_with_shared_runner(
     results: std.sync.Channel<DiscoveryBatch>,
     gen: u64 = 0u64,
     fresh: bool = false,
-) needs { cradle_providers.SharedRunner, cradle_providers.Runner, std.tasks.Tasks, std.os.Libc, std.sys.Clock } {
+) needs { cradle_providers.SharedRunner, cradle_providers.Runner, std.tasks.Tasks, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll } {
     let no_stop = std.sync.Shared.new_atomic(false)
     let wake_ok = std.sync.Shared.new_atomic(false)
     defer std.sync.Shared.release_atomic(move no_stop)
