@@ -1,0 +1,186 @@
+namespace cradle_gui
+
+/// Minimum interval (50 ms) between non-interactive background redraws so macOS
+/// CoreAnimation can reuse Drawable #1 instead of allocating 3 concurrent Retina IOSurfaces.
+pub const BG_PRESENT_MIN_INTERVAL_NS: u64 = 50_000_000u64
+
+@budget(max_heap_allocs: 0)
+priv fn should_defer_bg_present(
+    wants_now: bool,
+    has_user_input: bool,
+    last_present_ns: u64,
+    now_ns: u64,
+) -> bool {
+    if wants_now || has_user_input || last_present_ns == 0u64 {
+        return false
+    }
+    if now_ns < last_present_ns {
+        return false
+    }
+    (now_ns - last_present_ns) < BG_PRESENT_MIN_INTERVAL_NS
+}
+
+@budget(max_heap_allocs: 0)
+pub fn compute_idle_wait_ms_with_bg_due(
+    wants_now: bool,
+    next_deadline_ns: Option<u64>,
+    pending_bg_due_ns: Option<u64>,
+    now_ns: u64,
+    max_idle_ms: u64,
+    wake_state: WakeWatchState = .Ready,
+) -> u64 {
+    let merged_due: Option<u64> = match (next_deadline_ns, pending_bg_due_ns) {
+        (.Some(a), .Some(b)) => .Some(if a < b { a } else { b })
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+    compute_idle_wait_ms(wants_now, merged_due, now_ns, max_idle_ms, wake_state)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn should_animate_startup_springs(
+    discovery_gen: u64,
+    refreshing_remotes: bool,
+    user_interacted: bool,
+) -> bool {
+    !(discovery_gen == 0u64 && refreshing_remotes && !user_interacted)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn is_user_interaction_msg(msg: GuiMsg) -> bool {
+    !(msg is .BeginPoll
+        || msg is .PollWorker
+        || msg is .PollLiveSessions
+        || msg is .PollLivePush
+        || msg is .PollPairQr { .. }
+        || msg is .ReconcileLiveAfterLaunch)
+}
+
+pub struct StagedBackgroundUpdates {
+    pub batches: Vec<DiscoveryBatch>
+    pub pushes: Vec<LiveIpcPush>
+}
+
+pub fn staged_bg_new() -> StagedBackgroundUpdates {
+    StagedBackgroundUpdates {
+        batches: Vec.new<DiscoveryBatch>(),
+        pushes: Vec.new<LiveIpcPush>(),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn staged_bg_has_pending(staged: StagedBackgroundUpdates) -> bool {
+    !staged.batches.is_empty() || !staged.pushes.is_empty()
+}
+
+pub fn stage_background_channels(
+    mut staged: StagedBackgroundUpdates,
+    results: std.sync.Channel<DiscoveryBatch>,
+    live_push: std.sync.Channel<LiveIpcPush>,
+) -> bool {
+    let got_any = false
+    while true {
+        match results.try_recv() {
+            .Ok { value } => {
+                staged.batches.push(move value)
+                got_any = true
+            }
+            .Err { .. } => break
+        }
+    }
+    while true {
+        match live_push.try_recv() {
+            .Ok { value } => {
+                staged.pushes.push(move value)
+                got_any = true
+            }
+            .Err { .. } => break
+        }
+    }
+    got_any
+}
+
+pub fn flush_staged_background_updates(
+    mut state: GuiState,
+    mut staged: StagedBackgroundUpdates,
+) -> bool {
+    let changed = false
+    let batches = std.mem.replace(mut staged.batches, Vec.new<DiscoveryBatch>())
+    let rev_batches = Vec.with_capacity<DiscoveryBatch>(batches.len())
+    while (try batches.pop()) is .Ok(b) {
+        rev_batches.push(move b)
+    }
+    while (try rev_batches.pop()) is .Ok(b) {
+        apply_discovery_batch(mut state, move b)
+        changed = true
+    }
+    let pushes = std.mem.replace(mut staged.pushes, Vec.new<LiveIpcPush>())
+    let rev_pushes = Vec.with_capacity<LiveIpcPush>(pushes.len())
+    while (try pushes.pop()) is .Ok(p) {
+        rev_pushes.push(move p)
+    }
+    while (try rev_pushes.pop()) is .Ok(p) {
+        match p {
+            .Reconcile { .. } => state.live_poll_inflight = false
+            .Stats { .. } => state.live_poll_inflight = false
+            _ => ()
+        }
+        apply_live_ipc_push(mut state, move p)
+        changed = true
+    }
+    changed
+}
+
+pub fn clear_logs_drawer(mut state: GuiState) {
+    state.logs_open = false
+    state.logs_text = ""
+    state.logs_device = ""
+    state.view_cache.log_lines = Vec.new<str>()
+    state.view_cache.logs_header = ""
+}
+
+pub fn compact_sub_rx_tail(mut rx: std.bytes.Bytes, consumed: u64) {
+    if consumed == 0u64 {
+        return ()
+    }
+    let total = rx.len()
+    if consumed >= total {
+        if rx.cap() <= 4096u64 {
+            rx.clear()
+        } else {
+            rx = std.bytes.Bytes.with_capacity(512u64)
+        }
+        return ()
+    }
+    let rem = std.bytes.Bytes.with_capacity(512u64)
+    let raw = rx.view_of()
+    rem.push_bytes(raw[consumed..total])
+    rx = move rem
+}
+
+pub fn new_loading_state_with_initial_list(
+    move config: cradle_core.CradleConfig,
+    move initial: cradle_core.ListOutput,
+    dry_run: bool,
+) -> GuiState {
+    if initial.devices.is_empty() {
+        return new_loading_state(move config, dry_run)
+    }
+    let state = GuiState {
+        config,
+        all_targets: initial.targets,
+        devices: initial.devices,
+        visible_devices: Vec.new<u64>(),
+        live_serials: Vec.new<str>(),
+        live_stats: Map.new<str, cradle_core.HydraulicsLiveStats>(),
+        warnings: initial.warnings,
+        preferred_routes: Map.new<str, str>(),
+        dry_run,
+        loading: false,
+        refreshing_remotes: true,
+    }
+    recompute_visible(mut state)
+    rebuild_view_cache(mut state)
+    state
+}

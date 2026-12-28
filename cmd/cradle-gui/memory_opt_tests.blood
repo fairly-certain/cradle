@@ -1,0 +1,426 @@
+namespace cradle_gui
+
+test "should_defer_bg_present enforces 50ms coalescing window and never stalls interactive or clock anomalies" {
+    let a0 = std.perf.heap_allocs()
+    // Frame 0 (last_present_ns == 0) never defers.
+    assert !should_defer_bg_present(false, false, 0u64, 1_000_000_000u64)
+    // wants_now == true never defers.
+    assert !should_defer_bg_present(true, false, 1_000_000_000u64, 1_010_000_000u64)
+    // has_user_input == true never defers.
+    assert !should_defer_bg_present(false, true, 1_000_000_000u64, 1_010_000_000u64)
+    // Clock going backwards never stalls.
+    assert !should_defer_bg_present(false, false, 2_000_000_000u64, 1_000_000_000u64)
+    // Within 50 ms window defers.
+    assert should_defer_bg_present(false, false, 1_000_000_000u64, 1_000_000_000u64)
+    assert should_defer_bg_present(false, false, 1_000_000_000u64, 1_049_999_999u64)
+    // At or past 50 ms window presents immediately.
+    assert !should_defer_bg_present(false, false, 1_000_000_000u64, 1_050_000_000u64)
+    assert !should_defer_bg_present(false, false, 1_000_000_000u64, 1_200_000_000u64)
+    let a1 = std.perf.heap_allocs()
+    assert a1 == a0
+}
+
+test "compute_idle_wait_ms_with_bg_due picks earliest deadline and honours wants_now" {
+    let a0 = std.perf.heap_allocs()
+    let now = 1_000_000_000u64
+    // Both None -> max_idle_ms
+    assert compute_idle_wait_ms_with_bg_due(false, .None, .None, now, 2000u64) == 2000u64
+    // Only bg due -> exact delta rounded up to ms
+    assert compute_idle_wait_ms_with_bg_due(false, .None, .Some(now + 35_000_000u64), now, 2000u64) == 35u64
+    // bg due earlier than next_deadline_ns
+    assert compute_idle_wait_ms_with_bg_due(false, .Some(now + 200_000_000u64), .Some(now + 40_000_000u64), now, 2000u64) == 40u64
+    // next_deadline_ns earlier than bg due
+    assert compute_idle_wait_ms_with_bg_due(false, .Some(now + 20_000_000u64), .Some(now + 80_000_000u64), now, 2000u64) == 20u64
+    // Overdue bg due -> 1 ms
+    assert compute_idle_wait_ms_with_bg_due(false, .Some(now + 500_000_000u64), .Some(now - 5_000_000u64), now, 2000u64) == 1u64
+    // wants_now -> 16 ms
+    assert compute_idle_wait_ms_with_bg_due(true, .Some(now + 500_000_000u64), .Some(now + 500_000_000u64), now, 2000u64) == 16u64
+    // FallbackPoll clamps max wait to 100 ms when neither deadline is earlier
+    assert compute_idle_wait_ms_with_bg_due(false, .None, .Some(now + 500_000_000u64), now, 2000u64, .FallbackPoll) == 100u64
+    let a1 = std.perf.heap_allocs()
+    assert a1 == a0
+}
+
+test "should_animate_startup_springs disables springs only during un-interacted gen-0 hydration" {
+    let a0 = std.perf.heap_allocs()
+    assert !should_animate_startup_springs(0u64, true, false)
+    assert should_animate_startup_springs(0u64, false, false)
+    assert should_animate_startup_springs(0u64, true, true)
+    assert should_animate_startup_springs(1u64, true, false)
+    assert should_animate_startup_springs(2u64, false, true)
+    let a1 = std.perf.heap_allocs()
+    assert a1 == a0
+}
+
+test "compact_sub_rx_tail reuses steady-state buffer with zero heap allocs and shrinks oversized buffer" {
+    // 1. consumed == 0 leaves contents unchanged
+    let rx0 = std.bytes.Bytes.with_capacity(512u64)
+    rx0.push_bytes(b"hello\nworld")
+    compact_sub_rx_tail(mut rx0, 0u64)
+    assert rx0.len() == 11u64
+    assert (rx0.to_str() ?? "") == "hello\nworld"
+
+    // 2. Full consume when cap <= 4096 clears in place with ZERO heap allocations
+    let rx = std.bytes.Bytes.with_capacity(512u64)
+    rx.push_bytes(b"{\"ev\":\"stats\"}\n")
+    let prev_cap = rx.cap()
+    assert prev_cap <= 4096u64
+    let consumed = rx.len()
+    let a0 = std.perf.heap_allocs()
+    compact_sub_rx_tail(mut rx, consumed)
+    let a1 = std.perf.heap_allocs()
+    assert a1 == a0
+    assert rx.len() == 0u64
+    assert rx.cap() == prev_cap
+
+    // 3. Oversized buffer (> 4096 cap) shrinks back down on full consume
+    let big = std.bytes.Bytes.with_capacity(8192u64)
+    big.push_bytes(b"oversized-line\n")
+    assert big.cap() > 4096u64
+    compact_sub_rx_tail(mut big, big.len())
+    assert big.len() == 0u64
+    assert big.cap() <= 4096u64
+
+    // 4. Partial consume retains exact trailing bytes
+    let part = std.bytes.Bytes.with_capacity(512u64)
+    part.push_bytes(b"first\nsecond")
+    compact_sub_rx_tail(mut part, 6u64)
+    assert part.len() == 6u64
+    assert (part.to_str() ?? "") == "second"
+}
+
+priv fn populate_open_logs_fixture(mut state: GuiState) {
+    state.logs_open = true
+    state.logs_device = "pixel-9"
+    state.logs_text = "line-1\nline-2\nline-3"
+    refresh_logs_cache(mut state)
+    assert state.logs_open
+    assert !state.logs_text.is_empty()
+    assert !state.logs_device.is_empty()
+    assert state.view_cache.log_lines.len() == 3u64
+    assert !state.view_cache.logs_header.is_empty()
+}
+
+priv fn assert_logs_drawer_cleared(state: GuiState) {
+    assert !state.logs_open
+    assert state.logs_text == ""
+    assert state.logs_device == ""
+    assert state.view_cache.log_lines.is_empty()
+    assert state.view_cache.logs_header == ""
+}
+
+test "clear_logs_drawer empties all log fields via ToggleLogs CloseLogs and EscapePressed" {
+    let cmds = ui.Cmds.new<GuiMsg>()
+
+    let s1 = new_loading_state(cradle_core.default_config(), true)
+    populate_open_logs_fixture(mut s1)
+    on_gui_msg(mut s1, .ToggleLogs, mut cmds)
+    assert_logs_drawer_cleared(s1)
+
+    let s2 = new_loading_state(cradle_core.default_config(), true)
+    populate_open_logs_fixture(mut s2)
+    on_gui_msg(mut s2, .CloseLogs, mut cmds)
+    assert_logs_drawer_cleared(s2)
+
+    let s3 = new_loading_state(cradle_core.default_config(), true)
+    populate_open_logs_fixture(mut s3)
+    on_gui_msg(mut s3, .EscapePressed, mut cmds)
+    assert_logs_drawer_cleared(s3)
+}
+
+test "execute_pending LoadLogs does not repopulate logs_text if drawer closed before completion" {
+    provide { FakeGuiRunner } {
+        let cfg = cradle_core.default_config()
+        let discovered = cradle_providers.discover_all_with(cfg)
+        let state = new_gui_state(move cfg, move discovered, Vec.new<str>(), true)
+        let cmds = ui.Cmds.new<GuiMsg>()
+
+        // Open logs to queue LoadLogs + target, then close before execute_pending runs.
+        on_gui_msg(mut state, .ToggleLogs, mut cmds)
+        assert state.pending_op == .LoadLogs
+        assert state.pending_target.is_some()
+        on_gui_msg(mut state, .CloseLogs, mut cmds)
+        assert_logs_drawer_cleared(state)
+
+        execute_pending(mut state)
+        assert_logs_drawer_cleared(state)
+    }
+}
+
+test "new_loading_state_with_initial_list hydrates immediately when non-empty and stays loading when empty" {
+    let empty = cradle_core.ListOutput {
+        devices: Vec.new<cradle_core.Device>(),
+        targets: Vec.new<cradle_core.Target>(),
+        warnings: Vec.new<str>(),
+    }
+    let s_empty = new_loading_state_with_initial_list(cradle_core.default_config(), move empty, true)
+    assert s_empty.loading
+    assert s_empty.refreshing_remotes
+    assert s_empty.devices.is_empty()
+
+    let avd_names: Vec<str> = ["Pixel_Tablet"]
+    let targets = cradle_core.avd_names_to_targets(avd_names.view_of())
+    let cfg = cradle_core.default_config()
+    cradle_core.apply_aliases(mut targets, cfg.aliases)
+    cradle_core.assign_unique_slugs(mut targets)
+    let devices = cradle_core.group_devices(targets.view_of(), cfg.aliases)
+    let initial = cradle_core.ListOutput {
+        devices,
+        targets,
+        warnings: Vec.new<str>(),
+    }
+    let s_init = new_loading_state_with_initial_list(move cfg, move initial, true)
+    assert !s_init.loading
+    assert s_init.refreshing_remotes
+    assert s_init.devices.len() == 1u64
+    assert s_init.visible_devices.len() == 1u64
+    assert !s_init.user_interacted
+}
+
+priv fn make_phone_target(serial: str, name: str) -> cradle_core.Target {
+    cradle_core.Target {
+        name: name.clone(),
+        serial: serial.clone(),
+        platform: "android",
+        location: "local",
+        transport: "usb",
+        state: "ready",
+        owner: "human",
+        model: "Pixel_9",
+        peer: "",
+        capabilities: ["mirror", "shot", "logs"],
+        limitations: Vec.new<str>(),
+    }
+}
+
+priv fn make_tablet_avd_list() -> cradle_core.ListOutput {
+    let avd_names: Vec<str> = ["Pixel_Tablet"]
+    let targets = cradle_core.avd_names_to_targets(avd_names.view_of())
+    let cfg = cradle_core.default_config()
+    cradle_core.apply_aliases(mut targets, cfg.aliases)
+    cradle_core.assign_unique_slugs(mut targets)
+    let devices = cradle_core.group_devices(targets.view_of(), cfg.aliases)
+    cradle_core.ListOutput { devices, targets, warnings: Vec.new<str>() }
+}
+
+priv fn make_phone_plus_tablet_list() -> cradle_core.ListOutput {
+    let targets = Vec.new<cradle_core.Target>()
+    targets.push(make_phone_target("PH01", "Pixel 9"))
+    let avd_names: Vec<str> = ["Pixel_Tablet"]
+    let avds = cradle_core.avd_names_to_targets(avd_names.view_of())
+    let i: u64 = 0u64
+    while i < avds.len() {
+        targets.push(avds[i].clone())
+        i += 1u64
+    }
+    let cfg = cradle_core.default_config()
+    cradle_core.apply_aliases(mut targets, cfg.aliases)
+    cradle_core.assign_unique_slugs(mut targets)
+    let devices = cradle_core.group_devices(targets.view_of(), cfg.aliases)
+    cradle_core.ListOutput { devices, targets, warnings: Vec.new<str>() }
+}
+
+test "startup hydration suppresses springs until final batch or user interaction" {
+    let cfg = cradle_core.default_config()
+    let initial = make_tablet_avd_list()
+    let state = new_loading_state_with_initial_list(move cfg, move initial, true)
+    assert !state.loading
+    assert state.refreshing_remotes
+    assert !state.user_interacted
+    assert state.discovery_gen == 0u64
+
+    let scene = ui.Scene.open<GuiMsg>(initial_scene_capacity(state.devices.len()), 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+    assert !scene.wants_frame_now()
+
+    // Second non-final batch adds a Phone ahead of Tablet (shifts selection row + portrait form factor).
+    let batch2 = make_phone_plus_tablet_list()
+    apply_discovery_batch(mut state, DiscoveryBatch {
+        list: batch2,
+        live_serials: Vec.new<str>(),
+        is_final: false,
+        gen: 0u64,
+    })
+    assert state.refreshing_remotes
+    assert !state.user_interacted
+    assert state.devices.len() == 2u64
+    scene.invalidate()
+    let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+    assert !scene.wants_frame_now()
+
+    // Once user interacts (SelectDevice), springs re-enable and seed at the selected device.
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let id_1 = state.devices[state.visible_devices[1]].id.clone()
+    on_gui_msg(mut state, .SelectDevice { id: id_1 }, mut cmds)
+    assert state.user_interacted
+    scene.invalidate()
+    let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+
+    // Selecting a different device with a different form factor now animates smoothly.
+    let id_0 = state.devices[state.visible_devices[0]].id.clone()
+    on_gui_msg(mut state, .SelectDevice { id: id_0 }, mut cmds)
+    scene.invalidate()
+    let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+    assert scene.wants_frame_now()
+
+    // Also verify final batch disables startup suppression even without user interaction.
+    let s_final = new_loading_state_with_initial_list(cradle_core.default_config(), make_tablet_avd_list(), true)
+    assert !should_animate_startup_springs(s_final.discovery_gen, s_final.refreshing_remotes, s_final.user_interacted)
+    apply_discovery_batch(mut s_final, DiscoveryBatch {
+        list: make_phone_plus_tablet_list(),
+        live_serials: Vec.new<str>(),
+        is_final: true,
+        gen: 0u64,
+    })
+    assert !s_final.refreshing_remotes
+    assert should_animate_startup_springs(s_final.discovery_gen, s_final.refreshing_remotes, s_final.user_interacted)
+}
+
+test "B1 and B2 staged background coalescing keeps displayed and actionable slots consistent" {
+    let results = std.sync.Channel.new<DiscoveryBatch>(4)
+    let live_push = std.sync.Channel.new<LiveIpcPush>(4)
+    defer {
+        std.sync.Channel.release(move results)
+        std.sync.Channel.release(move live_push)
+    }
+
+    let state = new_loading_state_with_initial_list(cradle_core.default_config(), make_tablet_avd_list(), true)
+    let scene = ui.Scene.open<GuiMsg>(initial_scene_capacity(state.devices.len()), 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+    let initial_a11y = scene.a11y_count()
+
+    // Phone arrives 5 ms after Frame 0 and sorts ahead of the displayed Tablet AVD.
+    let _ = results.try_send(DiscoveryBatch {
+        list: make_phone_plus_tablet_list(),
+        live_serials: Vec.new<str>(),
+        is_final: false,
+        gen: 0u64,
+    })
+    let staged = staged_bg_new()
+    assert stage_background_channels(mut staged, results, live_push)
+    assert staged_bg_has_pending(staged)
+    assert should_defer_bg_present(false, false, 1_000_000_000u64, 1_005_000_000u64)
+
+    // B1: QuickLaunch slot 0 during the 50 ms coalescing window MUST target the displayed Tablet AVD, not the unseen Phone.
+    let cmds = ui.Cmds.new<GuiMsg>()
+    on_gui_msg(mut state, .QuickLaunch { slot: 0u64 }, mut cmds)
+    assert state.devices.len() == 1u64
+    assert state.pending_op == .Boot
+    let .Some(chosen) = state.pending_target else {
+        assert false
+        return ()
+    }
+    assert chosen.serial == "Pixel_Tablet"
+
+    // B2: Live relayout before flush matches the displayed state (no stale/mismatched declaration).
+    let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+    assert scene.a11y_count() == initial_a11y
+
+    // Once the 50 ms window elapses (or user input dirties), flushing updates state and scene cleanly.
+    assert !should_defer_bg_present(false, true, 1_000_000_000u64, 1_005_000_000u64)
+    assert flush_staged_background_updates(mut state, mut staged)
+    assert !staged_bg_has_pending(staged)
+    assert state.devices.len() == 2u64
+    assert state.devices[state.visible_devices[0]].title == "Pixel_9"
+    scene.invalidate()
+    let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+    assert scene.a11y_count() > initial_a11y
+}
+
+priv layer FailingLogRunner(calls: std.sync.Shared<std.sync.Atomic<u64>>): cradle_providers.Runner {
+    fn run(_program: str, move _args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        let _ = std.sync.Shared.with(calls, |a| a.fetch_add(1u64, .SeqCst))
+        cradle_providers.CmdResult { exit_code: 1, stdout: "", stderr: "adb logcat failed", timed_out: false, missing: false }
+    }
+    fn spawn_detached(_p: str, move _a: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 1u32 }
+    fn run_inherit(_p: str, move _a: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(_p: str, move _a: Vec<str>, _o: str, _t: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(_k: str) -> Option<str> { .None }
+    fn file_exists(_p: str) -> bool { false }
+    fn read_file(_p: str) -> Option<str> { .None }
+    fn list_dir(_p: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_p: str) -> bool { false }
+    fn write_file(_p: str, _c: str) fails { cradle_providers.ProviderError } {}
+    fn write_file_bytes(_p: str, move _d: Vec<u8>) fails { cradle_providers.ProviderError } {}
+    fn write_private_file_no_clobber(_p: str, _c: str) fails { cradle_providers.ProviderError } {}
+    fn random_bytes(n: u64) -> Vec<u8> { Vec.filled(n, 0u8) }
+    fn now_ns() -> u64 { 1_000_000_000u64 }
+    fn lstat_exists(_p: str) -> bool { false }
+    fn lstat_is_regular(_p: str) -> bool { false }
+    fn canonicalize_dir(_p: str) -> Option<str> { .None }
+    fn move_file_no_clobber(_s: str, _d: str) fails { cradle_providers.ProviderError } {}
+    fn remove_file_quiet(_p: str) {}
+    fn sleep_ms(_ms: u64) {}
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn unix_roundtrip(_s: str, _p: str, _t: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_s: str, _p: str, _t: u64, _m: u64) -> Result<str, str> { .Err("n/a") }
+    fn unix_roundtrip_private(_s: str, _p: str, _t: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("n/a") }
+    fn unix_roundtrip_private_until(_s: str, _p: str, _d: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("n/a") }
+    fn adb_tcp_query(_h: str, _p: u16, _c: str, _t: u64) -> Option<str> { .None }
+    fn list_avd_inis(_d: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_p: str) -> Option<str> { .None }
+    fn write_private_cache(_p: str, _c: str) -> bool { false }
+}
+
+test "M2 log-loading capability and provider errors clear drawer text and closed drawer skips read" {
+    let calls = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move calls)
+
+    // 1. Stopped AVD (lacks "logs" capability -> TargetError): clears "Loading logs..." and header.
+    let state = new_gui_state(cradle_core.default_config(), make_tablet_avd_list(), Vec.new<str>(), false)
+    let cmds = ui.Cmds.new<GuiMsg>()
+    on_gui_msg(mut state, .ToggleLogs, mut cmds)
+    assert state.logs_open
+    assert state.logs_text == "Loading logs..."
+    provide { FailingLogRunner(calls) } {
+        execute_pending(mut state)
+    }
+    assert_logs_drawer_cleared(state)
+    assert !state.action_error.is_empty()
+    assert std.sync.Shared.with(calls, |a| a.load(.SeqCst)) == 0u64
+
+    // 2. Ready phone whose adb logcat fails (-> ProviderError): also clears drawer completely.
+    let s_fail = new_gui_state(cradle_core.default_config(), make_phone_plus_tablet_list(), Vec.new<str>(), false)
+    let cmds_fail = ui.Cmds.new<GuiMsg>()
+    on_gui_msg(mut s_fail, .ToggleLogs, mut cmds_fail)
+    assert s_fail.logs_open
+    assert s_fail.logs_text == "Loading logs..."
+    provide { FailingLogRunner(calls) } {
+        execute_pending(mut s_fail)
+    }
+    assert_logs_drawer_cleared(s_fail)
+    assert !s_fail.action_error.is_empty()
+    assert std.sync.Shared.with(calls, |a| a.load(.SeqCst)) == 1u64
+
+    // 3. Closed drawer before LoadLogs executes skips read_logs completely (zero runner calls).
+    let s2 = new_gui_state(cradle_core.default_config(), make_phone_plus_tablet_list(), Vec.new<str>(), false)
+    let cmds2 = ui.Cmds.new<GuiMsg>()
+    on_gui_msg(mut s2, .ToggleLogs, mut cmds2)
+    on_gui_msg(mut s2, .CloseLogs, mut cmds2)
+    assert !s2.logs_open
+    assert s2.pending_op == .LoadLogs
+    provide { FailingLogRunner(calls) } {
+        execute_pending(mut s2)
+    }
+    assert_logs_drawer_cleared(s2)
+    assert s2.action_error.is_empty()
+    assert std.sync.Shared.with(calls, |a| a.load(.SeqCst)) == 1u64
+}
+
+test "N1 is_user_interaction_msg excludes all background polling messages" {
+    assert !is_user_interaction_msg(.BeginPoll)
+    assert !is_user_interaction_msg(.PollWorker)
+    assert !is_user_interaction_msg(.PollLiveSessions)
+    assert !is_user_interaction_msg(.PollLivePush)
+    assert !is_user_interaction_msg(.PollPairQr { gen: 1u64 })
+    assert !is_user_interaction_msg(.ReconcileLiveAfterLaunch)
+    assert is_user_interaction_msg(.SelectDevice { id: "dev-1" })
+    assert is_user_interaction_msg(.ToggleLogs)
+    assert is_user_interaction_msg(.QuickLaunch { slot: 0u64 })
+}

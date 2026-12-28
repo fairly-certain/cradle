@@ -7,6 +7,7 @@ const WARM_PHASE_CONNECTING: u8 = 0u8
 const WARM_PHASE_SENDING: u8 = 1u8
 const WARM_PHASE_READING: u8 = 2u8
 
+@derive(Copy)
 pub struct WarmPeerTarget {
     pub peer_idx: u64
     pub port: u16
@@ -39,7 +40,7 @@ priv fn close_warm_slot_fd(
     mut poller: std.sys.Poller,
     move fd: std.os.Fd,
 ) needs { std.sys.Net, std.sys.Poll } {
-    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    let _dereg = (try std.sys.Poll.deregister_fd(mut poller, fd.borrow())).is_ok()
     std.sys.Net.close_quiet(move fd)
 }
 

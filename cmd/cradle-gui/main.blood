@@ -584,13 +584,7 @@ priv fn drain_sub_conn(
         }
         i += 1
     }
-    if start > 0 {
-        let rem = std.bytes.Bytes.with_capacity(512)
-        if start < raw.len() {
-            rem.push_bytes(raw[start..raw.len()])
-        }
-        sub.rx = move rem
-    }
+    compact_sub_rx_tail(mut sub.rx, start)
     (alive, emitted_closing, sent_any)
 }
 
@@ -1148,7 +1142,7 @@ priv fn same_str_vec(a: [str], b: [str]) -> bool {
 pub fn run_live_ipc_fallback_worker_with_config(
     live_req: std.sync.Channel<LiveIpcRequest>,
     push_ch: std.sync.Channel<LiveIpcPush>,
-    cfg: LiveIpcConfig,
+    config: LiveIpcConfig,
     wake_fd: i32,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -1183,7 +1177,7 @@ pub fn run_live_ipc_fallback_worker_with_config(
         )
 
         let now_ns = std.sys.Clock.now()
-        if force_reconcile || last_reconcile_ns == 0u64 || now_ns >= last_reconcile_ns.saturating_add(cfg.reconcile_idle_ns) {
+        if force_reconcile || last_reconcile_ns == 0u64 || now_ns >= last_reconcile_ns.saturating_add(config.reconcile_idle_ns) {
             let was_forced = force_reconcile
             force_reconcile = false
             last_reconcile_ns = now_ns
@@ -1233,12 +1227,12 @@ pub fn run_live_ipc_fallback_worker_with_config(
             continue
         }
         let after_ns = std.sys.Clock.now()
-        let until_reconcile = remaining_ns(last_reconcile_ns.saturating_add(cfg.reconcile_idle_ns), after_ns)
-        let base_wait = min_u64(cfg.idle_wait_ns, until_reconcile)
+        let until_reconcile = remaining_ns(last_reconcile_ns.saturating_add(config.reconcile_idle_ns), after_ns)
+        let base_wait = min_u64(config.idle_wait_ns, until_reconcile)
         let wait_ns = if has_pending_live_pushes(pending_closing.view_of(), pending_sub_push, pending_reconcile_push, pending_mux_push) {
             min_u64(if base_wait == 0u64 { SUB_PENDING_RETRY_WAIT_NS } else { base_wait }, SUB_PENDING_RETRY_WAIT_NS)
         } else {
-            min_u64(base_wait, cfg.poll_timeout_ns)
+            min_u64(base_wait, config.poll_timeout_ns)
         }
         if wait_ns > 0u64 {
             match std.sync.Channel.recv_timeout(live_req, wait_ns) {
@@ -1261,7 +1255,7 @@ pub fn run_live_ipc_fallback_worker_with_config(
 pub fn run_live_ipc_worker_with_config_cancel(
     live_req: std.sync.Channel<LiveIpcRequest>,
     push_ch: std.sync.Channel<LiveIpcPush>,
-    cfg: LiveIpcConfig,
+    config: LiveIpcConfig,
     wake_fd: i32,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -1270,7 +1264,7 @@ pub fn run_live_ipc_worker_with_config_cancel(
     // and emits `LiveIpcPush` transitions without altering the GUI channel or event loop.
     let poller = std.sys.Poll.open() catch {
         std.sys.IoError { .. } => {
-            run_live_ipc_fallback_worker_with_config(live_req, push_ch, cfg, wake_fd, stop, wake_pipe_ok)
+            run_live_ipc_fallback_worker_with_config(live_req, push_ch, config, wake_fd, stop, wake_pipe_ok)
             return ()
         }
     }
@@ -1324,19 +1318,19 @@ pub fn run_live_ipc_worker_with_config_cancel(
 
         // Expire unacknowledged or inactive subscriptions without emitting synthetic .Closing.
         let ack_count: u64 = 0u64
-        let min_deadline_ns = cfg.poll_timeout_ns
+        let min_deadline_ns = config.poll_timeout_ns
         let kept_after_ttl = Vec.new_linear<SubConn>()
         let ttl_subs = std.mem.replace(mut subs, Vec.new_linear<SubConn>())
         ttl_subs.drain_with { move sub =>
-            if is_sub_expired(sub.acknowledged, sub.opened_at_ns, sub.last_event_ns, now_ns, cfg) {
-                retry_after_ns.insert(sub.socket_path.clone(), now_ns.saturating_add(cfg.reconnect_cooldown_ns))
+            if is_sub_expired(sub.acknowledged, sub.opened_at_ns, sub.last_event_ns, now_ns, config) {
+                retry_after_ns.insert(sub.socket_path.clone(), now_ns.saturating_add(config.reconnect_cooldown_ns))
                 pending_reconcile = true
                 close_sub_conn(mut poller, move sub)
             } else {
                 if sub.acknowledged {
                     ack_count += 1u64
                 }
-                let rem = sub_deadline_remaining_ns(sub.acknowledged, sub.opened_at_ns, sub.last_event_ns, now_ns, cfg)
+                let rem = sub_deadline_remaining_ns(sub.acknowledged, sub.opened_at_ns, sub.last_event_ns, now_ns, config)
                 min_deadline_ns = min_u64(min_deadline_ns, rem)
                 kept_after_ttl.push_linear(move sub)
             }
@@ -1348,14 +1342,14 @@ pub fn run_live_ipc_worker_with_config_cancel(
         let kept_mux_ttl = Vec.new_linear<MuxEventSubConn>()
         let ttl_mux_subs = std.mem.replace(mut mux_subs, Vec.new_linear<MuxEventSubConn>())
         ttl_mux_subs.drain_with { move msub =>
-            if !msub.acknowledged && now_ns >= msub.opened_at_ns.saturating_add(cfg.ack_timeout_ns) {
-                mux_retry_after_ns.insert(msub.key.clone(), now_ns.saturating_add(cfg.reconnect_cooldown_ns))
+            if !msub.acknowledged && now_ns >= msub.opened_at_ns.saturating_add(config.ack_timeout_ns) {
+                mux_retry_after_ns.insert(msub.key.clone(), now_ns.saturating_add(config.reconnect_cooldown_ns))
                 close_mux_event_conn(mut poller, move msub)
             } else {
                 if msub.acknowledged {
                     mux_ack_count += 1u64
                 } else {
-                    let rem = remaining_ns(msub.opened_at_ns.saturating_add(cfg.ack_timeout_ns), now_ns)
+                    let rem = remaining_ns(msub.opened_at_ns.saturating_add(config.ack_timeout_ns), now_ns)
                     min_deadline_ns = min_u64(min_deadline_ns, rem)
                 }
                 kept_mux_ttl.push_linear(move msub)
@@ -1394,7 +1388,7 @@ pub fn run_live_ipc_worker_with_config_cancel(
             )
         }
 
-        let interval_ns = if sub_coverage_active { cfg.reconcile_subscribed_ns } else { cfg.reconcile_idle_ns }
+        let interval_ns = if sub_coverage_active { config.reconcile_subscribed_ns } else { config.reconcile_idle_ns }
         if pending_reconcile || last_reconcile_ns == 0u64 || now_ns >= last_reconcile_ns.saturating_add(interval_ns) {
             let was_forced = pending_reconcile
             pending_reconcile = false
@@ -1479,12 +1473,12 @@ pub fn run_live_ipc_worker_with_config_cancel(
                         let _ = retry_after_ns.remove(item.socket_path)
                         let tok = next_token
                         next_token += 1u64
-                        if try_open_sub_conn(mut poller, tok, item.session, item.socket_path, live_req, stop, cfg.send_timeout_ns, mut stop_during_open) is .Some(conn) {
+                        if try_open_sub_conn(mut poller, tok, item.session, item.socket_path, live_req, stop, config.send_timeout_ns, mut stop_during_open) is .Some(conn) {
                             subs.push_linear(move conn)
                         } else if stop_during_open {
                             break
                         } else {
-                            retry_after_ns.insert(item.socket_path.clone(), now_ns.saturating_add(cfg.reconnect_cooldown_ns))
+                            retry_after_ns.insert(item.socket_path.clone(), now_ns.saturating_add(config.reconnect_cooldown_ns))
                         }
                     }
                 }
@@ -1547,14 +1541,14 @@ pub fn run_live_ipc_worker_with_config_cancel(
                                     require_parent_0700,
                                     live_req,
                                     stop,
-                                    cfg.send_timeout_ns,
+                                    config.send_timeout_ns,
                                     mut stop_during_open,
                                 ) is .Some(mconn) {
                                     mux_subs.push_linear(move mconn)
                                 } else if stop_during_open {
                                     break
                                 } else {
-                                    mux_retry_after_ns.insert(mt.key.clone(), now_ns.saturating_add(cfg.reconnect_cooldown_ns))
+                                    mux_retry_after_ns.insert(mt.key.clone(), now_ns.saturating_add(config.reconnect_cooldown_ns))
                                 }
                             }
                         }
@@ -1625,8 +1619,8 @@ pub fn run_live_ipc_worker_with_config_cancel(
                 continue
             }
             let after_ns = std.sys.Clock.now()
-            let until_reconcile = remaining_ns(last_reconcile_ns.saturating_add(cfg.reconcile_idle_ns), after_ns)
-            let base_wait = min_u64(cfg.idle_wait_ns, until_reconcile)
+            let until_reconcile = remaining_ns(last_reconcile_ns.saturating_add(config.reconcile_idle_ns), after_ns)
+            let base_wait = min_u64(config.idle_wait_ns, until_reconcile)
             let any_pending = has_pending_live_pushes(pending_closing.view_of(), pending_sub_push, pending_reconcile_push, pending_mux_push)
                 || pending_mux_stream_push.is_some()
             let wait_ns = if any_pending {
@@ -1704,7 +1698,7 @@ pub fn run_live_ipc_worker_with_config_cancel(
                     }
                     next_subs.push_linear(move sub)
                 } else {
-                    retry_after_ns.insert(sub.socket_path.clone(), drain_now_ns.saturating_add(cfg.reconnect_cooldown_ns))
+                    retry_after_ns.insert(sub.socket_path.clone(), drain_now_ns.saturating_add(config.reconnect_cooldown_ns))
                     if !emitted_closing {
                         // Never emit synthetic .Closing on rejected/legacy/transient disconnects;
                         // force reconcile so filesystem/PID state remains authoritative.
@@ -1756,7 +1750,7 @@ pub fn run_live_ipc_worker_with_config_cancel(
                     }
                     next_mux_subs.push_linear(move msub)
                 } else {
-                    mux_retry_after_ns.insert(msub.key.clone(), drain_now_ns.saturating_add(cfg.reconnect_cooldown_ns))
+                    mux_retry_after_ns.insert(msub.key.clone(), drain_now_ns.saturating_add(config.reconnect_cooldown_ns))
                     close_mux_event_conn(mut poller, move msub)
                 }
             }
@@ -1869,14 +1863,15 @@ priv fn send_discovery_batch(
     false
 }
 
-fn run_startup_discovery_with_shared_runner_cancel(
-    cfg: cradle_core.CradleConfig,
+priv fn run_startup_discovery_with_shared_runner_cancel(
+    config: cradle_core.CradleConfig,
     results: std.sync.Channel<DiscoveryBatch>,
     gen: u64,
     fresh: bool,
     wake_fd: i32,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
+    initial_avd_prefetch: Option<cradle_providers.AvdPrefetch> = .None,
 ) needs { cradle_providers.SharedRunner, cradle_providers.Runner, std.tasks.Tasks, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll } {
     if is_stop_set(stop) {
         return ()
@@ -1884,54 +1879,41 @@ fn run_startup_discovery_with_shared_runner_cancel(
     let prefetched_opt: Option<cradle_providers.PrefetchedLocalAdb> = .None
     let live_mid = Vec.new<str>()
     if gen == 0u64 {
-        // Read zero-spawn local AVD `.ini` files FIRST (< 0.2 ms) so slow ADB never blocks Frame 1.
-        let (avd_list_opt, avd_prefetch) = cradle_providers.discover_local_avd_inis(cfg)
-        if avd_list_opt is .Some(avd_list) {
-            let _ = send_discovery_batch(
-                results,
-                DiscoveryBatch { list: move avd_list, live_serials: Vec.new<str>(), is_final: false, gen: 0u64 },
-                wake_fd,
-                stop,
-                wake_pipe_ok,
-            )
-            if is_stop_set(stop) {
-                return ()
+        let (avd_list_opt, avd_prefetch): (Option<cradle_core.ListOutput>, cradle_providers.AvdPrefetch) = match initial_avd_prefetch {
+            .Some(pf) => (.None, cradle_providers.clone_avd_prefetch(pf))
+            .None => cradle_providers.discover_local_avd_inis(config)
+        }
+        let use_fast_tcp = avd_list_opt.is_some() || (avd_prefetch is .IniFound { .. })
+        if use_fast_tcp {
+            if avd_list_opt is .Some(avd_list) {
+                let _ = send_discovery_batch(
+                    results,
+                    DiscoveryBatch { list: move avd_list, live_serials: Vec.new<str>(), is_final: false, gen: 0u64 },
+                    wake_fd, stop, wake_pipe_ok,
+                )
+                if is_stop_set(stop) { return () }
             }
             // Fast TCP-only local ADB probe (200 ms max, cancellable in 25 ms slices, zero CLI spawn).
-            let (adb_fast_opt, prefetched) = cradle_providers.discover_local_adb_tcp_fast_with_avds_cancel(cfg, avd_prefetch, 200u64, stop)
-            if is_stop_set(stop) {
-                return ()
-            }
-            if std.os.target() is .Linux {
-                live_mid = cradle_providers.active_mirror_serials_cancel(stop)
-            }
+            let (adb_fast_opt, prefetched) = cradle_providers.discover_local_adb_tcp_fast_with_avds_cancel(config, avd_prefetch, 200u64, stop)
+            if is_stop_set(stop) { return () }
+            if std.os.target() is .Linux { live_mid = cradle_providers.active_mirror_serials_cancel(stop) }
             if adb_fast_opt is .Some(adb_list) {
                 let _ = send_discovery_batch(
                     results,
                     DiscoveryBatch { list: move adb_list, live_serials: live_mid.clone(), is_final: false, gen: 0u64 },
-                    wake_fd,
-                    stop,
-                    wake_pipe_ok,
+                    wake_fd, stop, wake_pipe_ok,
                 )
             }
             prefetched_opt = .Some(prefetched)
         } else {
-            if is_stop_set(stop) {
-                return ()
-            }
-            let (local, prefetched) = cradle_providers.discover_local_android_with_avd_prefetch_cancel(cfg, avd_prefetch, stop)
-            if is_stop_set(stop) {
-                return ()
-            }
-            if std.os.target() is .Linux {
-                live_mid = cradle_providers.active_mirror_serials_cancel(stop)
-            }
+            if is_stop_set(stop) { return () }
+            let (local, prefetched) = cradle_providers.discover_local_android_with_avd_prefetch_cancel(config, avd_prefetch, stop)
+            if is_stop_set(stop) { return () }
+            if std.os.target() is .Linux { live_mid = cradle_providers.active_mirror_serials_cancel(stop) }
             let _ = send_discovery_batch(
                 results,
                 DiscoveryBatch { list: move local, live_serials: live_mid.clone(), is_final: false, gen: 0u64 },
-                wake_fd,
-                stop,
-                wake_pipe_ok,
+                wake_fd, stop, wake_pipe_ok,
             )
             prefetched_opt = .Some(prefetched)
         }
@@ -1941,9 +1923,9 @@ fn run_startup_discovery_with_shared_runner_cancel(
     if is_stop_set(stop) {
         return ()
     }
-    let emit_mid = cfg.peers.len() > 0u64 || (std.os.target() is .MacOs)
+    let emit_mid = config.peers.len() > 0u64 || (std.os.target() is .MacOs)
     let opts = cradle_providers.ParallelDiscoveryOptions { fresh, emit_mid_batch: emit_mid }
-    let found = cradle_providers.discover_all_multiplexed_cancel(cfg, prefetched_opt, opts, stop, |move mid_list| {
+    let found = cradle_providers.discover_all_multiplexed_cancel(config, prefetched_opt, opts, stop, |move mid_list| {
         if !is_stop_set(stop) {
             let _ = send_discovery_batch(results, DiscoveryBatch { list: move mid_list, live_serials: live_mid.clone(), is_final: false, gen }, wake_fd, stop, wake_pipe_ok)
         }
@@ -2107,7 +2089,11 @@ pub fn main() -> u8 {
                 std.sys.Net.close_quiet(std.os.from_raw(wake_w_fd))
             }
         }
-        let state = new_loading_state(move cfg, dry_run)
+        let (initial_avd_list_opt, initial_avd_prefetch) = cradle_providers.discover_local_avd_inis(cfg)
+        let state = match move initial_avd_list_opt {
+            .Some(avd_list) => new_loading_state_with_initial_list(move cfg, move avd_list, dry_run)
+            .None => new_loading_state(move cfg, dry_run)
+        }
 
         // Open window while strictly single-threaded; pass clean pre-setenv env to children
         // instead of calling unsetenv after ui.Window.open.
@@ -2139,7 +2125,7 @@ pub fn main() -> u8 {
                 defer std.sync.Shared.release_atomic(move disc_wake_ok)
                 let initial_runner_env = worker_env.clone()
                 provide { cradle_providers.SharedRunner.Worker(worker_env), cradle_providers.Runner.Worker(initial_runner_env) } {
-                    run_startup_discovery_with_shared_runner_cancel(worker_cfg, results, 0u64, false, wake_w_fd, disc_stop, disc_wake_ok)
+                    run_startup_discovery_with_shared_runner_cancel(worker_cfg, results, 0u64, false, wake_w_fd, disc_stop, disc_wake_ok, .Some(cradle_providers.clone_avd_prefetch(initial_avd_prefetch)))
                     while !is_stop_set(disc_stop) {
                         let req_opt: Option<DiscoveryRequest> = try { disc_req.recv()? }
                         let .Some(req) = req_opt else { break }
@@ -2163,58 +2149,64 @@ pub fn main() -> u8 {
 
             let wake_watch: Option<ui.FdWake> = if wake_r_fd >= 0i32 { sh.watch_fd(wake_r_fd, 0u32) } else { .None }
             let wake_watcher_ok = wake_watch.is_some()
-            let scene = ui.Scene.open<GuiMsg>(initial_scene_capacity(8u64), 960.0, 640.0)
-
+            let scene = ui.Scene.open<GuiMsg>(initial_scene_capacity(state.devices.len()), 960.0, 640.0)
             let text = ui.OutlineText {}
             let ev_buf = std.buf.filled<ui.engine.HostEvent>(
                 32u64,
                 ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
             )
             let host_active = false
+            let last_present_ns: u64 = 0u64
+            let staged_bg = staged_bg_new()
+            let user_input_dirty = std.sync.Shared.new_atomic(false)
+            defer std.sync.Shared.release_atomic(move user_input_dirty)
 
             while !scene.quit {
                 // Drain wake pipe BEFORE re-arming & draining channels (eliminates lost-wake race).
+                // Stage background updates without mutating `state` while deferring a redraw so
+                // shortcuts and live resize always see the exact state currently displayed on screen.
                 drain_wake_fd(wake_r_fd)
-                if wake_watch is .Some(w) {
-                    if !w.rearm() {
-                        wake_watcher_ok = false
+                if wake_watch is .Some(w) { if !w.rearm() { wake_watcher_ok = false } }
+                let _ = stage_background_channels(mut staged_bg, results, live_push)
+                let now_ns = ui.WindowHost.now_ns()
+                let has_ui_input = std.sync.Shared.with(user_input_dirty, |a| a.load(.SeqCst))
+                let has_pending_bg = staged_bg_has_pending(staged_bg)
+                let defer_bg = has_pending_bg && should_defer_bg_present(scene.wants_frame_now() || host_active, has_ui_input, last_present_ns, now_ns)
+                if has_pending_bg && !defer_bg {
+                    if flush_staged_background_updates(mut state, mut staged_bg) {
+                        scene.invalidate()
                     }
-                }
-                if drain_background_channels(mut state, results, live_push) {
-                    scene.invalidate()
                 }
                 let step_kind = scene.step_host_with(state, mut sh, |s, mut v| draw_gui(s, mut v))
                 let wants_now = scene.wants_frame_now()
-                if !(step_kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || wants_now || host_active {
+                let will_present = !(step_kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || wants_now || host_active
+                if will_present && staged_bg_has_pending(staged_bg) {
+                    if flush_staged_background_updates(mut state, mut staged_bg) {
+                        scene.invalidate()
+                        step_kind = scene.step_host_with(state, mut sh, |s, mut v| draw_gui(s, mut v))
+                        wants_now = scene.wants_frame_now()
+                    }
+                }
+                if will_present {
                     let _ = sh.present(mut scene, step_kind, wants_now)
+                    last_present_ns = ui.WindowHost.now_ns()
                     host_active = wants_now
+                    std.sync.Shared.with(user_input_dirty, |a| { a.store(false, .SeqCst) })
                 }
-                if scene.quit {
-                    break
-                }
+                if scene.quit { break }
                 let wake_healthy = wake_watcher_ok && std.sync.Shared.with(wake_pipe_ok, |a| a.load(.SeqCst))
                 let wake_state = if wake_healthy { WakeWatchState.Ready } else { WakeWatchState.FallbackPoll }
-                let max_wait = if !wake_healthy && (state.loading || state.refreshing_remotes || state.live_poll_inflight) {
-                    50u64
-                } else {
-                    GUI_MAX_IDLE_WAIT_MS
-                }
-                let wait_ms = compute_idle_wait_ms(
-                    wants_now,
-                    scene.next_deadline_ns(),
-                    ui.WindowHost.now_ns(),
-                    max_wait,
-                    wake_state,
-                )
+                let max_wait = if !wake_healthy && (state.loading || state.refreshing_remotes || state.live_poll_inflight) { 50u64 } else { GUI_MAX_IDLE_WAIT_MS }
+                let pending_bg_due_ns: Option<u64> = if staged_bg_has_pending(staged_bg) { .Some(last_present_ns.saturating_add(BG_PRESENT_MIN_INTERVAL_NS)) } else { .None }
+                let wait_ms = compute_idle_wait_ms_with_bg_due(wants_now, scene.next_deadline_ns(), pending_bg_due_ns, ui.WindowHost.now_ns(), max_wait, wake_state)
                 let ev_slice: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
                 let alive = sh.poll_inputs_with(
-                    wait_ms,
-                    mut ev_slice,
-                    mut scene,
-                    mut state,
-                    text,
+                    wait_ms, mut ev_slice, mut scene, mut state, text,
                     |s, mut v| draw_gui(s, mut v),
                     |mut s, move msg, move cmds| {
+                        if is_user_interaction_msg(msg) {
+                            std.sync.Shared.with(user_input_dirty, |a| { a.store(true, .SeqCst) })
+                        }
                         if has_clean_env {
                             provide { cradle_providers.Runner.Worker(main_worker_env) } {
                                 handle_gui_msg_with_workers(mut s, move msg, mut cmds, disc_req, live_req)

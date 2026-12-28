@@ -1120,7 +1120,7 @@ pub fn sys_adb_tcp_query_cancel(
     service_cmd: str,
     timeout_ms: u64,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if sys_adb_tcp_cancelled(stop) || host.is_empty() || port == 0u16 || service_cmd.is_empty() || timeout_ms == 0u64 {
         return .None
     }
@@ -1140,7 +1140,7 @@ priv fn sys_adb_tcp_query(
     port: u16,
     service_cmd: str,
     timeout_ms: u64,
-) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let no_stop = std.sync.Shared.new_atomic(false)
     defer std.sync.Shared.release_atomic(move no_stop)
     sys_adb_tcp_query_cancel(host, port, service_cmd, timeout_ms, no_stop)

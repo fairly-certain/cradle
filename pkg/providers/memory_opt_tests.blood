@@ -1,5 +1,9 @@
 namespace cradle_providers
 
+priv fn pause_test_ms(ms: u64) needs { std.tasks.Tasks } {
+    let _ = try { std.tasks.sleep(std.time.millis(ms.to_i64()))? }
+}
+
 priv fn make_sh_cmd(script: str, timeout_ms: u64, stage: u8) -> BatchCmdSpec {
     let args: Vec<str> = ["-c", script.clone()]
     BatchCmdSpec { program: "sh", args, timeout_ms, stage }
@@ -186,7 +190,7 @@ test "run_cmds_multiplexed_staged_cancel fires on_fast_done before slow command 
 
 @tag("uncached")
 test "B1 slow on_fast_done callback does not falsely time out already-exited stage-1 child" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let stop = std.sync.Shared.new_atomic(false)
         defer std.sync.Shared.release_atomic(move stop)
 
@@ -197,7 +201,7 @@ test "B1 slow on_fast_done callback does not falsely time out already-exited sta
         let fast_fired = false
         let outcomes = run_cmds_multiplexed_staged_outcomes_cancel(move specs, .None, stop, |_cur| {
             fast_fired = true
-            std.time.sleep(std.time.millis(200))
+            pause_test_ms(200u64)
         })
         assert fast_fired
         assert outcomes.len() == 2u64
@@ -358,7 +362,7 @@ test "run_cmds_multiplexed_cancel aborts running children promptly when stop is 
             let stop_trigger = fork {
                 let sf = std.sync.Shared.share(stop)
                 defer std.sync.Shared.release_atomic(move sf)
-                std.time.sleep(std.time.millis(80))
+                pause_test_ms(80u64)
                 std.sync.Shared.with(sf, |a| { a.store(true, .SeqCst) })
             }
             let t0 = std.sys.Clock.now()
@@ -613,7 +617,7 @@ test "B1 exited child with 32 KiB stdout and 16 KiB stderr survives slow callbac
         specs.push(BatchCmdSpec { program: "/bin/sh", args: a0, timeout_ms: 2000u64, stage: 0u8 })
         specs.push(BatchCmdSpec { program: "/bin/sh", args: a1, timeout_ms: 120u64, stage: 1u8 })
         let outcomes = run_cmds_multiplexed_staged_outcomes_cancel(move specs, .None, stop, |_fast| {
-            std.time.sleep(std.time.millis(200))
+            pause_test_ms(200u64)
         })
         assert outcomes.len() == 2u64
         assert !outcomes[1].result.timed_out
@@ -655,7 +659,7 @@ test "M2 warm probe rejects reply arriving after deadline" {
                     let req = std.bytes.Bytes.with_capacity(64u64)
                     let _ = try std.sys.Net.recv_upto(fd, mut req, 64u64)
                     // Reply after the 100 ms deadline has elapsed.
-                    std.time.sleep(std.time.millis(140))
+                    pause_test_ms(140u64)
                     let reply = make_adb_ok_reply("SER1\tdevice model:Pixel_8\n")
                     let _ = try std.sys.Net.send(fd, reply)
                 }
