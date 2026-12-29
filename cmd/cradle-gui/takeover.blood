@@ -105,11 +105,11 @@ pub fn toggle_gui_hold(mut state: GuiState, target: cradle_core.Target) needs { 
             }
         }
         .None => {
-            let pid = cradle_providers.Runner.current_pid()
+            // Use a detached 30-minute TTL hold (pid: 0) so closing cradle-gui does not silently drop the user's hold.
             match cradle_providers.take_over_target(
                 target,
                 "gui",
-                pid,
+                0u32,
                 cradle_core.HOLD_DEFAULT_TTL_SEC,
                 "cradle-gui takeover",
             ) {

@@ -103,6 +103,7 @@ test "cradle-gui ToggleHold toggles Take over and Hand back, renders Held badge 
         assert state.pending_op == .ToggleHold
         execute_pending(mut state)
         assert state.active_holds.len() == 1u64
+        assert state.active_holds[0].pid == 0u32
         assert state.view_cache.devices_vm[0].is_held
         assert state.view_cache.devices_vm[0].hold_inspector_line.contains("Human hold")
         assert state.action_note.contains("Human hold active")
