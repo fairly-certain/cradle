@@ -2061,6 +2061,9 @@ pub fn main() -> u8 {
 
         // Capture env vars on main thread so background workers need no std.sys.Env.
         let worker_env = cradle_providers.capture_worker_env()
+        if has_flag(args.view_of(), "--no-sw-net") {
+            worker_env.cradle_no_sw_net = "1"
+        }
         let worker_cfg = cfg.clone()
 
         let results = std.sync.Channel.new<DiscoveryBatch>(8)

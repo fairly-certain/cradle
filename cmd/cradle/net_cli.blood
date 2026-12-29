@@ -5,21 +5,43 @@ priv fn collect_repeated_flag_values(args: [str], flag: str) -> Result<Vec<str>,
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
+        if a == "--" {
+            break
+        }
         if a == flag {
             if i + 1u64 >= args.len() {
                 return .Err("missing value for $flag")
             }
-            out.push(args[i + 1u64].clone())
+            let val = args[i + 1u64]
+            if val.is_empty() || val.trim().is_empty() || val.starts_with("-") {
+                return .Err("invalid value '$val' for $flag")
+            }
+            out.push(val.clone())
             i += 2u64
             continue
         }
         let prefix = "$flag="
         if a.starts_with(prefix) {
-            out.push(a[prefix.len()..a.len()].clone())
+            let val = a[prefix.len()..a.len()].clone()
+            if val.is_empty() || val.trim().is_empty() || val.starts_with("-") {
+                return .Err("invalid value '$val' for $flag")
+            }
+            out.push(val)
         }
         i += 1u64
     }
     .Ok(out)
+}
+
+priv fn strict_non_flag_value(args: [str], flag: str) -> Result<Option<str>, str> {
+    let vals = collect_repeated_flag_values(args, flag)?
+    if vals.is_empty() {
+        return .Ok(.None)
+    }
+    if vals.len() > 1u64 {
+        return .Err("flag $flag may only be specified once")
+    }
+    .Ok(.Some(vals[0u64].clone()))
 }
 
 priv fn emit_describe_with_network(
@@ -173,25 +195,35 @@ priv fn cmd_net_verify(args: [str], no_sw_net: bool, as_json: bool) -> u8 needs 
         return 2
     }
     let host = pos[1]
-    let expected_profile = match flag_value_strict(args, "--profile") {
+    let expected_profile = match strict_non_flag_value(args, "--profile") {
         .Ok(.Some(v)) => v
         .Ok(.None) => ""
         .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
     }
-    match cradle_providers.sw_net_dns_resolve(host, expected_profile, no_sw_net, cradle_core.SW_NET_ACTION_TIMEOUT_MS) {
+    if !expected_profile.is_empty() && !cradle_core.is_valid_sw_net_id(expected_profile) {
+        emit_error("InvalidArgs", "invalid --profile '$expected_profile'", as_json)
+        return 2
+    }
+    // Always omit profile_id on the wire so sw-netd evaluates real Split-DNS routing!
+    match cradle_providers.sw_net_dns_resolve(host, "", no_sw_net, cradle_core.SW_NET_ACTION_TIMEOUT_MS) {
         .Ok(ans) => {
-            let matched = expected_profile.is_empty() || ans.profile_id == expected_profile
+            let has_answer = !ans.addrs.is_empty() || !ans.synthetic_ip.is_empty()
+            let rcode_ok = ans.rcode == "NOERROR"
+            let profile_ok = expected_profile.is_empty() || ans.profile_id == expected_profile
+            let verified = cradle_core.sw_net_dns_answer_verified(ans, expected_profile)
             if as_json {
                 let w = std.json.Writer.new()
                 w.object { mut w =>
-                    w.field_bool("ok", matched)
+                    w.field_bool("ok", verified)
                     w.field_str("host", host)
                     w.field_str("canonical_qname", ans.canonical_qname)
                     w.field_str("profile_id", ans.profile_id)
                     if !expected_profile.is_empty() {
                         w.field_str("expected_profile", expected_profile)
-                        w.field_bool("matched_profile", matched)
+                        w.field_bool("matched_profile", profile_ok)
                     }
+                    w.field_bool("rcode_ok", rcode_ok)
+                    w.field_bool("has_answer", has_answer)
                     w.field_str("rcode", ans.rcode)
                     w.field_str("synthetic_ip", ans.synthetic_ip)
                     w.field_array("addrs") { mut w =>
@@ -201,10 +233,16 @@ priv fn cmd_net_verify(args: [str], no_sw_net: bool, as_json: bool) -> u8 needs 
                 }
                 write_line(w.finish())
             } else {
-                let status = if matched { "ok" } else { "mismatch" }
+                let status = if verified {
+                    "ok"
+                } else if !profile_ok {
+                    "mismatch"
+                } else {
+                    "failed"
+                }
                 write_line("[$status] ${ans.canonical_qname} profile=${ans.profile_id} rcode=${ans.rcode} addrs=${std.text.join(ans.addrs, ",")} synthetic=${ans.synthetic_ip}")
             }
-            if matched { 0 } else { 1 }
+            if verified { 0 } else { 1 }
         }
         .Err(e) => {
             emit_error(e.kind, e.message, as_json)
@@ -229,24 +267,57 @@ priv fn cmd_net_attach(
         emit_error("InvalidArgs", "usage: cradle net attach <target> --profile ID (--allow-host HOST | --allow-cidr CIDR) ... [--port N] [--ttl-sec N] [--no-proxy] [--route R] [--peer HOST] [--force] [--dry-run] [--json]", as_json)
         return 2
     }
-    let profile_id = match flag_value_strict(args, "--profile") {
+    let profile_id = match strict_non_flag_value(args, "--profile") {
         .Ok(.Some(v)) => v
         .Ok(.None) => { emit_error("InvalidArgs", "missing required flag --profile ID", as_json); return 2 }
         .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+    }
+    if !cradle_core.is_valid_sw_net_id(profile_id) {
+        emit_error("InvalidArgs", "invalid --profile '$profile_id'", as_json)
+        return 2
     }
     let allow_hosts = match collect_repeated_flag_values(args, "--allow-host") {
         .Ok(v) => v
         .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
     }
+    let hi: u64 = 0u64
+    while hi < allow_hosts.len() {
+        if !cradle_core.is_valid_sw_net_host(allow_hosts[hi]) {
+            emit_error("InvalidArgs", "invalid --allow-host '${allow_hosts[hi]}'", as_json)
+            return 2
+        }
+        hi += 1u64
+    }
     let allow_cidrs = match collect_repeated_flag_values(args, "--allow-cidr") {
         .Ok(v) => v
         .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
     }
-    let (device_port, _) = match parse_u32_flag(args, "--port", cradle_core.SW_NET_DEFAULT_DEVICE_PORT, 1u64, 65535u64) {
-        .Ok(p) => p
+    let ci: u64 = 0u64
+    while ci < allow_cidrs.len() {
+        if !cradle_core.is_valid_sw_net_cidr(allow_cidrs[ci]) {
+            emit_error("InvalidArgs", "invalid --allow-cidr '${allow_cidrs[ci]}'", as_json)
+            return 2
+        }
+        ci += 1u64
+    }
+    if allow_hosts.is_empty() && allow_cidrs.is_empty() {
+        emit_error("InvalidArgs", "specify at least one --allow-host or --allow-cidr", as_json)
+        return 2
+    }
+    let device_port: u32 = match strict_non_flag_value(args, "--port") {
+        .Ok(.None) => cradle_core.SW_NET_DEFAULT_DEVICE_PORT
+        .Ok(.Some(raw)) => {
+            let parsed: Option<u64> = try { std.num.parse_u64(raw)? }
+            let .Some(v) = parsed else { emit_error("InvalidArgs", "invalid --port '$raw'", as_json); return 2 }
+            if v == 0u64 || v > 65535u64 {
+                emit_error("InvalidArgs", "--port must be in 1..=65535", as_json)
+                return 2
+            }
+            v.to_u32()
+        }
         .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
     }
-    let ttl_sec: u64 = match flag_value_strict(args, "--ttl-sec") {
+    let ttl_sec: u64 = match strict_non_flag_value(args, "--ttl-sec") {
         .Ok(.None) => cradle_core.SW_NET_DEFAULT_TTL_SEC
         .Ok(.Some(raw)) => {
             let parsed: Option<u64> = try { std.num.parse_u64(raw)? }
@@ -282,6 +353,9 @@ priv fn cmd_net_attach(
                     w.field_bool("ok", true)
                     w.field_bool("dry_run", res.dry_run)
                     w.field_str("target", t.name)
+                    if !res.replacing_uplink_id.is_empty() {
+                        w.field_str("replacing_uplink_id", res.replacing_uplink_id)
+                    }
                     w.field_object("binding") { mut w => cradle_core.write_sw_net_binding_fields(mut w, res.binding) }
                     if !res.planned_actions.is_empty() {
                         w.field_array("planned_actions") { mut w =>
@@ -298,6 +372,9 @@ priv fn cmd_net_attach(
                 while i < res.planned_actions.len() { write_line("  ${res.planned_actions[i]}"); i += 1u64 }
             } else {
                 write_line("attached uplink ${res.binding.uplink_id} (${res.binding.profile_id}) on ${t.name} port ${res.binding.device_port}")
+                if !res.warning.is_empty() {
+                    write_line("warning: ${res.warning}")
+                }
             }
             0
         }
@@ -355,6 +432,9 @@ priv fn cmd_net_detach(
                 while i < res.planned_actions.len() { write_line("  ${res.planned_actions[i]}"); i += 1u64 }
             } else if res.detached {
                 write_line("detached uplink ${res.uplink_id} from ${t.name}")
+                if !res.warning.is_empty() {
+                    write_line("warning: ${res.warning}")
+                }
             } else {
                 write_line("no active uplink binding on ${t.name}")
             }

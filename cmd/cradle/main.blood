@@ -788,6 +788,7 @@ priv fn resolve_mcp_server_config(args: [str], cfg: cradle_core.CradleConfig) ->
         auto_mux,
         shot_dir,
         managed_session_socket,
+        no_sw_net: has_flag(args, "--no-sw-net"),
     })
 }
 
@@ -2060,6 +2061,7 @@ pub fn main() -> u8 {
                 force,
                 dry_run,
                 no_mux,
+                no_sw_net,
             }
             return cmd_replay(cfg, pos[0], route_filter, rp_opts, as_json)
         }

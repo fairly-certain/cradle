@@ -19,6 +19,17 @@ priv fn make_cli_net_target() -> cradle_core.Target {
 priv struct CliNetMockState {
     pub disabled: bool = false
     pub dns_profile: str = "vsware-qa"
+    pub dns_rcode: str = "NOERROR"
+    pub dns_addrs_json: str = "[\"10.0.0.9\"]"
+    pub last_dns_req: str = ""
+}
+
+priv fn cli_str_to_bytes(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out = Vec.with_capacity<u8>(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() { out.push(raw[i]); i += 1u64 }
+    out
 }
 
 priv layer CliNetRunner(st: view std.sync.Shared<std.sync.Mutex<CliNetMockState>>): cradle_providers.Runner {
@@ -28,15 +39,18 @@ priv layer CliNetRunner(st: view std.sync.Shared<std.sync.Mutex<CliNetMockState>
         if key == "SW_NET_SOCKET" { return .Some("/run/somewhere/netd/control.sock") }
         .None
     }
-    fn unix_http_roundtrip_sw_net(_s: str, req: str, _t: u64, _m: u64) -> Result<str, str> {
+    fn unix_http_roundtrip_sw_net(_s: str, req: str, _t: u64, _m: u64) -> Result<Vec<u8>, str> {
         if req.starts_with("GET /v1/status ") {
             let b = "{\"daemon_instance_id\":\"cli-inst\",\"seq\":2,\"policy_rev\":5,\"dns_revision\":1,\"profiles\":[{\"meta\":{\"id\":\"vsware-qa\",\"driver\":\"wireguard\",\"revision\":1},\"state\":\"connected\",\"stats\":{\"rx_bytes\":0,\"tx_bytes\":0,\"rx_packets\":0,\"tx_packets\":0,\"inner_mtu\":1420}}],\"dns_rules\":[],\"uplinks\":[],\"challenges\":[],\"gateway\":{\"enabled\":false,\"state\":\"idle\",\"verification\":\"unverified\"}}"
-            return .Ok("HTTP/1.1 200 OK\r\nContent-Length: ${b.len()}\r\n\r\n$b")
+            return .Ok(cli_str_to_bytes("HTTP/1.1 200 OK\r\nContent-Length: ${b.len()}\r\n\r\n$b"))
         }
         if req.starts_with("POST /v1/dns/resolve ") {
-            let prof = std.sync.Shared.with_mutex(st, |s| s.dns_profile.clone())
-            let b = "{\"canonical_qname\":\"api.qa.example.test.\",\"qtype\":\"A\",\"profile_id\":\"$prof\",\"session_id\":\"s1\",\"rcode\":\"NOERROR\",\"addrs\":[\"10.0.0.9\"],\"effective_ttl_seconds\":60,\"used_tcp\":false,\"from_cache\":false,\"token\":{\"id\":\"t1\",\"profile_id\":\"$prof\",\"session_id\":\"s1\",\"policy_rev\":5,\"canonical_qname\":\"api.qa.example.test.\",\"single_use\":false,\"cached\":false,\"expires_at\":\"2026-01-01T01:00:00Z\"}}"
-            return .Ok("HTTP/1.1 200 OK\r\nContent-Length: ${b.len()}\r\n\r\n$b")
+            let (prof, rcode, addrs) = std.sync.Shared.with_mutex(st, |mut g| {
+                g.last_dns_req = req.clone()
+                (g.dns_profile.clone(), g.dns_rcode.clone(), g.dns_addrs_json.clone())
+            })
+            let b = "{\"canonical_qname\":\"api.qa.example.test.\",\"qtype\":\"A\",\"profile_id\":\"$prof\",\"session_id\":\"s1\",\"rcode\":\"$rcode\",\"addrs\":$addrs,\"effective_ttl_seconds\":60,\"used_tcp\":false,\"from_cache\":false,\"token\":{\"id\":\"t1\",\"profile_id\":\"$prof\",\"session_id\":\"s1\",\"policy_rev\":5,\"canonical_qname\":\"api.qa.example.test.\",\"single_use\":false,\"cached\":false,\"expires_at\":\"2026-01-01T01:00:00Z\"}}"
+            return .Ok(cli_str_to_bytes("HTTP/1.1 200 OK\r\nContent-Length: ${b.len()}\r\n\r\n$b"))
         }
         .Err("ConnectUnavailable")
     }
@@ -70,7 +84,7 @@ priv layer CliNetRunner(st: view std.sync.Shared<std.sync.Mutex<CliNetMockState>
     fn write_private_cache(_p: str, _c: str) -> bool { false }
 }
 
-test "cradle net CLI status, verify, and describe parity" {
+test "cradle net CLI status, unpinned verify, strict flags, MCP --no-sw-net, and describe parity" {
     let st = std.sync.Shared.new_mutex(CliNetMockState {})
     defer std.sync.Shared.release_mutex(move st)
     let cfg = cradle_core.default_config()
@@ -78,6 +92,7 @@ test "cradle net CLI status, verify, and describe parity" {
     let desc = cradle_core.DescribeOutput { target: t.clone(), routes: [], warnings: [] }
 
     provide { CliNetRunner(st) } {
+        // 1. status connected
         provide { std.sys.Stdio.Capture } {
             let rc1 = cmd_net(cfg, ["net", "status", "--json"], "", false, false, false, true, true)
             assert rc1 == 0u8
@@ -85,26 +100,48 @@ test "cradle net CLI status, verify, and describe parity" {
             assert out1.contains("\"available\":true") && out1.contains("\"vsware-qa\"")
         }
 
+        // 2. describe enriched when active
         provide { std.sys.Stdio.Capture } {
             emit_describe_with_network(desc, t, true, false)
             let d1 = std.sys.Stdio.Capture.stdout_text()?
             assert d1.contains("\"network\":") && d1.contains("\"vsware-qa\"")
         }
 
+        // 3. verify does NOT pin profile_id on the wire
         provide { std.sys.Stdio.Capture } {
             let v_ok = cmd_net(cfg, ["net", "verify", "api.qa.example.test", "--profile", "vsware-qa", "--json"], "", false, false, false, true, true)
             assert v_ok == 0u8
             let v_out = std.sys.Stdio.Capture.stdout_text()?
-            assert v_out.contains("\"matched_profile\":true")
+            assert v_out.contains("\"ok\":true") && v_out.contains("\"matched_profile\":true")
         }
+        assert !std.sync.Shared.with_mutex(st, |g| g.last_dns_req.contains("profile_id"))
 
+        // 4. verify fails on wrong profile, NXDOMAIN, or empty answer
         provide { std.sys.Stdio.Capture } {
             let v_bad = cmd_net(cfg, ["net", "verify", "api.qa.example.test", "--profile", "wrong-prof", "--json"], "", false, false, false, true, true)
             assert v_bad == 1u8
-            let v_out = std.sys.Stdio.Capture.stdout_text()?
-            assert v_out.contains("\"matched_profile\":false")
+            assert (std.sys.Stdio.Capture.stdout_text()?).contains("\"matched_profile\":false")
+        }
+        std.sync.Shared.with_mutex(st, |mut g| { g.dns_rcode = "NXDOMAIN" })
+        provide { std.sys.Stdio.Capture } {
+            assert cmd_net(cfg, ["net", "verify", "api.qa.example.test", "--profile", "vsware-qa", "--json"], "", false, false, false, true, true) == 1u8
+            assert (std.sys.Stdio.Capture.stdout_text()?).contains("\"ok\":false")
+        }
+        std.sync.Shared.with_mutex(st, |mut g| { g.dns_rcode = "NOERROR"; g.dns_addrs_json = "[]" })
+        provide { std.sys.Stdio.Capture } {
+            assert cmd_net(cfg, ["net", "verify", "api.qa.example.test", "--profile", "vsware-qa", "--json"], "", false, false, false, true, true) == 1u8
         }
 
+        // 5. Strict repeated flag rejection (--allow-host --no-proxy)
+        provide { std.sys.Stdio.Capture } {
+            assert cmd_net(cfg, ["net", "attach", "SERNET01", "--profile", "vsware-qa", "--allow-host", "--no-proxy", "--json"], "", false, true, false, true, true) == 2u8
+        }
+
+        // 6. resolve_mcp_server_config propagates --no-sw-net
+        let mcp_srv = resolve_mcp_server_config(["mcp", "--no-sw-net"], cfg)
+        assert mcp_srv is .Ok(cradle_providers.McpServerConfig { no_sw_net: true, .. })
+
+        // 7. CRADLE_NO_SW_NET=1 parity
         std.sync.Shared.with_mutex(st, |mut g| { g.disabled = true })
         provide { std.sys.Stdio.Capture } {
             let rc_dis = cmd_net(cfg, ["net", "status", "--json"], "", false, false, false, true, true)
@@ -114,8 +151,7 @@ test "cradle net CLI status, verify, and describe parity" {
         }
         provide { std.sys.Stdio.Capture } {
             emit_describe_with_network(desc, t, true, false)
-            let d_dis = std.sys.Stdio.Capture.stdout_text()?
-            assert !d_dis.contains("\"network\":")
+            assert !(std.sys.Stdio.Capture.stdout_text()?).contains("\"network\":")
         }
     }
 }
