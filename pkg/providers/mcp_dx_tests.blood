@@ -1,0 +1,290 @@
+namespace cradle_providers
+
+priv struct FakeDxState {
+    pub files: Map<str, str> = Map.new<str, str>()
+    pub wall_ms: u64 = 1_700_000_000_000u64
+    pub ui_calls: u64 = 0u64
+    pub peek_calls: u64 = 0u64
+    pub record_calls: u64 = 0u64
+    pub act_calls: u64 = 0u64
+    pub tap_calls: u64 = 0u64
+    pub clip_text: str = "old-secret"
+    pub last_rpc_body: str = ""
+    pub last_v5_op: str = ""
+    pub destroyed_leases: Vec<str> = []
+    pub screen_step: u64 = 0u64
+    pub ui_bodies: Vec<str> = []
+    pub act_bodies: Vec<str> = []
+}
+
+priv fn dx_ui_json(snap_id: str, label: str, ref_id: str) -> str {
+    "{\"ok\":true,\"display_id\":0,\"width\":1080,\"height\":2400,\"truncated\":false,\"snapshot_id\":\"$snap_id\",\"elements\":[{\"ref\":\"$ref_id\",\"class\":\"android.widget.Button\",\"package\":\"com.example.app\",\"text\":\"$label\",\"content_desc\":\"\",\"resource_id\":\"com.example.app:id/btn\",\"bounds\":[10,20,200,80],\"clickable\":true,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false}]}"
+}
+
+priv fn dx_ok_mux_line(payload_json: str) -> Result<str, str> {
+    let b64 = std.enc.base64_str(std.bytes.of_str(payload_json).view_of(), .Standard)
+    .Ok("{\"ok\":true,\"warm\":true,\"mux_hit\":true,\"elapsed_ms\":2,\"payload_b64\":\"$b64\"}\n")
+}
+
+priv layer FakeDxRunner(st: view std.sync.Shared<std.sync.Mutex<FakeDxState>>): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 2u64 && args[0] == "devices" {
+            return CmdResult { exit_code: 0, stdout: "List of devices attached\nSERDX01 device usb:1-1 model:Pixel_7 device:panther transport_id:1\n", stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "missing", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_p: str, move _a: Vec<str>) -> u32 fails { ProviderError } { 0u32 }
+    fn run_inherit(_p: str, move _a: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_p: str, move _a: Vec<str>, _o: str, _t: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "HYDRAULICS_MUX_SOCKET" { return .Some("/dx/mux.sock") }
+        if key == "XDG_RUNTIME_DIR" { return .Some("/dx/xdg") }
+        if key == "CRADLE_ACTIVITY_PATH" { return .Some("/dx/xdg/cradle/agent-activity.json") }
+        .None
+    }
+    fn file_exists(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
+    fn read_file(path: str) -> Option<str> { std.sync.Shared.with_mutex(st, |s| s.files.lookup(path)) }
+    fn list_dir(_p: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_p: str) -> bool { true }
+    fn write_file(path: str, content: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(path.clone(), content.clone()) })
+    }
+    fn write_file_bytes(_p: str, move _d: Vec<u8>) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(path.clone(), content.clone()) })
+    }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0x42u8) }
+    fn now_ns() -> u64 { std.sync.Shared.with_mutex(st, |s| s.wall_ms.saturating_mul(1_000_000u64)) }
+    fn wall_ms() -> u64 { std.sync.Shared.with_mutex(st, |s| s.wall_ms) }
+    fn lstat_exists(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
+    fn lstat_is_regular(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
+    fn canonicalize_dir(path: str) -> Option<str> { .Some(path.clone()) }
+    fn move_file_no_clobber(src: str, dest: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { if s.files.remove(src) is .Some(v) { s.files.insert(dest.clone(), v) } })
+    }
+    fn rename_file_replace(src: str, dest: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { if s.files.remove(src) is .Some(v) { s.files.insert(dest.clone(), v) } })
+    }
+    fn remove_file_quiet(path: str) { std.sync.Shared.with_mutex(st, |mut s| { let _ = s.files.remove(path) }) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { true }
+    fn current_pid() -> u32 { 5150u32 }
+    fn unix_roundtrip(_s: str, _p: str, _t: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_s: str, _p: str, _t: u64, _m: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_s: str, payload: str, _t: u64, _m: u64, _r: bool) -> Result<str, str> {
+        let c = std.json.Cursor.new(payload.trim())
+        let op = match try c.opt_str("op") { .Ok(.Some(v)) => v, _ => "" }
+        if op == "ping" {
+            return .Ok("{\"ok\":true}\n")
+        }
+        if op == "control" {
+            let rj = match try c.opt_str("request_json") { .Ok(.Some(v)) => v, _ => "{}" }
+            std.sync.Shared.with_mutex(st, |mut s| { s.last_v5_op = "control"; s.last_rpc_body = rj.clone() })
+            if rj.contains("\"action\":\"list\"") {
+                return dx_ok_mux_line("{\"ok\":true,\"is_emulator\":false,\"controls\":[{\"name\":\"theme\",\"available\":true},{\"name\":\"clipboard\",\"available\":true}]}")
+            }
+            if rj.contains("\"action\":\"clipboard\"") && rj.contains("\"op\":\"get\"") {
+                let txt = std.sync.Shared.with_mutex(st, |s| s.clip_text.clone())
+                return dx_ok_mux_line("{\"ok\":true,\"text\":\"$txt\"}")
+            }
+            if rj.contains("\"action\":\"clipboard\"") && rj.contains("\"op\":\"set\"") {
+                let next_txt = match try std.json.Cursor.new(rj).opt_str("text") { .Ok(.Some(v)) => v, _ => "" }
+                std.sync.Shared.with_mutex(st, |mut s| { s.clip_text = next_txt })
+                return dx_ok_mux_line("{\"ok\":true,\"action\":\"clipboard\"}")
+            }
+            return dx_ok_mux_line("{\"ok\":true,\"action\":\"theme\"}")
+        }
+        if op == "display_create" {
+            std.sync.Shared.with_mutex(st, |mut s| { s.last_v5_op = "display_create" })
+            return dx_ok_mux_line("{\"ok\":true,\"lease_id\":\"vd-1-s0\",\"display_id\":3,\"owner\":\"cradle-mcp-5150\",\"width\":1080,\"height\":1920,\"dpi\":420}")
+        }
+        if op == "display_list" {
+            return dx_ok_mux_line("{\"ok\":true,\"displays\":[{\"lease_id\":\"vd-1-s0\",\"display_id\":3,\"owner\":\"cradle-mcp-5150\"}]}")
+        }
+        if op == "display_destroy" {
+            let lid = match try c.opt_str("lease_id") { .Ok(.Some(v)) => v, _ => "" }
+            std.sync.Shared.with_mutex(st, |mut s| { s.destroyed_leases.push(lid) })
+            return dx_ok_mux_line("{\"ok\":true,\"destroyed\":true,\"lease_id\":\"vd-1-s0\",\"display_id\":3}")
+        }
+        if op == "trace_capture" {
+            let out_p = match try c.opt_str("out_path") { .Ok(.Some(v)) => v, _ => "" }
+            return dx_ok_mux_line("{\"ok\":true,\"out_path\":\"$out_p\",\"bytes\":1024,\"packets\":4,\"preset\":\"ui\",\"duration_ms\":1000,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}")
+        }
+        if op == "rpc" {
+            let opcode = match try c.opt_u64("opcode") { .Ok(.Some(v)) => v.to_u16(), _ => 0u16 }
+            let body = match try c.opt_str("body_json") { .Ok(.Some(v)) => v, _ => "{}" }
+            std.sync.Shared.with_mutex(st, |mut s| { s.last_rpc_body = body.clone() })
+            if opcode == cradle_core.HYD1_RPC_DEVICE_INFO {
+                return dx_ok_mux_line("{\"ok\":true,\"model\":\"Pixel 7\"}")
+            }
+            if opcode == cradle_core.HYD1_RPC_UI_TREE {
+                let is_peek = body.contains("\"peek\":true")
+                let step = std.sync.Shared.with_mutex(st, |mut s| {
+                    s.ui_calls += 1u64
+                    s.ui_bodies.push(body.clone())
+                    if is_peek { s.peek_calls += 1u64 } else { s.record_calls += 1u64 }
+                    s.screen_step
+                })
+                if body.contains("\"previous_tag\":\"unchanged-tag-01\"") {
+                    return dx_ok_mux_line("{\"ok\":true,\"unchanged\":true,\"tag\":\"unchanged-tag-01\",\"snapshot_id\":\"snap-$step\"}")
+                }
+                let ui = match step {
+                    0u64 => dx_ui_json("snap-1", "Continue", "@e1")
+                    1u64 => dx_ui_json("snap-2", "Confirm", "@e2")
+                    _ => dx_ui_json("snap-3", "Done", "@e3"),
+                }
+                return dx_ok_mux_line(ui)
+            }
+            if opcode == cradle_core.HYD1_RPC_SEMANTIC_ACTION {
+                std.sync.Shared.with_mutex(st, |mut s| {
+                    s.act_calls += 1u64
+                    s.act_bodies.push(body.clone())
+                    s.screen_step += 1u64
+                })
+                return dx_ok_mux_line("{\"ok\":true,\"dispatched\":true}")
+            }
+            if opcode == cradle_core.HYD1_RPC_INPUT {
+                std.sync.Shared.with_mutex(st, |mut s| { s.tap_calls += 1u64 })
+                return dx_ok_mux_line("{\"ok\":true,\"dispatched\":true}")
+            }
+            if opcode == cradle_core.HYD1_RPC_WAIT {
+                return dx_ok_mux_line("{\"ok\":true,\"settled\":true}")
+            }
+        }
+        .Err("ConnectUnavailable")
+    }
+    fn unix_roundtrip_private_until(_s: str, _p: str, _d: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn adb_tcp_query(_h: str, _p: u16, _c: str, _t: u64) -> Option<str> { .None }
+    fn list_avd_inis(_d: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_p: str) -> Option<str> { .None }
+    fn write_private_cache(_p: str, _c: str) -> bool { false }
+}
+
+priv fn dx_srv(allow_control: bool) -> McpServerConfig {
+    McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control,
+        auto_mux: true,
+        shot_dir: "/dx/xdg/cradle/shots",
+    }
+}
+
+test "mcp_dx chained two-action act records snapshot_id and unmet expect returns isError false" {
+    let st = std.sync.Shared.new_mutex(FakeDxState {})
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+    let srv = dx_srv(true)
+
+    provide { FakeDxRunner(st) } {
+        // initialize saves clientInfo.name and returns standalone instructions
+        let .Some(init_r) = handle_mcp_message_guarded(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"Claude Code"}}}"#,
+            srv, reg,
+        ) else { assert false; return () }
+        assert init_r.contains("\"instructions\":\"Cradle drives Android phones") && init_r.contains("Control is enabled.")
+
+        // Initial ui_tree defaults to compact: true on Android and yields snap-1 + @e1 + tag
+        let .Some(u1_env) = handle_mcp_message_guarded(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ui_tree","arguments":{"target":"SERDX01"}}}"#,
+            srv, reg,
+        ) else { assert false; return () }
+        let .Some(u1) = extract_mcp_result_text(u1_env) else { assert false; return () }
+        assert u1.contains("\"snapshot_id\":\"snap-1\"") && u1.contains("\"@e1\"")
+        let tag1 = extract_existing_tag_field(u1)
+        assert !tag1.is_empty()
+        assert std.sync.Shared.with_mutex(st, |s| s.ui_bodies[0].contains("\"compact\":true"))
+
+        // Action 1 using @e1 + snap-1 + tag1 -> post-action MUST record snap-2 (peek: false)!
+        let .Some(a1_env) = handle_mcp_message_guarded(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"SERDX01\",\"action\":\"tap\",\"ref\":\"@e1\",\"snapshot_id\":\"snap-1\",\"if_tag\":\"$tag1\"}}}",
+            srv, reg,
+        ) else { assert false; return () }
+        let .Some(a1) = extract_mcp_result_text(a1_env) else { assert false; return () }
+        assert a1_env.contains("\"isError\":false")
+        assert a1.contains("\"snapshot_id\":\"snap-2\"") && a1.contains("\"@e2\"") && a1.contains("\"changed\":true")
+        let tag2 = extract_existing_tag_field(a1)
+        assert !tag2.is_empty()
+        assert std.sync.Shared.with_mutex(st, |s| s.record_calls) == 2u64
+
+        // Action 2 chains directly from Action 1's @e2 + snap-2 + tag2 with unmet expect -> isError: false, ok: false, dispatched: true!
+        let .Some(a2_env) = handle_mcp_message_guarded(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"SERDX01\",\"action\":\"tap\",\"ref\":\"@e2\",\"snapshot_id\":\"snap-2\",\"if_tag\":\"$tag2\",\"expect\":{\"text\":\"NeverHere\"}}}}",
+            srv, reg,
+        ) else { assert false; return () }
+        let .Some(a2) = extract_mcp_result_text(a2_env) else { assert false; return () }
+        assert a2_env.contains("\"isError\":false")
+        assert a2.contains("\"ok\":false") && a2.contains("\"dispatched\":true") && a2.contains("\"matched\":false")
+        assert a2.contains("\"snapshot_id\":\"snap-3\"")
+
+        // Stale if_tag triggers SnapshotChanged with attached fresh recorded ui + snapshot_id + recovery metadata.
+        let .Some(sc_env) = handle_mcp_message_guarded(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"act","arguments":{"target":"SERDX01","action":"tap","ref":"@e3","if_tag":"0000000000000000"}}}"#,
+            srv, reg,
+        ) else { assert false; return () }
+        let .Some(sc) = extract_mcp_result_text(sc_env) else { assert false; return () }
+        assert sc_env.contains("\"isError\":true") && sc.contains("SnapshotChanged")
+        assert sc.contains("\"dispatched\":false") && sc.contains("\"retry\":\"after_refresh\"")
+        assert sc.contains("\"snapshot_id\":\"snap-3\"") && sc.contains("\"ui\":{")
+
+        // agent-activity.json captured Claude Code activity on SERDX01.
+        let acts = list_recent_agent_activity()
+        assert acts.len() == 1u64
+        assert acts[0].client_name == "Claude Code" && acts[0].serial == "SERDX01"
+    }
+}
+
+test "mcp_dx device_control, virtual_display +dN routing & exit cleanup, capture_trace, and device_info controls" {
+    let st = std.sync.Shared.new_mutex(FakeDxState {})
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+    let ro_srv = dx_srv(false)
+    let rw_srv = dx_srv(true)
+
+    provide { FakeDxRunner(st) } {
+        // device_info includes controls; list_devices includes active displays.
+        let .Some(di_env) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"device_info","arguments":{"target":"SERDX01"}}}"#, ro_srv, reg) else { assert false; return () }
+        assert di_env.contains("controls") && di_env.contains("theme")
+        let .Some(ld_env) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_devices","arguments":{}}}"#, ro_srv, reg) else { assert false; return () }
+        assert ld_env.contains("displays") && ld_env.contains("vd-1-s0")
+
+        // Read-only control works without --allow-control; mutating control blocked.
+        let .Some(cl_ok) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"device_control","arguments":{"target":"SERDX01","action":"clipboard","op":"get"}}}"#, ro_srv, reg) else { assert false; return () }
+        assert cl_ok.contains("\"isError\":false") && cl_ok.contains("old-secret")
+        let .Some(cl_blk) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"device_control","arguments":{"target":"SERDX01","action":"theme","mode":"dark"}}}"#, ro_srv, reg) else { assert false; return () }
+        assert cl_blk.contains("ControlDisabled")
+
+        // clipboard set attaches previous value.
+        let .Some(cs_ok) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"device_control","arguments":{"target":"SERDX01","action":"clipboard","op":"set","text":"new-val"}}}"#, rw_srv, reg) else { assert false; return () }
+        let .Some(cs_txt) = extract_mcp_result_text(cs_ok) else { assert false; return () }
+        assert cs_ok.contains("\"isError\":false") && cs_txt.contains("\"previous\":\"old-secret\"")
+
+        // capture_trace works in read-only mode inside MCP root and rejects escape.
+        let .Some(tr_ok) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"capture_trace","arguments":{"target":"SERDX01","preset":"ui","duration_ms":1000}}}"#, ro_srv, reg) else { assert false; return () }
+        assert tr_ok.contains("\"isError\":false") && tr_ok.contains("sha256")
+        let .Some(tr_esc) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"capture_trace","arguments":{"target":"SERDX01","out_path":"/etc/bad.trace"}}}"#, ro_srv, reg) else { assert false; return () }
+        assert tr_esc.contains("\"isError\":true") && tr_esc.contains("AccessDenied")
+
+        // virtual_display create returns <slug>+d3; tap on +d3 injects display_id:3 + owner; hold on phone blocks +d3.
+        let .Some(vd_ok) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"virtual_display","arguments":{"target":"SERDX01","action":"create"}}}"#, rw_srv, reg) else { assert false; return () }
+        let .Some(vd_txt) = extract_mcp_result_text(vd_ok) else { assert false; return () }
+        assert vd_txt.contains("+d3")
+        let .Some(tap_vd) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"tap","arguments":{"target":"SERDX01+d3","x":50,"y":60}}}"#, rw_srv, reg) else { assert false; return () }
+        assert tap_vd.contains("\"isError\":false")
+        let last_body = std.sync.Shared.with_mutex(st, |s| s.last_rpc_body.clone())
+        assert last_body.contains("\"display_id\":3") && last_body.contains("\"owner\":\"cradle-mcp-5150\"")
+
+        let base_t = guard_test_target("SERDX01", "pixel-7")
+        assert take_over_target(base_t, "gui", 0u32, 600u64, "manual").is_ok()
+        let .Some(vd_held) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"tap","arguments":{"target":"SERDX01+d3","x":50,"y":60}}}"#, rw_srv, reg) else { assert false; return () }
+        assert vd_held.contains("HumanHoldActive")
+
+        // Exit cleanup destroys owned virtual display lease.
+        cleanup_mcp_owned_displays(reg, rw_srv)
+        let destroyed = std.sync.Shared.with_mutex(st, |s| s.destroyed_leases.clone())
+        assert destroyed.len() == 1u64 && destroyed[0] == "vd-1-s0"
+    }
+}

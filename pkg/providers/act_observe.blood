@@ -22,7 +22,7 @@ priv fn recheck_hold_and_session(
         .Err(ProviderError { kind, message }) => return .Err(cradle_core.format_mcp_tool_error(id, kind.code(), message)),
     }
     if hold_opt is .Some(h) {
-        let body = cradle_core.format_guard_error_json(
+        let body = cradle_core.format_guard_error_json_with_recovery(
             .HumanHoldActive,
             "human hold active on '${t.name}' until ${h.expires_ms} (owner: ${h.owner})",
             cur_sess,
@@ -33,7 +33,7 @@ priv fn recheck_hold_and_session(
         return .Err(cradle_core.format_mcp_tool_error_raw(id, body))
     }
     if cur_sess != expected_session {
-        let body = cradle_core.format_guard_error_json(
+        let body = cradle_core.format_guard_error_json_with_recovery(
             .SessionChanged,
             "session changed for '${t.name}': expected $expected_session, current is $cur_sess",
             cur_sess,
@@ -47,11 +47,20 @@ priv fn effective_route_filter(route: str, peer: str) -> str {
     if !route.is_empty() { route.clone() } else { peer.clone() }
 }
 
+priv fn extract_snapshot_id_field(raw_json: str) -> str {
+    let trimmed = raw_json.trim()
+    if !trimmed.starts_with("{") { return "" }
+    let parsed: Option<str> = try { std.json.Cursor.new(trimmed).opt_str("snapshot_id")? ?? "" }
+    parsed ?? ""
+}
+
 priv fn dispatch_tap_for_observe(
     t: cradle_core.Target,
     x: i32,
     y: i32,
     force: bool,
+    display_id: u32,
+    owner: str,
     no_mux: bool,
 ) -> ActDispatchOutcome needs { Runner } {
     try {
@@ -64,11 +73,12 @@ priv fn dispatch_tap_for_observe(
         return .NotDispatched { message: "coordinates must be >= 0 (got $x, $y)" }
     }
     if is_android_target(t) {
-        let tap_body = match cradle_core.build_mux_input_tap_body(x, y) {
+        let raw_tap_body = match cradle_core.build_mux_input_tap_body(x, y) {
             .Ok(b) => b
             .Err(m) => return .NotDispatched { message: m },
         }
-        let try_sub = true
+        let tap_body = cradle_core.inject_v5_rpc_fields(raw_tap_body, display_id, owner, "")
+        let try_sub = display_id == 0u32
         match call_hydraulics_mux_rpc(t, cradle_core.HYD1_RPC_INPUT, tap_body, 5_000u64, 10_000u64, no_mux) {
             .Ok { payload, .. } => {
                 let payload_text = match try std.text.from_utf8_slice(payload.view_of()) {
@@ -87,8 +97,11 @@ priv fn dispatch_tap_for_observe(
                     .None => return .DispatchedFailed { message: "unreadable hydraulics tap reply (dispatch status uncertain)", uncertain: true },
                 }
             }
-            .FallbackToSubprocess => ()
-            .FallbackToAdb { .. } => try_sub = false
+            .FallbackToSubprocess => if display_id > 0u32 { return .NotDispatched { message: "hydraulics-mux is required for virtual display $display_id" } }
+            .FallbackToAdb { message, .. } => {
+                if display_id > 0u32 { return .NotDispatched { message } }
+                try_sub = false
+            }
             .PreDispatchErr { message, .. } => return .NotDispatched { message },
             .PostDispatchErr { message, .. } => return .DispatchedFailed { message, uncertain: true },
         }
@@ -145,6 +158,8 @@ priv fn dispatch_tap_for_observe(
 priv fn dispatch_semantic_for_observe(
     t: cradle_core.Target,
     options: cradle_core.ActAndObserveOptions,
+    display_id: u32,
+    owner: str,
     no_mux: bool,
 ) -> ActDispatchOutcome needs { Runner } {
     let act_opts = cradle_core.ActOptions {
@@ -175,10 +190,11 @@ priv fn dispatch_semantic_for_observe(
         return .NotDispatched { message: "semantic act is only supported on Android targets via hydraulics" }
     }
     let action = cradle_core.normalize_act_action(act_opts.action)
-    let act_body = match cradle_core.build_mux_semantic_action_body(act_opts) {
+    let raw_act_body = match cradle_core.build_mux_semantic_action_body(act_opts) {
         .Ok(b) => b
         .Err(m) => return .NotDispatched { message: m },
     }
+    let act_body = cradle_core.inject_v5_rpc_fields(raw_act_body, display_id, owner, "")
     let act_warm_ms = if action == "scroll-to" { act_opts.max_scrolls.to_u64() * 1_000u64 + 8_000u64 } else { 10_000u64 }
     let act_cold_ms = if action == "scroll-to" { act_warm_ms + 5_000u64 } else { 15_000u64 }
     match call_hydraulics_mux_rpc(t, cradle_core.HYD1_RPC_SEMANTIC_ACTION, act_body, act_warm_ms, act_cold_ms, no_mux) {
@@ -197,7 +213,7 @@ priv fn dispatch_semantic_for_observe(
             }
             return .DispatchedFailed { message: msg, uncertain: reply.dispatched.is_none() }
         }
-        .FallbackToSubprocess => ()
+        .FallbackToSubprocess => if display_id > 0u32 { return .NotDispatched { message: "hydraulics-mux is required for virtual display $display_id" } }
         .FallbackToAdb { message, .. } => return .NotDispatched { message },
         .PreDispatchErr { message, .. } => return .NotDispatched { message },
         .PostDispatchErr { message, .. } => return .DispatchedFailed { message, uncertain: true },
@@ -285,21 +301,28 @@ priv fn run_act_and_observe_standalone(
     options: cradle_core.ActAndObserveOptions,
     srv: McpServerConfig,
     guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+    omit_unchanged_ui: bool = false,
 ) -> str needs { Runner } {
     if !srv.allow_control && !options.dry_run {
-        return cradle_core.format_mcp_tool_error(id, "ControlDisabled", "mutating tool 'act_and_observe' requires --allow-control (or pass dry_run: true)")
+        return cradle_core.format_mcp_tool_error_with_recovery(id, "ControlDisabled", "mutating tool requires --allow-control (or pass dry_run: true)")
     }
     let no_mux = !srv.auto_mux
-    let rf = effective_route_filter(route, peer)
-    let t = match try { resolve_target_local_first(srv.config, target_q, rf, no_mux)? } {
-        .Ok { value } => value
-        .Err { error } => return cradle_core.format_mcp_tool_error(id, error.kind.code(), error.message),
+    let (base_q, display_id) = match cradle_core.parse_virtual_display_target_checked(target_q) {
+        .Ok(p) => p
+        .Err(msg) => return cradle_core.format_mcp_tool_error_with_recovery(id, "InvalidArgs", msg),
     }
-    let key = cradle_core.canonical_hold_key(t)
-    let ticket = acquire_target_fifo_turn(guard_reg, key)
-    defer release_target_fifo_turn(guard_reg, key, ticket)
+    let rf = effective_route_filter(route, peer)
+    let t = match try { resolve_target_local_first(srv.config, base_q, rf, no_mux)? } {
+        .Ok { value } => value
+        .Err { error } => return cradle_core.format_mcp_tool_error_with_recovery(id, error.kind.code(), error.message),
+    }
+    let owner = ensure_mcp_owner_id(guard_reg)
+    record_mcp_activity_from_reg(guard_reg, t, if omit_unchanged_ui { "act" } else { "act_and_observe" })
+    let lock_key = cradle_core.target_display_lock_key(t, display_id)
+    let ticket = acquire_target_fifo_turn(guard_reg, lock_key)
+    defer release_target_fifo_turn(guard_reg, lock_key, ticket)
 
-    let (session, pre_tag, _pre_ui) = match check_mutation_preconditions(id, t, "", options.guard, no_mux, options.dry_run, guard_reg) {
+    let (session, pre_tag, _pre_ui) = match check_mutation_preconditions_v5(id, t, "", options.guard, display_id, owner, no_mux, options.dry_run, guard_reg) {
         .Ok(res) => res
         .Err(err_reply) => return err_reply,
     }
@@ -310,12 +333,11 @@ priv fn run_act_and_observe_standalone(
         return cradle_core.format_mcp_tool_ok(id, dry_json)
     }
     if pre_tag.is_empty() {
-        if read_ui_snapshot_for_guard(t, no_mux) is .Ok(snap) {
+        if read_ui_snapshot_for_guard_v5(t, display_id, owner, no_mux) is .Ok(snap) {
             if cradle_core.is_complete_ui_tree(snap) {
                 pre_tag = resolve_ui_snapshot_tag(snap)
             }
         }
-        // Re-check hold and session immediately after the pre-action UI read and before dispatch.
         if recheck_hold_and_session(id, t, "", session, guard_reg) is .Err(err_reply) {
             return err_reply
         }
@@ -323,15 +345,15 @@ priv fn run_act_and_observe_standalone(
 
     // Dispatch single action ONCE while preserving Hydraulics' exact `dispatched` state.
     let outcome = if options.has_coords {
-        dispatch_tap_for_observe(t, options.x, options.y, options.force, no_mux)
+        dispatch_tap_for_observe(t, options.x, options.y, options.force, display_id, owner, no_mux)
     } else {
-        dispatch_semantic_for_observe(t, options, no_mux)
+        dispatch_semantic_for_observe(t, options, display_id, owner, no_mux)
     }
     let did_dispatch = match outcome {
         .Dispatched { did_dispatch } => did_dispatch
         .NotDispatched { message } => {
             let body = cradle_core.format_act_and_observe_json(cradle_core.ActAndObserveOutput {
-                ok: false, dispatched: false, matched: false, changed: false, session, pre_tag, error: message,
+                ok: false, dispatched: false, matched: false, changed: false, session, pre_tag, error: cradle_core.sanitize_mcp_error_message("BusyOwner", message),
             })
             return cradle_core.format_mcp_tool_error_raw(id, body)
         }
@@ -354,18 +376,23 @@ priv fn run_act_and_observe_standalone(
     let obs_err = ""
     let wopts = if !options.expect.activity.is_empty() {
         cradle_core.WaitOptions { mode: "for", timeout_ms: options.timeout_ms, condition: "present", activity: options.expect.activity.clone(), no_mux }
-    } else if !options.expect.text.is_empty() || !options.expect.resource_id.is_empty() {
+    } else if !options.expect.text.is_empty() || !options.expect.text_contains.is_empty() || !options.expect.resource_id.is_empty() || !options.expect.desc.is_empty() {
         cradle_core.WaitOptions {
             mode: "for",
             timeout_ms: options.timeout_ms,
             condition: "present",
-            selector: cradle_core.SemanticSelector { text_contains: options.expect.text.clone(), resource_id: options.expect.resource_id.clone() },
+            selector: cradle_core.SemanticSelector {
+                text: options.expect.text.clone(),
+                text_contains: options.expect.text_contains.clone(),
+                resource_id: options.expect.resource_id.clone(),
+                content_desc: options.expect.desc.clone(),
+            },
             no_mux,
         }
     } else {
         cradle_core.WaitOptions { mode: "idle", timeout_ms: options.timeout_ms, no_mux }
     }
-    let wait_res: Result<str, str> = try { .Ok(wait_target(t, wopts)?) } catch {
+    let wait_res: Result<str, str> = try { .Ok(wait_target_v5(t, wopts, display_id, owner)?) } catch {
         cradle_core.TargetError { message, .. } => .Err(message)
         ProviderError { message, .. } => .Err(message)
     }
@@ -373,16 +400,26 @@ priv fn run_act_and_observe_standalone(
 
     let post_ui = ""
     let post_tag = ""
+    let post_snap_id = ""
     let matched = false
     let changed = false
     if obs_err.is_empty() {
-        match read_ui_snapshot_for_guard(t, no_mux) {
+        // Recording compact ui_tree read (peek: false) so Hydraulics registers fresh @eN refs & snapshot_id.
+        let snap_res: Result<str, str> = try {
+            let (s, _src) = dump_ui_tree_v5(t, V5UiReadOptions { compact: true, display_id, owner: owner.clone(), no_mux })?
+            .Ok(s)
+        } catch {
+            cradle_core.TargetError { message, .. } => .Err(message)
+            ProviderError { message, .. } => .Err(message)
+        }
+        match snap_res {
             .Ok(snap) => {
                 if !cradle_core.is_complete_ui_tree(snap) {
                     obs_err = "post-action UI snapshot is empty, malformed, or truncated"
                 } else {
                     post_ui = snap.clone()
                     post_tag = resolve_ui_snapshot_tag(snap)
+                    post_snap_id = extract_snapshot_id_field(snap)
                     changed = !pre_tag.is_empty() && !post_tag.is_empty() && post_tag != pre_tag
                     let act_fallback = if !options.expect.activity.is_empty() { extract_activity_from_app_state(t, no_mux) } else { "" }
                     matched = cradle_core.ui_matches_expect(snap, options.expect, act_fallback)
@@ -398,7 +435,7 @@ priv fn run_act_and_observe_standalone(
             let ts = Runner.now_ns()
             let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
             let dest = join_canonical_child(root, cradle_core.format_mcp_default_shot_filename(t.name, ts, rand_hex, "png"))
-            let _ = capture_screenshot_detailed(t, dest, cradle_core.ShotOptions { no_mux })?
+            let _ = capture_screenshot_v5(t, dest, cradle_core.ShotOptions { no_mux }, display_id, owner)?
             .Ok(dest)
         } catch {
             cradle_core.TargetError { message, .. } => .Err(message)
@@ -409,11 +446,17 @@ priv fn run_act_and_observe_standalone(
             .Err(msg) => obs_err = "post-action screenshot failed: $msg",
         }
     }
-    let ok = obs_err.is_empty() && matched
+    let obs_empty = obs_err.is_empty()
+    let ok = obs_empty && matched
     let body = cradle_core.format_act_and_observe_json(cradle_core.ActAndObserveOutput {
-        ok, dispatched: did_dispatch, matched, changed, session, pre_tag, tag: post_tag, ui_json: post_ui, observation_error: obs_err, screenshot_path: shot_path,
+        ok, dispatched: did_dispatch, matched, changed, session, pre_tag, tag: post_tag, snapshot_id: post_snap_id, ui_json: post_ui, omit_unchanged_ui, observation_error: obs_err, screenshot_path: shot_path,
     })
-    if ok { cradle_core.format_mcp_tool_ok(id, body) } else { cradle_core.format_mcp_tool_error_raw(id, body) }
+    // When dispatched with no observation_error, return isError: false even if expect went unmet so models observe instead of repeating the tap.
+    if ok || (did_dispatch && obs_empty) {
+        cradle_core.format_mcp_tool_ok(id, body)
+    } else {
+        cradle_core.format_mcp_tool_error_raw(id, body)
+    }
 }
 
 priv fn managed_info_to_target(info: cradle_core.ManagedSessionInfo) -> cradle_core.Target {
@@ -421,12 +464,13 @@ priv fn managed_info_to_target(info: cradle_core.ManagedSessionInfo) -> cradle_c
     out.targets[0].clone()
 }
 
-priv fn validate_fleet_replay_preflight(
+priv fn validate_fleet_replay_preflight_with_pins(
     op: str,
     flow_file: str,
     flow_json: str,
     dry_run: bool,
     force: bool,
+    has_explicit_session_pins: bool,
     srv: McpServerConfig,
 ) -> Result<(), (str, str)> needs { Runner } {
     if cradle_core.is_mutating_fleet_op(op) && !dry_run && !srv.allow_control {
@@ -456,8 +500,8 @@ priv fn validate_fleet_replay_preflight(
         if !srv.allow_control {
             return .Err(("ControlDisabled", "mutating tool 'fleet_run' requires --allow-control (or pass dry_run: true)"))
         }
-        if !force {
-            return .Err(("ControlDisabled", "mutating fleet operations require --force"))
+        if !force && !has_explicit_session_pins {
+            return .Err(("ControlDisabled", "mutating fleet replay requires explicit 'sessions' pins from preflight: true"))
         }
     }
     .Ok(())
@@ -496,11 +540,11 @@ priv fn prepare_fleet_options(
                     .Ok(s) => s
                     .Err(msg) => return .Err(cradle_core.format_mcp_tool_error(id, "ExecFailed", msg)),
                 }
-                if summary.has_mutations && !force {
-                    return .Err(cradle_core.format_mcp_tool_error(
+                if summary.has_mutations && !force && sessions.is_empty() {
+                    return .Err(cradle_core.format_mcp_tool_error_with_recovery(
                         id,
                         "ControlDisabled",
-                        "mutating fleet operations require --force",
+                        "mutating fleet replay requires explicit 'sessions' pins from preflight: true",
                     ))
                 }
             }

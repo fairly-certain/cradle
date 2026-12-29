@@ -274,10 +274,11 @@ test "guard Trial 3 lifecycle: hold blocks mutations while passive reads succeed
         assert tag1.len() == 16u64
 
         // 3. Human takes over -> atomic rename_file_replace persists holds.json.
+        let pre_renames = std.sync.Shared.with_mutex(st, |s| s.rename_calls)
         let t1 = guard_test_target("SERGUARD01", "pixel-9")
         let hold_res = take_over_target(t1, "cli", 0u32, 1800u64, "manual check")
         assert hold_res.is_ok()
-        assert std.sync.Shared.with_mutex(st, |s| s.rename_calls) == 1u64
+        assert std.sync.Shared.with_mutex(st, |s| s.rename_calls) == pre_renames + 1u64
 
         // 4. Agent mutation rejected with HumanHoldActive (0 mutations!).
         let blocked = handle_mcp_message_guarded("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"SERGUARD01\",\"x\":10,\"y\":20,\"session\":1}}}", srv, reg)

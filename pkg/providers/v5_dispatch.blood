@@ -1,0 +1,411 @@
+namespace cradle_providers
+
+priv fn validate_display_mux_ok_bytes(payload: [u8]) fails { ProviderError } {
+    if payload.is_empty() {
+        return ()
+    }
+    let json = match cradle_core.validate_mux_json_object_payload(payload) {
+        .Ok(s) => s
+        .Err(msg) => fail err_command_failed("hydraulics", 1, msg)
+    }
+    let ok_val: Option<bool> = try {
+        let c = std.json.Cursor.new(json)
+        match c.get_field("ok")? {
+            .Some(fc) => if fc.kind()? == .Bool { fc.as_bool()? } else { false }
+            .None => true
+        }
+    }
+    if ok_val != .Some(true) {
+        let msg = match cradle_core.parse_hydraulics_structured_rpc_reply(json) {
+            .Some(reply) => err_message_from_reply(reply, "hydraulics RPC returned ok=false")
+            .None => "hydraulics RPC returned ok=false"
+        }
+        fail err_command_failed("hydraulics", 1, msg)
+    }
+}
+
+pub fn wait_target_v5(
+    t: cradle_core.Target,
+    options: cradle_core.WaitOptions,
+    display_id: u32,
+    owner: str,
+) -> str needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    if display_id == 0u32 {
+        return wait_target(t, options)?
+    }
+    let raw_body = match cradle_core.build_mux_wait_body(options) {
+        .Ok(b) => b
+        .Err(msg) => fail err_invalid_args(msg),
+    }
+    let wait_ms = options.timeout_ms.to_u64().saturating_add(3_000u64)
+    let payload = call_display_mux_rpc_checked(
+        t, cradle_core.HYD1_RPC_WAIT, raw_body, display_id, owner, wait_ms, wait_ms + 5_000u64, options.no_mux,
+    )?
+    match cradle_core.validate_mux_json_object_payload(payload.view_of()) {
+        .Ok(s) => s
+        .Err(msg) => fail err_command_failed("hydraulics", 1, msg),
+    }
+}
+
+pub fn capture_screenshot_v5(
+    t: cradle_core.Target,
+    dest_path: str,
+    options: cradle_core.ShotOptions,
+    display_id: u32,
+    owner: str,
+) -> (str, cradle_core.ActionOutput) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    if display_id == 0u32 {
+        return capture_screenshot_detailed(t, dest_path, options)?
+    }
+    cradle_core.check_capability(t, "shot")?
+    let crop_opt: Option<cradle_core.ShotCrop> = if options.crop.is_empty() { .None } else { cradle_core.parse_shot_crop(options.crop) }
+    let raw_body = cradle_core.build_mux_snapshot_body(options.format, options.max_size, crop_opt)
+    let payload = call_display_mux_rpc_checked(
+        t, cradle_core.HYD1_RPC_SNAPSHOT, raw_body, display_id, owner, 5_000u64, 10_000u64, options.no_mux,
+    )?
+    let parsed_snap = match cradle_core.parse_mux_snapshot_payload(payload.view_of()) {
+        .Ok(s) => s
+        .Err(msg) => fail err_command_failed("hydraulics", 1, msg),
+    }
+    let cradle_core.MuxParsedSnapshot { image_bytes, .. } = move parsed_snap
+    Runner.write_file_bytes(dest_path, move image_bytes)?
+    let out = cradle_core.ActionOutput {
+        ok: true,
+        action: "shot",
+        target: cradle_core.format_virtual_display_target(t.name, display_id),
+        command: Vec.new<str>(),
+        message: "captured screenshot to $dest_path",
+    }
+    ("", out)
+}
+
+priv fn dispatch_display_aware_call(
+    id: cradle_core.JsonRpcId,
+    call: cradle_core.McpToolCall,
+    t: cradle_core.Target,
+    display_id: u32,
+    owner: str,
+    srv: McpServerConfig,
+) -> str needs { Runner } {
+    let no_mux = !srv.auto_mux
+    let vname = cradle_core.format_virtual_display_target(t.name, display_id)
+    try {
+        match call {
+            .Tap { x, y, dry_run, .. } => {
+                if dry_run {
+                    return cradle_core.format_mcp_tool_ok(id, std.json.encode(cradle_core.ActionOutput { ok: true, action: "tap", target: vname, command: [], message: "dry run tap ($x, $y) on display $display_id" }))
+                }
+                let body = match cradle_core.build_mux_input_tap_body(x, y) { .Ok(b) => b, .Err(m) => fail err_invalid_args(m) }
+                let payload = call_display_mux_rpc_checked(t, cradle_core.HYD1_RPC_INPUT, body, display_id, owner, 5_000u64, 10_000u64, no_mux)?
+                validate_display_mux_ok_bytes(payload.view_of())?
+                cradle_core.format_mcp_tool_ok(id, std.json.encode(cradle_core.ActionOutput { ok: true, action: "tap", target: vname, command: [], message: "tapped ($x, $y) on display $display_id" }))
+            }
+            .Swipe { x1, y1, x2, y2, duration_ms, dry_run, .. } => {
+                if dry_run {
+                    return cradle_core.format_mcp_tool_ok(id, std.json.encode(cradle_core.ActionOutput { ok: true, action: "swipe", target: vname, command: [], message: "dry run swipe on display $display_id" }))
+                }
+                let body = match cradle_core.build_mux_input_swipe_body(x1, y1, x2, y2, duration_ms) { .Ok(b) => b, .Err(m) => fail err_invalid_args(m) }
+                let payload = call_display_mux_rpc_checked(t, cradle_core.HYD1_RPC_INPUT, body, display_id, owner, 8_000u64, 12_000u64, no_mux)?
+                validate_display_mux_ok_bytes(payload.view_of())?
+                cradle_core.format_mcp_tool_ok(id, std.json.encode(cradle_core.ActionOutput { ok: true, action: "swipe", target: vname, command: [], message: "swiped on display $display_id" }))
+            }
+            .TypeText { text, dry_run, .. } => {
+                if dry_run {
+                    return cradle_core.format_mcp_tool_ok(id, std.json.encode(cradle_core.ActionOutput { ok: true, action: "type", target: vname, command: [], message: "dry run type on display $display_id" }))
+                }
+                let body = cradle_core.build_mux_input_text_body(text)
+                let payload = call_display_mux_rpc_checked(t, cradle_core.HYD1_RPC_INPUT, body, display_id, owner, 5_000u64, 10_000u64, no_mux)?
+                validate_display_mux_ok_bytes(payload.view_of())?
+                cradle_core.format_mcp_tool_ok(id, std.json.encode(cradle_core.ActionOutput { ok: true, action: "type", target: vname, command: [], message: "typed text on display $display_id" }))
+            }
+            .PressKey { key, dry_run, .. } => {
+                let .Some(kc) = cradle_core.resolve_android_keycode_for_flow(key) else {
+                    fail err_invalid_args("unknown Android key '$key'")
+                }
+                if dry_run {
+                    return cradle_core.format_mcp_tool_ok(id, std.json.encode(cradle_core.ActionOutput { ok: true, action: "key", target: vname, command: [], message: "dry run key $key on display $display_id" }))
+                }
+                let body = match cradle_core.build_mux_input_key_body(kc) { .Ok(b) => b, .Err(m) => fail err_invalid_args(m) }
+                let payload = call_display_mux_rpc_checked(t, cradle_core.HYD1_RPC_INPUT, body, display_id, owner, 5_000u64, 10_000u64, no_mux)?
+                validate_display_mux_ok_bytes(payload.view_of())?
+                cradle_core.format_mcp_tool_ok(id, std.json.encode(cradle_core.ActionOutput { ok: true, action: "key", target: vname, command: [], message: "pressed key $key on display $display_id" }))
+            }
+            .LaunchApp { package_name, force_stop, dry_run, .. } => {
+                if dry_run {
+                    return cradle_core.format_mcp_tool_ok(id, std.json.encode(cradle_core.ActionOutput { ok: true, action: "launch", target: vname, command: [], message: "dry run launch $package_name on display $display_id" }))
+                }
+                let body = cradle_core.build_mux_launch_app_body(package_name, force_stop)
+                let payload = call_display_mux_rpc_checked(t, cradle_core.HYD1_RPC_LAUNCH_APP, body, display_id, owner, 8_000u64, 12_000u64, no_mux)?
+                validate_display_mux_ok_bytes(payload.view_of())?
+                cradle_core.format_mcp_tool_ok(id, std.json.encode(cradle_core.ActionOutput { ok: true, action: "launch", target: vname, command: [], message: "launched $package_name on display $display_id" }))
+            }
+            .OpenUrl { url, dry_run, .. } => {
+                if dry_run {
+                    return cradle_core.format_mcp_tool_ok(id, std.json.encode(cradle_core.ActionOutput { ok: true, action: "open", target: vname, command: [], message: "dry run open on display $display_id" }))
+                }
+                let body = cradle_core.build_mux_open_url_body(url)
+                let payload = call_display_mux_rpc_checked(t, cradle_core.HYD1_RPC_OPEN_URL, body, display_id, owner, 8_000u64, 12_000u64, no_mux)?
+                validate_display_mux_ok_bytes(payload.view_of())?
+                cradle_core.format_mcp_tool_ok(id, std.json.encode(cradle_core.ActionOutput { ok: true, action: "open", target: vname, command: [], message: "opened url on display $display_id" }))
+            }
+            .Act { options, .. } => {
+                if options.dry_run {
+                    return cradle_core.format_mcp_tool_ok(id, std.json.encode(cradle_core.ActionOutput { ok: true, action: "act", target: vname, command: [], message: "dry run act on display $display_id" }))
+                }
+                let body = match cradle_core.build_mux_semantic_action_body(options) { .Ok(b) => b, .Err(m) => fail err_invalid_args(m) }
+                let payload = call_display_mux_rpc_checked(t, cradle_core.HYD1_RPC_SEMANTIC_ACTION, body, display_id, owner, 10_000u64, 15_000u64, no_mux)?
+                let json = match cradle_core.validate_mux_json_object_payload(payload.view_of()) { .Ok(s) => s, .Err(m) => fail err_command_failed("hydraulics", 1, m) }
+                cradle_core.format_mcp_tool_ok(id, json)
+            }
+            .RunBatch { steps_json, capture_on_error, timeout_ms, dry_run, .. } => {
+                if dry_run {
+                    return cradle_core.format_mcp_tool_ok(id, std.json.encode(cradle_core.ActionOutput { ok: true, action: "batch", target: vname, command: [], message: "dry run batch on display $display_id" }))
+                }
+                let body = match cradle_core.build_mux_batch_body(timeout_ms, capture_on_error, steps_json) { .Ok(b) => b, .Err(m) => fail err_invalid_args(m) }
+                let payload = call_display_mux_rpc_checked(t, cradle_core.HYD1_RPC_BATCH, body, display_id, owner, timeout_ms.to_u64() + 5_000u64, timeout_ms.to_u64() + 10_000u64, no_mux)?
+                let json = match cradle_core.validate_mux_json_object_payload(payload.view_of()) { .Ok(s) => s, .Err(m) => fail err_command_failed("hydraulics", 1, m) }
+                cradle_core.format_mcp_tool_ok(id, json)
+            }
+            .WaitFor { options, .. } => {
+                let eff_opts = normalize_wait_for_options(options, no_mux)
+                let raw = wait_target_v5(t, eff_opts, display_id, owner)?
+                cradle_core.format_mcp_tool_ok(id, raw)
+            }
+            .Screenshot { out_path, options, .. } => {
+                let root = resolve_mcp_shot_dir(srv)?
+                let ext = cradle_core.shot_extension(options.format)
+                let ts = Runner.now_ns()
+                let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(8u64).view_of())
+                let safe_dest = if out_path.is_empty() {
+                    join_canonical_child(root, cradle_core.format_mcp_default_shot_filename(t.name, ts, rand_hex, ext))
+                } else {
+                    match resolve_confined_mcp_path(out_path, "out_path", root) {
+                        .Ok(p) => p
+                        .Err((k, m)) => return cradle_core.format_mcp_tool_error_with_recovery(id, k, m),
+                    }
+                }
+                let (_raw, out) = capture_screenshot_v5(t, safe_dest, cradle_core.ShotOptions { format: options.format.clone(), max_size: options.max_size, crop: options.crop.clone(), no_mux }, display_id, owner)?
+                cradle_core.format_mcp_tool_ok(id, std.json.encode(out))
+            }
+            _ => cradle_core.format_mcp_tool_error_with_recovery(id, "Unsupported", "tool does not support virtual display targeting"),
+        }
+    } catch {
+        cradle_core.TargetError { kind, message } => cradle_core.format_mcp_tool_error_with_recovery(id, kind.code(), message)
+        ProviderError { kind, message } => cradle_core.format_mcp_tool_error_with_recovery(id, kind.code(), message),
+    }
+}
+
+pub fn normalize_wait_for_options(options: cradle_core.WaitOptions, no_mux: bool) -> cradle_core.WaitOptions {
+    if options.condition == "idle" {
+        cradle_core.WaitOptions { mode: "idle", timeout_ms: options.timeout_ms, quiet_ms: options.quiet_ms, no_mux }
+    } else if options.condition == "change" {
+        cradle_core.WaitOptions { mode: "change", timeout_ms: options.timeout_ms, no_mux }
+    } else {
+        cradle_core.WaitOptions {
+            mode: "for",
+            timeout_ms: options.timeout_ms,
+            quiet_ms: options.quiet_ms,
+            condition: options.condition.clone(),
+            activity: options.activity.clone(),
+            selector: options.selector.clone(),
+            no_mux,
+        }
+    }
+}
+
+/// Destroys all virtual display leases created by this MCP server instance on clean exit.
+pub fn cleanup_mcp_owned_displays(
+    guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+    srv: McpServerConfig,
+) needs { Runner } {
+    let leases = std.sync.Shared.with_mutex(guard_reg, |mut reg| {
+        let out = reg.owned_displays.clone()
+        reg.owned_displays = Vec.new<OwnedDisplayLease>()
+        out
+    })
+    let no_mux = !srv.auto_mux
+    let i: u64 = 0u64
+    while i < leases.len() {
+        let l = leases[i]
+        let _res: Result<str, str> = try {
+            .Ok(virtual_display_destroy(l.target, V5DisplayDestroyOptions { lease_id: l.lease_id.clone(), owner: l.owner.clone(), force: false, no_mux })?)
+        } catch {
+            cradle_core.TargetError { .. } => .Err("")
+            ProviderError { .. } => .Err("")
+        }
+        i += 1u64
+    }
+}
+
+priv fn handle_guarded_ui_tree(
+    id: cradle_core.JsonRpcId,
+    target: str,
+    route: str,
+    compact: bool,
+    diff_against: str,
+    previous_tag: str,
+    explicit_compact: bool,
+    srv: McpServerConfig,
+    guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+) -> str needs { Runner } {
+    let no_mux = !srv.auto_mux
+    let (base_q, display_id) = match cradle_core.parse_virtual_display_target_checked(target) {
+        .Ok(p) => p
+        .Err(msg) => return cradle_core.format_mcp_tool_error_with_recovery(id, "InvalidArgs", msg),
+    }
+    let t = match try { resolve_target_local_first(srv.config, base_q, route, no_mux)? } {
+        .Ok { value } => value
+        .Err { error } => return cradle_core.format_mcp_tool_error_with_recovery(id, error.kind.code(), error.message),
+    }
+    let owner = ensure_mcp_owner_id(guard_reg)
+    record_mcp_activity_from_reg(guard_reg, t, "ui_tree")
+    let eff_compact = if !explicit_compact && !is_android_target(t) { false } else { compact }
+    let ui_res: Result<(str, str), str> = try {
+        let safe_diff = if diff_against.is_empty() { "" } else {
+            let root = resolve_mcp_shot_dir(srv)?
+            if diff_against.starts_with("{") {
+                let tp = join_canonical_child(root, ".cradle-ui-diff-${Runner.now_ns()}-${cradle_core.bytes_to_hex_lower(Runner.random_bytes(6u64).view_of())}.json")
+                Runner.write_file(tp, diff_against)?
+                tp
+            } else {
+                match resolve_confined_existing_mcp_file(diff_against, "diff_against", root) {
+                    .Ok(p) => p
+                    .Err((k, m)) => return cradle_core.format_mcp_tool_error_with_recovery(id, k, m),
+                }
+            }
+        }
+        let is_inline = diff_against.starts_with("{")
+        let r = dump_ui_tree_v5(t, V5UiReadOptions { compact: eff_compact, diff_path: safe_diff.clone(), previous_tag: previous_tag.clone(), display_id, owner, no_mux })?
+        if is_inline && !safe_diff.is_empty() { Runner.remove_file_quiet(safe_diff) }
+        .Ok(r)
+    } catch {
+        cradle_core.TargetError { kind, message } => .Err(cradle_core.format_mcp_tool_error_with_recovery(id, kind.code(), message))
+        ProviderError { kind, message } => .Err(cradle_core.format_mcp_tool_error_with_recovery(id, kind.code(), message))
+    }
+    let (payload, source) = match ui_res {
+        .Ok(pair) => pair
+        .Err(e) => return e,
+    }
+    let inner_text = if source == "hydraulics-daemon" && payload.starts_with("{") {
+        payload
+    } else {
+        std.json.encode(McpUiXmlOutput { source, target: cradle_core.format_virtual_display_target(t.name, display_id), xml: payload })
+    }
+    match enrich_ui_tree_body(inner_text, t, "", guard_reg) {
+        .Ok((enriched, _s, _tag)) => cradle_core.format_mcp_tool_ok(id, enriched)
+        .Err(ProviderError { kind, message }) => cradle_core.format_mcp_tool_error_with_recovery(id, kind.code(), message),
+    }
+}
+
+priv fn handle_guarded_virtual_display(
+    id: cradle_core.JsonRpcId,
+    target: str,
+    route: str,
+    options: cradle_core.VirtualDisplayOptions,
+    srv: McpServerConfig,
+    guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+) -> str needs { Runner } {
+    let no_mux = !srv.auto_mux
+    let (base_q, _disp) = match cradle_core.parse_virtual_display_target_checked(target) {
+        .Ok(p) => p
+        .Err(msg) => return cradle_core.format_mcp_tool_error_with_recovery(id, "InvalidArgs", msg),
+    }
+    let t = match try { resolve_target_local_first(srv.config, base_q, route, no_mux)? } {
+        .Ok { value } => value
+        .Err { error } => return cradle_core.format_mcp_tool_error_with_recovery(id, error.kind.code(), error.message),
+    }
+    let owner = ensure_mcp_owner_id(guard_reg)
+    record_mcp_activity_from_reg(guard_reg, t, "virtual_display")
+    if options.action != "list" {
+        if !srv.allow_control {
+            return cradle_core.format_mcp_tool_error_with_recovery(id, "ControlDisabled", "virtual_display '${options.action}' requires --allow-control")
+        }
+        if check_mutation_preconditions(id, t, "", cradle_core.GuardPrecondition {}, no_mux, false, guard_reg) is .Err(err_reply) {
+            return err_reply
+        }
+    }
+    try {
+        match options.action {
+            "list" => cradle_core.format_mcp_tool_ok(id, virtual_display_list(t, no_mux)?),
+            "create" => {
+                let (json, lease_opt) = virtual_display_create(t, owner, options.width, options.height, options.dpi, options.ttl_ms, no_mux)?
+                if lease_opt is .Some(lease) {
+                    std.sync.Shared.with_mutex(guard_reg, |mut reg| { reg.owned_displays.push(lease) })
+                }
+                cradle_core.format_mcp_tool_ok(id, json)
+            }
+            _ => {
+                let lid = match resolve_display_lease_id(t, options.lease_id, options.display_id, no_mux) {
+                    .Ok(v) => v
+                    .Err(m) => return cradle_core.format_mcp_tool_error_with_recovery(id, "NotFound", m),
+                }
+                let json = virtual_display_destroy(t, V5DisplayDestroyOptions { lease_id: lid.clone(), owner, force: false, no_mux })?
+                std.sync.Shared.with_mutex(guard_reg, |mut reg| {
+                    let kept: Vec<OwnedDisplayLease> = Vec.new<OwnedDisplayLease>()
+                    let i: u64 = 0u64
+                    while i < reg.owned_displays.len() {
+                        if reg.owned_displays[i].lease_id != lid { kept.push(reg.owned_displays[i].clone()) }
+                        i += 1u64
+                    }
+                    reg.owned_displays = kept
+                })
+                cradle_core.format_mcp_tool_ok(id, json)
+            }
+        }
+    } catch {
+        cradle_core.TargetError { kind, message } => cradle_core.format_mcp_tool_error_with_recovery(id, kind.code(), message)
+        ProviderError { kind, message } => cradle_core.format_mcp_tool_error_with_recovery(id, kind.code(), message),
+    }
+}
+
+priv fn handle_guarded_device_control(
+    id: cradle_core.JsonRpcId,
+    target: str,
+    route: str,
+    options: cradle_core.DeviceControlOptions,
+    guard: cradle_core.GuardPrecondition,
+    srv: McpServerConfig,
+    guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+) -> str needs { Runner } {
+    let no_mux = !srv.auto_mux
+    let (base_q, _disp) = match cradle_core.parse_virtual_display_target_checked(target) {
+        .Ok(p) => p
+        .Err(msg) => return cradle_core.format_mcp_tool_error_with_recovery(id, "InvalidArgs", msg),
+    }
+    let t = match try { resolve_target_local_first(srv.config, base_q, route, no_mux)? } {
+        .Ok { value } => value
+        .Err { error } => return cradle_core.format_mcp_tool_error_with_recovery(id, error.kind.code(), error.message),
+    }
+    record_mcp_activity_from_reg(guard_reg, t, "device_control")
+    if !cradle_core.is_readonly_device_control(options) {
+        if !srv.allow_control && !options.dry_run {
+            return cradle_core.format_mcp_tool_error_with_recovery(id, "ControlDisabled", "mutating device_control '${options.action}' requires --allow-control (or pass dry_run: true)")
+        }
+        let key = cradle_core.canonical_hold_key(t)
+        let ticket = acquire_target_fifo_turn(guard_reg, key)
+        defer release_target_fifo_turn(guard_reg, key, ticket)
+        if check_mutation_preconditions(id, t, "", guard, no_mux, options.dry_run, guard_reg) is .Err(err_reply) {
+            return err_reply
+        }
+    }
+    run_mcp_tool_resolved(id, .DeviceControl { target: base_q, route: route.clone(), options: options.clone(), guard: guard.clone() }, srv, .Some(t))
+}
+
+priv fn fleet_all_targets_pinned(targets: [cradle_core.Target], sessions: [cradle_core.TargetSessionPin]) -> bool {
+    if targets.is_empty() || sessions.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let matched = false
+        let j: u64 = 0u64
+        while j < sessions.len() {
+            if target_matches_session_pin_key(targets[i], sessions[j].target) {
+                matched = true
+                break
+            }
+            j += 1u64
+        }
+        if !matched { return false }
+        i += 1u64
+    }
+    true
+}

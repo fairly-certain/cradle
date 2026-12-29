@@ -1,0 +1,622 @@
+namespace cradle_providers
+
+@derive(Eq)
+pub struct OwnedDisplayLease {
+    pub target: cradle_core.Target
+    pub lease_id: str
+    pub display_id: u32
+    pub owner: str
+}
+
+@derive(Eq, Show)
+pub enum MuxV5Outcome {
+    NotRunning
+    Ok(str)
+    Err { code: str, dispatched: bool, message: str }
+}
+
+/// Sends a Hydraulics v5 mux line (`control`, `display_*`, `trace_capture`) over `mux.sock`.
+pub fn call_hydraulics_v5_mux(
+    t: cradle_core.Target,
+    req_line: str,
+    wait_ms: u64,
+    no_mux: bool,
+) -> MuxV5Outcome needs { Runner } {
+    if effective_mux_disabled(no_mux) {
+        return .NotRunning
+    }
+    let (sock_path, require_parent_0700) = match resolve_hydraulics_mux_socket_detailed() {
+        .Default(p) => (p, true)
+        .Override(p) => (p, false)
+        .InvalidOverride(msg) => return .Err { code: "invalid_config", dispatched: false, message: msg }
+        .Unavailable => return .NotRunning
+    }
+    match resolve_mux_adb_endpoint_for(t.peer) {
+        .Default(_) | .Explicit(_) => ()
+        .Unsupported => return .Err {
+            code: "InvalidArgs",
+            dispatched: false,
+            message: "unsupported ADB server endpoint configuration (Hydraulics requires tcp:HOST:PORT)",
+        }
+    }
+    match Runner.unix_roundtrip_private(sock_path, req_line, wait_ms, cradle_core.MUX_MAX_RESP_BYTES, require_parent_0700) {
+        .Err("ConnectUnavailable") => .NotRunning
+        .Err("SecurityRejected") => .Err {
+            code: "daemon_unavailable",
+            dispatched: false,
+            message: "refusing insecure hydraulics-mux socket '$sock_path'",
+        }
+        .Err("Timeout") => .Err {
+            code: "timeout",
+            dispatched: true,
+            message: "hydraulics-mux timed out (dispatch status uncertain)",
+        }
+        .Err(other) => .Err {
+            code: "io_error",
+            dispatched: true,
+            message: "hydraulics-mux socket error ($other)",
+        }
+        .Ok(raw_reply) => match cradle_core.decode_mux_response(raw_reply) {
+            .Err(msg) => .Err { code: "io_error", dispatched: true, message: "invalid hydraulics-mux reply: $msg" }
+            .Ok(resp) => {
+                if !resp.ok {
+                    let code = if resp.code.is_empty() { "rpc_failed" } else { resp.code.clone() }
+                    let msg = if !resp.error.is_empty() { resp.error.clone() } else { code.clone() }
+                    return .Err { code, dispatched: resp.dispatched, message: msg }
+                }
+                match cradle_core.decode_mux_response_payload(resp) {
+                    .Err(msg) => .Err { code: "io_error", dispatched: true, message: msg }
+                    .Ok(bytes) => {
+                        let txt = match try std.text.from_utf8_slice(bytes.view_of()) {
+                            .Ok(s) => s
+                            .Err(_) => return .Err { code: "io_error", dispatched: true, message: "non-UTF8 hydraulics v5 mux payload" },
+                        }
+                        .Ok(txt)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn mux_target_for(t: cradle_core.Target) -> cradle_core.V5MuxTarget needs { Runner } {
+    let adb_ep = match resolve_mux_adb_endpoint_for(t.peer) {
+        .Default(ep) | .Explicit(ep) => ep
+        .Unsupported => "",
+    }
+    cradle_core.V5MuxTarget { serial: t.serial.clone(), peer: t.peer.clone(), adb_endpoint: adb_ep }
+}
+
+priv fn build_hydraulics_control_argv(opts: cradle_core.DeviceControlOptions) -> Vec<str> {
+    let action = cradle_core.normalize_control_action(opts.action)
+    let argv: Vec<str> = ["control", action.clone()]
+    match action {
+        "list" => ()
+        "theme" => { argv.push("--mode"); argv.push(opts.mode.clone()) }
+        "font_scale" => { argv.push("--scale"); argv.push("${opts.scale}") }
+        "permission" => {
+            argv.push("--op"); argv.push(opts.op.clone())
+            argv.push("--package"); argv.push(opts.package_name.clone())
+            argv.push("--permission"); argv.push(opts.permission.clone())
+        }
+        "clipboard" => {
+            argv.push("--op"); argv.push(opts.op.clone())
+            if opts.op == "set" { argv.push("--text"); argv.push(opts.text.clone()) }
+        }
+        "locale" => {
+            argv.push("--package"); argv.push(opts.package_name.clone())
+            argv.push("--tag"); argv.push(opts.tag.clone())
+        }
+        "stay_awake" => {
+            let m = if opts.has_enabled { if opts.enabled { "on" } else { "off" } } else { opts.mode.clone() }
+            argv.push("--mode"); argv.push(m)
+        }
+        "battery" => {
+            if opts.reset { argv.push("--reset") }
+            if opts.has_level { argv.push("--level"); argv.push("${opts.level}") }
+            if opts.has_ac { argv.push("--ac"); argv.push(if opts.ac { "true" } else { "false" }) }
+            if opts.has_usb { argv.push("--usb"); argv.push(if opts.usb { "true" } else { "false" }) }
+        }
+        "gps" => {
+            argv.push("--latitude"); argv.push("${opts.latitude}")
+            argv.push("--longitude"); argv.push("${opts.longitude}")
+            if opts.has_altitude { argv.push("--altitude"); argv.push("${opts.altitude}") }
+        }
+        "network" => { argv.push("--profile"); argv.push(opts.profile.clone()) }
+        _ => ()
+    }
+    argv
+}
+
+priv fn extract_clipboard_text(raw_json: str) -> Option<str> {
+    let parsed: Option<Option<str>> = try {
+        let c = std.json.Cursor.new(raw_json.trim())
+        c.opt_str("text")?
+    }
+    parsed ?? .None
+}
+
+/// Calls Hydraulics v5 `control` (via `hydraulics-mux` with `hydraulics control` subprocess fallback).
+/// For `clipboard set`, performs a best-effort `clipboard get` first and attaches `"previous"`.
+/// Returns `(response_json, ok)`.
+pub fn device_control(
+    t: cradle_core.Target,
+    options: cradle_core.DeviceControlOptions,
+) -> (str, bool, bool) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    if !is_android_target(t) {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "device_control is only supported on Android targets via hydraulics",
+        }
+    }
+    let req_json = match cradle_core.build_control_request_json(options) {
+        .Ok(j) => j
+        .Err(m) => fail err_invalid_args(m),
+    }
+    if options.dry_run {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_bool("dry_run", true)
+            w.field_str("target", t.name)
+            w.field_raw("request", req_json) catch {
+                std.json.Bad { .. } => w.field_str("request", req_json),
+            }
+        }
+        return (w.finish(), true, false)
+    }
+    // Best-effort snapshot of previous clipboard contents before overwriting.
+    let prev_clip: Option<str> = .None
+    if options.action == "clipboard" && options.op == "set" {
+        let get_opts = cradle_core.DeviceControlOptions { action: "clipboard", op: "get", no_mux: options.no_mux }
+        let get_res: Result<str, str> = try {
+            let (raw, ok, _) = device_control(t, get_opts)?
+            if ok { .Ok(raw) } else { .Err("") }
+        } catch {
+            cradle_core.TargetError { .. } => .Err("")
+            ProviderError { .. } => .Err("")
+        }
+        if get_res is .Ok(raw) {
+            prev_clip = extract_clipboard_text(raw)
+        }
+    }
+    let wire = cradle_core.encode_v5_mux_control(mux_target_for(t), req_json)
+    match call_hydraulics_v5_mux(t, wire, 12_000u64, options.no_mux) {
+        .Ok(json) => {
+            let final_json = if prev_clip is .Some(prev) {
+                let extra = std.json.Writer.new()
+                extra.object { mut w => w.field_str("previous", prev) }
+                cradle_core.merge_json_object_fields(json, extra.finish())
+            } else {
+                json
+            }
+            return (final_json, true, false)
+        }
+        .Err { code, dispatched, message } => {
+            if code == "Unsupported" {
+                fail cradle_core.TargetError { kind: .Unsupported, message }
+            }
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_bool("ok", false)
+                w.field_str("error_kind", code)
+                w.field_str("message", message)
+                w.field_bool("dispatched", dispatched)
+            }
+            return (w.finish(), false, dispatched)
+        }
+        .NotRunning => ()
+    }
+    let argv = build_hydraulics_control_argv(options)
+    let hres = run_hydraulics_rpc(t, move argv, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS, options.no_mux)?
+    if hres.missing { fail err_not_installed("hydraulics") }
+    if hres.timed_out { fail err_timed_out("hydraulics") }
+    let trimmed = hres.stdout.trim()
+    if hres.exit_code == 0 && !trimmed.is_empty() {
+        let final_json = if prev_clip is .Some(prev) {
+            let extra = std.json.Writer.new()
+            extra.object { mut w => w.field_str("previous", prev) }
+            cradle_core.merge_json_object_fields(trimmed, extra.finish())
+        } else {
+            trimmed
+        }
+        return (final_json, true, false)
+    }
+    if find_hydraulics_rpc_error(hres) is .Some(rpc_err) {
+        let msg = rpc_error_message(rpc_err)
+        if rpc_err.code == "Unsupported" {
+            fail cradle_core.TargetError { kind: .Unsupported, message: msg }
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", false)
+            w.field_str("error_kind", rpc_err.code)
+            w.field_str("message", msg)
+            w.field_bool("dispatched", rpc_err.dispatched)
+        }
+        return (w.finish(), false, rpc_err.dispatched)
+    }
+    let detail = if !hres.stderr.trim().is_empty() { hres.stderr.trim() } else { trimmed }
+    fail err_command_failed("hydraulics", hres.exit_code, detail)
+}
+
+/// Calls Hydraulics v5 `display_create` over `hydraulics-mux` and injects `"target": "<slug>+d<N>"`.
+pub fn virtual_display_create(
+    t: cradle_core.Target,
+    owner: str,
+    width: u32,
+    height: u32,
+    dpi: u32,
+    ttl_ms: u64,
+    no_mux: bool,
+) -> (str, Option<OwnedDisplayLease>) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    if !is_android_target(t) {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "virtual_display is only supported on Android targets via hydraulics-mux",
+        }
+    }
+    let wire = cradle_core.encode_v5_mux_display_create(mux_target_for(t), owner, width, height, dpi, ttl_ms)
+    match call_hydraulics_v5_mux(t, wire, 15_000u64, no_mux) {
+        .Ok(json) => {
+            let disp_id: u32 = match try { std.json.Cursor.new(json.trim()).opt_u64("display_id")? } {
+                .Ok(.Some(v)) if v > 0u64 && v <= std.u32.MAX.to_u64() => v.to_u32()
+                _ => 0u32,
+            }
+            let lease_id: str = match try { std.json.Cursor.new(json.trim()).opt_str("lease_id")? } {
+                .Ok(.Some(s)) => s
+                _ => "",
+            }
+            let vtarget = cradle_core.format_virtual_display_target(t.name, disp_id)
+            let extra = std.json.Writer.new()
+            extra.object { mut w => w.field_str("target", vtarget) }
+            let lease: Option<OwnedDisplayLease> = if !lease_id.is_empty() && disp_id > 0u32 {
+                .Some(OwnedDisplayLease { target: t.clone(), lease_id, display_id: disp_id, owner: owner.clone() })
+            } else {
+                .None
+            }
+            (cradle_core.merge_json_object_fields(json, extra.finish()), lease)
+        }
+        .Err { code, message, .. } => fail mux_pre_dispatch_to_provider_error(code, message)
+        .NotRunning => fail err_command_failed(
+            "hydraulics-mux",
+            1,
+            "hydraulics-mux is not running; start it with 'hydraulics mux start' to create virtual displays",
+        ),
+    }
+}
+
+/// Calls Hydraulics v5 `display_list` over `hydraulics-mux`.
+pub fn virtual_display_list(
+    t: cradle_core.Target,
+    no_mux: bool,
+) -> str needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    if !is_android_target(t) {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "virtual_display is only supported on Android targets via hydraulics-mux",
+        }
+    }
+    let wire = cradle_core.encode_v5_mux_display_list(mux_target_for(t))
+    match call_hydraulics_v5_mux(t, wire, 5_000u64, no_mux) {
+        .Ok(json) => json
+        .Err { code, message, .. } => fail mux_pre_dispatch_to_provider_error(code, message)
+        .NotRunning => "{\"ok\":true,\"displays\":[]}",
+    }
+}
+
+/// Parameters for destroying a virtual display lease.
+@derive(Eq, Show)
+pub struct V5DisplayDestroyOptions {
+    pub lease_id: str
+    pub owner: str
+    pub force: bool = false
+    pub no_mux: bool = false
+}
+
+/// Calls Hydraulics v5 `display_destroy` over `hydraulics-mux`.
+pub fn virtual_display_destroy(
+    t: cradle_core.Target,
+    options: V5DisplayDestroyOptions,
+) -> str needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    if !is_android_target(t) {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "virtual_display is only supported on Android targets via hydraulics-mux",
+        }
+    }
+    let wire = cradle_core.encode_v5_mux_display_destroy(mux_target_for(t), options.lease_id, options.owner, options.force)
+    match call_hydraulics_v5_mux(t, wire, 12_000u64, options.no_mux) {
+        .Ok(json) => json
+        .Err { code, message, .. } => fail mux_pre_dispatch_to_provider_error(code, message)
+        .NotRunning => fail err_command_failed(
+            "hydraulics-mux",
+            1,
+            "hydraulics-mux is not running; cannot destroy virtual display lease '${options.lease_id}'",
+        ),
+    }
+}
+
+/// Captures a bounded Perfetto trace via Hydraulics v5 mux `"trace_capture"` (with subprocess fallback).
+pub fn capture_trace(
+    t: cradle_core.Target,
+    options: cradle_core.TraceCaptureOptions,
+    abs_out_path: str,
+) -> str needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    if !is_android_target(t) {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "capture_trace is only supported on Android targets via hydraulics",
+        }
+    }
+    if cradle_core.validate_trace_capture_options(options) is .Err(msg) {
+        fail err_invalid_args(msg)
+    }
+    let wire = cradle_core.encode_v5_mux_trace_capture(mux_target_for(t), options, abs_out_path)
+    let wait_ms = options.duration_ms.saturating_add(15_000u64)
+    match call_hydraulics_v5_mux(t, wire, wait_ms, options.no_mux) {
+        .Ok(json) => return json
+        .Err { code, message, .. } => fail mux_pre_dispatch_to_provider_error(code, message)
+        .NotRunning => ()
+    }
+    let argv: Vec<str> = [
+        "trace", "capture",
+        "--preset", options.preset.clone(),
+        "--duration-ms", "${options.duration_ms}",
+        "--buffer-kb", "${options.buffer_kb}",
+        "--out", abs_out_path.clone(),
+    ]
+    let hres = run_hydraulics_rpc(t, move argv, wait_ms, options.no_mux)?
+    if hres.missing { fail err_not_installed("hydraulics") }
+    if hres.timed_out { fail err_timed_out("hydraulics") }
+    let trimmed = hres.stdout.trim()
+    if hres.exit_code == 0 && !trimmed.is_empty() {
+        return trimmed
+    }
+    if find_hydraulics_rpc_error(hres) is .Some(rpc_err) {
+        fail err_command_failed("hydraulics", hres.exit_code, rpc_error_message(rpc_err))
+    }
+    let detail = if !hres.stderr.trim().is_empty() { hres.stderr.trim() } else { trimmed }
+    fail err_command_failed("hydraulics", hres.exit_code, detail)
+}
+
+/// Parameters for a Hydraulics v5 UI tree read.
+@derive(Eq, Show)
+pub struct V5UiReadOptions {
+    pub compact: bool = true
+    pub diff_path: str = ""
+    pub previous_tag: str = ""
+    pub display_id: u32 = 0u32
+    pub owner: str = ""
+    pub no_mux: bool = false
+}
+
+/// Recording compact or full UI tree read supporting Hydraulics v5 `display_id`, `owner`, and `previous_tag`.
+/// Never falls back to display 0 when `display_id > 0`.
+pub fn dump_ui_tree_v5(
+    t: cradle_core.Target,
+    options: V5UiReadOptions,
+) -> (str, str) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    if options.display_id == 0u32 && options.previous_tag.is_empty() && options.owner.is_empty() {
+        return dump_ui_tree_options(t, cradle_core.UiOptions { compact: options.compact, diff_path: options.diff_path.clone(), no_mux: options.no_mux })?
+    }
+    cradle_core.check_capability(t, "ui")?
+    if !is_android_target(t) {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "virtual display / previous_tag UI reads require an Android target via hydraulics-mux",
+        }
+    }
+    let raw_body = cradle_core.build_mux_ui_tree_v5_body(cradle_core.UiTreeV5BodyArgs {
+        compact: options.compact,
+        display_id: options.display_id,
+        previous_tag: options.previous_tag.clone(),
+        peek: false,
+    })
+    let body = cradle_core.inject_v5_rpc_fields(raw_body, options.display_id, options.owner, options.previous_tag)
+    match call_hydraulics_mux_rpc(t, cradle_core.HYD1_RPC_UI_TREE, body, 5_000u64, 10_000u64, options.no_mux) {
+        .Ok { payload, .. } => {
+            let json = match cradle_core.validate_mux_json_object_payload(payload.view_of()) {
+                .Ok(s) => s
+                .Err(msg) => fail err_command_failed("hydraulics", 1, msg)
+            }
+            let ok_check: Option<bool> = try {
+                let c = std.json.Cursor.new(json)
+                match c.get_field("ok")? {
+                    .Some(fc) => if fc.kind()? == .Bool { fc.as_bool()? } else { false }
+                    .None => true
+                }
+            }
+            if ok_check != .Some(true) {
+                let msg = match cradle_core.parse_hydraulics_structured_rpc_reply(json) {
+                    .Some(reply) => err_message_from_reply(reply, "hydraulics ui returned ok=false")
+                    .None => "unreadable hydraulics ui JSON reply"
+                }
+                fail err_command_failed("hydraulics", 1, msg)
+            }
+            (json, "hydraulics-daemon")
+        }
+        .FallbackToSubprocess => {
+            if options.display_id > 0u32 {
+                fail err_command_failed("hydraulics-mux", 1, "hydraulics-mux is required for virtual display ${options.display_id} (refusing fallback to display 0)")
+            }
+            if !options.previous_tag.is_empty() {
+                let argv: Vec<str> = ["ui"]
+                if options.compact { argv.push("--compact") }
+                argv.push("--previous-tag")
+                argv.push(options.previous_tag.clone())
+                let hres = run_hydraulics_rpc(t, move argv, HYDRAULICS_DAEMON_RPC_TIMEOUT_MS, options.no_mux)?
+                if hres.missing { fail err_not_installed("hydraulics") }
+                if hres.timed_out { fail err_timed_out("hydraulics") }
+                if hres.exit_code == 0 && !hres.stdout.trim().is_empty() {
+                    return (hres.stdout.trim(), "hydraulics-daemon")
+                }
+                let detail = if !hres.stderr.trim().is_empty() { hres.stderr.trim() } else { hres.stdout.trim() }
+                fail err_command_failed("hydraulics", hres.exit_code, detail)
+            }
+            dump_ui_tree_options(t, cradle_core.UiOptions { compact: options.compact, diff_path: options.diff_path.clone(), no_mux: options.no_mux })?
+        }
+        .FallbackToAdb { message, .. } => fail err_command_failed("hydraulics", 1, message)
+        .PreDispatchErr { code, message } => fail mux_pre_dispatch_to_provider_error(code, message)
+        .PostDispatchErr { timed_out, message, .. } => fail mux_outcome_to_provider_error(timed_out, message)
+    }
+}
+
+/// Peek UI read supporting Hydraulics v5 `display_id` and `owner`. Never falls back to display 0.
+pub fn dump_ui_tree_peek_v5(
+    t: cradle_core.Target,
+    display_id: u32,
+    owner: str,
+    no_mux: bool,
+) -> (str, str) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    if display_id == 0u32 {
+        return dump_ui_tree_peek(t, no_mux)?
+    }
+    let raw_body = cradle_core.build_mux_ui_tree_v5_body(cradle_core.UiTreeV5BodyArgs {
+        compact: true,
+        display_id,
+        peek: true,
+    })
+    let body = cradle_core.inject_v5_rpc_fields(raw_body, display_id, owner, "")
+    match call_hydraulics_mux_rpc(t, cradle_core.HYD1_RPC_UI_TREE, body, 5_000u64, 10_000u64, no_mux) {
+        .Ok { payload, .. } => {
+            let json = match cradle_core.validate_mux_json_object_payload(payload.view_of()) {
+                .Ok(s) => s
+                .Err(msg) => fail err_command_failed("hydraulics", 1, msg)
+            }
+            (json, "hydraulics-daemon")
+        }
+        .FallbackToSubprocess | .FallbackToAdb { .. } => {
+            fail err_command_failed("hydraulics-mux", 1, "hydraulics-mux is required for virtual display $display_id")
+        }
+        .PreDispatchErr { code, message } => fail mux_pre_dispatch_to_provider_error(code, message)
+        .PostDispatchErr { timed_out, message, .. } => fail mux_outcome_to_provider_error(timed_out, message)
+    }
+}
+
+/// Sends a display-scoped Hydraulics mux RPC without falling back to display 0.
+pub fn call_display_mux_rpc_checked(
+    t: cradle_core.Target,
+    opcode: u16,
+    body_json: str,
+    display_id: u32,
+    owner: str,
+    warm_ms: u64,
+    cold_ms: u64,
+    no_mux: bool,
+) -> Vec<u8> needs { Runner } fails { ProviderError } {
+    let body = cradle_core.inject_v5_rpc_fields(body_json, display_id, owner, "")
+    match call_hydraulics_mux_rpc(t, opcode, body, warm_ms, cold_ms, no_mux) {
+        .Ok { payload, .. } => payload
+        .FallbackToSubprocess | .FallbackToAdb { .. } => {
+            fail err_command_failed("hydraulics-mux", 1, "hydraulics-mux is required for virtual display $display_id (refusing fallback to display 0)")
+        }
+        .PreDispatchErr { code, message } => fail mux_pre_dispatch_to_provider_error(code, message)
+        .PostDispatchErr { timed_out, message, .. } => fail mux_outcome_to_provider_error(timed_out, message)
+    }
+}
+
+/// Best-effort enrichment of Android `device_info` JSON with available `"controls"` names.
+pub fn enrich_device_info_with_controls(
+    t: cradle_core.Target,
+    payload: str,
+    no_mux: bool,
+) -> str needs { Runner } {
+    if !is_android_target(t) || effective_mux_disabled(no_mux) || !probe_hydraulics_mux_ping() {
+        return payload.clone()
+    }
+    let list_opts = cradle_core.DeviceControlOptions { action: "list", no_mux }
+    let raw_res: Result<str, str> = try {
+        let (json, ok, _) = device_control(t, list_opts)?
+        if ok { .Ok(json) } else { .Err("") }
+    } catch {
+        cradle_core.TargetError { .. } => .Err("")
+        ProviderError { .. } => .Err("")
+    }
+    let .Ok(raw) = raw_res else { return payload.clone() }
+    let names_opt: Option<str> = try {
+        let c = std.json.Cursor.new(raw.trim())
+        let .Some(arr) = c.get_field("controls")? else { return payload.clone() }
+        let names: Vec<str> = Vec.new<str>()
+        let it = arr
+        loop {
+            let .Some(el) = it.next_elem()? else { break }
+            let avail = el.opt_bool("available")?.unwrap_or(true)
+            if avail {
+                if el.opt_str("name")? is .Some(n) && !n.is_empty() {
+                    names.push(n)
+                }
+            }
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("controls") { mut w =>
+                let i: u64 = 0u64
+                while i < names.len() { w.str(names[i]); i += 1u64 }
+            }
+        }
+        w.finish()
+    }
+    match names_opt {
+        .Some(extra) => cradle_core.merge_json_object_fields(payload, extra)
+        .None => payload.clone(),
+    }
+}
+
+/// Best-effort lookup of active virtual displays JSON array for `t` when mux is warm.
+pub fn fetch_warm_displays_raw_array(t: cradle_core.Target, no_mux: bool) -> Option<str> needs { Runner } {
+    if !is_android_target(t) || effective_mux_disabled(no_mux) {
+        return .None
+    }
+    let wire = cradle_core.encode_v5_mux_display_list(mux_target_for(t))
+    match call_hydraulics_v5_mux(t, wire, 500u64, no_mux) {
+        .Ok(json) => {
+            let parsed: Option<str> = try {
+                let c = std.json.Cursor.new(json.trim())
+                let .Some(dc) = c.get_field("displays")? else { return .None }
+                let raw = dc.raw()?
+                std.text.from_utf8_slice(raw)?
+            }
+            parsed
+        }
+        _ => .None,
+    }
+}
+
+/// Resolves a virtual display lease_id from either an explicit `lease_id` or a `display_id`.
+pub fn resolve_display_lease_id(
+    t: cradle_core.Target,
+    lease_id: str,
+    display_id: u32,
+    no_mux: bool,
+) -> Result<str, str> needs { Runner } {
+    if !lease_id.is_empty() {
+        return .Ok(lease_id.clone())
+    }
+    let raw_res: Result<str, str> = try {
+        .Ok(virtual_display_list(t, no_mux)?)
+    } catch {
+        cradle_core.TargetError { message, .. } => .Err(message)
+        ProviderError { message, .. } => .Err(message)
+    }
+    let raw = raw_res?
+    let parsed: Option<Option<str>> = try {
+        let c = std.json.Cursor.new(raw.trim())
+        let .Some(arr) = c.get_field("displays")? else { return .Err("no active virtual displays on '${t.name}'") }
+        let it = arr
+        let hit: Option<str> = .None
+        loop {
+            let .Some(el) = it.next_elem()? else { break }
+            let did = el.opt_u64("display_id")?.unwrap_or(0u64)
+            if did == display_id.to_u64() {
+                hit = el.opt_str("lease_id")?
+                break
+            }
+        }
+        hit
+    }
+    match parsed ?? .None {
+        .Some(lid) if !lid.is_empty() => .Ok(lid)
+        _ => .Err("no active virtual display lease found with display_id $display_id on '${t.name}'"),
+    }
+}

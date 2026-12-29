@@ -330,7 +330,7 @@ priv fn run_mcp_tool_resolved(
         && !cradle_core.mcp_tool_dry_run(call)
     {
         let tool = cradle_core.mcp_tool_name(call)
-        return cradle_core.format_mcp_tool_error(
+        return cradle_core.format_mcp_tool_error_with_recovery(
             id,
             "ControlDisabled",
             "mutating tool '$tool' requires --allow-control (or pass dry_run: true)",
@@ -349,10 +349,11 @@ priv fn run_mcp_tool_resolved(
             .DeviceInfo { target, route } => {
                 let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let (payload, _source) = get_device_info_with(t, no_mux)?
-                cradle_core.format_mcp_tool_ok(id, payload)
+                cradle_core.format_mcp_tool_ok(id, enrich_device_info_with_controls(t, payload, no_mux))
             }
-            .UiTree { target, route, compact, diff_against } => {
+            .UiTree { target, route, compact, diff_against, previous_tag, explicit_compact } => {
                 let t = resolve_or_use_target(srv.config, target, route, no_mux, pre_resolved)?
+                let eff_compact = if !explicit_compact && !is_android_target(t) { false } else { compact }
                 let tmp_diff = ""
                 let safe_diff = ""
                 if !diff_against.is_empty() {
@@ -366,22 +367,20 @@ priv fn run_mcp_tool_resolved(
                     } else {
                         match resolve_confined_existing_mcp_file(diff_against, "diff_against", canonical_root) {
                             .Ok(p) => safe_diff = p
-                            .Err((kind, msg)) => return cradle_core.format_mcp_tool_error(id, kind, msg)
+                            .Err((kind, msg)) => return cradle_core.format_mcp_tool_error_with_recovery(id, kind, msg)
                         }
                     }
                 }
                 let ui_res: Result<(str, str), ProviderError> = try {
-                    .Ok(dump_ui_tree_options(t, cradle_core.UiOptions { compact, diff_path: safe_diff, no_mux })?)
+                    .Ok(dump_ui_tree_v5(t, V5UiReadOptions { compact: eff_compact, diff_path: safe_diff, previous_tag: previous_tag.clone(), no_mux })?)
                 } catch {
                     cradle_core.TargetError { kind, message } => {
                         if !tmp_diff.is_empty() {
                             Runner.remove_file_quiet(tmp_diff)
                         }
-                        return cradle_core.format_mcp_tool_error(id, kind.code(), message)
+                        return cradle_core.format_mcp_tool_error_with_recovery(id, kind.code(), message)
                     }
-                    e => {
-                        .Err(e)
-                    }
+                    e => .Err(e),
                 }
                 if !tmp_diff.is_empty() {
                     Runner.remove_file_quiet(tmp_diff)
@@ -502,7 +501,7 @@ priv fn run_mcp_tool_resolved(
                 let out = launch_app(t, package_name, force_stop, cradle_core.ActionOptions { force, dry_run, no_mux })?
                 cradle_core.format_mcp_tool_ok(id, std.json.encode(out))
             }
-            .Act { target, route, options } => {
+            .Act { target, route, options, .. } => {
                 let t = resolve_or_use_target(srv.config, target, route, no_mux, pre_resolved)?
                 let act_opts = cradle_core.ActOptions {
                     action: options.action.clone(),
@@ -528,16 +527,7 @@ priv fn run_mcp_tool_resolved(
             }
             .WaitFor { target, route, options } => {
                 let t = resolve_target_local_first(srv.config, target, route, no_mux)?
-                let wait_opts = cradle_core.WaitOptions {
-                    mode: "for",
-                    timeout_ms: options.timeout_ms,
-                    quiet_ms: options.quiet_ms,
-                    condition: options.condition.clone(),
-                    activity: options.activity.clone(),
-                    selector: options.selector.clone(),
-                    no_mux,
-                }
-                let raw_json = wait_target(t, wait_opts)?
+                let raw_json = wait_target(t, normalize_wait_for_options(options, no_mux))?
                 cradle_core.format_mcp_tool_ok(id, raw_json)
             }
             .WaitIdle { target, route, timeout_ms, quiet_ms } => {
@@ -683,17 +673,64 @@ priv fn run_mcp_tool_resolved(
                 let selected = resolve_fleet_targets_with_options(srv.config, targets.view_of(), FleetResolveOptions { select_all, no_mux })?
                 run_mcp_fleet_with_targets(id, call, srv, selected)
             }
+            .DeviceControl { target, route, options, .. } => {
+                let t = resolve_or_use_target(srv.config, target, route, no_mux, pre_resolved)?
+                let eff = cradle_core.DeviceControlOptions {
+                    action: options.action.clone(), mode: options.mode.clone(), has_scale: options.has_scale, scale: options.scale,
+                    op: options.op.clone(), package_name: options.package_name.clone(), permission: options.permission.clone(),
+                    has_text: options.has_text, text: options.text.clone(), tag: options.tag.clone(), has_enabled: options.has_enabled,
+                    enabled: options.enabled, has_level: options.has_level, level: options.level, has_ac: options.has_ac,
+                    ac: options.ac, has_usb: options.has_usb, usb: options.usb, reset: options.reset,
+                    has_latitude: options.has_latitude, latitude: options.latitude, has_longitude: options.has_longitude,
+                    longitude: options.longitude, has_altitude: options.has_altitude, altitude: options.altitude,
+                    profile: options.profile.clone(), dry_run: options.dry_run, force: options.force, no_mux,
+                }
+                let (json, ok, _disp) = device_control(t, eff)?
+                if ok { cradle_core.format_mcp_tool_ok(id, json) } else { cradle_core.format_mcp_tool_error_raw(id, json) }
+            }
+            .VirtualDisplay { target, route, options } => {
+                let t = resolve_or_use_target(srv.config, target, route, no_mux, pre_resolved)?
+                let owner = if options.owner.is_empty() { "cradle-mcp-${Runner.current_pid()}" } else { options.owner.clone() }
+                match options.action {
+                    "list" => cradle_core.format_mcp_tool_ok(id, virtual_display_list(t, no_mux)?),
+                    "create" => {
+                        let (json, _lease) = virtual_display_create(t, owner, options.width, options.height, options.dpi, options.ttl_ms, no_mux)?
+                        cradle_core.format_mcp_tool_ok(id, json)
+                    }
+                    _ => {
+                        let lid = match resolve_display_lease_id(t, options.lease_id, options.display_id, no_mux) {
+                            .Ok(v) => v
+                            .Err(m) => return cradle_core.format_mcp_tool_error_with_recovery(id, "NotFound", m),
+                        }
+                        cradle_core.format_mcp_tool_ok(id, virtual_display_destroy(t, V5DisplayDestroyOptions { lease_id: lid, owner, force: false, no_mux })?)
+                    }
+                }
+            }
+            .CaptureTrace { target, route, options } => {
+                let t = resolve_or_use_target(srv.config, target, route, no_mux, pre_resolved)?
+                let root = resolve_mcp_shot_dir(srv)?
+                let abs_out = if options.out_path.is_empty() {
+                    join_canonical_child(root, "cradle-trace-${Runner.now_ns()}-${cradle_core.bytes_to_hex_lower(Runner.random_bytes(4u64).view_of())}.perfetto-trace")
+                } else {
+                    match resolve_confined_mcp_path(options.out_path, "out_path", root) {
+                        .Ok(p) => p
+                        .Err((k, m)) => return cradle_core.format_mcp_tool_error_with_recovery(id, k, m),
+                    }
+                }
+                let eff = cradle_core.TraceCaptureOptions { preset: options.preset.clone(), duration_ms: options.duration_ms, buffer_kb: options.buffer_kb, out_path: abs_out.clone(), no_mux }
+                cradle_core.format_mcp_tool_ok(id, capture_trace(t, eff, abs_out)?)
+            }
         }
     } catch {
-        cradle_core.TargetError { kind, message } => cradle_core.format_mcp_tool_error(id, kind.code(), message)
-        ProviderError { kind, message } => cradle_core.format_mcp_tool_error(id, kind.code(), message)
+        cradle_core.TargetError { kind, message } => cradle_core.format_mcp_tool_error_with_recovery(id, kind.code(), message)
+        ProviderError { kind, message } => cradle_core.format_mcp_tool_error_with_recovery(id, kind.code(), message)
     }
 }
 
 pub fn handle_mcp_message(raw_json: str, srv: McpServerConfig) -> Option<str> needs { Runner } {
     match cradle_core.parse_mcp_request(raw_json) {
         .NoReply => .None
-        .Initialize { id, protocol_version } => {
+        .Initialize { id, protocol_version, .. } => {
             if srv.managed_session_socket.is_empty() {
                 let can_subscribe = !effective_mux_disabled(!srv.auto_mux)
                     && resolve_hydraulics_mux_socket().is_some()
@@ -702,7 +739,8 @@ pub fn handle_mcp_message(raw_json: str, srv: McpServerConfig) -> Option<str> ne
                 } else {
                     .ReadOnly
                 }
-                return .Some(cradle_core.format_mcp_initialize_result(id, protocol_version, resources_cap))
+                let instructions = cradle_core.standalone_mcp_instructions(srv.allow_control)
+                return .Some(cradle_core.format_mcp_initialize_result_with_instructions(id, protocol_version, instructions, resources_cap))
             }
             match fetch_managed_session_info(srv.managed_session_socket) {
                 .Ok(info) => {
@@ -720,7 +758,7 @@ pub fn handle_mcp_message(raw_json: str, srv: McpServerConfig) -> Option<str> ne
         .Ping { id } => .Some(cradle_core.format_mcp_empty_result(id))
         .ToolsList { id } => {
             if srv.managed_session_socket.is_empty() {
-                return .Some(cradle_core.format_mcp_tools_list_result(id))
+                return .Some(cradle_core.format_mcp_tools_list_result_for(id, srv.allow_control))
             }
             match fetch_managed_session_info(srv.managed_session_socket) {
                 .Ok(info) => .Some(cradle_core.format_managed_mcp_tools_list_result(id, info, srv.allow_control)),

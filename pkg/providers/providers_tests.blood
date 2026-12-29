@@ -5152,8 +5152,7 @@ test "handle_mcp_message serves read-only tools, denies mutations by default, al
         assert std.sync.Shared.with(taps, |a| a.load(.SeqCst)) == 0
 
         let .Some(sw_forced_res) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"qa-emu-1\",\"x\":10,\"y\":20,\"force\":true}}}", srv_rw) else { assert false; return }
-        assert sw_forced_res.contains("\"isError\":true")
-        assert sw_forced_res.contains("Unsupported")
+        assert sw_forced_res.contains("\"error\"") && sw_forced_res.contains("-32602")
         assert std.sync.Shared.with(taps, |a| a.load(.SeqCst)) == 0
 
         let .Some(ok_res) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"pixel-9\",\"x\":10,\"y\":20}}}", srv_rw) else { assert false; return }
@@ -7056,11 +7055,11 @@ test "MCP server dispatches all 5 Wave 3 tools with --allow-control gating and s
         assert fl_ui is .Some(r) && r.contains("\"isError\":false") && r.contains("ui_diff_summary")
         let fl_rp_block = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet_run\",\"arguments\":{\"op\":\"replay\",\"targets\":[\"pixel-9\"],\"flow_json\":{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"OK\"}}]}}}}", ro_srv)
         assert fl_rp_block is .Some(r) && r.contains("\"isError\":true") && r.contains("ControlDisabled")
-        // B6: --allow-control alone without force: true is rejected for mutating fleet_run.
+        // Mutating MCP fleet_run replay requires explicit sessions pins (not force).
         let fl_rp_noforce = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet_run\",\"arguments\":{\"op\":\"replay\",\"targets\":[\"pixel-9\"],\"flow_json\":{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"OK\"}}]}}}}", rw_srv)
-        assert fl_rp_noforce is .Some(r) && r.contains("\"isError\":true") && r.contains("mutating fleet operations require --force")
-        let fl_rp_force = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet_run\",\"arguments\":{\"op\":\"replay\",\"targets\":[\"pixel-9\"],\"force\":true,\"flow_json\":{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"OK\"}}]}}}}", rw_srv)
-        assert fl_rp_force is .Some(r) && r.contains("\"isError\":false")
+        assert fl_rp_noforce is .Some(r) && r.contains("\"isError\":true") && r.contains("sessions")
+        let fl_rp_pinned = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet_run\",\"arguments\":{\"op\":\"replay\",\"targets\":[\"pixel-9\"],\"sessions\":{\"pixel-9\":1},\"flow_json\":{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"OK\"}}]}}}}", rw_srv)
+        assert fl_rp_pinned is .Some(r) && r.contains("\"isError\":false")
         let fl_rp_dry = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet_run\",\"arguments\":{\"op\":\"replay\",\"targets\":[\"pixel-9\"],\"dry_run\":true,\"flow_json\":{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"OK\"}}]}}}}", ro_srv)
         assert fl_rp_dry is .Some(r) && r.contains("\"isError\":false") && r.contains("dry_run")
         let fl_shot_esc = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet_run\",\"arguments\":{\"op\":\"shot\",\"targets\":[\"pixel-9\"],\"out_dir\":\"/w3/xdg/cradle/shots/escape_dir/s\"}}}", ro_srv)
@@ -7742,7 +7741,8 @@ test "managed initialize returns instructions and tools/list filters while keepi
     // 1. Standalone initialize & tools/list remain unchanged.
     provide { FakeManagedSessionRunner(.Some(obs_info), .Err("Unavailable"), std.sync.Shared.share(proc_calls), std.sync.Shared.share(ipc_payloads), std.sync.Shared.share(ipc_sockets), std.sync.Shared.share(ipc_timeouts)) } {
         let .Some(s_init) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", standalone_srv) else { assert false; return }
-        assert !s_init.contains("\"instructions\"")
+        assert s_init.contains("\"instructions\"") && s_init.contains("This server is read-only. Ask the user to restart it with --allow-control to act.")
+        assert !s_init.contains("Managed custody session")
         let .Some(s_list) = handle_mcp_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", standalone_srv) else { assert false; return }
         assert s_list.contains("\"name\":\"fleet_run\"")
         assert s_list.contains("\"name\":\"ui_tree\"")

@@ -1,0 +1,116 @@
+namespace cradle_providers
+
+/// Resolves the private `agent-activity.json` path via `Runner.env_var`.
+/// Precedence: `CRADLE_ACTIVITY_PATH` > `$XDG_RUNTIME_DIR/cradle/agent-activity.json` > `$HOME/.cache/cradle/agent-activity.json`.
+pub fn resolve_activity_file_path() -> Option<str> needs { Runner } {
+    if Runner.env_var("CRADLE_ACTIVITY_PATH") is .Some(raw) {
+        let p = raw.trim()
+        if !p.is_empty() && p.starts_with("/") && !cradle_core.has_ascii_ctl_byte(p) {
+            return .Some(p)
+        }
+    }
+    if Runner.env_var("XDG_RUNTIME_DIR") is .Some(xdg) {
+        let trimmed = xdg.trim()
+        if !trimmed.is_empty() && trimmed.starts_with("/") && !cradle_core.has_ascii_ctl_byte(trimmed) {
+            return .Some(std.path.join(std.path.join(trimmed, "cradle"), "agent-activity.json"))
+        }
+    }
+    if Runner.env_var("HOME") is .Some(home) {
+        let trimmed = home.trim()
+        if !trimmed.is_empty() && trimmed.starts_with("/") && !cradle_core.has_ascii_ctl_byte(trimmed) {
+            return .Some(std.path.join(std.path.join(std.path.join(trimmed, ".cache"), "cradle"), "agent-activity.json"))
+        }
+    }
+    .None
+}
+
+priv fn load_activity_store_unlocked(path: str, now_ms: u64) -> cradle_core.AgentActivityStore needs { Runner } {
+    if !Runner.file_exists(path) {
+        return cradle_core.AgentActivityStore {}
+    }
+    let .Some(raw) = Runner.read_file(path) else {
+        return cradle_core.AgentActivityStore {}
+    }
+    match cradle_core.parse_agent_activity_json(raw) {
+        .Ok(store) => cradle_core.prune_agent_activity(store, now_ms)
+        .Err(_) => cradle_core.AgentActivityStore {},
+    }
+}
+
+priv fn save_activity_store_atomic(path: str, store: cradle_core.AgentActivityStore) needs { Runner } {
+    let .Some((parent_dir, _)) = cradle_core.split_abs_path(path) else { return }
+    if !Runner.ensure_private_dir(parent_dir) {
+        return
+    }
+    let ts = Runner.now_ns()
+    let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(6u64).view_of())
+    let tmp_path = "$path.tmp-$ts-$rand_hex"
+    let encoded = cradle_core.format_agent_activity_json(store)
+    let write_res: Result<(), ProviderError> = try {
+        Runner.write_private_file_no_clobber(tmp_path, encoded)?
+        Runner.rename_file_replace(tmp_path, path)?
+        .Ok(())
+    } catch {
+        e => {
+            Runner.remove_file_quiet(tmp_path)
+            .Err(e)
+        }
+    }
+    let _ = write_res
+}
+
+/// Records standalone MCP client activity (`client_name`, `target_id`, `serial`, `last_tool`, `last_ms`)
+/// in `agent-activity.json` (mode `0600`), pruning entries older than 5 minutes.
+/// Best-effort telemetry: never fails a device tool call if no activity path is configured.
+pub fn record_agent_activity(
+    client_name: str,
+    t: cradle_core.Target,
+    tool_name: str,
+) needs { Runner } {
+    let .Some(path) = resolve_activity_file_path() else { return }
+    let .Some((parent_dir, _)) = cradle_core.split_abs_path(path) else { return }
+    if !Runner.ensure_private_dir(parent_dir) {
+        return
+    }
+    let lock_path = "$path.lock"
+    let handle = Runner.acquire_file_lock(lock_path)
+    if handle == 0u64 {
+        return
+    }
+    defer Runner.release_file_lock(handle)
+
+    let now_ms = Runner.wall_ms()
+    let store = load_activity_store_unlocked(path, now_ms)
+    let target_id = cradle_core.canonical_hold_key(t)
+    let clean_client = cradle_core.sanitize_mcp_instruction_field(client_name)
+    let eff_client = if clean_client.is_empty() { cradle_core.DEFAULT_MCP_CLIENT_NAME } else { clean_client }
+    let kept: Vec<cradle_core.AgentActivityRecord> = Vec.with_capacity(store.entries.len() + 1u64)
+    let i: u64 = 0u64
+    while i < store.entries.len() {
+        let e = store.entries[i]
+        if !(e.client_name == eff_client && e.target_id == target_id) {
+            kept.push(e.clone())
+        }
+        i += 1u64
+    }
+    kept.push(cradle_core.AgentActivityRecord {
+        client_name: eff_client,
+        target_id,
+        serial: t.serial.clone(),
+        last_tool: tool_name.clone(),
+        last_ms: now_ms,
+    })
+    save_activity_store_atomic(path, cradle_core.AgentActivityStore {
+        version: cradle_core.AGENT_ACTIVITY_STORE_VERSION,
+        entries: kept,
+    })
+}
+
+/// Reads recent (<= 5 min old) standalone MCP agent activity entries for `cradle-gui`.
+pub fn list_recent_agent_activity() -> Vec<cradle_core.AgentActivityRecord> needs { Runner } {
+    let .Some(path) = resolve_activity_file_path() else {
+        return Vec.new<cradle_core.AgentActivityRecord>()
+    }
+    let now_ms = Runner.wall_ms()
+    load_activity_store_unlocked(path, now_ms).entries
+}

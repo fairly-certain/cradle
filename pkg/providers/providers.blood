@@ -6749,7 +6749,7 @@ priv fn preflight_fleet(
     }
 
     // Mutating fleet operations require --force FIRST, even on idle or human-owned fleets.
-    if is_mutating_replay && !opts.dry_run && !opts.force {
+    if is_mutating_replay && !opts.dry_run && !opts.force && opts.sessions.is_empty() {
         fail err_exec_failed("fleet", "mutating fleet operations require --force")
     }
 

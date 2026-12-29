@@ -230,7 +230,7 @@ test "guard fix 8b/8c/8e/8f: typed expect, replay preflight + unknown session pi
         let miss = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"SERGUARD01","action":"tap","text":"Sign in","expect":{"text":"btn_secret"}}}}"#, srv, reg)
         let .Some(me) = miss else { assert false; return () }
         let .Some(mt) = extract_mcp_result_text(me) else { assert false; return () }
-        assert me.contains("\"isError\":true") && mt.contains("\"matched\":false")
+        assert me.contains("\"isError\":false") && mt.contains("\"ok\":false") && mt.contains("\"dispatched\":true") && mt.contains("\"matched\":false")
 
         let hit = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"SERGUARD01","action":"tap","text":"Sign in","expect":{"text":"Dashboard","activity":"HomeActivity"}}}}"#, srv, reg)
         let .Some(he) = hit else { assert false; return () }
