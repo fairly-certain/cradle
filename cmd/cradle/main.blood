@@ -186,11 +186,16 @@ USAGE:
                                               Read bounded structured logcat entries via hydraulics daemon
   cradle app-state <target> [--package PKG] [--no-gfxinfo] [--no-notifications] [--timeout-ms N] [--route R] [--peer HOST] [--no-mux] [--json]
                                               Inspect foreground app, screen, battery, thermal, gfxinfo, and notifications
-  cradle bundle-failure <target> --out DIR [--package PKG] [--route R] [--peer HOST] [--no-mux] [--json]
+  cradle bundle-failure <target> --out DIR [--package PKG] [--backend-ref S] [--route-ref S] [--apk-sha256 HEX] [--boot-id S] [--to-shelf] [--route R] [--peer HOST] [--no-mux] [--json]
                                               Collect atomic private (0700/0600, no-clobber) diagnostic bundle
+  cradle takeover <device> [--ttl-sec N] [--reason S] [--route R] [--peer HOST] [--json]
+                                              Claim a bounded human hold blocking agent mutations on device
+  cradle handback <device> [--route R] [--peer HOST] [--json]
+                                              Release human hold and bump session generation
+  cradle holds [--json]                       List active human holds
   cradle replay <target> (--file PATH | --flow JSON) [--capture-on-error] [--bundle-on-error DIR] [--no-fallback-coords] [--timeout-ms N] [--route R] [--peer HOST] [--force] [--dry-run] [--no-mux] [--json]
                                               Replay a version 1 semantic flow (1..64 steps) via hydraulics daemon
-  cradle fleet <op> [--targets T1,T2 | --all] [--peer HOST ...] [--concurrency N] [--file PATH | --flow JSON] [--package PKG] [--lines N] [--level L] [--buffer B] [--compact] [--out-dir DIR] [--capture-on-error] [--no-fallback-coords] [--timeout-ms N] [--force] [--dry-run] [--no-mux] [--json]
+  cradle fleet <op> [--targets T1,T2 | --all] [--peer HOST ...] [--concurrency N] [--file PATH | --flow JSON] [--package PKG] [--lines N] [--level L] [--buffer B] [--compact] [--out-dir DIR] [--capture-on-error] [--no-fallback-coords] [--timeout-ms N] [--preflight] [--force] [--dry-run] [--no-mux] [--json]
                                               Run device-info, ui, shot, app-state, logcat, or replay concurrently across multiple targets
 """)
 }
@@ -917,11 +922,13 @@ priv fn run_mcp_stdio_loop_parallel(
         }
     }
     let registry = std.sync.Shared.new_mutex(cradle_providers.McpSubRegistry {})
+    let guard_reg = std.sync.Shared.new_mutex(cradle_providers.new_guard_registry())
     let wake_ch = std.sync.Channel.new<bool>(16u64)
     let stop = std.sync.Shared.new_atomic(false)
     let notif_wake = std.sync.Channel.new<bool>(16u64)
     let stdout_mu = std.sync.Shared.new_mutex(McpStdoutState { mode: .NewlineDelimited, broken: false })
     defer std.sync.Shared.release_mutex(move registry)
+    defer std.sync.Shared.release_mutex(move guard_reg)
     defer std.sync.Channel.release(move wake_ch)
     defer std.sync.Shared.release_atomic(move stop)
     defer std.sync.Channel.release(move notif_wake)
@@ -985,7 +992,7 @@ priv fn run_mcp_stdio_loop_parallel(
                         std.sync.Shared.with_mutex(stdout_mu, |mut st| {
                             st.mode = mode
                         })
-                        if cradle_providers.handle_mcp_message_parallel_with_subscriptions(body, srv, registry, wake_ch) is .Some(reply) {
+                        if cradle_providers.handle_mcp_message_parallel_guarded(body, srv, guard_reg, registry, wake_ch) is .Some(reply) {
                             if !write_mcp_frame_locked(stdout_mu, .Some(mode), reply) {
                                 abort_rc = .Some(0)
                                 break
@@ -1363,114 +1370,7 @@ priv fn cmd_app_state(
     }
 }
 
-priv fn cmd_bundle_failure(
-    cfg: cradle_core.CradleConfig,
-    target_q: str,
-    route_filter: str,
-    opts: cradle_core.BundleFailureOptions,
-    as_json: bool,
-) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, opts.no_mux)? } {
-        .Ok { value } => value
-        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
-    }
-    try {
-        let manifest_json = cradle_providers.bundle_failure(t, opts)?
-        if as_json {
-            write_line(manifest_json)
-        } else {
-            write_line("wrote diagnostic bundle for ${t.name} to ${opts.out_dir}")
-        }
-        0
-    } catch {
-        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
-        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
-    }
-}
-
-priv fn cmd_replay(
-    cfg: cradle_core.CradleConfig,
-    target_q: str,
-    route_filter: str,
-    opts: cradle_core.ReplayOptions,
-    as_json: bool,
-) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, opts.no_mux)? } {
-        .Ok { value } => value
-        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
-    }
-    try {
-        let (raw_json, out) = cradle_providers.replay_flow(t, opts)?
-        if as_json {
-            write_line(raw_json)
-        } else {
-            write_line(out.message)
-        }
-        if out.ok { 0 } else { 1 }
-    } catch {
-        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
-        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
-    }
-}
-
-priv fn parse_csv_targets(raw: str) -> Result<Vec<str>, str> {
-    let out: Vec<str> = Vec.new<str>()
-    let parts = raw.split(",")
-    let i: u64 = 0
-    while i < parts.len() {
-        let p = parts[i].trim()
-        if !p.is_empty() {
-            if cradle_core.has_ascii_ctl_byte(p) {
-                return .Err("--targets contains control characters")
-            }
-            out.push(p)
-        }
-        i += 1u64
-    }
-    if out.is_empty() {
-        return .Err("--targets must contain at least one target")
-    }
-    .Ok(out)
-}
-
-priv fn cmd_fleet(
-    cfg: cradle_core.CradleConfig,
-    queries: [str],
-    select_all: bool,
-    opts: cradle_core.FleetOptions,
-    as_json: bool,
-) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
-    let targets = match try {
-        cradle_providers.resolve_fleet_targets_with_options(
-            cfg,
-            queries,
-            cradle_providers.FleetResolveOptions { select_all, no_mux: opts.no_mux },
-        )?
-    } {
-        .Ok { value } => value
-        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
-    }
-    try {
-        let out = cradle_providers.run_fleet_parallel(targets.view_of(), opts)?
-        if as_json {
-            write_line(cradle_core.format_fleet_output_json(out))
-        } else {
-            write_line("fleet ${out.op}: ${out.succeeded}/${out.total} succeeded (${out.elapsed_ms}ms)")
-            let i: u64 = 0
-            while i < out.results.len() {
-                let r = out.results[i]
-                let st = if r.ok { "ok" } else { "fail" }
-                let tail = if !r.error.is_empty() { ": ${r.error}" } else { "" }
-                write_line("  [$st] ${r.target} (${r.elapsed_ms}ms)$tail")
-                i += 1u64
-            }
-        }
-        if out.ok { 0 } else { 1 }
-    } catch {
-        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
-        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
-    }
-}
+// cmd_bundle_failure, cmd_replay, parse_csv_targets, cmd_fleet moved to hold_cli.blood.
 
 priv fn run_interactive(cfg: cradle_core.CradleConfig) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, cradle_providers.RenameNoClobberSys } {
     loop (keep_going: bool = true) {
@@ -2060,7 +1960,7 @@ pub fn main() -> u8 {
             return cmd_app_state(cfg, pos[0], route_filter, st_opts, as_json)
         }
         if sub == "bundle-failure" {
-            let bf_skip: Vec<str> = ["--peer", "--route", "--out", "--package"]
+            let bf_skip: Vec<str> = ["--peer", "--route", "--out", "--package", "--backend-ref", "--route-ref", "--apk-sha256", "--boot-id"]
             let pos = positional_args(args.view_of(), bf_skip.view_of())
             if pos.len() < 1 {
                 emit_error("InvalidArgs", "usage: cradle bundle-failure <target> --out DIR [--package PKG] [--route R] [--peer HOST] [--no-mux] [--json]", as_json)
@@ -2084,13 +1984,26 @@ pub fn main() -> u8 {
                 emit_error("InvalidArgs", "invalid --package '$package_name'", as_json)
                 return 2
             }
+            let witness = match parse_bundle_witness_flags(args.view_of()) {
+                .Ok(w) => w
+                .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+            }
             return cmd_bundle_failure(
                 cfg,
                 pos[0],
                 route_filter,
-                cradle_core.BundleFailureOptions { out_dir, package_name, no_mux },
+                cradle_core.BundleFailureOptions { out_dir, package_name, no_mux, witness, to_shelf: has_flag(args.view_of(), "--to-shelf") },
                 as_json,
             )
+        }
+        if sub == "takeover" {
+            return cmd_takeover(cfg, args.view_of(), route_filter, as_json, no_mux)
+        }
+        if sub == "handback" {
+            return cmd_handback(cfg, args.view_of(), route_filter, as_json, no_mux)
+        }
+        if sub == "holds" {
+            return cmd_holds(as_json)
         }
         if sub == "replay" {
             let rp_skip: Vec<str> = ["--peer", "--route", "--file", "--flow", "--bundle-on-error", "--timeout-ms"]
@@ -2237,6 +2150,7 @@ pub fn main() -> u8 {
                 force,
                 dry_run,
                 no_mux,
+                preflight: has_flag(args.view_of(), "--preflight"),
             }
             if cradle_core.validate_fleet_options(fl_opts) is .Err(msg) {
                 emit_error("InvalidArgs", msg, as_json)

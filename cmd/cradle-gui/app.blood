@@ -14,6 +14,7 @@ pub enum PendingOp {
     LoadLogs
     StartPairQr
     PollPairQr
+    ToggleHold
 }
 
 @derive(Eq, Show)
@@ -38,6 +39,7 @@ pub enum GuiMsg {
     SubmitLink
     ToggleLogs
     CloseLogs
+    ToggleHold
     TriggerRefresh
     OpenPairQr
     ClosePairQr
@@ -128,6 +130,8 @@ pub struct DeviceRowVm {
     pub inspector_live_line: str
     pub mux_warm_label: str
     pub event_hint_label: str = ""
+    pub is_held: bool = false
+    pub hold_inspector_line: str = ""
     pub route_labels: Vec<str>
     pub route_keys: Vec<str>
 }
@@ -145,6 +149,7 @@ pub struct GuiViewCache {
     pub chord_shot: str = ""
     pub chord_fwd: str = ""
     pub chord_logs: str = ""
+    pub chord_hold: str = ""
     pub log_lines: Vec<str> = []
     pub logs_header: str = ""
     pub visible_sections: Vec<u64> = []
@@ -555,6 +560,8 @@ pub struct GuiState {
     pub pair_session: Option<cradle_core.PairingSession> = .None
     pub pair_qr: Option<cradle_core.QrMatrix> = .None
     pub pair_gen: u64 = 0
+    pub active_holds: Vec<cradle_core.HumanHoldRecord> = []
+    pub holds_now_ms: u64 = 0u64
     pub view_cache: GuiViewCache = GuiViewCache {}
 }
 
@@ -587,6 +594,9 @@ priv fn build_device_row_vm(
     preferred_routes: Map<str, str>,
     mux_status: Option<cradle_core.MuxStatus>,
     live_device_events: Map<str, MuxDeviceEventHint>,
+    targets: [cradle_core.Target],
+    active_holds: [cradle_core.HumanHoldRecord],
+    holds_now_ms: u64,
 ) -> DeviceRowVm {
     let active_r = cradle_core.active_route_index(d, preferred_routes)
     let is_live = is_device_live_for_state(d, live_serials, live_session_keys)
@@ -635,6 +645,12 @@ priv fn build_device_row_vm(
             r += 1u64
         }
     }
+    let hold_opt = active_hold_for_device(d, targets, active_holds, active_r)
+    let is_held = hold_opt.is_some()
+    let hold_inspector_line = match hold_opt {
+        .Some(h) => format_hold_inspector_line(h, holds_now_ms)
+        .None => ""
+    }
     DeviceRowVm {
         row_key: "dev-${d.id}",
         active_route_idx: active_r,
@@ -645,6 +661,8 @@ priv fn build_device_row_vm(
         inspector_live_line,
         mux_warm_label,
         event_hint_label,
+        is_held,
+        hold_inspector_line,
         route_labels,
         route_keys,
     }
@@ -663,6 +681,9 @@ pub fn rebuild_device_vms(mut state: GuiState) {
             state.preferred_routes,
             state.mux_status,
             state.live_device_events,
+            state.all_targets.view_of(),
+            state.active_holds.view_of(),
+            state.holds_now_ms,
         ))
         i += 1u64
     }
@@ -766,6 +787,7 @@ pub fn rebuild_view_cache(mut state: GuiState) {
     state.view_cache.chord_shot = chord_label("S")
     state.view_cache.chord_fwd = chord_label("F")
     state.view_cache.chord_logs = chord_label("J")
+    state.view_cache.chord_hold = chord_label("H")
     refresh_logs_cache(mut state)
     rebuild_device_vms(mut state)
 }
@@ -1311,6 +1333,7 @@ pub fn on_gui_msg(mut state: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMs
             }
         }
         .CloseLogs => { clear_logs_drawer(mut state) }
+        .ToggleHold => { schedule_device_op(mut state, .ToggleHold) }
         .TriggerRefresh => {
             // Keep already-visible devices interactive during refresh (zero-spinner UX).
             state.loading = state.devices.is_empty()
@@ -1370,6 +1393,7 @@ pub fn execute_pending(mut state: GuiState) needs { cradle_providers.Runner } {
         let discovered = cradle_providers.discover_all_with(state.config)
         let live = cradle_providers.active_mirror_serials()
         state.discovery_gen += 1
+        refresh_gui_holds(mut state)
         apply_discovery(mut state, move discovered, move live)
         state.action_note = "Refreshed"
         return ()
@@ -1544,6 +1568,7 @@ pub fn execute_pending(mut state: GuiState) needs { cradle_providers.Runner } {
                 cradle_providers.ProviderError { message, .. } => { clear_logs_drawer(mut state); state.action_error = message }
             }
         }
+        .ToggleHold => { toggle_gui_hold(mut state, t) }
         .None => ()
         .Refresh => ()
         .RefreshLiveSessions => ()
@@ -1757,6 +1782,9 @@ priv fn draw_device_row(mut v: ui.View<GuiMsg>, d: cradle_core.Device, vm: Devic
             if is_live {
                 v.text("live", vm.live_badge_label, st.live_med)
             }
+            if vm.is_held {
+                v.text("held", "Held", st.detail_warn)
+            }
             if !tall {
                 v.text("api", d.detail, st.detail_muted)
             }
@@ -1943,12 +1971,15 @@ priv fn draw_inspector(mut v: ui.View<GuiMsg>, d: cradle_core.Device, vm: Device
         v.text("err-msg", state.action_error, st.err_text)
     } else if !state.action_note.is_empty() {
         v.text("ok-msg", state.action_note, st.detail_muted)
+    } else if vm.is_held && !vm.hold_inspector_line.is_empty() {
+        v.text("hold-warn", vm.hold_inspector_line, st.detail_warn)
     } else if t.owner != "idle" && t.owner != "human" {
         v.text("owner-warn", "Held by ${t.owner} (view-only until takeover)", st.detail_warn)
     }
 
     // Capability-filtered actions
     v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+        draw_hold_action_row(mut v, vm.is_held, state.view_cache.chord_hold, c, st)
         if has_cap(t, "open") {
             draw_action_row(mut v, "act-link", .Link, "Open URL on device", state.view_cache.chord_link, c, st, .ToggleLinkInput)
             if state.link_open {
@@ -2023,50 +2054,7 @@ priv fn draw_inspector(mut v: ui.View<GuiMsg>, d: cradle_core.Device, vm: Device
     })
 }
 
-priv fn draw_pair_inspector(mut v: ui.View<GuiMsg>, qr: cradle_core.QrMatrix, state: GuiState, c: Ink, st: FrameStyles) {
-    v.col("pair-head", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-        v.text("pair-title", "Pair phone", st.hero_name)
-        v.text("pair-sub", "Developer options -> Wireless debugging -> Pair device with QR code", st.detail_muted)
-    })
-
-    v.row("qr-wrap", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets.xy(0.0, 8.0) }, |mut v| {
-        draw_qr_matrix(mut v, qr, 5.5)
-    })
-
-    v.text("pair-wait", "Waiting for your phone...", st.btn_med_text)
-    if !state.action_error.is_empty() {
-        v.text("pair-err", state.action_error, st.err_text)
-    }
-
-    let pair_btn = v.style(ui.Style.plain().with_bg(c.bg).with_hover_bg(c.select).with_radius(10.0).with_corners(.Squircle))
-    v.row("pair-btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-        v.row(
-            "btn-new-qr",
-            ui.Box {
-                w: .Fill,
-                h: .Fixed { pt: 36.0 },
-                align: .Center,
-                justify: .Center,
-                style: pair_btn,
-            },
-            |mut v| v.text("t", "New code", st.btn_med_text),
-        )
-        v.on_click(.OpenPairQr)
-
-        v.row(
-            "btn-close-qr",
-            ui.Box {
-                w: .Fill,
-                h: .Fixed { pt: 36.0 },
-                align: .Center,
-                justify: .Center,
-                style: pair_btn,
-            },
-            |mut v| v.text("t", "Close", st.title_short_muted),
-        )
-        v.on_click(.ClosePairQr)
-    })
-}
+// draw_pair_inspector moved to pair_panel.blood.
 
 pub fn draw_gui(state: GuiState, mut v: ui.View<GuiMsg>) {
     let c = inks()
@@ -2085,6 +2073,7 @@ pub fn draw_gui(state: GuiState, mut v: ui.View<GuiMsg>) {
     v.key(.Char { ch: 115u32 }, ui.Mods { cmd: true }, .TriggerShot)     // S
     v.key(.Char { ch: 102u32 }, ui.Mods { cmd: true }, .TriggerForward)  // F
     v.key(.Char { ch: 106u32 }, ui.Mods { cmd: true }, .ToggleLogs)      // J
+    v.key(.Char { ch: 104u32 }, ui.Mods { cmd: true }, .ToggleHold)      // H
     v.key(.Char { ch: 113u32 }, ui.Mods { cmd: true }, .Quit)            // Q
     v.key(.Char { ch: 119u32 }, ui.Mods { cmd: true }, .Quit)            // W
     let num_i: u64 = 0

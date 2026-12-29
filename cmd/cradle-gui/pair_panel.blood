@@ -1,0 +1,46 @@
+namespace cradle_gui
+
+priv fn draw_pair_inspector(mut v: ui.View<GuiMsg>, qr: cradle_core.QrMatrix, state: GuiState, c: Ink, st: FrameStyles) {
+    v.col("pair-head", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+        v.text("pair-title", "Pair phone", st.hero_name)
+        v.text("pair-sub", "Developer options -> Wireless debugging -> Pair device with QR code", st.detail_muted)
+    })
+
+    v.row("qr-wrap", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets.xy(0.0, 8.0) }, |mut v| {
+        draw_qr_matrix(mut v, qr, 5.5)
+    })
+
+    v.text("pair-wait", "Waiting for your phone...", st.btn_med_text)
+    if !state.action_error.is_empty() {
+        v.text("pair-err", state.action_error, st.err_text)
+    }
+
+    let pair_btn = v.style(ui.Style.plain().with_bg(c.bg).with_hover_bg(c.select).with_radius(10.0).with_corners(.Squircle))
+    v.row("pair-btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+        v.row(
+            "btn-new-qr",
+            ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: 36.0 },
+                align: .Center,
+                justify: .Center,
+                style: pair_btn,
+            },
+            |mut v| v.text("t", "New code", st.btn_med_text),
+        )
+        v.on_click(.OpenPairQr)
+
+        v.row(
+            "btn-close-qr",
+            ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: 36.0 },
+                align: .Center,
+                justify: .Center,
+                style: pair_btn,
+            },
+            |mut v| v.text("t", "Close", st.title_short_muted),
+        )
+        v.on_click(.ClosePairQr)
+    })
+}

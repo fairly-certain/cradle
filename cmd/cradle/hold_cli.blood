@@ -1,0 +1,310 @@
+namespace cradle
+
+priv fn cmd_bundle_failure(
+    cfg: cradle_core.CradleConfig,
+    target_q: str,
+    route_filter: str,
+    opts: cradle_core.BundleFailureOptions,
+    as_json: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, opts.no_mux)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let manifest_json = cradle_providers.bundle_failure(t, opts)?
+        if as_json {
+            write_line(manifest_json)
+        } else {
+            write_line("wrote diagnostic bundle for ${t.name} to ${opts.out_dir}")
+        }
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_replay(
+    cfg: cradle_core.CradleConfig,
+    target_q: str,
+    route_filter: str,
+    opts: cradle_core.ReplayOptions,
+    as_json: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, target_q, route_filter, opts.no_mux)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        let (raw_json, out) = cradle_providers.replay_flow(t, opts)?
+        if as_json {
+            write_line(raw_json)
+        } else {
+            write_line(out.message)
+        }
+        if out.ok { 0 } else { 1 }
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn parse_csv_targets(raw: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = Vec.new<str>()
+    let parts = raw.split(",")
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            if cradle_core.has_ascii_ctl_byte(p) {
+                return .Err("--targets contains control characters")
+            }
+            out.push(p)
+        }
+        i += 1u64
+    }
+    if out.is_empty() {
+        return .Err("--targets must contain at least one target")
+    }
+    .Ok(out)
+}
+
+priv fn cmd_fleet(
+    cfg: cradle_core.CradleConfig,
+    queries: [str],
+    select_all: bool,
+    opts: cradle_core.FleetOptions,
+    as_json: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
+    let targets = match try {
+        cradle_providers.resolve_fleet_targets_with_options(
+            cfg,
+            queries,
+            cradle_providers.FleetResolveOptions { select_all, no_mux: opts.no_mux },
+        )?
+    } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    if opts.preflight {
+        if cradle_providers.validate_fleet_caps_for_preflight(targets.view_of(), opts.op, opts.force) is .Err((kind, msg)) {
+            emit_error(kind, msg, as_json)
+            return 1
+        }
+        let i: u64 = 0u64
+        while i < targets.len() {
+            let t = targets[i]
+            if cradle_providers.active_hold_for_target(t) is .Some(h) {
+                emit_error("HumanHoldActive", "human hold active on '${t.name}' until ${h.expires_ms}", as_json)
+                return 1
+            }
+            i += 1u64
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_bool("preflight", true)
+            w.field_str("op", opts.op)
+            w.field_u64("total", targets.len())
+            w.field_array("targets") { mut w =>
+                let k: u64 = 0u64
+                while k < targets.len() {
+                    w.str(targets[k].name)
+                    k += 1u64
+                }
+            }
+        }
+        if as_json {
+            write_line(w.finish())
+        } else {
+            write_line("fleet preflight ok: ${targets.len()} target(s) ready for ${opts.op}")
+        }
+        return 0
+    }
+    try {
+        let out = cradle_providers.run_fleet_parallel(targets.view_of(), opts)?
+        if as_json {
+            write_line(cradle_core.format_fleet_output_json(out))
+        } else {
+            write_line("fleet ${out.op}: ${out.succeeded}/${out.total} succeeded (${out.elapsed_ms}ms)")
+            let i: u64 = 0
+            while i < out.results.len() {
+                let r = out.results[i]
+                let st = if r.ok { "ok" } else { "fail" }
+                let tail = if !r.error.is_empty() { ": ${r.error}" } else { "" }
+                write_line("  [$st] ${r.target} (${r.elapsed_ms}ms)$tail")
+                i += 1u64
+            }
+        }
+        if out.ok { 0 } else { 1 }
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_takeover(
+    cfg: cradle_core.CradleConfig,
+    args: [str],
+    route_filter: str,
+    as_json: bool,
+    no_mux: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let skip: Vec<str> = ["--peer", "--route", "--ttl-sec", "--reason"]
+    let pos = positional_args(args, skip.view_of())
+    if pos.len() < 1 {
+        emit_error("InvalidArgs", "usage: cradle takeover <device> [--ttl-sec N] [--reason S] [--route R] [--peer HOST] [--json]", as_json)
+        return 2
+    }
+    let ttl_sec: u64 = match flag_value_strict(args, "--ttl-sec") {
+        .Ok(.None) => cradle_core.HOLD_DEFAULT_TTL_SEC
+        .Ok(.Some(raw)) => {
+            let parsed: Option<u64> = try { std.num.parse_u64(raw)? }
+            let .Some(v) = parsed else {
+                emit_error("InvalidArgs", "invalid --ttl-sec '$raw' (expected integer 1..=${cradle_core.HOLD_MAX_TTL_SEC})", as_json)
+                return 2
+            }
+            if v == 0u64 || v > cradle_core.HOLD_MAX_TTL_SEC {
+                emit_error("InvalidArgs", "--ttl-sec must be in 1..=${cradle_core.HOLD_MAX_TTL_SEC}", as_json)
+                return 2
+            }
+            v
+        }
+        .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+    }
+    let reason = match flag_value_strict(args, "--reason") {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => "cli takeover"
+        .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+    }
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter, no_mux)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    // CLI exits immediately, so use detached time-bounded hold (pid=0) released by handback or TTL.
+    match cradle_providers.take_over_target(t, "cli", 0u32, ttl_sec, reason) {
+        .Ok(rec) => {
+            if as_json {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_bool("ok", true)
+                    w.field_str("target", t.name)
+                    w.field_raw("hold", cradle_core.format_hold_record_json(rec)) catch {
+                        std.json.Bad { .. } => w.field_str("target_id", rec.target_id),
+                    }
+                }
+                write_line(w.finish())
+            } else {
+                write_line("human hold active on ${t.name} (${rec.target_id}) for ${ttl_sec}s")
+            }
+            0
+        }
+        .Err(cradle_providers.ProviderError { kind, message }) => {
+            emit_error(kind.code(), message, as_json)
+            1
+        }
+    }
+}
+
+priv fn cmd_handback(
+    cfg: cradle_core.CradleConfig,
+    args: [str],
+    route_filter: str,
+    as_json: bool,
+    no_mux: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let skip: Vec<str> = ["--peer", "--route"]
+    let pos = positional_args(args, skip.view_of())
+    if pos.len() < 1 {
+        emit_error("InvalidArgs", "usage: cradle handback <device> [--route R] [--peer HOST] [--json]", as_json)
+        return 2
+    }
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter, no_mux)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    match cradle_providers.hand_back_target(t) {
+        .Ok((was_held, release_gen)) => {
+            if as_json {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_bool("ok", true)
+                    w.field_str("target", t.name)
+                    w.field_str("target_id", cradle_core.canonical_hold_key(t))
+                    w.field_bool("was_held", was_held)
+                    w.field_u64("release_generation", release_gen)
+                }
+                write_line(w.finish())
+            } else if was_held {
+                write_line("released human hold on ${t.name} (generation $release_gen)")
+            } else {
+                write_line("no active hold on ${t.name}; bumped session generation to $release_gen")
+            }
+            0
+        }
+        .Err(cradle_providers.ProviderError { kind, message }) => {
+            emit_error(kind.code(), message, as_json)
+            1
+        }
+    }
+}
+
+priv fn cmd_holds(as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let holds = cradle_providers.list_active_holds()
+    if as_json {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_array("holds") { mut w =>
+                let i: u64 = 0u64
+                while i < holds.len() {
+                    let rec_json = cradle_core.format_hold_record_json(holds[i])
+                    try {
+                        w.raw(rec_json)?
+                    } catch {
+                        std.json.Bad { .. } => w.str(rec_json),
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        write_line(w.finish())
+    } else if holds.is_empty() {
+        write_line("no active human holds")
+    } else {
+        let i: u64 = 0u64
+        while i < holds.len() {
+            let h = holds[i]
+            write_line("${h.target_id} owner=${h.owner} expires_ms=${h.expires_ms} reason=${h.reason}")
+            i += 1u64
+        }
+    }
+    0
+}
+
+priv fn parse_bundle_witness_flags(args: [str]) -> Result<cradle_core.WitnessMetadata, str> {
+    let backend_ref = match flag_value_strict(args, "--backend-ref") {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => ""
+        .Err(msg) => return .Err(msg),
+    }
+    let route_ref = match flag_value_strict(args, "--route-ref") {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => ""
+        .Err(msg) => return .Err(msg),
+    }
+    let apk_sha256 = match flag_value_strict(args, "--apk-sha256") {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => ""
+        .Err(msg) => return .Err(msg),
+    }
+    let boot_id = match flag_value_strict(args, "--boot-id") {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => ""
+        .Err(msg) => return .Err(msg),
+    }
+    let w = cradle_core.WitnessMetadata { backend_ref, route_ref, apk_sha256, boot_id }
+    cradle_core.validate_witness_metadata(w)?
+    .Ok(w)
+}

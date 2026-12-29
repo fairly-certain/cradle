@@ -1,0 +1,107 @@
+namespace cradle_gui
+
+pub fn active_hold_for_device(
+    d: cradle_core.Device,
+    targets: [cradle_core.Target],
+    holds: [cradle_core.HumanHoldRecord],
+    active_route: u64,
+) -> Option<cradle_core.HumanHoldRecord> {
+    if holds.is_empty() {
+        return .None
+    }
+    if active_route < d.routes.len() {
+        let t_idx = d.routes[active_route].target
+        if t_idx < targets.len() {
+            let key = cradle_core.canonical_hold_key(targets[t_idx])
+            let hi: u64 = 0u64
+            while hi < holds.len() {
+                if holds[hi].target_id == key {
+                    return .Some(holds[hi].clone())
+                }
+                hi += 1u64
+            }
+        }
+    }
+    let ri: u64 = 0u64
+    while ri < d.routes.len() {
+        let t_idx = d.routes[ri].target
+        if t_idx < targets.len() {
+            let key = cradle_core.canonical_hold_key(targets[t_idx])
+            let hi: u64 = 0u64
+            while hi < holds.len() {
+                if holds[hi].target_id == key {
+                    return .Some(holds[hi].clone())
+                }
+                hi += 1u64
+            }
+        }
+        ri += 1u64
+    }
+    .None
+}
+
+pub fn format_hold_inspector_line(hold: cradle_core.HumanHoldRecord, now_ms: u64) -> str {
+    if hold.expires_ms > now_ms && now_ms > 0u64 {
+        let rem_ms = hold.expires_ms - now_ms
+        let rem_min = (rem_ms + 59_999u64) / 60_000u64
+        "Human hold · ${rem_min}m left"
+    } else {
+        "Human hold active"
+    }
+}
+
+pub fn refresh_gui_holds(mut state: GuiState) needs { cradle_providers.Runner } {
+    state.active_holds = cradle_providers.list_active_holds()
+    state.holds_now_ms = cradle_providers.Runner.wall_ms()
+}
+
+pub fn toggle_gui_hold(mut state: GuiState, target: cradle_core.Target) needs { cradle_providers.Runner } {
+    let existing = cradle_providers.active_hold_for_target(target)
+    match existing {
+        .Some(_) => {
+            match cradle_providers.hand_back_target(target) {
+                .Ok((_was_held, _gen)) => {
+                    refresh_gui_holds(mut state)
+                    rebuild_device_vms(mut state)
+                    state.action_note = "Handed back ${target.name}"
+                    state.action_error = ""
+                }
+                .Err(cradle_providers.ProviderError { message, .. }) => {
+                    state.action_error = message
+                }
+            }
+        }
+        .None => {
+            let pid = cradle_providers.Runner.current_pid()
+            match cradle_providers.take_over_target(
+                target,
+                "gui",
+                pid,
+                cradle_core.HOLD_DEFAULT_TTL_SEC,
+                "cradle-gui takeover",
+            ) {
+                .Ok(_) => {
+                    refresh_gui_holds(mut state)
+                    rebuild_device_vms(mut state)
+                    state.action_note = "Human hold active on ${target.name}"
+                    state.action_error = ""
+                }
+                .Err(cradle_providers.ProviderError { message, .. }) => {
+                    state.action_error = message
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_hold_action_row(
+    mut v: ui.View<GuiMsg>,
+    is_held: bool,
+    chord: str,
+    c: Ink,
+    st: FrameStyles,
+) {
+    let label = if is_held { "Hand back" } else { "Take over" }
+    let g: Glyph = if is_held { .Check } else { .Alert }
+    draw_action_row(mut v, "act-hold", g, label, chord, c, st, .ToggleHold)
+}

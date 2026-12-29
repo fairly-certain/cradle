@@ -1,0 +1,133 @@
+namespace cradle_gui
+
+priv struct FakeHoldGuiState {
+    pub files: Map<str, str> = Map.new<str, str>()
+    pub wall_ms: u64 = 1_700_000_000_000u64
+}
+
+layer FakeHoldGuiRunner(st: view std.sync.Shared<std.sync.Mutex<FakeHoldGuiState>>): cradle_providers.Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        if program == "adb" && args.len() >= 2u64 && args[0] == "devices" {
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: "List of devices attached\nSERHOLD01 device usb:1-2 model:Pixel_9 device:P9 transport_id:1\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" && args.len() >= 5u64 && args[2] == "shell" && args[3] == "getprop" && args[4] == "ro.serialno" {
+            return cradle_providers.CmdResult { exit_code: 0, stdout: "SERHOLD01\n", stderr: "", timed_out: false, missing: false }
+        }
+        cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "missing", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_p: str, move _a: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 0u32 }
+    fn run_inherit(_p: str, move _a: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(_p: str, move _a: Vec<str>, _o: str, _t: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/guihold/xdg") }
+        .None
+    }
+    fn file_exists(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
+    fn read_file(path: str) -> Option<str> { std.sync.Shared.with_mutex(st, |s| s.files.lookup(path)) }
+    fn list_dir(_p: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_p: str) -> bool { true }
+    fn write_file(path: str, content: str) fails { cradle_providers.ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(path.clone(), content.clone()) })
+    }
+    fn write_file_bytes(_p: str, move _d: Vec<u8>) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(path: str, content: str) fails { cradle_providers.ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(path.clone(), content.clone()) })
+    }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0x33u8) }
+    fn now_ns() -> u64 { std.sync.Shared.with_mutex(st, |s| s.wall_ms.saturating_mul(1_000_000u64)) }
+    fn wall_ms() -> u64 { std.sync.Shared.with_mutex(st, |s| s.wall_ms) }
+    fn lstat_exists(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
+    fn lstat_is_regular(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
+    fn canonicalize_dir(path: str) -> Option<str> { .Some(path.clone()) }
+    fn move_file_no_clobber(src: str, dest: str) fails { cradle_providers.ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| {
+            if s.files.remove(src) is .Some(v) { s.files.insert(dest.clone(), v) }
+        })
+    }
+    fn rename_file_replace(src: str, dest: str) fails { cradle_providers.ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| {
+            if s.files.remove(src) is .Some(v) { s.files.insert(dest.clone(), v) }
+        })
+    }
+    fn remove_file_quiet(path: str) {
+        std.sync.Shared.with_mutex(st, |mut s| { let _ = s.files.remove(path) })
+    }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(pid: u32) -> bool { pid == 7777u32 }
+    fn current_pid() -> u32 { 7777u32 }
+    fn unix_roundtrip(_s: str, _p: str, _t: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_s: str, _p: str, _t: u64, _m: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_s: str, _p: str, _t: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_s: str, _p: str, _d: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn adb_tcp_query(_h: str, _p: u16, _c: str, _t: u64) -> Option<str> { .None }
+    fn list_avd_inis(_d: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_p: str) -> Option<str> { .None }
+    fn write_private_cache(_p: str, _c: str) -> bool { false }
+}
+
+test "cradle-gui ToggleHold toggles Take over and Hand back, renders Held badge in FakeShell, and bumps release_gens" {
+    let st = std.sync.Shared.new_mutex(FakeHoldGuiState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { FakeHoldGuiRunner(st) } {
+        let cfg = cradle_core.default_config()
+        let discovered = cradle_providers.discover_all_with(cfg)
+        let state = new_gui_state(move cfg, move discovered, Vec.new<str>(), true)
+        assert state.devices.len() == 1u64
+        assert !state.view_cache.devices_vm[0].is_held
+
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<GuiMsg>(512, 960.0, 640.0)
+        let text = ui.OutlineText {}
+        let cmds = ui.Cmds.new<GuiMsg>()
+
+        // Before takeover: no active hold, baseline FakeShell render succeeds.
+        let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+        let pre_presented = shell.presented
+        let pre_a11y = scene.a11y_count()
+        assert pre_presented >= 1
+        assert shell.quads > 0
+        assert shell.runs > 0
+        assert pre_a11y > 0
+
+        // Cmd+H / Ctrl+H triggers ToggleHold -> claims human hold.
+        on_gui_msg(mut state, .ToggleHold, mut cmds)
+        assert state.pending_op == .ToggleHold
+        execute_pending(mut state)
+        assert state.active_holds.len() == 1u64
+        assert state.view_cache.devices_vm[0].is_held
+        assert state.view_cache.devices_vm[0].hold_inspector_line.contains("Human hold")
+        assert state.action_note.contains("Human hold active")
+
+        scene.invalidate()
+        let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+        assert shell.presented > pre_presented
+        // Held row badge + inspector warning line add 2 visible a11y nodes (ok-msg is suppressed while hold-warn shows).
+        let held_a11y = scene.a11y_count()
+        assert held_a11y > pre_a11y
+
+        // Press ToggleHold again -> hands back, clears badge, and bumps persisted release generation.
+        on_gui_msg(mut state, .ToggleHold, mut cmds)
+        execute_pending(mut state)
+        assert state.active_holds.is_empty()
+        assert !state.view_cache.devices_vm[0].is_held
+        assert state.view_cache.devices_vm[0].hold_inspector_line.is_empty()
+        assert state.action_note.contains("Handed back")
+        let t = state.all_targets[0]
+        assert cradle_providers.hold_release_gen_for_target(t) == 2u64
+
+        scene.invalidate()
+        let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
+        // ok-msg remains visible ("Handed back ..."), while held badge and hold-warn are gone.
+        assert scene.a11y_count() == pre_a11y + 1u64
+        assert scene.a11y_count() < held_a11y
+    }
+}

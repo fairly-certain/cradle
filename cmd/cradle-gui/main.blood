@@ -2049,6 +2049,8 @@ pub fn main() -> u8 {
             let (live, stats) = cradle_providers.active_mirror_snapshot()
             let mux_st = probe_mux_telemetry_if_enabled()
             let state = new_gui_state(move cfg, move discovered, move live, dry_run, move stats, move mux_st)
+            refresh_gui_holds(mut state)
+            rebuild_device_vms(mut state)
             return run_headless_check(state)
         }
 
@@ -2057,6 +2059,8 @@ pub fn main() -> u8 {
             let (live, stats) = cradle_providers.active_mirror_snapshot()
             let mux_st = probe_mux_telemetry_if_enabled()
             let state = new_gui_state(move cfg, move discovered, move live, dry_run, move stats, move mux_st)
+            refresh_gui_holds(mut state)
+            rebuild_device_vms(mut state)
             if has_flag(args.view_of(), "--pair") {
                 state.pending_op = .StartPairQr
                 execute_pending(mut state)
@@ -2094,6 +2098,8 @@ pub fn main() -> u8 {
             .Some(avd_list) => new_loading_state_with_initial_list(move cfg, move avd_list, dry_run)
             .None => new_loading_state(move cfg, dry_run)
         }
+        refresh_gui_holds(mut state)
+        rebuild_device_vms(mut state)
 
         // Open window while strictly single-threaded; pass clean pre-setenv env to children
         // instead of calling unsetenv after ui.Window.open.
