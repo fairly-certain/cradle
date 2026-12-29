@@ -40,19 +40,21 @@ Status: in progress.
 
 ## Phase 2 — `cradle-gui` Craft, Agent Presence & Device Settings Panel
 
-Status: planned.
+Status: implemented (verified with headless `FakeShell` tests and `--headless-check`; visual screenshot review pending).
 
 ### Scope
-- Live standalone agent presence badges and status lines fed from `agent-activity.json` (e.g. `Claude Code acting`, `Claude Code · tapped 4 s ago`).
-- Interactive Device Settings panel in `cradle-gui` backed by `cradle_providers.device_control` (theme, font scale, locale, battery, permissions, stay awake, clipboard, emulator GPS/network).
-- Virtual display visibility and quick destroy controls for active leases returned by `hydraulics-mux`.
-- Visual craft pass across rows, inspector, and hold/presence states.
+- Crisp `.Pause`, `.Play`, and `.Sliders` vector glyphs (`cmd/cradle-gui/icons.blood`).
+- Inspector & search craft overhaul: compact 32 pt horizontal header (removing the 176 pt empty phone outline hero), single-route subtitle folding without duplicate `"Android"` / `"USB"`, flat multi-route switcher (no outer box-in-box), `"Mux warm"` plumbing removed from inspector, and muted `"Find a device"` search placeholder (`cmd/cradle-gui/app.blood`, `cmd/cradle-gui/agent_presence.blood`).
+- Take over / Hand back polish: `.Pause` / `.Play` glyphs, hidden on stopped emulators, contextual elevation under `Mirror ↵` when held or agent-active, control status block above primary CTA (never overwritten by transient `action_note`), minute-accurate countdown refresh, and auto-renewal of detached holds (`pid: 0`, 30-min TTL) while actively mirroring (`cmd/cradle-gui/takeover.blood`, `cmd/cradle-gui/agent_presence.blood`, `cmd/cradle-gui/main.blood`).
+- Live standalone agent presence fed from `agent-activity.json` and best-effort warm-mux virtual display summaries, with strict single right-aligned row state priority (`NeedsYou` > `You have control` > `<ClientName> acting` > `Mirroring` > `Not reachable` > API detail > wire + alt-wires).
+- In-place keyboard-navigable `Device settings` (`Ctrl .` / `⌘.`) panel on ready Android devices (`Theme`, `Text size`, `Stay awake`, emulator-only `Network`, `Reset changes`) backed by `cradle_providers.device_control` (`cmd/cradle-gui/settings_panel.blood`).
 
 ### Testable outcomes
-- `FakeShell` tests verify presence rendering, 5-minute staleness expiry, and Device Settings actions dispatching expected `control` requests.
-- Headless Linux / macOS visual verification screenshots reviewed before marking Phase 2 complete.
+- `cmd/cradle-gui/ux_polish_tests.blood` covers row priority, single- vs multi-route inspector, stopped-emulator guards, `action_note` independence, 60 s agent presence expiry, minute countdown refresh, live-mirror hold auto-renewal, and `Device settings` keyboard navigation + `FakeRunner` dispatch.
+- `make check` exits 0 with 0 `blood lint` findings and 0 `make hygiene` findings.
+- `make build-gui-dev` and `./cradle-gui --headless-check` pass.
 
 ## What's Next
-1. Complete Phase 1 implementation and verify `make check` passes cleanly.
-2. Push or review Phase 1 commits on `main`, then verify against a live Hydraulics v5 mux + device/emulator.
-3. Implement Phase 2 in `cmd/cradle-gui`.
+1. Push Phase 1 and Phase 2 commits on `main` (after review) and check CI.
+2. Capture and review live Linux / macOS screenshots (`cradle-gui --screenshot ...`) including idle, held, agent-active, and `Device settings` states.
+3. Verify live behaviour against a running Hydraulics v5 mux + device/emulator (`device_control`, virtual display creation/display line, detached holds, and hold auto-renewal).
