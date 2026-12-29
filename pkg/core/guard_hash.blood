@@ -489,68 +489,91 @@ pub fn is_complete_ui_tree(tree_json: str) -> bool {
     !tree.truncated && !tree.elements.is_empty()
 }
 
-priv fn xml_attr_values_contain(xml: str, attr_name: str, needle: str) -> bool {
-    let pat = "$attr_name=\""
-    let pos: u64 = 0u64
-    loop {
-        let idx_opt: Option<u64> = try { xml.find_from(pat, pos)? }
-        let .Some(idx) = idx_opt else { break false }
-        let val_start = idx + pat.len()
-        let end_opt: Option<u64> = try { xml.find_from("\"", val_start)? }
-        let .Some(end_idx) = end_opt else { break false }
-        if xml[val_start..end_idx].contains(needle) {
-            return true
-        }
-        pos = end_idx + 1u64
-    }
+priv fn matches_resource_id(actual: str, want: str) -> bool {
+    actual == want || (!want.contains(":") && actual.ends_with(":id/$want"))
 }
 
-priv fn xml_attr_values_equal(xml: str, attr_name: str, needle: str) -> bool {
-    let pat = "$attr_name=\""
-    let pos: u64 = 0u64
-    loop {
-        let idx_opt: Option<u64> = try { xml.find_from(pat, pos)? }
-        let .Some(idx) = idx_opt else { break false }
-        let val_start = idx + pat.len()
-        let end_opt: Option<u64> = try { xml.find_from("\"", val_start)? }
-        let .Some(end_idx) = end_opt else { break false }
-        if xml[val_start..end_idx] == needle {
-            return true
-        }
-        pos = end_idx + 1u64
+priv fn element_matches_expect(el: UiTagElement, expect: ExpectCondition) -> bool {
+    if !expect.text.is_empty() && el.text != expect.text {
+        return false
     }
+    if !expect.text_contains.is_empty() && !el.text.contains(expect.text_contains) {
+        return false
+    }
+    if !expect.resource_id.is_empty() && !matches_resource_id(el.resource_id, expect.resource_id) {
+        return false
+    }
+    if !expect.desc.is_empty() && el.content_desc != expect.desc {
+        return false
+    }
+    true
+}
+
+priv fn xml_tag_attr_value(tag: str, attr_name: str) -> str {
+    let pat = " $attr_name=\""
+    let idx_opt: Option<u64> = try { tag.find_from(pat, 0u64)? }
+    let .Some(idx) = idx_opt else { return "" }
+    let val_start = idx + pat.len()
+    let end_opt: Option<u64> = try { tag.find_from("\"", val_start)? }
+    let .Some(end_idx) = end_opt else { return "" }
+    tag[val_start..end_idx].clone()
+}
+
+priv fn xml_tag_end(xml: str, start: u64) -> Option<u64> {
+    let i = start
+    let in_q = false
+    while i < xml.len() {
+        let b = xml.byte(i)
+        if b == '"' { in_q = !in_q }
+        else if b == '>' && !in_q { return .Some(i) }
+        i += 1u64
+    }
+    .None
 }
 
 /// Evaluates `expect` against parsed UI element fields (never raw JSON substrings).
-/// `text` matches exact `text` or `content_desc`; `text_contains` matches substring;
-/// `desc` matches `content_desc` substring; `resource_id` matches `resource_id` substring.
+/// All positive predicates (`text`, `text_contains`, `id`/`resource_id`, `desc`) must match
+/// the SAME single element:
+/// - `text`: exact match on `el.text` only (not `content_desc`).
+/// - `text_contains`: substring match on `el.text` only.
+/// - `desc`: exact match on `el.content_desc`.
+/// - `resource_id`: exact match or Android short suffix match (`:id/<want>` when `want` has no `:`).
+/// - `absent_text`: true iff no element has exact `text` or `content_desc` equal to `absent_text`.
 /// `activity_fallback` supplies the foreground activity from `app_state` when the UI tree omits `activity`.
 pub fn ui_matches_expect(ui_json: str, expect: ExpectCondition, activity_fallback: str = "") -> bool {
     if expect_is_empty(expect) {
         return true
     }
+    let has_pos = !expect.text.is_empty()
+        || !expect.text_contains.is_empty()
+        || !expect.resource_id.is_empty()
+        || !expect.desc.is_empty()
     let trimmed = ui_json.trim()
     if trimmed.starts_with("<") {
-        if !expect.text.is_empty() {
-            let hit = xml_attr_values_equal(trimmed, "text", expect.text)
-                || xml_attr_values_equal(trimmed, "content-desc", expect.text)
-            if !hit { return false }
+        let pos_matched = !has_pos
+        let scan: u64 = 0u64
+        loop {
+            let idx_opt: Option<u64> = try { trimmed.find_from("<node ", scan)? }
+            let .Some(start) = idx_opt else { break }
+            let .Some(end_idx) = xml_tag_end(trimmed, start) else { return false }
+            let tag = trimmed[start..end_idx + 1u64]
+            let el = UiTagElement {
+                text: xml_tag_attr_value(tag, "text"),
+                content_desc: xml_tag_attr_value(tag, "content-desc"),
+                resource_id: xml_tag_attr_value(tag, "resource-id"),
+            }
+            if !expect.absent_text.is_empty()
+                && (el.text == expect.absent_text || el.content_desc == expect.absent_text)
+            {
+                return false
+            }
+            if !pos_matched && element_matches_expect(el, expect) {
+                pos_matched = true
+            }
+            scan = end_idx + 1u64
         }
-        if !expect.text_contains.is_empty() {
-            let hit = xml_attr_values_contain(trimmed, "text", expect.text_contains)
-                || xml_attr_values_contain(trimmed, "content-desc", expect.text_contains)
-            if !hit { return false }
-        }
-        if !expect.resource_id.is_empty() && !xml_attr_values_contain(trimmed, "resource-id", expect.resource_id) {
+        if !pos_matched {
             return false
-        }
-        if !expect.desc.is_empty() && !xml_attr_values_contain(trimmed, "content-desc", expect.desc) {
-            return false
-        }
-        if !expect.absent_text.is_empty() {
-            let hit = xml_attr_values_contain(trimmed, "text", expect.absent_text)
-                || xml_attr_values_contain(trimmed, "content-desc", expect.absent_text)
-            if hit { return false }
         }
         if !expect.activity.is_empty() {
             if activity_fallback.is_empty() || !activity_fallback.contains(expect.activity) {
@@ -563,65 +586,22 @@ pub fn ui_matches_expect(ui_json: str, expect: ExpectCondition, activity_fallbac
         .Ok(t) => t
         .Err(_) => return false,
     }
-    if !expect.text.is_empty() {
-        let found = false
-        let i: u64 = 0u64
-        while i < tree.elements.len() {
-            let el = tree.elements[i]
-            if el.text == expect.text || el.content_desc == expect.text {
-                found = true
-                break
-            }
-            i += 1u64
+    let pos_matched = !has_pos
+    let i: u64 = 0u64
+    while i < tree.elements.len() {
+        let el = tree.elements[i]
+        if !expect.absent_text.is_empty()
+            && (el.text == expect.absent_text || el.content_desc == expect.absent_text)
+        {
+            return false
         }
-        if !found { return false }
+        if !pos_matched && element_matches_expect(el, expect) {
+            pos_matched = true
+        }
+        i += 1u64
     }
-    if !expect.text_contains.is_empty() {
-        let found = false
-        let i: u64 = 0u64
-        while i < tree.elements.len() {
-            let el = tree.elements[i]
-            if el.text.contains(expect.text_contains) || el.content_desc.contains(expect.text_contains) {
-                found = true
-                break
-            }
-            i += 1u64
-        }
-        if !found { return false }
-    }
-    if !expect.resource_id.is_empty() {
-        let found = false
-        let i: u64 = 0u64
-        while i < tree.elements.len() {
-            if tree.elements[i].resource_id.contains(expect.resource_id) {
-                found = true
-                break
-            }
-            i += 1u64
-        }
-        if !found { return false }
-    }
-    if !expect.desc.is_empty() {
-        let found = false
-        let i: u64 = 0u64
-        while i < tree.elements.len() {
-            if tree.elements[i].content_desc.contains(expect.desc) {
-                found = true
-                break
-            }
-            i += 1u64
-        }
-        if !found { return false }
-    }
-    if !expect.absent_text.is_empty() {
-        let i: u64 = 0u64
-        while i < tree.elements.len() {
-            let el = tree.elements[i]
-            if el.text.contains(expect.absent_text) || el.content_desc.contains(expect.absent_text) {
-                return false
-            }
-            i += 1u64
-        }
+    if !pos_matched {
+        return false
     }
     if !expect.activity.is_empty() {
         let act = if !tree.activity.is_empty() { tree.activity } else { activity_fallback }

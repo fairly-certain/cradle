@@ -155,12 +155,32 @@ test "mcp_dx consolidated tool aliases, gold defaults, expect semantics, and rec
     assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_change\",\"arguments\":{\"target\":\"pixel\"}}}") is .ToolsCall { call: .WaitChange { .. }, .. }
     assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_for\",\"arguments\":{\"target\":\"pixel\",\"condition\":\"idle\",\"quiet_ms\":200}}}") is .ToolsCall { call: .WaitFor { .. }, .. }
 
-    // expect exact text vs text_contains vs desc
-    let ui = "{\"ok\":true,\"display_id\":0,\"width\":1080,\"height\":2400,\"truncated\":false,\"elements\":[{\"class\":\"android.widget.TextView\",\"package\":\"com.ex\",\"text\":\"Hello World\",\"content_desc\":\"Greeting\",\"resource_id\":\"com.ex:id/hi\",\"bounds\":[0,0,100,50],\"clickable\":true,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false}]}"
+    // expect single-element conjunction, exact text/desc, short :id/ match, and XML parity
+    let ui = "{\"ok\":true,\"display_id\":0,\"width\":1080,\"height\":2400,\"truncated\":false,\"elements\":[{\"class\":\"android.widget.TextView\",\"package\":\"com.ex\",\"text\":\"Hello World\",\"content_desc\":\"Greeting\",\"resource_id\":\"com.ex:id/hi\",\"bounds\":[0,0,100,50],\"clickable\":true,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false},{\"class\":\"android.widget.TextView\",\"package\":\"com.ex\",\"text\":\"Other\",\"content_desc\":\"Second\",\"resource_id\":\"com.ex:id/other\",\"bounds\":[0,60,100,110],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false}]}"
     assert !ui_matches_expect(ui, ExpectCondition { text: "Hello" })
     assert ui_matches_expect(ui, ExpectCondition { text: "Hello World" })
     assert ui_matches_expect(ui, ExpectCondition { text_contains: "Hello" })
-    assert ui_matches_expect(ui, ExpectCondition { desc: "Greet" })
+    assert ui_matches_expect(ui, ExpectCondition { desc: "Greeting" })
+    assert !ui_matches_expect(ui, ExpectCondition { desc: "Greet" })
+    assert !ui_matches_expect(ui, ExpectCondition { text: "Greeting" })
+    assert ui_matches_expect(ui, ExpectCondition { text: "Hello World", resource_id: "hi", desc: "Greeting" })
+    assert !ui_matches_expect(ui, ExpectCondition { text: "Hello World", resource_id: "com.ex:id/other" })
+    assert !ui_matches_expect(ui, ExpectCondition { text: "Hello World", resource_id: "other:id/hi" })
+    assert ui_matches_expect(ui, ExpectCondition { absent_text: "Hello" })
+    assert !ui_matches_expect(ui, ExpectCondition { absent_text: "Hello World" })
+    assert !ui_matches_expect(ui, ExpectCondition { absent_text: "Greeting" })
+    let xml = "<hierarchy><node text=\"Hello World\" content-desc=\"Greeting\" resource-id=\"com.ex:id/hi\" /><node text=\"Other\" content-desc=\"Second\" resource-id=\"com.ex:id/other\" /></hierarchy>"
+    assert ui_matches_expect(xml, ExpectCondition { text: "Hello World", resource_id: "hi", desc: "Greeting" })
+    assert !ui_matches_expect(xml, ExpectCondition { text: "Hello World", resource_id: "other" })
+    assert !ui_matches_expect(xml, ExpectCondition { text: "Greeting" })
+
+    // SnapshotChanged without attached UI gives refresh-via-ui_tree hint; TimedOut never advises blind retry.
+    let sc_no_ui = format_guard_error_json_with_recovery(.SnapshotChanged, "changed", 1u64, "abcd")
+    assert sc_no_ui.contains("Call ui_tree to refresh refs before acting.")
+    let to_err = format_mcp_tool_error_with_recovery(.Int(10), "TimedOut", "rpc timed out")
+    assert to_err.contains("\\\"retry\\\":\\\"never\\\"")
+    let unc_err = format_mcp_tool_error_uncertain(.Int(11), "CommandFailed", "connection reset")
+    assert unc_err.contains("\\\"retry\\\":\\\"never\\\"") && unc_err.contains("\\\"dispatched\\\":true")
 
     // recovery metadata strips CLI force hints on BusyOwner
     let err_json = format_mcp_tool_error_with_recovery(.Int(9), "BusyOwner", "target 'p' is currently owned by bob (pass --force to override)")

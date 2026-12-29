@@ -217,13 +217,16 @@ test "guard parses session and if_tag preconditions on all mutating MCP tools an
         _ => assert false,
     }
 
-    // Typed ui_matches_expect checks parsed element fields (resource_id never satisfies expect.text).
-    let ui = r#"{"activity":"com.example.HomeActivity","elements":[{"resource_id":"btn_home","text":"Welcome","content_desc":"Greet","bounds":[0,0,100,40]}]}"#
+    // Typed ui_matches_expect enforces single-element conjunction, exact text/desc, and :id/ suffix matching.
+    let ui = r#"{"activity":"com.example.HomeActivity","elements":[{"resource_id":"com.example:id/btn_home","text":"Welcome","content_desc":"Greet","bounds":[0,0,100,40]}]}"#
     assert ui_matches_expect(ui, ExpectCondition { text: "Welcome", resource_id: "btn_home", activity: "HomeActivity", absent_text: "Error" })
-    assert ui_matches_expect(ui, ExpectCondition { text: "Greet" })
+    assert ui_matches_expect(ui, ExpectCondition { text: "Welcome", resource_id: "com.example:id/btn_home", desc: "Greet" })
+    assert !ui_matches_expect(ui, ExpectCondition { text: "Greet" })
+    assert !ui_matches_expect(ui, ExpectCondition { desc: "Gre" })
     assert !ui_matches_expect(ui, ExpectCondition { text: "btn_home" })
     assert !ui_matches_expect(ui, ExpectCondition { resource_id: "Welcome" })
     assert !ui_matches_expect(ui, ExpectCondition { absent_text: "Welcome" })
+    assert !ui_matches_expect(ui, ExpectCondition { absent_text: "Greet" })
     assert !ui_matches_expect(ui, ExpectCondition { activity: "LoginActivity" })
     // Activity fallback used when UI tree omits top-level activity.
     let ui_no_act = r#"{"elements":[{"text":"Welcome","bounds":[0,0,100,40]}]}"#

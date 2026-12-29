@@ -192,6 +192,16 @@ pub fn format_mcp_tools_list_result_for(id: JsonRpcId, allow_control: bool) -> s
     w.finish()
 }
 
+/// Returns `true` when `call` carries an explicit `snapshot_id` selector pin.
+pub fn mcp_tool_has_snapshot_id(call: McpToolCall) -> bool {
+    match call {
+        .Act { options, .. } => !options.selector.snapshot_id.is_empty()
+        .ActAndObserve { options, .. } => !options.selector.snapshot_id.is_empty()
+        .RunBatch { steps_json, .. } => steps_json.contains("\"snapshot_id\"")
+        _ => false
+    }
+}
+
 /// Returns `(retry, next_hint)` recovery metadata for structured MCP errors.
 pub fn mcp_error_recovery_hint(error_kind: str, dispatched: bool) -> (str, str) {
     if dispatched {
@@ -207,6 +217,7 @@ pub fn mcp_error_recovery_hint(error_kind: str, dispatched: bool) -> (str, str) 
         "PolicyBlocked" | "TargetNotAuthorized" => ("never", "This session policy does not allow that action on this target.")
         "NotFound" | "Ambiguous" => ("after_refresh", "Call list_devices to inspect exact target names and active virtual displays.")
         "Unsupported" | "NotInstalled" => ("never", "This operation is not supported on this target or host setup.")
+        "TimedOut" | "timeout" => ("never", "Request timed out with uncertain dispatch state. Observe the screen with ui_tree or screenshot instead of repeating it.")
         _ => ("after_refresh", "Inspect the error message and refresh device state before deciding whether to retry.")
     }
 }
@@ -231,15 +242,35 @@ pub fn format_mcp_tool_error_with_recovery(
     dispatched: bool = false,
 ) -> str {
     let clean_msg = sanitize_mcp_error_message(error_kind, message)
-    let (retry, next_hint) = mcp_error_recovery_hint(error_kind, dispatched)
+    let eff_dispatched = dispatched
+    let (retry, next_hint) = mcp_error_recovery_hint(error_kind, eff_dispatched)
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_bool("ok", false)
         w.field_str("error_kind", error_kind)
         w.field_str("message", clean_msg)
-        w.field_bool("dispatched", dispatched)
+        w.field_bool("dispatched", eff_dispatched)
         w.field_str("retry", retry)
         w.field_str("next", next_hint)
+    }
+    format_mcp_tool_error_raw(id, w.finish())
+}
+
+/// Formats an MCP tool error whose dispatch state is uncertain (always `retry: "never"`).
+pub fn format_mcp_tool_error_uncertain(
+    id: JsonRpcId,
+    error_kind: str,
+    message: str,
+) -> str {
+    let clean_msg = sanitize_mcp_error_message(error_kind, message)
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", false)
+        w.field_str("error_kind", error_kind)
+        w.field_str("message", clean_msg)
+        w.field_bool("dispatched", true)
+        w.field_str("retry", "never")
+        w.field_str("next", "Dispatch status is uncertain. Observe the screen with ui_tree or screenshot instead of repeating it.")
     }
     format_mcp_tool_error_raw(id, w.finish())
 }
@@ -255,7 +286,12 @@ pub fn format_guard_error_json_with_recovery(
     snapshot_id: str = "",
     ui_json: str = "",
 ) -> str {
-    let (retry, next_hint) = mcp_error_recovery_hint(kind.code(), false)
+    let (retry, raw_hint) = mcp_error_recovery_hint(kind.code(), false)
+    let next_hint = if kind is .SnapshotChanged && ui_json.trim().is_empty() {
+        "Screen changed. Call ui_tree to refresh refs before acting."
+    } else {
+        raw_hint
+    }
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_bool("ok", false)
