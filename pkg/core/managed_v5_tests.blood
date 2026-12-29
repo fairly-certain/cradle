@@ -1,0 +1,341 @@
+namespace cradle_core
+
+priv fn mv5_sample_info(v5_tools: Vec<str>, caps: Vec<str>) -> ManagedSessionInfo {
+    ManagedSessionInfo {
+        session_id: "mob-v5-1",
+        device_id: "local:emulator-5554",
+        serial: "emulator-5554",
+        name: "Managed Pixel 9",
+        platform: "android",
+        boot_id: "boot-v5-1",
+        fence: 9u64,
+        expires_at: "2026-12-30T00:00:00Z",
+        controller: "agent",
+        v5_tools: v5_tools.clone(),
+        capabilities: caps.clone(),
+        allowed_packages: ["com.example.app"],
+        allowed_open_prefixes: ["https://staging.example.test/"],
+    }
+}
+
+test "managed v5: parse_managed_session_info backward compat and strict validation" {
+    let legacy = r#"{"ok":true,"device_id":"local:emu-1","serial":"emu-1","name":"Emu","platform":"android","boot_id":"b1","fence":1,"capabilities":["observe"]}"#
+    let .Ok(l_info) = parse_managed_session_info(legacy) else { assert false; return }
+    assert l_info.v5_tools.is_empty()
+    assert l_info.controller.is_empty()
+    assert !managed_session_supports_v5_tool(l_info, "ui_tree")
+
+    let full = r#"{"ok":true,"device_id":"local:emu-1","serial":"emu-1","name":"Emu","platform":"android","boot_id":"b1","fence":2,"controller":"human","v5_tools":["ui_tree","act","device_control","virtual_display"],"capabilities":["observe","control"]}"#
+    let .Ok(f_info) = parse_managed_session_info(full) else { assert false; return }
+    assert f_info.controller == "human"
+    assert f_info.v5_tools.len() == 4u64
+    assert managed_session_supports_v5_tool(f_info, "ui_tree")
+    assert managed_session_supports_v5_tool(f_info, "virtual_display")
+    assert !managed_session_supports_v5_tool(f_info, "act_and_observe")
+
+    // Reject invalid controller and v5_tools shapes/contents.
+    assert parse_managed_session_info(r#"{"ok":true,"serial":"s","boot_id":"b","fence":1,"controller":123}"#) is .Err(("SessionUnavailable", _))
+    assert parse_managed_session_info(r#"{"ok":true,"serial":"s","boot_id":"b","fence":1,"controller":"bad\nctrl"}"#) is .Err(("SessionUnavailable", _))
+    assert parse_managed_session_info(r#"{"ok":true,"serial":"s","boot_id":"b","fence":1,"v5_tools":"ui_tree"}"#) is .Err(("SessionUnavailable", _))
+    assert parse_managed_session_info(r#"{"ok":true,"serial":"s","boot_id":"b","fence":1,"v5_tools":[""]}"#) is .Err(("SessionUnavailable", _))
+    assert parse_managed_session_info(r#"{"ok":true,"serial":"s","boot_id":"b","fence":1,"v5_tools":["ui\ntree"]}"#) is .Err(("SessionUnavailable", _))
+    assert parse_managed_session_info(r#"{"ok":true,"serial":"s","boot_id":"b","fence":1,"v5_tools":[42]}"#) is .Err(("SessionUnavailable", _))
+}
+
+test "managed v5: target splitting for +d<N> virtual displays and run_batch rejection" {
+    let no_vd = mv5_sample_info(["ui_tree", "act"], ["observe", "control"])
+    let with_vd = mv5_sample_info(["ui_tree", "act", "virtual_display", "run_batch"], ["observe", "control"])
+
+    assert managed_session_target_split(with_vd, "local:emulator-5554+d2") == .Ok(("local:emulator-5554", 2u32))
+    assert managed_session_target_split(with_vd, "emulator-5554+d5") == .Ok(("emulator-5554", 5u32))
+    assert managed_session_target_split(with_vd, "Managed Pixel 9+d1") == .Ok(("Managed Pixel 9", 1u32))
+    assert managed_session_target_split(with_vd, "local:emulator-5554") == .Ok(("local:emulator-5554", 0u32))
+    assert managed_session_target_split(with_vd, "") == .Ok(("", 0u32))
+    assert managed_session_target_split(with_vd, "other-device+d1") is .Err(("TargetNotAuthorized", _))
+    assert managed_session_target_split(with_vd, "local:emulator-5554+d0") is .Err(("InvalidArgs", _))
+    assert managed_session_target_split(with_vd, "local:emulator-5554+dabc") is .Err(("InvalidArgs", _))
+    assert managed_session_target_split(no_vd, "local:emulator-5554+d2") is .Err(("Unsupported", _))
+
+    assert check_managed_mcp_policy(with_vd, .UiTree {
+        target: "local:emulator-5554+d2", route: "", compact: true, diff_against: "",
+    }, true).is_ok()
+    assert check_managed_mcp_policy(with_vd, .RunBatch {
+        target: "local:emulator-5554+d2", route: "", steps_json: "[{\"op\":\"ui\"}]",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("Unsupported", _))
+}
+
+test "managed v5: policy gates for act, act_and_observe, device_control, and virtual_display" {
+    let all_v5: Vec<str> = ["ui_tree", "act", "act_and_observe", "wait_for", "device_control", "virtual_display", "run_batch"]
+    let both = mv5_sample_info(all_v5, ["observe", "control"])
+    let ctrl_only = mv5_sample_info(all_v5, ["control"])
+    let obs_only = mv5_sample_info(all_v5, ["observe"])
+    let legacy = mv5_sample_info([], ["observe", "control"])
+    let no_act = mv5_sample_info(["ui_tree"], ["observe", "control"])
+
+    let act_obs_call = McpToolCall.Act {
+        target: "local:emulator-5554", route: "",
+        options: ActOptions { action: "tap", selector: SemanticSelector { ref_id: "@e1" } },
+        guard: GuardPrecondition { if_tag: "0123456789abcdef" },
+        observe: true, expect: ExpectCondition { text: "Home" }, timeout_ms: 5000u32, include_screenshot: false,
+    }
+    let act_no_obs_call = McpToolCall.Act {
+        target: "local:emulator-5554", route: "",
+        options: ActOptions { action: "tap", selector: SemanticSelector { ref_id: "@e1" } },
+        guard: GuardPrecondition {}, observe: false, expect: ExpectCondition {}, timeout_ms: 5000u32, include_screenshot: false,
+    }
+    let ao_call = McpToolCall.ActAndObserve {
+        target: "local:emulator-5554", route: "", peer: "",
+        options: ActAndObserveOptions { action: "tap", selector: SemanticSelector { text: "OK" }, dry_run: false },
+    }
+    let ao_dry = McpToolCall.ActAndObserve {
+        target: "local:emulator-5554", route: "", peer: "",
+        options: ActAndObserveOptions { action: "tap", selector: SemanticSelector { text: "OK" }, dry_run: true },
+    }
+
+    assert check_managed_mcp_policy(both, act_obs_call.clone(), true).is_ok()
+    assert check_managed_mcp_policy(both, act_obs_call.clone(), false) is .Err(("ControlDisabled", _))
+    assert check_managed_mcp_policy(ctrl_only, act_obs_call.clone(), true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(ctrl_only, act_no_obs_call.clone(), true).is_ok()
+    assert check_managed_mcp_policy(obs_only, act_no_obs_call.clone(), true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(no_act, act_no_obs_call, true) is .Err(("Unsupported", _))
+
+    assert check_managed_mcp_policy(both, ao_call.clone(), true).is_ok()
+    assert check_managed_mcp_policy(both, ao_call.clone(), false) is .Err(("ControlDisabled", _))
+    assert check_managed_mcp_policy(both, ao_dry, false).is_ok()
+    assert check_managed_mcp_policy(ctrl_only, ao_call.clone(), true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(obs_only, ao_call.clone(), true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(legacy, ao_call, true) is .Err(("Unsupported", _))
+
+    // device_control
+    let dc_list = McpToolCall.DeviceControl { target: "local:emulator-5554", route: "", options: DeviceControlOptions { action: "list" } }
+    let dc_theme = McpToolCall.DeviceControl { target: "local:emulator-5554", route: "", options: DeviceControlOptions { action: "theme", mode: "dark" } }
+    let dc_theme_dry = McpToolCall.DeviceControl { target: "local:emulator-5554", route: "", options: DeviceControlOptions { action: "theme", mode: "dark", dry_run: true } }
+    let dc_clip_bad = McpToolCall.DeviceControl { target: "local:emulator-5554", route: "", options: DeviceControlOptions { action: "clipboard", op: "wipe" } }
+    let dc_bad = McpToolCall.DeviceControl { target: "local:emulator-5554", route: "", options: DeviceControlOptions { action: "reboot" } }
+
+    assert check_managed_mcp_policy(obs_only, dc_list, false).is_ok()
+    assert check_managed_mcp_policy(ctrl_only, dc_list, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(legacy, dc_list, true) is .Err(("Unsupported", _))
+    assert check_managed_mcp_policy(both, dc_theme, true).is_ok()
+    assert check_managed_mcp_policy(both, dc_theme, false) is .Err(("ControlDisabled", _))
+    assert check_managed_mcp_policy(both, dc_theme_dry, false).is_ok()
+    assert check_managed_mcp_policy(obs_only, dc_theme, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(both, dc_clip_bad, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(both, dc_bad, true) is .Err(("PolicyBlocked", _))
+
+    // virtual_display + capture_trace
+    let vd_list = McpToolCall.VirtualDisplay { target: "local:emulator-5554", route: "", options: VirtualDisplayOptions { action: "list" } }
+    let vd_create = McpToolCall.VirtualDisplay { target: "local:emulator-5554", route: "", options: VirtualDisplayOptions { action: "create", owner: "evil-caller" } }
+    assert check_managed_mcp_policy(obs_only, vd_list, false).is_ok()
+    assert check_managed_mcp_policy(ctrl_only, vd_list, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(both, vd_create, true).is_ok()
+    assert check_managed_mcp_policy(both, vd_create, false) is .Err(("ControlDisabled", _))
+    assert check_managed_mcp_policy(obs_only, vd_create, true) is .Err(("PolicyBlocked", _))
+    assert check_managed_mcp_policy(legacy, vd_create, true) is .Err(("Unsupported", _))
+    assert check_managed_mcp_policy(both, .CaptureTrace { target: "local:emulator-5554", route: "", options: TraceCaptureOptions {} }, true) is .Err(("Unsupported", _))
+}
+
+test "managed v5: complete wire serialization for all v5 tools and +d<N> splitting" {
+    let info = mv5_sample_info(["ui_tree", "act", "act_and_observe", "wait_for", "device_control", "virtual_display", "run_batch"], ["observe", "control"])
+
+    // UiTree with previous_tag + +d3
+    let ui_req = format_managed_tool_call_request(info, .UiTree {
+        target: "local:emulator-5554+d3", route: "", compact: true, diff_against: "", previous_tag: "abcdef0123456789",
+    })
+    let ui_r = std.json.Cursor.new(ui_req.trim()).field("request")?
+    assert ui_r.field("target")?.as_str()? == "local:emulator-5554"
+    assert ui_r.field("display_id")?.as_i64()? == 3i64
+    assert ui_r.field("previous_tag")?.as_str()? == "abcdef0123456789"
+    assert ui_r.field("compact")?.as_bool()? == true
+
+    // Act with if_tag, observe, expect, timeout_ms, include_screenshot, display_id
+    let act_req = format_managed_tool_call_request(info, .Act {
+        target: "local:emulator-5554+d2", route: "",
+        options: ActOptions {
+            action: "fill", selector: SemanticSelector { ref_id: "@e4", snapshot_id: "snap-1" },
+            value: .Some("hello"), no_clear: true,
+        },
+        guard: GuardPrecondition { if_tag: "0123456789abcdef" },
+        observe: true,
+        expect: ExpectCondition { text: "Saved", resource_id: "com.ex:id/ok", absent_text: "Error", activity: "Home" },
+        timeout_ms: 8000u32, include_screenshot: true,
+    })
+    let act_r = std.json.Cursor.new(act_req.trim()).field("request")?
+    assert act_r.field("target")?.as_str()? == "local:emulator-5554"
+    assert act_r.field("display_id")?.as_i64()? == 2i64
+    assert act_r.field("action")?.as_str()? == "fill"
+    assert act_r.field("ref")?.as_str()? == "@e4"
+    assert act_r.field("snapshot_id")?.as_str()? == "snap-1"
+    assert act_r.field("value")?.as_str()? == "hello"
+    assert act_r.field("no_clear")?.as_bool()? == true
+    assert act_r.field("if_tag")?.as_str()? == "0123456789abcdef"
+    assert act_r.field("observe")?.as_bool()? == true
+    assert act_r.field("timeout_ms")?.as_i64()? == 8000i64
+    assert act_r.field("include_screenshot")?.as_bool()? == true
+    let exp_c = act_r.field("expect")?
+    assert exp_c.field("text")?.as_str()? == "Saved"
+    assert exp_c.field("id")?.as_str()? == "com.ex:id/ok"
+    assert exp_c.field("absent_text")?.as_str()? == "Error"
+    assert exp_c.field("activity")?.as_str()? == "Home"
+
+    // ActAndObserve coords variant
+    let ao_req = format_managed_tool_call_request(info, .ActAndObserve {
+        target: "local:emulator-5554+d4", route: "", peer: "",
+        options: ActAndObserveOptions {
+            has_coords: true, x: 100, y: 250,
+            guard: GuardPrecondition { if_tag: "1111222233334444" },
+            expect: ExpectCondition { text_contains: "Done" },
+            timeout_ms: 4000u32, include_screenshot: true, dry_run: true,
+        },
+    })
+    let ao_r = std.json.Cursor.new(ao_req.trim()).field("request")?
+    assert ao_r.field("display_id")?.as_i64()? == 4i64
+    assert ao_r.field("x")?.as_i64()? == 100i64
+    assert ao_r.field("y")?.as_i64()? == 250i64
+    assert ao_r.field("if_tag")?.as_str()? == "1111222233334444"
+    assert ao_r.field("expect")?.field("text_contains")?.as_str()? == "Done"
+    assert ao_r.field("timeout_ms")?.as_i64()? == 4000i64
+    assert ao_r.field("include_screenshot")?.as_bool()? == true
+    assert ao_r.field("dry_run")?.as_bool()? == true
+
+    // DeviceControl matches swd field names (tag for locale, reset/level/ac/usb for battery, latitude/longitude/altitude for gps)
+    let loc_req = format_managed_tool_call_request(info, .DeviceControl {
+        target: "local:emulator-5554", route: "",
+        options: DeviceControlOptions { action: "locale", package_name: "com.example.app", tag: "en-IE", dry_run: true },
+    })
+    let loc_r = std.json.Cursor.new(loc_req.trim()).field("request")?
+    assert loc_r.field("action")?.as_str()? == "locale"
+    assert loc_r.field("package")?.as_str()? == "com.example.app"
+    assert loc_r.field("tag")?.as_str()? == "en-IE"
+    assert loc_r.field("dry_run")?.as_bool()? == true
+
+    let bat_req = format_managed_tool_call_request(info, .DeviceControl {
+        target: "local:emulator-5554", route: "",
+        options: DeviceControlOptions { action: "battery", has_level: true, level: 42u32, has_ac: true, ac: true, has_usb: true, usb: false },
+    })
+    let bat_r = std.json.Cursor.new(bat_req.trim()).field("request")?
+    assert bat_r.field("level")?.as_i64()? == 42i64
+    assert bat_r.field("ac")?.as_bool()? == true
+    assert bat_r.field("usb")?.as_bool()? == false
+
+    let perm_req = format_managed_tool_call_request(info, .DeviceControl {
+        target: "local:emulator-5554", route: "",
+        options: DeviceControlOptions { action: "permission", op: "grant", package_name: "com.example.app", permission: "android.permission.CAMERA" },
+    })
+    let perm_r = std.json.Cursor.new(perm_req.trim()).field("request")?
+    assert perm_r.field("op")?.as_str()? == "grant"
+    assert perm_r.field("permission")?.as_str()? == "android.permission.CAMERA"
+
+    // VirtualDisplay NEVER forwards caller owner
+    let vd_req = format_managed_tool_call_request(info, .VirtualDisplay {
+        target: "local:emulator-5554", route: "",
+        options: VirtualDisplayOptions { action: "create", width: 720u32, height: 1280u32, dpi: 320u32, ttl_ms: 60000u64, owner: "spoofed-owner" },
+    })
+    assert !vd_req.contains("owner")
+    assert !vd_req.contains("spoofed-owner")
+    let vd_r = std.json.Cursor.new(vd_req.trim()).field("request")?
+    assert vd_r.field("action")?.as_str()? == "create"
+    assert vd_r.field("width")?.as_i64()? == 720i64
+    assert vd_r.field("height")?.as_i64()? == 1280i64
+    assert vd_r.field("dpi")?.as_i64()? == 320i64
+    assert vd_r.field("ttl_ms")?.as_i64()? == 60000i64
+
+    // RunBatch forwards if_tag; WaitFor/WaitIdle/WaitChange forward display_id
+    let rb_req = format_managed_tool_call_request(info, .RunBatch {
+        target: "local:emulator-5554", route: "", steps_json: "[{\"op\":\"ui\"}]",
+        capture_on_error: false, timeout_ms: 10000u32, force: false, dry_run: true,
+        guard: GuardPrecondition { if_tag: "aaaabbbbccccdddd" },
+    })
+    assert std.json.Cursor.new(rb_req.trim()).field("request")?.field("if_tag")?.as_str()? == "aaaabbbbccccdddd"
+
+    let wf_req = format_managed_tool_call_request(info, .WaitFor {
+        target: "local:emulator-5554+d7", route: "", options: WaitOptions { mode: "for", condition: "idle", timeout_ms: 3000u32, quiet_ms: 250u32 },
+    })
+    let wf_r = std.json.Cursor.new(wf_req.trim()).field("request")?
+    assert wf_r.field("display_id")?.as_i64()? == 7i64
+    assert wf_r.field("quiet_ms")?.as_i64()? == 250i64
+}
+
+test "managed v5: timeout budgets, mutation classifier, create target enrichment, error recovery, and tools/list" {
+    assert managed_tool_timeout_ms(.Act {
+        target: "s", route: "", options: ActOptions { action: "tap", selector: SemanticSelector { ref_id: "@e1" } },
+        guard: GuardPrecondition {}, observe: true, expect: ExpectCondition {}, timeout_ms: 10000u32, include_screenshot: false,
+    }) == 30000u64
+    assert managed_tool_timeout_ms(.ActAndObserve {
+        target: "s", route: "", peer: "", options: ActAndObserveOptions { action: "tap", timeout_ms: 12000u32 },
+    }) == 32000u64
+    assert managed_tool_timeout_ms(.DeviceControl {
+        target: "s", route: "", options: DeviceControlOptions { action: "list" },
+    }) == 25000u64
+    assert managed_tool_timeout_ms(.VirtualDisplay {
+        target: "s", route: "", options: VirtualDisplayOptions { action: "create" },
+    }) == 25000u64
+
+    // Mutation classification
+    assert !is_managed_mutating_call(.DeviceControl { target: "s", route: "", options: DeviceControlOptions { action: "list" } })
+    assert is_managed_mutating_call(.DeviceControl { target: "s", route: "", options: DeviceControlOptions { action: "theme", mode: "dark" } })
+    assert !is_managed_mutating_call(.DeviceControl { target: "s", route: "", options: DeviceControlOptions { action: "theme", mode: "dark", dry_run: true } })
+    assert !is_managed_mutating_call(.VirtualDisplay { target: "s", route: "", options: VirtualDisplayOptions { action: "list" } })
+    assert is_managed_mutating_call(.VirtualDisplay { target: "s", route: "", options: VirtualDisplayOptions { action: "create" } })
+    assert !is_managed_mutating_call(.RunBatch { target: "s", route: "", steps_json: "[{\"op\":\"ui\"},{\"op\":\"wait\"}]", capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: false })
+    assert is_managed_mutating_call(.RunBatch { target: "s", route: "", steps_json: "[{\"op\":\"ui\"},{\"op\":\"tap\"}]", capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: false })
+    assert is_managed_mutating_call(.RunBatch { target: "s", route: "", steps_json: "bad-json", capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: false })
+
+    // virtual_display create target injection
+    let enriched = enrich_managed_virtual_display_create_reply(r#"{"ok":true,"display_id":3,"lease_id":"lease-9"}"#, "local:emulator-5554")
+    assert std.json.Cursor.new(enriched).field("target")?.as_str()? == "local:emulator-5554+d3"
+    let kept = enrich_managed_virtual_display_create_reply(r#"{"ok":true,"display_id":3,"target":"custom+d3"}"#, "local:emulator-5554")
+    assert std.json.Cursor.new(kept).field("target")?.as_str()? == "custom+d3"
+    assert !enrich_managed_virtual_display_create_reply(r#"{"ok":true,"display_id":0}"#, "local:emulator-5554").contains("\"target\"")
+
+    // Error recovery enrichment preserving dispatched: true
+    let hold_err = enrich_managed_error_reply_json(r#"{"ok":false,"error_kind":"HumanHoldActive","message":"user holding","dispatched":false}"#)
+    assert std.json.Cursor.new(hold_err).field("retry")?.as_str()? == "after_human"
+    assert std.json.Cursor.new(hold_err).field("dispatched")?.as_bool()? == false
+
+    let snap_err = enrich_managed_error_reply_json(r#"{"ok":false,"error_kind":"SnapshotChanged","message":"changed","dispatched":false}"#)
+    assert std.json.Cursor.new(snap_err).field("retry")?.as_str()? == "after_refresh"
+
+    let obs_err = enrich_managed_error_reply_json(r#"{"ok":false,"error_kind":"ObservationFailed","message":"ui timeout"}"#)
+    assert std.json.Cursor.new(obs_err).field("dispatched")?.as_bool()? == true
+    assert std.json.Cursor.new(obs_err).field("retry")?.as_str()? == "never"
+
+    let rev_disp = enrich_managed_error_reply_json(r#"{"ok":false,"error_kind":"SessionRevoked","message":"revoked","dispatched":true}"#)
+    assert std.json.Cursor.new(rev_disp).field("dispatched")?.as_bool()? == true
+    assert std.json.Cursor.new(rev_disp).field("retry")?.as_str()? == "never"
+
+    let rev_pre = enrich_managed_error_reply_json(r#"{"ok":false,"error_kind":"SessionRevoked","message":"expired","dispatched":false}"#)
+    assert std.json.Cursor.new(rev_pre).field("retry")?.as_str()? == "after_refresh"
+
+    let pol_err = enrich_managed_error_reply_json(r#"{"ok":false,"error_kind":"PolicyBlocked","message":"denied","dispatched":false}"#)
+    assert std.json.Cursor.new(pol_err).field("retry")?.as_str()? == "never"
+
+    // Managed tools/list filtering with v5_tools
+    let all_v5: Vec<str> = ["ui_tree", "act", "act_and_observe", "wait_for", "device_control", "virtual_display", "run_batch"]
+    let full_rw = format_managed_mcp_tools_list_result(.Int(1i64), mv5_sample_info(all_v5, ["observe", "control"]), true)
+    assert full_rw.contains("\"name\":\"ui_tree\"")
+    assert full_rw.contains("\"name\":\"wait_for\"")
+    assert full_rw.contains("\"name\":\"act\"")
+    assert full_rw.contains("\"name\":\"run_batch\"")
+    assert full_rw.contains("\"name\":\"device_control\"")
+    assert full_rw.contains("\"name\":\"virtual_display\"")
+    assert !full_rw.contains("\"name\":\"fleet_run\"")
+    assert !full_rw.contains("\"name\":\"capture_trace\"")
+
+    let full_ro = format_managed_mcp_tools_list_result(.Int(2i64), mv5_sample_info(all_v5, ["observe", "control"]), false)
+    assert full_ro.contains("\"name\":\"ui_tree\"")
+    assert full_ro.contains("\"name\":\"wait_for\"")
+    assert full_ro.contains("\"name\":\"device_control\"")
+    assert full_ro.contains("\"name\":\"virtual_display\"")
+    assert !full_ro.contains("\"name\":\"act\"")
+    assert !full_ro.contains("\"name\":\"run_batch\"")
+    assert !full_ro.contains("\"name\":\"tap\"")
+
+    let ctrl_only_list = format_managed_mcp_tools_list_result(.Int(3i64), mv5_sample_info(all_v5, ["control"]), true)
+    assert ctrl_only_list.contains("\"name\":\"act\"")
+    assert ctrl_only_list.contains("\"name\":\"device_control\"")
+    assert ctrl_only_list.contains("\"name\":\"virtual_display\"")
+    assert !ctrl_only_list.contains("\"name\":\"ui_tree\"")
+    assert !ctrl_only_list.contains("\"name\":\"wait_for\"")
+}

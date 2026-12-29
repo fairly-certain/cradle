@@ -2822,6 +2822,16 @@ pub fn format_managed_mcp_tools_list_result(
     let can_control = allow_control && managed_session_has_cap(info, "control")
     let can_launch = allow_control && managed_session_has_cap(info, "app_lifecycle") && !info.allowed_packages.is_empty()
     let can_open = allow_control && managed_session_has_cap(info, "open_action") && !info.allowed_open_prefixes.is_empty()
+    let has_v5_ui = has_observe && managed_session_supports_v5_tool(info, "ui_tree")
+    let has_v5_wait = has_observe && (
+        managed_session_supports_v5_tool(info, "wait_for")
+        || managed_session_supports_v5_tool(info, "wait_idle")
+        || managed_session_supports_v5_tool(info, "wait_change")
+    )
+    let has_v5_act = can_control && managed_session_supports_v5_tool(info, "act")
+    let has_v5_batch = can_control && managed_session_supports_v5_tool(info, "run_batch")
+    let has_v5_control = managed_session_supports_v5_tool(info, "device_control") && (has_observe || can_control)
+    let has_v5_display = managed_session_supports_v5_tool(info, "virtual_display") && (has_observe || can_control)
 
     let w = std.json.Writer.new()
     w.object { mut w =>
@@ -2833,6 +2843,12 @@ pub fn format_managed_mcp_tools_list_result(
                 write_mcp_tool_def(mut w, "list_devices", "Discover deduplicated local, wireless, sw, and peer mobile devices", ListDevicesSchema.json_schema())
                 if has_observe {
                     write_mcp_tool_def(mut w, "device_info", "Read detailed device metadata via hydraulics daemon or cradle describe", DeviceInfoSchema.json_schema())
+                }
+                if has_v5_ui {
+                    write_mcp_tool_def(mut w, "ui_tree", mcp_tool_description("ui_tree"), UiTreeSchema.json_schema())
+                }
+                if has_v5_act {
+                    write_mcp_tool_def(mut w, "act", mcp_tool_description("act"), act_input_schema())
                 }
                 if can_control {
                     write_mcp_tool_def(mut w, "tap", "Tap screen coordinates (requires --allow-control or dry_run)", TapSchema.json_schema())
@@ -2846,9 +2862,21 @@ pub fn format_managed_mcp_tools_list_result(
                 if can_launch {
                     write_mcp_tool_def(mut w, "launch_app", "Launch an Android package or iOS bundle ID (requires --allow-control or dry_run)", LaunchAppSchema.json_schema())
                 }
+                if has_v5_wait {
+                    write_mcp_tool_def(mut w, "wait_for", mcp_tool_description("wait_for"), wait_for_input_schema())
+                }
+                if has_v5_batch {
+                    write_mcp_tool_def(mut w, "run_batch", mcp_tool_description("run_batch"), RunBatchSchema.json_schema())
+                }
                 if has_observe {
                     write_mcp_tool_def(mut w, "get_logs", "Read bounded structured logs via hydraulics daemon (Android) or simctl log show (iOS simulator)", GetLogsSchema.json_schema())
                     write_mcp_tool_def(mut w, "app_state", "Inspect foreground activity, display, battery, thermal status, gfxinfo, and notifications via hydraulics daemon", AppStateSchema.json_schema())
+                }
+                if has_v5_control {
+                    write_mcp_tool_def(mut w, "device_control", mcp_tool_description("device_control"), DeviceControlSchema.json_schema())
+                }
+                if has_v5_display {
+                    write_mcp_tool_def(mut w, "virtual_display", mcp_tool_description("virtual_display"), VirtualDisplaySchema.json_schema())
                 }
             }
         }
@@ -2931,6 +2959,8 @@ pub struct ManagedSessionInfo {
     pub boot_id: str
     pub fence: u64
     pub expires_at: str = ""
+    pub controller: str = ""
+    pub v5_tools: Vec<str> = []
     pub capabilities: Vec<str>
     pub allowed_packages: Vec<str>
     pub allowed_open_prefixes: Vec<str>
@@ -2999,6 +3029,13 @@ pub fn is_valid_managed_session_socket(path: str) -> bool {
 
 pub fn managed_tool_timeout_ms(call: McpToolCall) -> u64 {
     let tool_ms: u64 = match call {
+        .Act { timeout_ms, observe, .. } => {
+            let base = if observe { timeout_ms.to_u64() } else { 0u64 }
+            base.saturating_add(15_000u64)
+        }
+        .ActAndObserve { options, .. } => options.timeout_ms.to_u64().saturating_add(15_000u64)
+        .DeviceControl { .. } => 20_000u64
+        .VirtualDisplay { .. } => 20_000u64
         .WaitFor { options, .. } => options.timeout_ms.to_u64()
         .WaitIdle { timeout_ms, .. } => timeout_ms.to_u64()
         .WaitChange { timeout_ms, .. } => timeout_ms.to_u64()
@@ -3173,6 +3210,14 @@ pub fn parse_managed_session_info(raw: str) -> Result<ManagedSessionInfo, (str, 
         .Ok(v) => v
         .Err(msg) => return .Err(("SessionUnavailable", msg))
     }
+    let controller = match opt_clean_str_field(root, "controller", "") {
+        .Ok(v) => v
+        .Err(msg) => return .Err(("SessionUnavailable", msg))
+    }
+    let v5_tools = match opt_exact_str_array_field(root, "v5_tools") {
+        .Ok(v) => v
+        .Err(msg) => return .Err(("SessionUnavailable", msg))
+    }
     let device_id = match opt_clean_str_field(root, "device_id", serial) {
         .Ok(v) => v
         .Err(msg) => return .Err(("SessionUnavailable", msg))
@@ -3207,6 +3252,8 @@ pub fn parse_managed_session_info(raw: str) -> Result<ManagedSessionInfo, (str, 
         boot_id,
         fence,
         expires_at,
+        controller,
+        v5_tools,
         capabilities,
         allowed_packages,
         allowed_open_prefixes,
@@ -3341,11 +3388,9 @@ pub fn check_managed_mcp_policy(
         _ => ()
     }
     let target = mcp_tool_target(call)
-    if !managed_session_matches_target(info, target) {
-        return .Err((
-            "TargetNotAuthorized",
-            "target '$target' is not authorized by managed session (leased device: '${info.device_id}')",
-        ))
+    let (_base_target, display_id) = match managed_session_target_split(info, target) {
+        .Ok(pair) => pair
+        .Err(err) => return .Err(err),
     }
     match call {
         .DeviceInfo { .. }
@@ -3374,22 +3419,10 @@ pub fn check_managed_mcp_policy(
             }
             .Ok(())
         }
-        .RunBatch { steps_json, capture_on_error, dry_run, .. } => {
-            check_managed_batch_steps_policy(info, steps_json, capture_on_error, allow_control, dry_run)
+        .RunBatch { .. } | .Act { .. } | .ActAndObserve { .. } | .DeviceControl { .. } | .VirtualDisplay { .. } => {
+            check_managed_v5_tool_policy(info, call, allow_control, display_id)
         }
-        .Act { options, .. } => {
-            if !managed_session_has_cap(info, "control") {
-                return .Err(("PolicyBlocked", "tool '$tool' requires 'control' capability in managed session"))
-            }
-            if !allow_control && !options.dry_run {
-                return .Err(("ControlDisabled", "mutating tool '$tool' requires --allow-control (or pass dry_run: true)"))
-            }
-            .Ok(())
-        }
-        .ActAndObserve { .. } => {
-            return .Err(("Unsupported", "act_and_observe is not supported in managed custody mode (backend lacks ui_tree and semantic act)"))
-        }
-        .DeviceControl { .. } | .VirtualDisplay { .. } | .CaptureTrace { .. } => {
+        .CaptureTrace { .. } => {
             return .Err(("Unsupported", "tool '$tool' is not supported in managed custody mode"))
         }
         .ReplayFlow { flow_file, flow_json, capture_on_error, bundle_on_error, dry_run, .. } => {
@@ -3446,18 +3479,16 @@ priv fn write_managed_tool_request_body(mut w: std.json.Writer, call: McpToolCal
             if fresh { w.field_bool("fresh", true) }
         }
         .DeviceInfo { target, route } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+            write_managed_target_fields(mut w, target, route)
         }
-        .UiTree { target, route, compact, diff_against, .. } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+        .UiTree { target, route, compact, diff_against, previous_tag, .. } => {
+            write_managed_target_fields(mut w, target, route)
             w.field_bool("compact", compact)
             if !diff_against.is_empty() { w.field_str("diff_against", diff_against) }
+            if !previous_tag.is_empty() { w.field_str("previous_tag", previous_tag) }
         }
         .Screenshot { target, route, out_path, options } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+            write_managed_target_fields(mut w, target, route)
             if !out_path.is_empty() { w.field_str("out_path", out_path) }
             w.field_str("format", options.format)
             if options.max_size > 0u16 { w.field_i64("max_size", options.max_size.to_i64()) }
@@ -3467,17 +3498,15 @@ priv fn write_managed_tool_request_body(mut w: std.json.Writer, call: McpToolCal
             if !options.diff_against.is_empty() { w.field_str("diff_against", options.diff_against) }
             if options.has_diff_threshold { w.field_f64("diff_threshold", options.diff_threshold) }
         }
-        .Tap { target, route, x, y, force, dry_run } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+        .Tap { target, route, x, y, force, dry_run, .. } => {
+            write_managed_target_fields(mut w, target, route)
             w.field_i64("x", x.to_i64())
             w.field_i64("y", y.to_i64())
             w.field_bool("force", force)
             w.field_bool("dry_run", dry_run)
         }
-        .Swipe { target, route, x1, y1, x2, y2, duration_ms, force, dry_run } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+        .Swipe { target, route, x1, y1, x2, y2, duration_ms, force, dry_run, .. } => {
+            write_managed_target_fields(mut w, target, route)
             w.field_i64("x1", x1.to_i64())
             w.field_i64("y1", y1.to_i64())
             w.field_i64("x2", x2.to_i64())
@@ -3486,38 +3515,33 @@ priv fn write_managed_tool_request_body(mut w: std.json.Writer, call: McpToolCal
             w.field_bool("force", force)
             w.field_bool("dry_run", dry_run)
         }
-        .TypeText { target, route, text, force, dry_run } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+        .TypeText { target, route, text, force, dry_run, .. } => {
+            write_managed_target_fields(mut w, target, route)
             w.field_str("text", text)
             w.field_bool("force", force)
             w.field_bool("dry_run", dry_run)
         }
-        .PressKey { target, route, key, force, dry_run } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+        .PressKey { target, route, key, force, dry_run, .. } => {
+            write_managed_target_fields(mut w, target, route)
             w.field_str("key", key)
             w.field_bool("force", force)
             w.field_bool("dry_run", dry_run)
         }
-        .OpenUrl { target, route, url, force, dry_run } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+        .OpenUrl { target, route, url, force, dry_run, .. } => {
+            write_managed_target_fields(mut w, target, route)
             w.field_str("url", url)
             w.field_bool("force", force)
             w.field_bool("dry_run", dry_run)
         }
-        .LaunchApp { target, route, package_name, force_stop, force, dry_run } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+        .LaunchApp { target, route, package_name, force_stop, force, dry_run, .. } => {
+            write_managed_target_fields(mut w, target, route)
             w.field_str("package", package_name)
             w.field_bool("force_stop", force_stop)
             w.field_bool("force", force)
             w.field_bool("dry_run", dry_run)
         }
-        .Act { target, route, options, .. } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+        .Act { target, route, options, guard, observe, expect, timeout_ms, include_screenshot } => {
+            write_managed_target_fields(mut w, target, route)
             w.field_str("action", options.action)
             write_selector_fields(mut w, options.selector)
             if options.value is .Some(v) { w.field_str("value", v) }
@@ -3525,40 +3549,42 @@ priv fn write_managed_tool_request_body(mut w: std.json.Writer, call: McpToolCal
             if options.has_max_scrolls { w.field_i64("max_scrolls", options.max_scrolls.to_i64()) }
             if options.has_direction { w.field_str("direction", options.direction) }
             if options.has_duration_ms { w.field_i64("duration_ms", options.duration_ms.to_i64()) }
+            if !guard.if_tag.is_empty() { w.field_str("if_tag", guard.if_tag) }
+            w.field_bool("observe", observe)
+            write_managed_expect_object(mut w, expect)
+            if timeout_ms > 0u32 { w.field_i64("timeout_ms", timeout_ms.to_i64()) }
+            if include_screenshot { w.field_bool("include_screenshot", true) }
             w.field_bool("force", options.force)
             w.field_bool("dry_run", options.dry_run)
         }
         .WaitFor { target, route, options } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+            write_managed_target_fields(mut w, target, route)
             w.field_i64("timeout_ms", options.timeout_ms.to_i64())
+            if options.condition == "idle" { w.field_i64("quiet_ms", options.quiet_ms.to_i64()) }
             w.field_str("condition", options.condition)
             if !options.activity.is_empty() { w.field_str("activity", options.activity) }
             write_selector_fields(mut w, options.selector)
         }
         .WaitIdle { target, route, timeout_ms, quiet_ms } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+            write_managed_target_fields(mut w, target, route)
             w.field_i64("timeout_ms", timeout_ms.to_i64())
             w.field_i64("quiet_ms", quiet_ms.to_i64())
         }
         .WaitChange { target, route, timeout_ms } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+            write_managed_target_fields(mut w, target, route)
             w.field_i64("timeout_ms", timeout_ms.to_i64())
         }
-        .RunBatch { target, route, steps_json, capture_on_error, timeout_ms, force, dry_run } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+        .RunBatch { target, route, steps_json, capture_on_error, timeout_ms, force, dry_run, guard } => {
+            write_managed_target_fields(mut w, target, route)
             w.field_str("steps_json", steps_json)
             w.field_bool("capture_on_error", capture_on_error)
             w.field_i64("timeout_ms", timeout_ms.to_i64())
+            if !guard.if_tag.is_empty() { w.field_str("if_tag", guard.if_tag) }
             w.field_bool("force", force)
             w.field_bool("dry_run", dry_run)
         }
         .GetLogs { target, route, options } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+            write_managed_target_fields(mut w, target, route)
             if !options.package_name.is_empty() { w.field_str("package", options.package_name) }
             if options.has_pid { w.field_i64("pid", options.pid.to_i64()) }
             if !options.tag.is_empty() { w.field_str("tag", options.tag) }
@@ -3570,22 +3596,19 @@ priv fn write_managed_tool_request_body(mut w: std.json.Writer, call: McpToolCal
             w.field_i64("timeout_ms", options.timeout_ms.to_i64())
         }
         .AppState { target, route, options } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+            write_managed_target_fields(mut w, target, route)
             if !options.package_name.is_empty() { w.field_str("package", options.package_name) }
             w.field_bool("include_gfxinfo", !options.no_gfxinfo)
             w.field_bool("include_notifications", !options.no_notifications)
             w.field_i64("timeout_ms", options.timeout_ms.to_i64())
         }
         .BundleFailure { target, route, out_dir, package_name, .. } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+            write_managed_target_fields(mut w, target, route)
             if !out_dir.is_empty() { w.field_str("out_dir", out_dir) }
             if !package_name.is_empty() { w.field_str("package", package_name) }
         }
         .ActAndObserve { target, route, options, .. } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+            write_managed_target_fields(mut w, target, route)
             if options.has_coords {
                 w.field_i64("x", options.x.to_i64())
                 w.field_i64("y", options.y.to_i64())
@@ -3598,12 +3621,15 @@ priv fn write_managed_tool_request_body(mut w: std.json.Writer, call: McpToolCal
                 if options.has_direction { w.field_str("direction", options.direction) }
                 if options.has_duration_ms { w.field_i64("duration_ms", options.duration_ms.to_i64()) }
             }
+            if !options.guard.if_tag.is_empty() { w.field_str("if_tag", options.guard.if_tag) }
+            write_managed_expect_object(mut w, options.expect)
+            if options.timeout_ms > 0u32 { w.field_i64("timeout_ms", options.timeout_ms.to_i64()) }
+            if options.include_screenshot { w.field_bool("include_screenshot", true) }
             w.field_bool("force", options.force)
             w.field_bool("dry_run", options.dry_run)
         }
         .ReplayFlow { target, route, flow_json, capture_on_error, bundle_on_error, no_fallback_coords, timeout_ms, force, dry_run, .. } => {
-            w.field_str("target", target)
-            if !route.is_empty() { w.field_str("route", route) }
+            write_managed_target_fields(mut w, target, route)
             w.field_str("flow_json", flow_json)
             w.field_bool("capture_on_error", capture_on_error)
             if !bundle_on_error.is_empty() { w.field_str("bundle_on_error", bundle_on_error) }
@@ -3612,7 +3638,15 @@ priv fn write_managed_tool_request_body(mut w: std.json.Writer, call: McpToolCal
             w.field_bool("force", force)
             w.field_bool("dry_run", dry_run)
         }
-        .FleetRun { .. } | .DeviceControl { .. } | .VirtualDisplay { .. } | .CaptureTrace { .. } => ()
+        .DeviceControl { target, route, options, .. } => {
+            write_managed_target_fields(mut w, target, route)
+            write_managed_device_control_fields(mut w, options)
+        }
+        .VirtualDisplay { target, route, options } => {
+            write_managed_target_fields(mut w, target, route)
+            write_managed_virtual_display_fields(mut w, options)
+        }
+        .FleetRun { .. } | .CaptureTrace { .. } => ()
     }
 }
 

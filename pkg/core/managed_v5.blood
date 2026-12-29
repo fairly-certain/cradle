@@ -1,0 +1,380 @@
+namespace cradle_core
+
+/// Returns `true` when the managed `swd` session advertised support for Hydraulics v5 `tool`.
+pub fn managed_session_supports_v5_tool(info: ManagedSessionInfo, tool: str) -> bool {
+    let i: u64 = 0u64
+    while i < info.v5_tools.len() {
+        if info.v5_tools[i] == tool {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates and splits a managed target string (`<base>` or `<base>+d<N>`).
+/// Verifies `base` matches the leased device and requires `"virtual_display"` in `info.v5_tools`
+/// whenever `display_id > 0`.
+pub fn managed_session_target_split(
+    info: ManagedSessionInfo,
+    raw_target: str,
+) -> Result<(str, u32), (str, str)> {
+    let trimmed = raw_target.trim()
+    if trimmed.is_empty() {
+        return .Ok(("", 0u32))
+    }
+    let (base, display_id) = match parse_virtual_display_target_checked(trimmed) {
+        .Ok(pair) => pair
+        .Err(msg) => return .Err(("InvalidArgs", msg)),
+    }
+    if !managed_session_matches_target(info, base) {
+        return .Err((
+            "TargetNotAuthorized",
+            "target '$raw_target' is not authorized by managed session (leased device: '${info.device_id}')",
+        ))
+    }
+    if display_id > 0u32 && !managed_session_supports_v5_tool(info, "virtual_display") {
+        return .Err((
+            "Unsupported",
+            "virtual display target '+d$display_id' requires 'virtual_display' support in managed session",
+        ))
+    }
+    .Ok((base, display_id))
+}
+
+/// Returns `true` for allowlisted mutating `device_control` actions accepted by `swd`.
+priv fn is_managed_device_control_action(action: str) -> bool {
+    match action {
+        "theme" | "font_scale" | "permission" | "clipboard" | "clipboard_get"
+        | "clipboard_set" | "locale" | "stay_awake" | "battery" | "gps" | "network" => true
+        _ => false
+    }
+}
+
+/// Enforces managed-session policy for Hydraulics v5 tools (`act`, `act_and_observe`,
+/// `device_control`, `virtual_display`) and virtual-display restrictions on `run_batch`.
+pub fn check_managed_v5_tool_policy(
+    info: ManagedSessionInfo,
+    call: McpToolCall,
+    allow_control: bool,
+    display_id: u32,
+) -> Result<(), (str, str)> {
+    match call {
+        .Act { options, observe, .. } => {
+            if !info.v5_tools.is_empty() && !managed_session_supports_v5_tool(info, "act") {
+                return .Err(("Unsupported", "tool 'act' is not advertised by this managed session"))
+            }
+            if !managed_session_has_cap(info, "control") {
+                return .Err(("PolicyBlocked", "tool 'act' requires 'control' capability in managed session"))
+            }
+            if observe && !managed_session_has_cap(info, "observe") {
+                return .Err(("PolicyBlocked", "tool 'act' with observe=true requires 'observe' capability in managed session"))
+            }
+            if !allow_control && !options.dry_run {
+                return .Err(("ControlDisabled", "mutating tool 'act' requires --allow-control (or pass dry_run: true)"))
+            }
+            .Ok(())
+        }
+        .ActAndObserve { options, .. } => {
+            if !managed_session_supports_v5_tool(info, "act_and_observe") {
+                return .Err(("Unsupported", "act_and_observe is not supported in managed custody mode (not advertised in v5_tools)"))
+            }
+            if !managed_session_has_cap(info, "control") {
+                return .Err(("PolicyBlocked", "tool 'act_and_observe' requires 'control' capability in managed session"))
+            }
+            if !managed_session_has_cap(info, "observe") {
+                return .Err(("PolicyBlocked", "tool 'act_and_observe' requires 'observe' capability in managed session"))
+            }
+            if !allow_control && !options.dry_run {
+                return .Err(("ControlDisabled", "mutating tool 'act_and_observe' requires --allow-control (or pass dry_run: true)"))
+            }
+            .Ok(())
+        }
+        .DeviceControl { options, .. } => {
+            if !managed_session_supports_v5_tool(info, "device_control") {
+                return .Err(("Unsupported", "tool 'device_control' is not supported in managed custody mode (not advertised in v5_tools)"))
+            }
+            let action = normalize_control_action(options.action)
+            if action == "list" {
+                if !managed_session_has_cap(info, "observe") {
+                    return .Err(("PolicyBlocked", "device_control 'list' requires 'observe' capability in managed session"))
+                }
+                return .Ok(())
+            }
+            if !is_managed_device_control_action(action) {
+                return .Err(("PolicyBlocked", "device_control action '${options.action}' is not permitted in managed session mode"))
+            }
+            if action == "clipboard" && options.op != "get" && options.op != "set" {
+                return .Err(("PolicyBlocked", "device_control clipboard requires op 'get' or 'set', got '${options.op}'"))
+            }
+            if !managed_session_has_cap(info, "control") {
+                return .Err(("PolicyBlocked", "device_control '$action' requires 'control' capability in managed session"))
+            }
+            if !allow_control && !options.dry_run {
+                return .Err(("ControlDisabled", "mutating tool 'device_control' requires --allow-control (or pass dry_run: true)"))
+            }
+            .Ok(())
+        }
+        .VirtualDisplay { options, .. } => {
+            if !managed_session_supports_v5_tool(info, "virtual_display") {
+                return .Err(("Unsupported", "tool 'virtual_display' is not supported in managed custody mode (not advertised in v5_tools)"))
+            }
+            if options.action == "list" {
+                if !managed_session_has_cap(info, "observe") {
+                    return .Err(("PolicyBlocked", "virtual_display 'list' requires 'observe' capability in managed session"))
+                }
+                return .Ok(())
+            }
+            if options.action == "create" || options.action == "destroy" {
+                if !managed_session_has_cap(info, "control") {
+                    return .Err(("PolicyBlocked", "virtual_display '${options.action}' requires 'control' capability in managed session"))
+                }
+                if !allow_control {
+                    return .Err(("ControlDisabled", "mutating tool 'virtual_display' requires --allow-control"))
+                }
+                return .Ok(())
+            }
+            .Err(("PolicyBlocked", "virtual_display action '${options.action}' is not permitted in managed session mode"))
+        }
+        .RunBatch { steps_json, capture_on_error, dry_run, .. } => {
+            if display_id > 0u32 {
+                return .Err(("Unsupported", "run_batch is not supported on virtual display target '+d$display_id' in managed session"))
+            }
+            check_managed_batch_steps_policy(info, steps_json, capture_on_error, allow_control, dry_run)
+        }
+        _ => .Ok(())
+    }
+}
+
+priv fn managed_steps_contain_mutation(steps_arr: std.json.Cursor, mutating_ops: [str]) -> bool {
+    let iter = steps_arr
+    loop {
+        let elem_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+            .Ok(iter.next_elem()?)
+        } catch {
+            std.json.Bad { .. } => return true,
+        }
+        let .Ok(elem_opt) = elem_res else { return true }
+        let .Some(elem) = elem_opt else { break }
+        let op_opt: Option<str> = try { elem.opt_str("op")? } catch { std.json.Bad { .. } => return true }
+        let .Some(op) = op_opt else { return true }
+        let i: u64 = 0u64
+        while i < mutating_ops.len() {
+            if mutating_ops[i] == op {
+                return true
+            }
+            i += 1u64
+        }
+    }
+    false
+}
+
+/// Classifies whether a managed `McpToolCall` can mutate device state, matching
+/// `swd::mobile_session::policy_steps::is_mutating_tool_call` (respecting `dry_run: true`,
+/// `device_control list`, `virtual_display list`, and read-only `run_batch` / `replay_flow`).
+/// Unparseable batch/flow payloads fail closed to `true`.
+pub fn is_managed_mutating_call(call: McpToolCall) -> bool {
+    if mcp_tool_dry_run(call) {
+        return false
+    }
+    match call {
+        .ListDevices { .. } | .DeviceInfo { .. } | .UiTree { .. } | .Screenshot { .. }
+        | .WaitFor { .. } | .WaitIdle { .. } | .WaitChange { .. } | .GetLogs { .. }
+        | .AppState { .. } | .BundleFailure { .. } | .CaptureTrace { .. } => false
+        .DeviceControl { options, .. } => options.action != "list"
+        .VirtualDisplay { options, .. } => options.action != "list"
+        .RunBatch { steps_json, .. } => {
+            let trimmed = steps_json.trim()
+            if trimmed.is_empty() || !trimmed.starts_with("[") {
+                return true
+            }
+            let c = std.json.Cursor.new(trimmed)
+            let k: std.json.Kind = try { c.kind()? } catch { std.json.Bad { .. } => return true }
+            if k != .Array {
+                return true
+            }
+            let ops: Vec<str> = ["launch", "open", "tap", "swipe", "key", "text", "semantic"]
+            managed_steps_contain_mutation(c, ops.view_of())
+        }
+        .ReplayFlow { flow_file, flow_json, .. } => {
+            if !flow_file.is_empty() {
+                return true
+            }
+            let trimmed = flow_json.trim()
+            if !is_valid_json_object(trimmed) {
+                return true
+            }
+            let root = std.json.Cursor.new(trimmed)
+            let s_opt: Option<std.json.Cursor> = try { root.get_field("steps")? } catch { std.json.Bad { .. } => return true }
+            let .Some(sc) = s_opt else { return true }
+            let k: std.json.Kind = try { sc.kind()? } catch { std.json.Bad { .. } => return true }
+            if k != .Array {
+                return true
+            }
+            let ops: Vec<str> = ["launch", "open", "tap", "long_press", "fill", "scroll_to", "key"]
+            managed_steps_contain_mutation(sc, ops.view_of())
+        }
+        _ => true
+    }
+}
+
+/// Writes `target` (with any `+d<N>` suffix stripped), optional `route`, and `display_id` when `N > 0`.
+pub fn write_managed_target_fields(mut w: std.json.Writer, raw_target: str, route: str) {
+    let (base, display_id) = parse_virtual_display_target(raw_target)
+    w.field_str("target", base)
+    if !route.is_empty() {
+        w.field_str("route", route)
+    }
+    if display_id > 0u32 {
+        w.field_u64("display_id", display_id.to_u64())
+    }
+}
+
+/// Serializes non-empty `ExpectCondition` fields as a nested `"expect"` object matching `swd`.
+pub fn write_managed_expect_object(mut w: std.json.Writer, expect: ExpectCondition) {
+    if expect_is_empty(expect) {
+        return
+    }
+    w.field_object("expect") { mut w =>
+        if !expect.text.is_empty() { w.field_str("text", expect.text) }
+        if !expect.text_contains.is_empty() { w.field_str("text_contains", expect.text_contains) }
+        if !expect.resource_id.is_empty() { w.field_str("id", expect.resource_id) }
+        if !expect.desc.is_empty() { w.field_str("desc", expect.desc) }
+        if !expect.activity.is_empty() { w.field_str("activity", expect.activity) }
+        if !expect.absent_text.is_empty() { w.field_str("absent_text", expect.absent_text) }
+    }
+}
+
+/// Serializes `DeviceControlOptions` fields matching `swd/src/mobile_session/hydraulics_bridge.rs`.
+pub fn write_managed_device_control_fields(mut w: std.json.Writer, options: DeviceControlOptions) {
+    let action = normalize_control_action(options.action)
+    w.field_str("action", action)
+    if !options.mode.is_empty() { w.field_str("mode", options.mode) }
+    if options.has_scale { w.field_f64("scale", options.scale) }
+    if !options.op.is_empty() { w.field_str("op", options.op) }
+    if !options.package_name.is_empty() { w.field_str("package", options.package_name) }
+    if !options.permission.is_empty() { w.field_str("permission", options.permission) }
+    if options.has_text { w.field_str("text", options.text) }
+    if !options.tag.is_empty() { w.field_str("tag", options.tag) }
+    if options.has_enabled { w.field_bool("enabled", options.enabled) }
+    if options.reset { w.field_bool("reset", true) }
+    if options.has_level { w.field_u64("level", options.level.to_u64()) }
+    if options.has_ac { w.field_bool("ac", options.ac) }
+    if options.has_usb { w.field_bool("usb", options.usb) }
+    if options.has_latitude { w.field_f64("latitude", options.latitude) }
+    if options.has_longitude { w.field_f64("longitude", options.longitude) }
+    if options.has_altitude { w.field_f64("altitude", options.altitude) }
+    if !options.profile.is_empty() { w.field_str("profile", options.profile) }
+    w.field_bool("dry_run", options.dry_run)
+}
+
+/// Serializes `VirtualDisplayOptions` without ever forwarding caller `owner` (`swd` stamps it).
+pub fn write_managed_virtual_display_fields(mut w: std.json.Writer, options: VirtualDisplayOptions) {
+    w.field_str("action", options.action)
+    if options.action == "create" {
+        w.field_u64("width", options.width.to_u64())
+        w.field_u64("height", options.height.to_u64())
+        w.field_u64("dpi", options.dpi.to_u64())
+        if options.ttl_ms > 0u64 {
+            w.field_u64("ttl_ms", options.ttl_ms)
+        }
+    }
+    if !options.lease_id.is_empty() { w.field_str("lease_id", options.lease_id) }
+    if options.display_id > 0u32 { w.field_u64("display_id", options.display_id.to_u64()) }
+}
+
+/// Injects `"target": "<device_id>+d<N>"` into a successful managed `virtual_display` `create`
+/// JSON reply when integer `display_id > 0` is present and `"target"` is absent.
+pub fn enrich_managed_virtual_display_create_reply(reply_json: str, device_id: str) -> str {
+    let trimmed = reply_json.trim()
+    if device_id.is_empty() || !is_valid_json_object(trimmed) {
+        return trimmed
+    }
+    let root = std.json.Cursor.new(trimmed)
+    let has_target: bool = match try root.get_field("target") {
+        .Ok(.Some(tc)) => {
+            match cursor_strict_str(tc) {
+                .Some(s) => !s.is_empty()
+                .None => false
+            }
+        }
+        _ => false
+    }
+    if has_target {
+        return trimmed
+    }
+    let disp_opt: Option<u64> = match try root.get_field("display_id") {
+        .Ok(.Some(dc)) => cursor_strict_u64(dc)
+        _ => .None
+    }
+    let .Some(disp_u64) = disp_opt else { return trimmed }
+    if disp_u64 == 0u64 || disp_u64 > std.u32.MAX.to_u64() {
+        return trimmed
+    }
+    let target = format_virtual_display_target(device_id, disp_u64.to_u32())
+    let extra = std.json.Writer.new()
+    extra.object { mut w =>
+        w.field_str("target", target)
+    }
+    merge_json_object_fields(trimmed, extra.finish())
+}
+
+/// Enriches a structured error JSON object returned by `swd` with `dispatched`, `retry`, and
+/// `next` recovery hints while preserving every existing field verbatim and NEVER overwriting
+/// `dispatched: true` with `false`.
+pub fn enrich_managed_error_reply_json(raw_json: str) -> str {
+    let trimmed = raw_json.trim()
+    if !is_valid_json_object(trimmed) {
+        return trimmed
+    }
+    let root = std.json.Cursor.new(trimmed)
+    let kind_opt: Option<str> = match try root.get_field("error_kind") {
+        .Ok(.Some(kc)) => cursor_strict_str(kc)
+        _ => .None
+    }
+    let error_kind = match kind_opt {
+        .Some(k) if !k.is_empty() && !has_ascii_ctl_byte(k) => k
+        _ => "SessionDenied"
+    }
+    let has_dispatched_field = false
+    let parsed_dispatched = false
+    match try root.get_field("dispatched") {
+        .Ok(.Some(dc)) => {
+            if cursor_strict_bool(dc) is .Some(b) {
+                has_dispatched_field = true
+                parsed_dispatched = b
+            }
+        }
+        _ => ()
+    }
+    let eff_dispatched = if has_dispatched_field {
+        parsed_dispatched
+    } else {
+        error_kind == "ObservationFailed" || error_kind == "AmbiguousDispatch"
+    }
+    let has_retry = match try root.get_field("retry") {
+        .Ok(.Some(rc)) => cursor_strict_str(rc) is .Some(s) && !s.is_empty()
+        _ => false
+    }
+    let has_next = match try root.get_field("next") {
+        .Ok(.Some(nc)) => cursor_strict_str(nc) is .Some(s) && !s.is_empty()
+        _ => false
+    }
+    if has_dispatched_field && has_retry && has_next {
+        return trimmed
+    }
+    let (retry, next_hint) = mcp_error_recovery_hint(error_kind, eff_dispatched)
+    let extra = std.json.Writer.new()
+    extra.object { mut w =>
+        if !has_dispatched_field {
+            w.field_bool("dispatched", eff_dispatched)
+        }
+        if !has_retry {
+            w.field_str("retry", retry)
+        }
+        if !has_next {
+            w.field_str("next", next_hint)
+        }
+    }
+    merge_json_object_fields(trimmed, extra.finish())
+}
