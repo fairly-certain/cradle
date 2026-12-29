@@ -126,6 +126,7 @@ pub enum LiveIpcPush {
     DeviceEvent { serial: str, peer: str, hint: MuxDeviceEventHint }
     WarmDisplays { entries: Vec<DeviceDisplaysEntry> }
     SettingsDone { result: SettingsJobResult }
+    SwNetState { summary: Option<cradle_core.SwNetGuiSummary> }
 }
 
 pub struct DeviceRowVm {
@@ -366,6 +367,9 @@ pub fn apply_live_ipc_push(mut state: GuiState, move ev: LiveIpcPush) {
         .SettingsDone { result } => {
             apply_settings_job_result(mut state, move result)
         }
+        .SwNetState { summary } => {
+            state.sw_net_summary = summary
+        }
         .MuxStreamState { active } => {
             state.live_transport = if active { .MuxStreamReserved } else { .PerSessionPollAndPush }
             if !active {
@@ -597,6 +601,7 @@ pub struct GuiState {
     pub settings_busy: bool = false
     pub settings: DeviceSettingsState = DeviceSettingsState {}
     pub pending_control_ops: Vec<cradle_core.DeviceControlOptions> = []
+    pub sw_net_summary: Option<cradle_core.SwNetGuiSummary> = .None
     pub view_cache: GuiViewCache = GuiViewCache {}
 }
 
@@ -1861,7 +1866,8 @@ priv fn draw_inspector(mut v: ui.View<GuiMsg>, d: cradle_core.Device, vm: Device
             v.text("what", vm.hero_subtitle, st.hero_detail)
         })
     })
-    if (is_live && !vm.inspector_live_line.is_empty()) || !vm.event_hint_label.is_empty() {
+    let net_line = cradle_core.format_gui_network_line(state.sw_net_summary, t)
+    if (is_live && !vm.inspector_live_line.is_empty()) || !vm.event_hint_label.is_empty() || !net_line.is_empty() {
         v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
             if is_live && !vm.inspector_live_line.is_empty() {
                 v.text("live-stats", vm.inspector_live_line, st.live_mono)
@@ -1869,6 +1875,9 @@ priv fn draw_inspector(mut v: ui.View<GuiMsg>, d: cradle_core.Device, vm: Device
             if !vm.event_hint_label.is_empty() {
                 let hint_style = if vm.event_hint_label.starts_with("Crash") { st.err_text } else { st.detail_muted }
                 v.text("event-hint", vm.event_hint_label, hint_style)
+            }
+            if !net_line.is_empty() {
+                v.text("net-route", net_line, st.detail_muted)
             }
         })
     }

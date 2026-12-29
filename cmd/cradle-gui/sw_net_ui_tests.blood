@@ -1,0 +1,51 @@
+namespace cradle_gui
+
+test "cradle-gui SwNetState push updates summary and formats quiet route line only when active" {
+    let t = cradle_core.Target {
+        name: "pixel-9",
+        serial: "SERGUI01",
+        platform: "android",
+        location: "local",
+        transport: "usb",
+        state: "ready",
+        owner: "idle",
+        model: "Pixel 9",
+        peer: "",
+        capabilities: [],
+        limitations: [],
+    }
+    let s = new_gui_state(cradle_core.default_config(), cradle_core.ListOutput { devices: [], targets: [], warnings: [] }, [], false)
+    assert cradle_core.format_gui_network_line(s.sw_net_summary, t) == ""
+
+    // Active VPN profile
+    let vpn_sum = cradle_core.SwNetGuiSummary {
+        connected_profiles: ["vsware-qa"],
+        gateway_enabled: false,
+        bindings: [],
+    }
+    apply_live_ipc_push(mut s, .SwNetState { summary: .Some(vpn_sum) })
+    assert cradle_core.format_gui_network_line(s.sw_net_summary, t) == "VPN · vsware-qa"
+
+    // Device-specific uplink takes priority over global VPN line
+    let b = cradle_core.SwNetBinding {
+        target_id: "local:SERGUI01",
+        serial: "SERGUI01",
+        uplink_id: "up-1",
+        profile_id: "vsware-qa",
+        socket_path: "/run/somewhere/netd/up-1.sock",
+        device_port: 18080u32,
+        allow_hosts: ["api.qa.example.test", "auth.qa.example.test"],
+        allow_cidrs: [],
+    }
+    let up_sum = cradle_core.SwNetGuiSummary {
+        connected_profiles: ["vsware-qa"],
+        gateway_enabled: false,
+        bindings: [b],
+    }
+    apply_live_ipc_push(mut s, .SwNetState { summary: .Some(up_sum) })
+    assert cradle_core.format_gui_network_line(s.sw_net_summary, t) == "Uplink · vsware-qa (2 hosts)"
+
+    // Clearing to None hides the line completely
+    apply_live_ipc_push(mut s, .SwNetState { summary: .None })
+    assert cradle_core.format_gui_network_line(s.sw_net_summary, t) == ""
+}

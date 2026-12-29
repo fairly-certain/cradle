@@ -1,0 +1,26 @@
+namespace cradle_gui
+
+priv fn sw_net_summary_eq(
+    a: Option<cradle_core.SwNetGuiSummary>,
+    b: Option<cradle_core.SwNetGuiSummary>,
+) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x == y
+        _ => false,
+    }
+}
+
+priv fn maybe_push_sw_net_summary(
+    push_ch: std.sync.Channel<LiveIpcPush>,
+    mut last_sent: Option<cradle_core.SwNetGuiSummary>,
+    wake_fd: i32,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { cradle_providers.Runner, std.os.Libc } {
+    let next = cradle_providers.probe_sw_net_gui_summary(false)
+    if !sw_net_summary_eq(last_sent, next) {
+        if push_live_event(push_ch, .SwNetState { summary: next.clone() }, wake_fd, wake_pipe_ok) {
+            last_sent = next
+        }
+    }
+}

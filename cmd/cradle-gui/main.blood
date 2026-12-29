@@ -1124,6 +1124,7 @@ pub fn run_live_ipc_fallback_worker_with_config(
     let last_sent_reconcile_keys = Vec.new<str>()
     let last_sent_mux_status: Option<cradle_core.MuxStatus> = .None
     let last_sent_displays = Vec.new<DeviceDisplaysEntry>()
+    let last_sent_sw_net: Option<cradle_core.SwNetGuiSummary> = .None
     let pending_closing = Vec.new<LiveIpcPush>()
     let pending_sub_push: Option<bool> = .None
     let pending_reconcile_push: Option<(Vec<str>, Vec<str>, Vec<cradle_core.HydraulicsLiveStats>)> = .None
@@ -1178,6 +1179,7 @@ pub fn run_live_ipc_fallback_worker_with_config(
                     pending_mux_push = .Some(next_mux.clone())
                 }
                 if !is_stop_set(stop) { maybe_push_warm_displays(next_mux, push_ch, mut last_sent_displays, wake_fd, wake_pipe_ok) }
+                if !is_stop_set(stop) { maybe_push_sw_net_summary(push_ch, mut last_sent_sw_net, wake_fd, wake_pipe_ok) }
             }
             flush_pending_live_pushes(
                 push_ch,
@@ -1257,6 +1259,7 @@ pub fn run_live_ipc_worker_with_config_cancel(
     let last_sent_reconcile_keys = Vec.new<str>()
     let last_sent_mux_status: Option<cradle_core.MuxStatus> = .None
     let last_sent_displays = Vec.new<DeviceDisplaysEntry>()
+    let last_sent_sw_net: Option<cradle_core.SwNetGuiSummary> = .None
     let had_delivered_reconcile = false
     let pending_closing = Vec.new<LiveIpcPush>()
     let pending_sub_push: Option<bool> = .None
@@ -1381,6 +1384,7 @@ pub fn run_live_ipc_worker_with_config_cancel(
                 pending_mux_push = .Some(next_mux.clone())
             }
             maybe_push_warm_displays(next_mux, push_ch, mut last_sent_displays, wake_fd, wake_pipe_ok)
+            maybe_push_sw_net_summary(push_ch, mut last_sent_sw_net, wake_fd, wake_pipe_ok)
 
             last_discovered_count = discovered.len()
             prune_cooldown_map(mut retry_after_ns, discovered.view_of())
