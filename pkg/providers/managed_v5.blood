@@ -59,7 +59,9 @@ pub fn handle_managed_mcp_tool_guarded(
         if check_mutation_preconditions(id, t, info.boot_id, local_guard, true, false, guard_reg) is .Err(err_reply) {
             return err_reply
         }
-    } else if local_guard.has_session {
+        return run_managed_mcp_tool_with_info(id, call, srv, info)
+    }
+    if local_guard.has_session {
         let session = match sync_target_session_checked(guard_reg, t, info.boot_id) {
             .Ok(s) => s
             .Err(ProviderError { kind, message }) => return cradle_core.format_mcp_tool_error_with_recovery(id, kind.code(), message),
@@ -93,30 +95,21 @@ priv fn format_managed_ok_reply(
     cradle_core.format_mcp_tool_ok(id, eff)
 }
 
-/// Formats a managed socket error during `tool_call`, marking mutations uncertain so agents
-/// observe instead of repeating a potentially dispatched action.
+/// Formats a managed socket error during `tool_call`, marking mutations uncertain (including
+/// oversized replies and disconnects) so agents observe instead of repeating a potentially
+/// dispatched action.
 priv fn format_managed_socket_err(
     id: cradle_core.JsonRpcId,
-    call: cradle_core.McpToolCall,
+    is_mutating: bool,
     err: str,
 ) -> str {
-    if err == "ReplyTooLarge" {
-        return cradle_core.format_mcp_tool_error_with_recovery(
-            id,
-            "SessionReplyTooLarge",
-            "managed session reply exceeded maximum allowed size",
-        )
+    let (kind, msg) = if err == "ReplyTooLarge" {
+        ("SessionReplyTooLarge", "managed session reply exceeded maximum allowed size")
+    } else {
+        ("SessionUnavailable", "managed session socket disconnected during tool_call")
     }
-    if cradle_core.is_managed_mutating_call(call) {
-        return cradle_core.format_mcp_tool_error_uncertain(
-            id,
-            "SessionUnavailable",
-            "managed session socket disconnected during tool_call",
-        )
+    if is_mutating {
+        return cradle_core.format_mcp_tool_error_uncertain(id, kind, msg)
     }
-    cradle_core.format_mcp_tool_error_with_recovery(
-        id,
-        "SessionUnavailable",
-        "managed session socket disconnected during tool_call",
-    )
+    cradle_core.format_mcp_tool_error_with_recovery(id, kind, msg)
 }

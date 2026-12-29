@@ -252,9 +252,16 @@ test "managed v5: complete wire serialization for all v5 tools and +d<N> splitti
     let wf_req = format_managed_tool_call_request(info, .WaitFor {
         target: "local:emulator-5554+d7", route: "", options: WaitOptions { mode: "for", condition: "idle", timeout_ms: 3000u32, quiet_ms: 250u32 },
     })
+    assert std.json.Cursor.new(wf_req.trim()).field("tool")?.as_str()? == "wait_idle"
     let wf_r = std.json.Cursor.new(wf_req.trim()).field("request")?
     assert wf_r.field("display_id")?.as_i64()? == 7i64
     assert wf_r.field("quiet_ms")?.as_i64()? == 250i64
+
+    let wc_req = format_managed_tool_call_request(info, .WaitFor {
+        target: "local:emulator-5554+d7", route: "", options: WaitOptions { mode: "for", condition: "change", timeout_ms: 2000u32 },
+    })
+    assert std.json.Cursor.new(wc_req.trim()).field("tool")?.as_str()? == "wait_change"
+    assert std.json.Cursor.new(wc_req.trim()).field("request")?.field("display_id")?.as_i64()? == 7i64
 }
 
 test "managed v5: timeout budgets, mutation classifier, create target enrichment, error recovery, and tools/list" {
@@ -267,10 +274,10 @@ test "managed v5: timeout budgets, mutation classifier, create target enrichment
     }) == 32000u64
     assert managed_tool_timeout_ms(.DeviceControl {
         target: "s", route: "", options: DeviceControlOptions { action: "list" },
-    }) == 25000u64
+    }) == 45000u64
     assert managed_tool_timeout_ms(.VirtualDisplay {
         target: "s", route: "", options: VirtualDisplayOptions { action: "create" },
-    }) == 25000u64
+    }) == 45000u64
 
     // Mutation classification
     assert !is_managed_mutating_call(.DeviceControl { target: "s", route: "", options: DeviceControlOptions { action: "list" } })
@@ -333,9 +340,100 @@ test "managed v5: timeout budgets, mutation classifier, create target enrichment
     assert !full_ro.contains("\"name\":\"tap\"")
 
     let ctrl_only_list = format_managed_mcp_tools_list_result(.Int(3i64), mv5_sample_info(all_v5, ["control"]), true)
-    assert ctrl_only_list.contains("\"name\":\"act\"")
+    assert !ctrl_only_list.contains("\"name\":\"act\"")
     assert ctrl_only_list.contains("\"name\":\"device_control\"")
     assert ctrl_only_list.contains("\"name\":\"virtual_display\"")
     assert !ctrl_only_list.contains("\"name\":\"ui_tree\"")
     assert !ctrl_only_list.contains("\"name\":\"wait_for\"")
+}
+
+test "managed v5 regressions: review fixes for expect/observe, +d<N> scope, if_tag, coords, destroy lease_id, unsupported opts, and missing dispatched" {
+    let all_v5: Vec<str> = ["ui_tree", "act", "act_and_observe", "wait_for", "wait_idle", "wait_change", "device_control", "virtual_display", "run_batch"]
+    let both = mv5_sample_info(all_v5, ["observe", "control"])
+    let ctrl_only = mv5_sample_info(all_v5, ["control"])
+    let partial = mv5_sample_info(["ui_tree", "wait_for"], ["observe", "control"])
+
+    // 1. act with observe=false AND non-empty expect still requires observe cap.
+    assert check_managed_mcp_policy(ctrl_only, .Act {
+        target: "local:emulator-5554", route: "",
+        options: ActOptions { action: "tap", selector: SemanticSelector { ref_id: "@e1" } },
+        guard: GuardPrecondition {}, observe: false, expect: ExpectCondition { text: "OK" },
+        timeout_ms: 5000u32, include_screenshot: false,
+    }, true) is .Err(("PolicyBlocked", _))
+
+    // 2. +d<N> rejected on non-display tools.
+    assert check_managed_mcp_policy(both, .Tap { target: "local:emulator-5554+d3", route: "", x: 1, y: 2, force: false, dry_run: false }, true) is .Err(("Unsupported", _))
+    assert check_managed_mcp_policy(both, .DeviceControl { target: "local:emulator-5554+d3", route: "", options: DeviceControlOptions { action: "list" } }, true) is .Err(("Unsupported", _))
+    assert check_managed_mcp_policy(both, .VirtualDisplay { target: "local:emulator-5554+d3", route: "", options: VirtualDisplayOptions { action: "list" } }, true) is .Err(("Unsupported", _))
+    assert check_managed_mcp_policy(both, .DeviceInfo { target: "local:emulator-5554+d3", route: "" }, true) is .Err(("Unsupported", _))
+    assert check_managed_mcp_policy(both, .Screenshot { target: "local:emulator-5554+d3", route: "", out_path: "", options: ShotOptions {} }, true) is .Err(("Unsupported", _))
+
+    // 3. if_tag rejected on unsupported tools.
+    assert check_managed_mcp_policy(both, .Tap {
+        target: "local:emulator-5554", route: "", x: 1, y: 2, force: false, dry_run: false,
+        guard: GuardPrecondition { if_tag: "0123456789abcdef" },
+    }, true) is .Err(("Unsupported", _))
+    assert check_managed_mcp_policy(both, .DeviceControl {
+        target: "local:emulator-5554", route: "",
+        options: DeviceControlOptions { action: "theme", mode: "dark" },
+        guard: GuardPrecondition { if_tag: "0123456789abcdef" },
+    }, true) is .Err(("Unsupported", _))
+
+    // 4. Missing dispatched on mutating error JSON defaults dispatched: true, retry: "never".
+    let mut_missing = enrich_managed_error_reply_json(r#"{"ok":false,"error_kind":"ToolFailed","message":"boom"}"#, true)
+    assert std.json.Cursor.new(mut_missing).field("dispatched")?.as_bool()? == true
+    assert std.json.Cursor.new(mut_missing).field("retry")?.as_str()? == "never"
+    let mut_explicit_false = enrich_managed_error_reply_json(r#"{"ok":false,"error_kind":"HumanHoldActive","message":"held","dispatched":false}"#, true)
+    assert std.json.Cursor.new(mut_explicit_false).field("dispatched")?.as_bool()? == false
+    assert std.json.Cursor.new(mut_explicit_false).field("retry")?.as_str()? == "after_human"
+
+    // 5. wait_for idle/change checked against v5_tools when advertised.
+    assert check_managed_mcp_policy(partial, .WaitFor {
+        target: "local:emulator-5554", route: "", options: WaitOptions { mode: "for", condition: "idle", timeout_ms: 2000u32, quiet_ms: 150u32 },
+    }, true) is .Err(("Unsupported", _))
+    assert check_managed_mcp_policy(partial, .WaitFor {
+        target: "local:emulator-5554", route: "", options: WaitOptions { mode: "for", condition: "change", timeout_ms: 2000u32 },
+    }, true) is .Err(("Unsupported", _))
+
+    // 6. Coordinate act_and_observe rejected.
+    assert check_managed_mcp_policy(both, .ActAndObserve {
+        target: "local:emulator-5554", route: "", peer: "",
+        options: ActAndObserveOptions { has_coords: true, x: 10, y: 20 },
+    }, true) is .Err(("Unsupported", _))
+
+    // 7. virtual_display destroy requires lease_id.
+    assert check_managed_mcp_policy(both, .VirtualDisplay {
+        target: "local:emulator-5554", route: "",
+        options: VirtualDisplayOptions { action: "destroy", display_id: 2u32 },
+    }, true) is .Err(("InvalidArgs", _))
+    assert check_managed_mcp_policy(both, .VirtualDisplay {
+        target: "local:emulator-5554", route: "",
+        options: VirtualDisplayOptions { action: "destroy", lease_id: "lease-2" },
+    }, true).is_ok()
+
+    // 9. diff_against and include_screenshot rejected.
+    assert check_managed_mcp_policy(both, .UiTree {
+        target: "local:emulator-5554", route: "", compact: true, diff_against: "/tmp/prev.json",
+    }, true) is .Err(("Unsupported", _))
+    assert check_managed_mcp_policy(both, .Act {
+        target: "local:emulator-5554", route: "",
+        options: ActOptions { action: "tap", selector: SemanticSelector { ref_id: "@e1" } },
+        guard: GuardPrecondition {}, observe: true, expect: ExpectCondition {}, timeout_ms: 5000u32, include_screenshot: true,
+    }, true) is .Err(("Unsupported", _))
+    assert check_managed_mcp_policy(both, .ActAndObserve {
+        target: "local:emulator-5554", route: "", peer: "",
+        options: ActAndObserveOptions { action: "tap", selector: SemanticSelector { ref_id: "@e1" }, include_screenshot: true },
+    }, true) is .Err(("Unsupported", _))
+
+    // 10. run_batch omitted from policy when not in v5_tools.
+    assert check_managed_mcp_policy(partial, .RunBatch {
+        target: "local:emulator-5554", route: "", steps_json: "[{\"op\":\"ui\"}]",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("Unsupported", _))
+
+    // 11. Per-step display_id > 0 in run_batch rejected locally.
+    assert check_managed_mcp_policy(both, .RunBatch {
+        target: "local:emulator-5554", route: "", steps_json: "[{\"op\":\"ui\",\"display_id\":2}]",
+        capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: false,
+    }, true) is .Err(("Unsupported", _))
 }

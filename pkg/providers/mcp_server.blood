@@ -213,6 +213,7 @@ priv fn run_managed_mcp_tool_with_info(
     if cradle_core.check_managed_mcp_policy(info, call, srv.allow_control) is .Err((kind, msg)) {
         return cradle_core.format_mcp_tool_error_with_recovery(id, kind, msg)
     }
+    let is_mut = cradle_core.is_managed_mutating_call(call)
     let req_json = cradle_core.format_managed_tool_call_request(info, call)
     let timeout_ms = cradle_core.managed_tool_timeout_ms(call)
     let reply_raw = match Runner.unix_roundtrip_bounded(
@@ -222,12 +223,18 @@ priv fn run_managed_mcp_tool_with_info(
         cradle_core.MANAGED_SESSION_MAX_REPLY_BYTES,
     ) {
         .Ok(raw) => raw
-        .Err(err) => return format_managed_socket_err(id, call, err),
+        .Err(err) => return format_managed_socket_err(id, is_mut, err),
     }
     match cradle_core.parse_managed_tool_reply(reply_raw) {
         .OkJson(body) => format_managed_ok_reply(id, call, info, body)
-        .StructuredErrorJson(body) => cradle_core.format_mcp_tool_error_raw(id, cradle_core.enrich_managed_error_reply_json(body))
-        .Error { error_kind, message } => cradle_core.format_mcp_tool_error_with_recovery(id, error_kind, message)
+        .StructuredErrorJson(body) => cradle_core.format_mcp_tool_error_raw(id, cradle_core.enrich_managed_error_reply_json(body, is_mut))
+        .Error { error_kind, message } => {
+            if is_mut {
+                cradle_core.format_mcp_tool_error_uncertain(id, error_kind, message)
+            } else {
+                cradle_core.format_mcp_tool_error_with_recovery(id, error_kind, message)
+            }
+        }
     }
 }
 

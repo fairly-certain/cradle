@@ -200,5 +200,59 @@ test "managed v5 provider: preserves dispatched and enriches HumanHoldActive, Ob
         let r3 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"act","arguments":{"target":"local:emulator-5554","action":"tap","ref":"@e1"}}}"#, srv, reg)
         let .Some(t3) = extract_mcp_result_text(r3 ?? "") else { assert false; return }
         assert t3.contains("\"error_kind\":\"SessionUnavailable\"") && t3.contains("\"dispatched\":true") && t3.contains("\"retry\":\"never\"")
+
+        // Oversized reply during mutation reports uncertain dispatched: true, retry: "never"
+        std.sync.Shared.with_mutex(st, |mut s| { s.tool_err = "ReplyTooLarge" })
+        let r4 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"act","arguments":{"target":"local:emulator-5554","action":"tap","ref":"@e1"}}}"#, srv, reg)
+        let .Some(t4) = extract_mcp_result_text(r4 ?? "") else { assert false; return }
+        assert t4.contains("\"error_kind\":\"SessionReplyTooLarge\"") && t4.contains("\"dispatched\":true") && t4.contains("\"retry\":\"never\"")
+
+        // Malformed reply during mutation reports uncertain dispatched: true, retry: "never"
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.tool_err = ""
+            s.tool_reply = "not-json"
+        })
+        let r5 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"act","arguments":{"target":"local:emulator-5554","action":"tap","ref":"@e1"}}}"#, srv, reg)
+        let .Some(t5) = extract_mcp_result_text(r5 ?? "") else { assert false; return }
+        assert t5.contains("\"dispatched\":true") && t5.contains("\"retry\":\"never\"")
+
+        // Missing dispatched field on mutating error JSON reports dispatched: true, retry: "never"
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.tool_reply = r#"{"ok":false,"error_kind":"ToolFailed","message":"unknown state"}"#
+        })
+        let r6 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"act","arguments":{"target":"local:emulator-5554","action":"tap","ref":"@e1"}}}"#, srv, reg)
+        let .Some(t6) = extract_mcp_result_text(r6 ?? "") else { assert false; return }
+        assert t6.contains("\"dispatched\":true") && t6.contains("\"retry\":\"never\"")
+    }
+}
+
+test "managed v5 provider: wait_for idle/change wire translation and rejection of +d3 tap / if_tag tap" {
+    let info_json = r#"{"ok":true,"device_id":"local:emulator-5554","serial":"emulator-5554","name":"Managed Pixel","platform":"android","boot_id":"boot-v5","fence":4,"v5_tools":["wait_for","wait_idle","wait_change","virtual_display"],"capabilities":["observe","control"]}"#
+    let st = std.sync.Shared.new_mutex(FakeManagedV5State {
+        info_reply: info_json,
+        tool_reply: r#"{"ok":true}"#,
+    })
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+    let srv = mv5_test_srv(true)
+
+    provide { FakeManagedV5Runner(st) } {
+        let w1 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wait_for","arguments":{"target":"local:emulator-5554+d2","condition":"idle","quiet_ms":200}}}"#, srv, reg)
+        assert w1 is .Some(e1) && e1.contains("\"isError\":false")
+        let req1 = std.sync.Shared.with_mutex(st, |s| s.last_req.clone())
+        assert req1.contains("\"tool\":\"wait_idle\"") && req1.contains("\"display_id\":2") && req1.contains("\"quiet_ms\":200")
+
+        let w2 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wait_for","arguments":{"target":"local:emulator-5554","condition":"change"}}}"#, srv, reg)
+        assert w2 is .Some(e2) && e2.contains("\"isError\":false")
+        let req2 = std.sync.Shared.with_mutex(st, |s| s.last_req.clone())
+        assert req2.contains("\"tool\":\"wait_change\"")
+
+        let before = std.sync.Shared.with_mutex(st, |s| s.tool_calls)
+        let bad_disp = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tap","arguments":{"target":"local:emulator-5554+d2","x":10,"y":20}}}"#, srv, reg)
+        assert bad_disp is .Some(bd) && bd.contains("\"isError\":true") && bd.contains("Unsupported")
+        let bad_tag = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tap","arguments":{"target":"local:emulator-5554","x":10,"y":20,"if_tag":"0123456789abcdef"}}}"#, srv, reg)
+        assert bad_tag is .Some(bt) && bt.contains("\"isError\":true") && bt.contains("Unsupported")
+        assert std.sync.Shared.with_mutex(st, |s| s.tool_calls) == before
     }
 }

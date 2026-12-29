@@ -2828,7 +2828,7 @@ pub fn format_managed_mcp_tools_list_result(
         || managed_session_supports_v5_tool(info, "wait_idle")
         || managed_session_supports_v5_tool(info, "wait_change")
     )
-    let has_v5_act = can_control && managed_session_supports_v5_tool(info, "act")
+    let has_v5_act = has_observe && can_control && managed_session_supports_v5_tool(info, "act")
     let has_v5_batch = can_control && managed_session_supports_v5_tool(info, "run_batch")
     let has_v5_control = managed_session_supports_v5_tool(info, "device_control") && (has_observe || can_control)
     let has_v5_display = managed_session_supports_v5_tool(info, "virtual_display") && (has_observe || can_control)
@@ -3034,8 +3034,8 @@ pub fn managed_tool_timeout_ms(call: McpToolCall) -> u64 {
             base.saturating_add(15_000u64)
         }
         .ActAndObserve { options, .. } => options.timeout_ms.to_u64().saturating_add(15_000u64)
-        .DeviceControl { .. } => 20_000u64
-        .VirtualDisplay { .. } => 20_000u64
+        .DeviceControl { .. } => 40_000u64
+        .VirtualDisplay { .. } => 40_000u64
         .WaitFor { options, .. } => options.timeout_ms.to_u64()
         .WaitIdle { timeout_ms, .. } => timeout_ms.to_u64()
         .WaitChange { timeout_ms, .. } => timeout_ms.to_u64()
@@ -3392,13 +3392,38 @@ pub fn check_managed_mcp_policy(
         .Ok(pair) => pair
         .Err(err) => return .Err(err),
     }
+    if display_id > 0u32 && !is_managed_display_aware_call(call) {
+        return .Err((
+            "Unsupported",
+            "virtual display target '+d$display_id' is not supported for managed tool '$tool'",
+        ))
+    }
+    check_managed_if_tag_support(call)?
     match call {
+        .UiTree { diff_against, .. } => {
+            if !diff_against.is_empty() {
+                return .Err(("Unsupported", "ui_tree 'diff_against' is not supported in managed custody mode"))
+            }
+            if !info.v5_tools.is_empty() && !managed_session_supports_v5_tool(info, "ui_tree") {
+                return .Err(("Unsupported", "tool 'ui_tree' is not advertised by this managed session"))
+            }
+            if !managed_session_has_cap(info, "observe") {
+                return .Err(("PolicyBlocked", "tool 'ui_tree' requires 'observe' capability in managed session"))
+            }
+            .Ok(())
+        }
+        .WaitFor { .. } | .WaitIdle { .. } | .WaitChange { .. } => {
+            let wire_name = managed_wire_tool_name(call)
+            if !info.v5_tools.is_empty() && !managed_session_supports_v5_tool(info, wire_name) {
+                return .Err(("Unsupported", "tool '$wire_name' is not advertised by this managed session"))
+            }
+            if !managed_session_has_cap(info, "observe") {
+                return .Err(("PolicyBlocked", "tool '$wire_name' requires 'observe' capability in managed session"))
+            }
+            .Ok(())
+        }
         .DeviceInfo { .. }
-        | .UiTree { .. }
         | .Screenshot { .. }
-        | .WaitFor { .. }
-        | .WaitIdle { .. }
-        | .WaitChange { .. }
         | .GetLogs { .. }
         | .AppState { .. }
         | .BundleFailure { .. } => {
@@ -3654,7 +3679,7 @@ pub fn format_managed_tool_call_request(info: ManagedSessionInfo, call: McpToolC
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_str("op", "tool_call")
-        w.field_str("tool", mcp_tool_name(call))
+        w.field_str("tool", managed_wire_tool_name(call))
         w.field_str("device_id", info.device_id)
         w.field_str("serial", info.serial)
         w.field_str("boot_id", info.boot_id)
