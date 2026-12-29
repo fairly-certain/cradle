@@ -1,0 +1,392 @@
+namespace cradle_core
+
+pub const SW_NET_PROTOCOL: str = "sw.net.v1"
+pub const SW_NET_MAX_SOCKET_BYTES: u64 = 103u64
+pub const SW_NET_MAX_HTTP_BYTES: u64 = 524_288u64
+pub const SW_NET_PASSIVE_TIMEOUT_MS: u64 = 300u64
+pub const SW_NET_ACTION_TIMEOUT_MS: u64 = 1500u64
+pub const SW_NET_BINDINGS_VERSION: u32 = 1u32
+pub const SW_NET_DEFAULT_DEVICE_PORT: u32 = 18080u32
+pub const SW_NET_DEFAULT_TTL_SEC: u64 = 3600u64
+pub const SW_NET_MAX_TTL_SEC: u64 = 86400u64
+pub const SW_NET_MAX_HOST_BYTES: u64 = 253u64
+
+// ============================================================================
+// Validation & URL/Env Helpers
+// ============================================================================
+
+/// Returns true if `val` disables `somewhere-net` integration (`"1"` or `"true"`, case-insensitive).
+pub fn is_sw_net_disabled_env(val: str) -> bool {
+    let t = lower_ascii(val.trim())
+    t == "1" || t == "true"
+}
+
+/// Validates a `sw.net.v1` identifier matching `^[a-z0-9][a-z0-9_-]{0,62}$`.
+pub fn is_valid_sw_net_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 63u64 {
+        return false
+    }
+    let first = s.byte(0u64)
+    if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates a Unix socket path for `sw-netd`: absolute, <= 103 bytes, no `.`/`..` or ctl chars.
+pub fn is_valid_sw_net_socket_path(path: str) -> bool {
+    if path.is_empty() || path.len() > SW_NET_MAX_SOCKET_BYTES || !path.starts_with("/") {
+        return false
+    }
+    if has_ascii_ctl_byte(path) || path.ends_with("/") {
+        return false
+    }
+    let segs = path.split("/")
+    let i: u64 = 1u64
+    while i < segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+        i += 1u64
+    }
+    segs.len() >= 3u64
+}
+
+/// Validates a DNS hostname or wildcard pattern allowed on an uplink or DNS resolve call.
+pub fn is_valid_sw_net_host(raw: str) -> bool {
+    let h = raw.trim()
+    if h.is_empty() || h.len() > SW_NET_MAX_HOST_BYTES || has_ascii_ctl_byte(h) {
+        return false
+    }
+    if h.starts_with(".") || h.ends_with("..") {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < h.len() {
+        let b = h.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+            || b == '_'
+            || b == '*'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates a CIDR prefix string (e.g. `10.0.0.0/8` or `fd00::/48`).
+pub fn is_valid_sw_net_cidr(raw: str) -> bool {
+    let c = raw.trim()
+    if c.is_empty() || c.len() > 64u64 || has_ascii_ctl_byte(c) {
+        return false
+    }
+    let slash_pos: Option<u64> = try { c.find("/")? }
+    let .Some(pos) = slash_pos else { return false }
+    if pos == 0u64 || pos + 1u64 >= c.len() {
+        return false
+    }
+    let ip_part = c[0u64..pos].clone()
+    let prefix_part = c[pos + 1u64..c.len()].clone()
+    let i: u64 = 0u64
+    while i < ip_part.len() {
+        let b = ip_part.byte(i)
+        let ok = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'f')
+            || (b >= 'A' && b <= 'F')
+            || b == '.'
+            || b == ':'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    let is_v6 = ip_part.contains(":")
+    let parsed: Option<u64> = try { std.num.parse_u64(prefix_part)? }
+    let .Some(bits) = parsed else { return false }
+    let max_bits: u64 = if is_v6 { 128u64 } else { 32u64 }
+    bits <= max_bits
+}
+
+/// Extracts a bare hostname from a URL (`https://host:port/path`), `host:port`, or bare hostname.
+/// Returns `.None` for empty strings, invalid host characters, or bare IPv4 literals.
+pub fn extract_host_from_ref(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.is_empty() || has_ascii_ctl_byte(s) {
+        return .None
+    }
+    let rest = if s.contains("://") {
+        let scheme_end: Option<u64> = try { s.find("://")? }
+        let .Some(p) = scheme_end else { return .None }
+        s[p + 3u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+    let at_pos: Option<u64> = try { rest.find("@")? }
+    let host_start = if at_pos is .Some(ap) { rest[ap + 1u64..rest.len()].clone() } else { rest }
+    let end = host_start.len()
+    let i: u64 = 0u64
+    while i < host_start.len() {
+        let b = host_start.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    let authority = host_start[0u64..end].clone()
+    if authority.is_empty() || authority.starts_with("[") {
+        return .None
+    }
+    let colon_pos: Option<u64> = try { authority.find(":")? }
+    let host = if colon_pos is .Some(cp) {
+        authority[0u64..cp].clone()
+    } else {
+        authority
+    }
+    let lower = lower_ascii(host.trim())
+    if lower.is_empty() || !is_valid_sw_net_host(lower) || lower.contains("*") {
+        return .None
+    }
+    let all_ip = true
+    let k: u64 = 0u64
+    while k < lower.len() {
+        let b = lower.byte(k)
+        if !((b >= '0' && b <= '9') || b == '.') {
+            all_ip = false
+            break
+        }
+        k += 1u64
+    }
+    if all_ip {
+        return .None
+    }
+    if !lower.contains(".") && lower == "localhost" {
+        return .None
+    }
+    .Some(lower)
+}
+
+// ============================================================================
+// HTTP/1.1 Codec (Connection: close, Content-Length & Transfer-Encoding: chunked)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SwNetHttpResponse {
+    pub status_code: u16
+    pub body: str
+}
+
+/// Encodes a bounded HTTP/1.1 request for `sw-netd` over a local Unix domain socket.
+pub fn encode_sw_net_http_request(method: str, path: str, body: str) -> str {
+    let content_len = body.len()
+    let out = std.bytes.Bytes.with_capacity(128u64 + path.len() + content_len)
+    out.push_str(method)
+    out.push_str(" ")
+    out.push_str(path)
+    out.push_str(" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n")
+    if content_len > 0u64 {
+        out.push_str("Content-Type: application/json\r\n")
+    }
+    out.push_str("Content-Length: $content_len\r\n\r\n")
+    if content_len > 0u64 {
+        out.push_str(body)
+    }
+    let res: Result<str, ()> = try { .Ok(out.to_str()?) } catch { std.Malformed { .. } => .Err(()) }
+    match res {
+        .Ok(s) => s
+        .Err(_) => "",
+    }
+}
+
+priv fn parse_hex_size(raw: str) -> Result<u64, str> {
+    let semi: Option<u64> = try { raw.find(";")? }
+    let hex_part = (if semi is .Some(pos) { raw[0u64..pos].clone() } else { raw.clone() }).trim()
+    if hex_part.is_empty() || hex_part.len() > 16u64 {
+        return .Err("invalid chunk size '$raw'")
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < hex_part.len() {
+        let b = hex_part.byte(i)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .Err("invalid hex digit in chunk size '$raw'")
+        }
+        acc = (acc << 4u64) | digit
+        i += 1u64
+    }
+    .Ok(acc)
+}
+
+priv fn decode_chunked_body(raw: str, max_bytes: u64) -> Result<str, str> {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(if bytes.len() < 4096u64 { bytes.len() } else { 4096u64 })
+    let pos: u64 = 0u64
+    loop {
+        let line_end: Option<u64> = .None
+        let j = pos
+        while j + 1u64 < bytes.len() {
+            if bytes[j] == '\r' && bytes[j + 1u64] == '\n' {
+                line_end = .Some(j)
+                break
+            }
+            j += 1u64
+        }
+        let .Some(le) = line_end else {
+            return .Err("malformed chunked response: missing chunk size CRLF")
+        }
+        let size_line = raw[pos..le].clone()
+        let chunk_len = parse_hex_size(size_line)?
+        pos = le + 2u64
+        if chunk_len == 0u64 {
+            if pos + 1u64 >= bytes.len() {
+                return .Err("malformed chunked response: missing terminating CRLF")
+            }
+            if bytes[pos] == '\r' && bytes[pos + 1u64] == '\n' {
+                break
+            }
+            let found_end = false
+            while pos + 3u64 < bytes.len() {
+                if bytes[pos] == '\r' && bytes[pos + 1u64] == '\n'
+                    && bytes[pos + 2u64] == '\r' && bytes[pos + 3u64] == '\n'
+                {
+                    found_end = true
+                    break
+                }
+                pos += 1u64
+            }
+            if !found_end {
+                return .Err("malformed chunked response: unterminated trailers")
+            }
+            break
+        }
+        if chunk_len > max_bytes || out.len().saturating_add(chunk_len) > max_bytes {
+            return .Err("chunked HTTP response exceeds maximum allowed size ($max_bytes bytes)")
+        }
+        if pos.saturating_add(chunk_len).saturating_add(2u64) > bytes.len() {
+            return .Err("malformed chunked response: truncated chunk payload")
+        }
+        out.push_bytes(bytes[pos..pos + chunk_len])
+        pos += chunk_len
+        if bytes[pos] != '\r' || bytes[pos + 1u64] != '\n' {
+            return .Err("malformed chunked response: missing CRLF after chunk payload")
+        }
+        pos += 2u64
+    }
+    try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err("HTTP response body is not valid UTF-8"),
+    }
+}
+
+/// Strictly decodes an HTTP/1.1 response supporting both `Content-Length` and `Transfer-Encoding: chunked`.
+pub fn decode_sw_net_http_response(raw: str, max_bytes: u64) -> Result<SwNetHttpResponse, str> {
+    if raw.is_empty() {
+        return .Err("empty HTTP response")
+    }
+    if raw.len() > max_bytes.saturating_add(16_384u64) {
+        return .Err("raw HTTP response exceeds maximum allowed size")
+    }
+    let sep_opt: Option<u64> = try { raw.find("\r\n\r\n")? }
+    let .Some(sep) = sep_opt else {
+        return .Err("malformed HTTP response: missing header terminator")
+    }
+    let head = raw[0u64..sep].clone()
+    let body_raw = raw[sep + 4u64..raw.len()].clone()
+    let lines = head.split("\r\n")
+    if lines.is_empty() {
+        return .Err("malformed HTTP response: empty status line")
+    }
+    let status_line = lines[0u64]
+    if !(status_line.starts_with("HTTP/1.1 ") || status_line.starts_with("HTTP/1.0 ")) || status_line.len() < 12u64 {
+        return .Err("malformed HTTP status line '$status_line'")
+    }
+    let code_s = status_line[9u64..12u64].clone()
+    let code_opt: Option<u64> = try { std.num.parse_u64(code_s)? }
+    let .Some(code_u64) = code_opt else {
+        return .Err("invalid HTTP status code '$code_s'")
+    }
+    if code_u64 < 100u64 || code_u64 > 599u64 {
+        return .Err("HTTP status code out of range: $code_u64")
+    }
+    if status_line.len() > 12u64 && status_line.byte(12u64) != ' ' {
+        return .Err("malformed HTTP status line '$status_line'")
+    }
+
+    let content_length: Option<u64> = .None
+    let is_chunked = false
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line = lines[i]
+        if has_ascii_ctl_byte(line) {
+            return .Err("HTTP header contains control character")
+        }
+        let colon_opt: Option<u64> = try { line.find(":")? }
+        let .Some(colon) = colon_opt else {
+            return .Err("malformed HTTP header line '$line'")
+        }
+        let name = lower_ascii(line[0u64..colon].clone().trim())
+        let val = line[colon + 1u64..line.len()].clone().trim()
+        if name.is_empty() {
+            return .Err("empty HTTP header name")
+        }
+        if name == "content-length" {
+            let parsed_len: Option<u64> = try { std.num.parse_u64(val)? }
+            let .Some(cl) = parsed_len else {
+                return .Err("invalid Content-Length header '$val'")
+            }
+            if content_length is .Some(prev) && prev != cl {
+                return .Err("conflicting Content-Length headers")
+            }
+            if cl > max_bytes {
+                return .Err("Content-Length exceeds maximum allowed size ($max_bytes bytes)")
+            }
+            content_length = .Some(cl)
+        } else if name == "transfer-encoding" {
+            if lower_ascii(val) != "chunked" {
+                return .Err("unsupported Transfer-Encoding '$val'")
+            }
+            is_chunked = true
+        }
+        i += 1u64
+    }
+
+    if is_chunked && content_length.is_some() {
+        return .Err("ambiguous HTTP response: both Transfer-Encoding and Content-Length present")
+    }
+    let decoded = if is_chunked {
+        decode_chunked_body(body_raw, max_bytes)?
+    } else if content_length is .Some(cl) {
+        if body_raw.len() != cl {
+            return .Err("HTTP body length (${body_raw.len()}) does not match Content-Length ($cl)")
+        }
+        body_raw
+    } else {
+        if body_raw.len() > max_bytes {
+            return .Err("HTTP response body exceeds maximum allowed size ($max_bytes bytes)")
+        }
+        body_raw
+    }
+    .Ok(SwNetHttpResponse { status_code: code_u64.to_u16(), body: decoded })
+}

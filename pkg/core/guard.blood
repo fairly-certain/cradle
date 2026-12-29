@@ -203,10 +203,11 @@ pub struct WitnessMetadata {
     pub route_ref: str = ""
     pub apk_sha256: str = ""
     pub boot_id: str = ""
+    pub expected_host: str = ""
 }
 
 pub fn witness_is_empty(w: WitnessMetadata) -> bool {
-    w.backend_ref.is_empty() && w.route_ref.is_empty() && w.apk_sha256.is_empty() && w.boot_id.is_empty()
+    w.backend_ref.is_empty() && w.route_ref.is_empty() && w.apk_sha256.is_empty() && w.boot_id.is_empty() && w.expected_host.is_empty()
 }
 
 pub fn is_valid_hex_sha256(s: str) -> bool {
@@ -237,6 +238,9 @@ pub fn validate_witness_metadata(w: WitnessMetadata) -> Result<(), str> {
     }
     if w.boot_id.len() > WITNESS_MAX_FIELD_BYTES || has_ascii_ctl_byte(w.boot_id) {
         return .Err("witness 'boot_id' must be <= $WITNESS_MAX_FIELD_BYTES printable bytes")
+    }
+    if w.expected_host.len() > WITNESS_MAX_FIELD_BYTES || has_ascii_ctl_byte(w.expected_host) {
+        return .Err("witness 'expected_host' must be <= $WITNESS_MAX_FIELD_BYTES printable bytes")
     }
     .Ok(())
 }

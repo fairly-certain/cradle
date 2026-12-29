@@ -47,6 +47,7 @@ pub struct BundleFailureOptions {
     pub out_dir: str
     pub package_name: str = ""
     pub no_mux: bool = false
+    pub no_sw_net: bool = false
     pub witness: WitnessMetadata = WitnessMetadata {}
     pub to_shelf: bool = false
 }
@@ -71,6 +72,14 @@ pub struct BundleRingStatus {
 }
 
 @derive(Eq, Show)
+pub struct BundleNetworkWitnessStatus {
+    pub ok: bool = false
+    pub status: str = "skipped"
+    pub file: str = ""
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
 pub struct BundleManifest {
     pub ok: bool = true
     pub target: str
@@ -84,6 +93,7 @@ pub struct BundleManifest {
     pub logcat: BundleCollectorStatus
     pub app_state: BundleCollectorStatus
     pub ring: BundleRingStatus
+    pub network_witness: BundleNetworkWitnessStatus = BundleNetworkWitnessStatus {}
     pub witness: WitnessMetadata = WitnessMetadata {}
     pub shelf_status: str = ""
 }
@@ -1021,13 +1031,24 @@ pub fn format_bundle_manifest_json(m: BundleManifest) -> str {
                     w.field_str("error", m.ring.error)
                 }
             }
+            w.field_object("network_witness") { mut w =>
+                w.field_bool("ok", m.network_witness.ok)
+                w.field_str("status", m.network_witness.status)
+                if !m.network_witness.file.is_empty() {
+                    w.field_str("file", m.network_witness.file)
+                }
+                if !m.network_witness.error.is_empty() {
+                    w.field_str("error", m.network_witness.error)
+                }
+            }
         }
-        if !m.witness.backend_ref.is_empty() || !m.witness.route_ref.is_empty() || !m.witness.apk_sha256.is_empty() || !m.witness.boot_id.is_empty() {
+        if !witness_is_empty(m.witness) {
             w.field_object("witness") { mut w =>
                 if !m.witness.backend_ref.is_empty() { w.field_str("backend_ref", m.witness.backend_ref) }
                 if !m.witness.route_ref.is_empty() { w.field_str("route_ref", m.witness.route_ref) }
                 if !m.witness.apk_sha256.is_empty() { w.field_str("apk_sha256", m.witness.apk_sha256) }
                 if !m.witness.boot_id.is_empty() { w.field_str("boot_id", m.witness.boot_id) }
+                if !m.witness.expected_host.is_empty() { w.field_str("expected_host", m.witness.expected_host) }
             }
         }
         if !m.shelf_status.is_empty() {

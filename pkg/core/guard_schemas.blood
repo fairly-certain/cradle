@@ -386,6 +386,8 @@ impl std.JsonSchema for WitnessSchema {
         std.buf.push(mut pvals, .Object { keys: sha_k, values: sha_v })
         std.buf.push(mut pkeys, "boot_id")
         std.buf.push(mut pvals, schema_str_len_range(0i64, WITNESS_MAX_FIELD_BYTES.to_i64()))
+        std.buf.push(mut pkeys, "expected_host")
+        std.buf.push(mut pvals, schema_str_len_range(0i64, WITNESS_MAX_FIELD_BYTES.to_i64()))
 
         let keys = std.buf.new<str>()
         let values = std.buf.new<std.json.Value>()
@@ -525,13 +527,14 @@ pub fn parse_witness_arg(args: std.json.Cursor) -> Result<WitnessMetadata, str> 
     if wk_opt != .Some(.Object) {
         return .Err("argument 'witness' must be an object")
     }
-    let allowed: Vec<str> = ["backend_ref", "route_ref", "apk_sha256", "boot_id"]
+    let allowed: Vec<str> = ["backend_ref", "route_ref", "apk_sha256", "boot_id", "expected_host"]
     ensure_allowed_keys(wc, allowed.view_of())?
     let w = WitnessMetadata {
         backend_ref: opt_str_arg(wc, "backend_ref", "")?,
         route_ref: opt_str_arg(wc, "route_ref", "")?,
         apk_sha256: opt_str_arg(wc, "apk_sha256", "")?,
         boot_id: opt_str_arg(wc, "boot_id", "")?,
+        expected_host: opt_str_arg(wc, "expected_host", "")?,
     }
     validate_witness_metadata(w)?
     .Ok(w)

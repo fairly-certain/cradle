@@ -1,0 +1,156 @@
+namespace cradle_core
+
+test "sw_net identifier, socket path, host, cidr, and env validation" {
+    assert is_sw_net_disabled_env("1")
+    assert is_sw_net_disabled_env("true")
+    assert is_sw_net_disabled_env(" TRUE ")
+    assert !is_sw_net_disabled_env("0")
+    assert !is_sw_net_disabled_env("false")
+    assert !is_sw_net_disabled_env("")
+
+    assert is_valid_sw_net_id("vsware-qa")
+    assert is_valid_sw_net_id("up_01")
+    assert is_valid_sw_net_id("a")
+    assert !is_valid_sw_net_id("")
+    assert !is_valid_sw_net_id("-bad")
+    assert !is_valid_sw_net_id("BadCase")
+    assert !is_valid_sw_net_id("has space")
+    assert !is_valid_sw_net_id("a/b")
+    assert !is_valid_sw_net_id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+    assert is_valid_sw_net_socket_path("/run/somewhere/netd/control.sock")
+    assert !is_valid_sw_net_socket_path("relative/control.sock")
+    assert !is_valid_sw_net_socket_path("/run/../etc/passwd")
+    assert !is_valid_sw_net_socket_path("/run/./control.sock")
+    assert !is_valid_sw_net_socket_path("/run/somewhere/netd/control.sock/")
+    assert !is_valid_sw_net_socket_path("/run/somewhere/control.sock\n")
+    assert !is_valid_sw_net_socket_path("/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z/0/1/2/3/4/5/6/7/8/9/0/1/2/3/4/5/6/7/8/9/control.sock")
+
+    assert is_valid_sw_net_host("api.staging.example.test")
+    assert is_valid_sw_net_host("*.example.test")
+    assert !is_valid_sw_net_host("")
+    assert !is_valid_sw_net_host(".example.test")
+    assert !is_valid_sw_net_host("bad host")
+    assert !is_valid_sw_net_host("https://api.example.test")
+
+    assert is_valid_sw_net_cidr("10.20.0.0/16")
+    assert is_valid_sw_net_cidr("fd00::/48")
+    assert !is_valid_sw_net_cidr("10.20.0.0/33")
+    assert !is_valid_sw_net_cidr("fd00::/129")
+    assert !is_valid_sw_net_cidr("10.20.0.0")
+    assert !is_valid_sw_net_cidr("not-a-cidr/24")
+
+    assert extract_host_from_ref("https://api.staging.example.test:8443/v1/health?x=1") == .Some("api.staging.example.test")
+    assert extract_host_from_ref("qa.example.test:443") == .Some("qa.example.test")
+    assert extract_host_from_ref("QA.Example.Test") == .Some("qa.example.test")
+    assert extract_host_from_ref("127.0.0.1:8080") == .None
+    assert extract_host_from_ref("http://localhost:3000/") == .None
+    assert extract_host_from_ref("") == .None
+}
+
+test "sw_net HTTP/1.1 request encoding and Content-Length + chunked response decoding" {
+    let get_req = encode_sw_net_http_request("GET", "/v1/status", "")
+    assert get_req.starts_with("GET /v1/status HTTP/1.1\r\n")
+    assert get_req.contains("Host: localhost\r\n")
+    assert get_req.contains("Connection: close\r\n")
+    assert get_req.contains("Content-Length: 0\r\n\r\n")
+
+    let post_req = encode_sw_net_http_request("POST", "/v1/dns/resolve", "{\"qname\":\"api.example.test\"}")
+    assert post_req.contains("Content-Type: application/json\r\n")
+    assert post_req.contains("Content-Length: 28\r\n\r\n{\"qname\":\"api.example.test\"}")
+
+    // Content-Length ok
+    let cl_ok = decode_sw_net_http_response("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}", SW_NET_MAX_HTTP_BYTES)
+    assert cl_ok == .Ok(SwNetHttpResponse { status_code: 200u16, body: "{\"ok\":true}" })
+
+    // Content-Length mismatch rejected
+    assert decode_sw_net_http_response("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"ok\":true}", SW_NET_MAX_HTTP_BYTES) is .Err(_)
+
+    // Transfer-Encoding: chunked ok (with extension + multiple chunks)
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7;ext=1\r\n{\"ok\":t\r\n4\r\nrue}\r\n0\r\n\r\n"
+    assert decode_sw_net_http_response(chunked, SW_NET_MAX_HTTP_BYTES) == .Ok(SwNetHttpResponse { status_code: 200u16, body: "{\"ok\":true}" })
+
+    // Ambiguous Content-Length + Transfer-Encoding rejected
+    let both = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n{\"ok\":true}\r\n0\r\n\r\n"
+    assert decode_sw_net_http_response(both, SW_NET_MAX_HTTP_BYTES) is .Err(_)
+
+    // Malformed chunking & unknown Transfer-Encoding & oversized rejected
+    assert decode_sw_net_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n{}", SW_NET_MAX_HTTP_BYTES) is .Err(_)
+    assert decode_sw_net_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n", SW_NET_MAX_HTTP_BYTES) is .Err(_)
+    assert decode_sw_net_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", SW_NET_MAX_HTTP_BYTES) is .Err(_)
+    assert decode_sw_net_http_response("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n", 16u64) is .Err(_)
+    assert decode_sw_net_http_response("HTTP/1.1 200 OK\r\nBadHeader\r\n\r\n", SW_NET_MAX_HTTP_BYTES) is .Err(_)
+}
+
+test "sw_net strict JSON parsing for status, uplink, dns, error, and bindings" {
+    let status_raw = "{\"daemon_instance_id\":\"inst-1\",\"seq\":42,\"policy_rev\":7,\"dns_revision\":3,\"profiles\":[{\"meta\":{\"id\":\"vsware-qa\",\"driver\":\"wireguard\",\"revision\":1,\"mode\":\"split\",\"domains\":[\"qa.example.test\"]},\"state\":\"connected\",\"stats\":{\"rx_bytes\":10,\"tx_bytes\":20,\"rx_packets\":1,\"tx_packets\":2,\"inner_mtu\":1420},\"pushed_dns\":[\"10.0.0.2\"]}],\"dns_rules\":[],\"uplinks\":[{\"uplink_id\":\"up-1\",\"profile_id\":\"vsware-qa\",\"socket_path\":\"/run/somewhere/netd/u-1.sock\",\"allow_hosts\":[\"api.qa.example.test\"],\"allow_cidrs\":[],\"reject_quic\":true,\"created_at\":\"2026-01-01T00:00:00Z\"}],\"challenges\":[],\"gateway\":{\"enabled\":true,\"state\":\"active\",\"verification\":\"verified\"}}"
+    let .Ok(st) = parse_sw_net_status_json(status_raw) else { assert false; return () }
+    assert st.daemon_instance_id == "inst-1"
+    assert st.policy_rev == 7u64
+    assert st.profiles.len() == 1u64
+    assert st.profiles[0u64].id == "vsware-qa"
+    assert st.profiles[0u64].state == "connected"
+    assert st.uplinks.len() == 1u64
+    assert st.uplinks[0u64].uplink_id == "up-1"
+    assert st.gateway.enabled
+    assert sw_net_status_has_activity(st)
+
+    let dns_raw = "{\"canonical_qname\":\"api.qa.example.test.\",\"qtype\":\"A\",\"profile_id\":\"vsware-qa\",\"session_id\":\"s1\",\"rcode\":\"NOERROR\",\"addrs\":[\"10.10.1.5\"],\"synthetic_ip\":\"198.19.0.10\",\"effective_ttl_seconds\":60,\"used_tcp\":false,\"from_cache\":true,\"token\":{\"id\":\"t1\",\"profile_id\":\"vsware-qa\",\"session_id\":\"s1\",\"policy_rev\":7,\"canonical_qname\":\"api.qa.example.test.\",\"single_use\":false,\"cached\":true,\"expires_at\":\"2026-01-01T01:00:00Z\"}}"
+    let .Ok(dns) = parse_sw_net_dns_resolve_json(dns_raw) else { assert false; return () }
+    assert dns.profile_id == "vsware-qa"
+    assert dns.addrs.len() == 1u64
+    assert dns.addrs[0u64] == "10.10.1.5"
+    assert dns.synthetic_ip == "198.19.0.10"
+
+    let err_raw = "{\"error\":{\"code\":\"SW_NET_NOT_FOUND\",\"message\":\"uplink not found\",\"next_action\":\"list uplinks\"}}"
+    let .Ok(ee) = parse_sw_net_error_envelope_json(err_raw) else { assert false; return () }
+    assert ee.code == "SW_NET_NOT_FOUND"
+    assert ee.next_action == "list uplinks"
+
+    // Binding roundtrip & GUI line
+    let b = SwNetBinding {
+        target_id: "local:SER123",
+        serial: "SER123",
+        uplink_id: "up-1",
+        profile_id: "vsware-qa",
+        socket_path: "/run/somewhere/netd/u-1.sock",
+        device_port: 18080u32,
+        allow_hosts: ["api.qa.example.test", "auth.qa.example.test"],
+        allow_cidrs: [],
+        proxy_applied: true,
+        previous_http_proxy: ":0",
+        created_ms: 1000u64,
+        expires_ms: 4600u64,
+    }
+    let encoded = format_sw_net_binding_store_json(SwNetBindingStore { version: 1u32, bindings: [b.clone()] })
+    let .Ok(parsed) = parse_sw_net_binding_store_json(encoded) else { assert false; return () }
+    assert parsed.bindings.len() == 1u64
+    assert parsed.bindings[0u64] == b
+
+    let t = Target {
+        name: "pixel",
+        serial: "SER123",
+        platform: "android",
+        location: "local",
+        transport: "usb",
+        state: "ready",
+        owner: "idle",
+        model: "Pixel",
+        peer: "",
+        capabilities: [],
+        limitations: [],
+    }
+    let summary = SwNetGuiSummary { connected_profiles: ["vsware-qa"], gateway_enabled: false, bindings: [b] }
+    assert format_gui_network_line(.Some(summary), t) == "Uplink · vsware-qa (2 hosts)"
+    assert format_gui_network_line(.Some(SwNetGuiSummary { connected_profiles: ["vsware-qa"], gateway_enabled: false, bindings: [] }), t) == "VPN · vsware-qa"
+    assert format_gui_network_line(.Some(SwNetGuiSummary { connected_profiles: [], gateway_enabled: false, bindings: [] }), t) == ""
+    assert format_gui_network_line(.None, t) == ""
+
+    // Invalid uplink/binding rejected
+    assert parse_sw_net_uplink_grant_json("{\"uplink_id\":\"BAD\",\"profile_id\":\"qa\",\"socket_path\":\"/run/x.sock\"}") is .Err(_)
+    assert parse_sw_net_binding_store_json("{\"version\":2,\"bindings\":[]}") is .Err(_)
+
+    // Witness expected_host validation
+    assert validate_witness_metadata(WitnessMetadata { expected_host: "api.qa.example.test" }) is .Ok(())
+    assert validate_witness_metadata(WitnessMetadata { expected_host: "bad\nhost" }) is .Err(_)
+}

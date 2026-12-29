@@ -1,0 +1,536 @@
+namespace cradle_core
+
+// ============================================================================
+// sw.net.v1 Types & Strict JSON Parsers
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SwNetProfileSummary {
+    pub id: str
+    pub driver: str = ""
+    pub state: str = ""
+    pub mode: str = ""
+    pub domains: Vec<str> = []
+    pub routes: Vec<str> = []
+    pub allow_hosts: Vec<str> = []
+    pub pushed_dns: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct SwNetUplinkGrant {
+    pub uplink_id: str
+    pub profile_id: str
+    pub socket_path: str
+    pub allow_hosts: Vec<str> = []
+    pub allow_cidrs: Vec<str> = []
+    pub reject_quic: bool = false
+    pub created_at: str = ""
+    pub expires_at: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SwNetGatewayStatus {
+    pub enabled: bool = false
+    pub state: str = ""
+    pub placement: str = ""
+    pub verification: str = ""
+    pub detail: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SwNetStatusResponse {
+    pub daemon_instance_id: str
+    pub seq: u64 = 0u64
+    pub policy_rev: u64 = 0u64
+    pub dns_revision: u64 = 0u64
+    pub profiles: Vec<SwNetProfileSummary> = []
+    pub uplinks: Vec<SwNetUplinkGrant> = []
+    pub gateway: SwNetGatewayStatus = SwNetGatewayStatus {}
+}
+
+@derive(Eq, Show)
+pub struct SwNetDnsResolveResponse {
+    pub canonical_qname: str
+    pub qtype: str = "A"
+    pub profile_id: str = ""
+    pub session_id: str = ""
+    pub rcode: str = ""
+    pub addrs: Vec<str> = []
+    pub synthetic_ip: str = ""
+    pub effective_ttl_seconds: u64 = 0u64
+    pub used_tcp: bool = false
+    pub from_cache: bool = false
+}
+
+@derive(Eq, Show)
+pub struct SwNetErrorEnvelope {
+    pub code: str
+    pub message: str
+    pub profile_id: str = ""
+    pub next_action: str = ""
+}
+
+priv fn read_opt_str_vec(c: std.json.Cursor, key: str) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    let f_opt: Option<std.json.Cursor> = try { c.get_field(key)? } catch {
+        _ => return .Err("invalid '$key' field"),
+    }
+    let .Some(ac) = f_opt else { return .Ok(out) }
+    let ak: Option<std.json.Kind> = try { ac.kind()? }
+    if ak == .Some(.Null) { return .Ok(out) }
+    if ak != .Some(.Array) {
+        return .Err("field '$key' must be an array of strings")
+    }
+    let it = ac
+    loop {
+        let el_res: Result<Option<std.json.Cursor>, std.json.Bad> = try { .Ok(it.next_elem()?) } catch {
+            _ => return .Err("malformed '$key' array"),
+        }
+        let .Ok(el_opt) = el_res else { return .Err("malformed '$key' array") }
+        let .Some(el) = el_opt else { break }
+        let s_res: Result<str, std.json.Bad> = try { .Ok(el.as_str()?) } catch {
+            _ => return .Err("elements of '$key' must be strings"),
+        }
+        let .Ok(s) = s_res else { return .Err("elements of '$key' must be strings") }
+        out.push(s)
+    }
+    .Ok(out)
+}
+
+priv fn parse_uplink_cursor(c: std.json.Cursor) -> Result<SwNetUplinkGrant, str> {
+    let uplink_id = opt_str_arg(c, "uplink_id", "")?
+    let profile_id = opt_str_arg(c, "profile_id", "")?
+    let socket_path = opt_str_arg(c, "socket_path", "")?
+    if !is_valid_sw_net_id(uplink_id) {
+        return .Err("invalid uplink_id '$uplink_id'")
+    }
+    if !is_valid_sw_net_id(profile_id) {
+        return .Err("invalid profile_id '$profile_id'")
+    }
+    if socket_path.is_empty() || !is_valid_sw_net_socket_path(socket_path) {
+        return .Err("invalid uplink socket_path '$socket_path'")
+    }
+    .Ok(SwNetUplinkGrant {
+        uplink_id,
+        profile_id,
+        socket_path,
+        allow_hosts: read_opt_str_vec(c, "allow_hosts")?,
+        allow_cidrs: read_opt_str_vec(c, "allow_cidrs")?,
+        reject_quic: opt_bool_arg(c, "reject_quic", false)?,
+        created_at: opt_str_arg(c, "created_at", "")?,
+        expires_at: opt_str_arg(c, "expires_at", "")?,
+    })
+}
+
+pub fn parse_sw_net_uplink_grant_json(raw: str) -> Result<SwNetUplinkGrant, str> {
+    let trimmed = raw.trim()
+    if !is_valid_json_object(trimmed) {
+        return .Err("UplinkGrant must be a JSON object")
+    }
+    parse_uplink_cursor(std.json.Cursor.new(trimmed))
+}
+
+pub fn parse_sw_net_status_json(raw: str) -> Result<SwNetStatusResponse, str> {
+    let trimmed = raw.trim()
+    if !is_valid_json_object(trimmed) {
+        return .Err("StatusResponse must be a JSON object")
+    }
+    let root = std.json.Cursor.new(trimmed)
+    let daemon_instance_id = opt_str_arg(root, "daemon_instance_id", "")?
+    if daemon_instance_id.is_empty() {
+        return .Err("StatusResponse missing daemon_instance_id")
+    }
+    let (seq, _) = opt_u64_arg(root, "seq")?
+    let (policy_rev, _) = opt_u64_arg(root, "policy_rev")?
+    let (dns_revision, _) = opt_u64_arg(root, "dns_revision")?
+
+    let profiles = Vec.new<SwNetProfileSummary>()
+    let pc_opt: Option<std.json.Cursor> = try { root.get_field("profiles")? } catch {
+        _ => return .Err("invalid 'profiles' field"),
+    }
+    if pc_opt is .Some(pc) {
+        let pk: Option<std.json.Kind> = try { pc.kind()? }
+        if pk != .Some(.Array) { return .Err("StatusResponse 'profiles' must be an array") }
+        let it = pc
+        loop {
+            let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { _ => return .Err("malformed profiles array") }
+            let .Some(el) = el_opt else { break }
+            let state = opt_str_arg(el, "state", "")?
+            let pushed_dns = read_opt_str_vec(el, "pushed_dns")?
+            let meta_opt: Option<std.json.Cursor> = try { el.get_field("meta")? } catch { _ => return .Err("invalid profile meta") }
+            let .Some(mc) = meta_opt else { return .Err("profile missing meta object") }
+            let id = opt_str_arg(mc, "id", "")?
+            if !is_valid_sw_net_id(id) { return .Err("invalid profile id '$id'") }
+            profiles.push(SwNetProfileSummary {
+                id,
+                driver: opt_str_arg(mc, "driver", "")?,
+                state,
+                mode: opt_str_arg(mc, "mode", "")?,
+                domains: read_opt_str_vec(mc, "domains")?,
+                routes: read_opt_str_vec(mc, "routes")?,
+                allow_hosts: read_opt_str_vec(mc, "allow_hosts")?,
+                pushed_dns,
+            })
+        }
+    }
+
+    let uplinks = Vec.new<SwNetUplinkGrant>()
+    let uc_opt: Option<std.json.Cursor> = try { root.get_field("uplinks")? } catch {
+        _ => return .Err("invalid 'uplinks' field"),
+    }
+    if uc_opt is .Some(uc) {
+        let uk: Option<std.json.Kind> = try { uc.kind()? }
+        if uk != .Some(.Array) { return .Err("StatusResponse 'uplinks' must be an array") }
+        let it = uc
+        loop {
+            let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { _ => return .Err("malformed uplinks array") }
+            let .Some(el) = el_opt else { break }
+            uplinks.push(parse_uplink_cursor(el)?)
+        }
+    }
+
+    let gateway = SwNetGatewayStatus {}
+    let gc_opt: Option<std.json.Cursor> = try { root.get_field("gateway")? } catch {
+        _ => return .Err("invalid 'gateway' field"),
+    }
+    if gc_opt is .Some(gc) {
+        let gk: Option<std.json.Kind> = try { gc.kind()? }
+        if gk == .Some(.Object) {
+            gateway = SwNetGatewayStatus {
+                enabled: opt_bool_arg(gc, "enabled", false)?,
+                state: opt_str_arg(gc, "state", "")?,
+                placement: opt_str_arg(gc, "placement", "")?,
+                verification: opt_str_arg(gc, "verification", "")?,
+                detail: opt_str_arg(gc, "detail", "")?,
+            }
+        }
+    }
+
+    .Ok(SwNetStatusResponse {
+        daemon_instance_id,
+        seq,
+        policy_rev,
+        dns_revision,
+        profiles,
+        uplinks,
+        gateway,
+    })
+}
+
+pub fn parse_sw_net_dns_resolve_json(raw: str) -> Result<SwNetDnsResolveResponse, str> {
+    let trimmed = raw.trim()
+    if !is_valid_json_object(trimmed) {
+        return .Err("DNSResolveResponse must be a JSON object")
+    }
+    let root = std.json.Cursor.new(trimmed)
+    let canonical_qname = opt_str_arg(root, "canonical_qname", "")?
+    if canonical_qname.is_empty() {
+        return .Err("DNSResolveResponse missing canonical_qname")
+    }
+    let (ttl, _) = opt_u64_arg(root, "effective_ttl_seconds")?
+    .Ok(SwNetDnsResolveResponse {
+        canonical_qname,
+        qtype: opt_str_arg(root, "qtype", "A")?,
+        profile_id: opt_str_arg(root, "profile_id", "")?,
+        session_id: opt_str_arg(root, "session_id", "")?,
+        rcode: opt_str_arg(root, "rcode", "")?,
+        addrs: read_opt_str_vec(root, "addrs")?,
+        synthetic_ip: opt_str_arg(root, "synthetic_ip", "")?,
+        effective_ttl_seconds: ttl,
+        used_tcp: opt_bool_arg(root, "used_tcp", false)?,
+        from_cache: opt_bool_arg(root, "from_cache", false)?,
+    })
+}
+
+pub fn parse_sw_net_error_envelope_json(raw: str) -> Result<SwNetErrorEnvelope, str> {
+    let trimmed = raw.trim()
+    if !is_valid_json_object(trimmed) {
+        return .Err("ErrorEnvelope must be a JSON object")
+    }
+    let root = std.json.Cursor.new(trimmed)
+    let err_opt: Option<std.json.Cursor> = try { root.get_field("error")? } catch {
+        _ => return .Err("ErrorEnvelope missing error object"),
+    }
+    let .Some(ec) = err_opt else { return .Err("ErrorEnvelope missing error object") }
+    let code = opt_str_arg(ec, "code", "")?
+    let message = opt_str_arg(ec, "message", "")?
+    if code.is_empty() {
+        return .Err("ErrorEnvelope missing error.code")
+    }
+    .Ok(SwNetErrorEnvelope {
+        code,
+        message,
+        profile_id: opt_str_arg(ec, "profile_id", "")?,
+        next_action: opt_str_arg(ec, "next_action", "")?,
+    })
+}
+
+pub fn format_sw_net_create_uplink_json(
+    profile_id: str,
+    allow_hosts: [str],
+    allow_cidrs: [str],
+    ttl_sec: u64,
+) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("profile_id", profile_id)
+        if !allow_hosts.is_empty() {
+            w.field_array("allow_hosts") { mut w =>
+                let i: u64 = 0u64
+                while i < allow_hosts.len() { w.str(allow_hosts[i]); i += 1u64 }
+            }
+        }
+        if !allow_cidrs.is_empty() {
+            w.field_array("allow_cidrs") { mut w =>
+                let i: u64 = 0u64
+                while i < allow_cidrs.len() { w.str(allow_cidrs[i]); i += 1u64 }
+            }
+        }
+        if ttl_sec > 0u64 {
+            w.field_u64("ttl_seconds", ttl_sec)
+        }
+    }
+    w.finish()
+}
+
+pub fn format_sw_net_dns_resolve_json(qname: str, profile_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("qname", qname)
+        w.field_str("qtype", "A")
+        if !profile_id.is_empty() {
+            w.field_str("profile_id", profile_id)
+        }
+    }
+    w.finish()
+}
+
+// ============================================================================
+// Binding Store (`net-bindings.json`, version 1) & Summaries
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SwNetBinding {
+    pub target_id: str
+    pub serial: str
+    pub uplink_id: str
+    pub profile_id: str
+    pub socket_path: str
+    pub device_port: u32
+    pub allow_hosts: Vec<str> = []
+    pub allow_cidrs: Vec<str> = []
+    pub proxy_applied: bool = false
+    pub previous_http_proxy: str = ""
+    pub created_ms: u64 = 0u64
+    pub expires_ms: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct SwNetBindingStore {
+    pub version: u32 = SW_NET_BINDINGS_VERSION
+    pub bindings: Vec<SwNetBinding> = []
+}
+
+pub fn sw_net_binding_matches_target(b: SwNetBinding, t: Target) -> bool {
+    if !t.peer.is_empty() {
+        return false
+    }
+    b.target_id == canonical_hold_key(t) || (!t.serial.is_empty() && b.serial == t.serial)
+}
+
+pub fn format_sw_net_binding_json(b: SwNetBinding) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("target_id", b.target_id)
+        w.field_str("serial", b.serial)
+        w.field_str("uplink_id", b.uplink_id)
+        w.field_str("profile_id", b.profile_id)
+        w.field_str("socket_path", b.socket_path)
+        w.field_u64("device_port", b.device_port.to_u64())
+        w.field_array("allow_hosts") { mut w =>
+            let i: u64 = 0u64
+            while i < b.allow_hosts.len() { w.str(b.allow_hosts[i]); i += 1u64 }
+        }
+        w.field_array("allow_cidrs") { mut w =>
+            let i: u64 = 0u64
+            while i < b.allow_cidrs.len() { w.str(b.allow_cidrs[i]); i += 1u64 }
+        }
+        w.field_bool("proxy_applied", b.proxy_applied)
+        w.field_str("previous_http_proxy", b.previous_http_proxy)
+        w.field_u64("created_ms", b.created_ms)
+        w.field_u64("expires_ms", b.expires_ms)
+    }
+    w.finish()
+}
+
+pub fn format_sw_net_binding_store_json(store: SwNetBindingStore) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("version", store.version.to_u64())
+        w.field_array("bindings") { mut w =>
+            let i: u64 = 0u64
+            while i < store.bindings.len() {
+                try {
+                    w.raw(format_sw_net_binding_json(store.bindings[i]))?
+                } catch {
+                    std.json.Bad { .. } => ()
+                }
+                i += 1u64
+            }
+        }
+    }
+    w.finish()
+}
+
+pub fn parse_sw_net_binding_store_json(raw: str) -> Result<SwNetBindingStore, str> {
+    let trimmed = raw.trim()
+    if !is_valid_json_object(trimmed) {
+        return .Err("net-bindings store must be a JSON object")
+    }
+    let root = std.json.Cursor.new(trimmed)
+    let (ver, has_ver) = opt_u64_arg(root, "version")?
+    if has_ver && ver != SW_NET_BINDINGS_VERSION.to_u64() {
+        return .Err("unsupported net-bindings version $ver")
+    }
+    let bindings = Vec.new<SwNetBinding>()
+    let bc_opt: Option<std.json.Cursor> = try { root.get_field("bindings")? } catch {
+        _ => return .Err("invalid 'bindings' field"),
+    }
+    if bc_opt is .Some(bc) {
+        let bk: Option<std.json.Kind> = try { bc.kind()? }
+        if bk != .Some(.Array) {
+            return .Err("net-bindings 'bindings' must be an array")
+        }
+        let it = bc
+        loop {
+            let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch {
+                _ => return .Err("malformed net-bindings array"),
+            }
+            let .Some(el) = el_opt else { break }
+            let target_id = opt_str_arg(el, "target_id", "")?
+            let serial = opt_str_arg(el, "serial", "")?
+            let uplink_id = opt_str_arg(el, "uplink_id", "")?
+            let profile_id = opt_str_arg(el, "profile_id", "")?
+            let socket_path = opt_str_arg(el, "socket_path", "")?
+            let (port_u64, _) = opt_u64_arg(el, "device_port")?
+            let (created_ms, _) = opt_u64_arg(el, "created_ms")?
+            let (expires_ms, _) = opt_u64_arg(el, "expires_ms")?
+            if target_id.is_empty() || !is_valid_sw_net_id(uplink_id) || !is_valid_sw_net_id(profile_id)
+                || !is_valid_sw_net_socket_path(socket_path) || port_u64 == 0u64 || port_u64 > 65535u64
+            {
+                return .Err("invalid binding record in net-bindings.json")
+            }
+            bindings.push(SwNetBinding {
+                target_id,
+                serial,
+                uplink_id,
+                profile_id,
+                socket_path,
+                device_port: port_u64.to_u32(),
+                allow_hosts: read_opt_str_vec(el, "allow_hosts")?,
+                allow_cidrs: read_opt_str_vec(el, "allow_cidrs")?,
+                proxy_applied: opt_bool_arg(el, "proxy_applied", false)?,
+                previous_http_proxy: opt_str_arg(el, "previous_http_proxy", "")?,
+                created_ms,
+                expires_ms,
+            })
+        }
+    }
+    .Ok(SwNetBindingStore { version: SW_NET_BINDINGS_VERSION, bindings })
+}
+
+pub fn sw_net_connected_profile_ids(status: SwNetStatusResponse) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < status.profiles.len() {
+        if status.profiles[i].state == "connected" {
+            out.push(status.profiles[i].id.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn sw_net_status_has_activity(status: SwNetStatusResponse) -> bool {
+    !sw_net_connected_profile_ids(status).is_empty()
+        || !status.uplinks.is_empty()
+        || status.gateway.enabled
+}
+
+/// Formats the compact `"network"` JSON object attached to `device_info` and `cradle describe`.
+pub fn format_device_network_json(
+    status_opt: Option<SwNetStatusResponse>,
+    binding_opt: Option<SwNetBinding>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        if status_opt is .Some(st) {
+            w.field_str("daemon_instance_id", st.daemon_instance_id)
+            w.field_u64("policy_rev", st.policy_rev)
+            let connected = sw_net_connected_profile_ids(st)
+            w.field_array("connected_profiles") { mut w =>
+                let i: u64 = 0u64
+                while i < connected.len() { w.str(connected[i]); i += 1u64 }
+            }
+            w.field_u64("uplinks", st.uplinks.len())
+            w.field_object("gateway") { mut w =>
+                w.field_bool("enabled", st.gateway.enabled)
+                w.field_str("state", st.gateway.state)
+                if !st.gateway.verification.is_empty() {
+                    w.field_str("verification", st.gateway.verification)
+                }
+            }
+        }
+        if binding_opt is .Some(b) {
+            try {
+                w.field_raw("binding", format_sw_net_binding_json(b))?
+            } catch {
+                std.json.Bad { .. } => ()
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Lightweight summary pushed asynchronously to `cradle-gui`.
+@derive(Eq, Show)
+pub struct SwNetGuiSummary {
+    pub connected_profiles: Vec<str> = []
+    pub gateway_enabled: bool = false
+    pub bindings: Vec<SwNetBinding> = []
+}
+
+/// Formats one quiet muted route line for `draw_inspector`'s `meta` block, or `""` when idle.
+pub fn format_gui_network_line(summary_opt: Option<SwNetGuiSummary>, t: Target) -> str {
+    let .Some(summary) = summary_opt else { return "" }
+    let i: u64 = 0u64
+    while i < summary.bindings.len() {
+        let b = summary.bindings[i]
+        if sw_net_binding_matches_target(b, t) {
+            let count = b.allow_hosts.len() + b.allow_cidrs.len()
+            let suffix = if count == 1u64 && !b.allow_hosts.is_empty() {
+                " (1 host)"
+            } else if count > 0u64 && b.allow_cidrs.is_empty() {
+                " ($count hosts)"
+            } else if count > 0u64 {
+                " ($count rules)"
+            } else {
+                ""
+            }
+            return "Uplink · ${b.profile_id}$suffix"
+        }
+        i += 1u64
+    }
+    if !summary.connected_profiles.is_empty() {
+        let first = summary.connected_profiles[0u64]
+        let extra = summary.connected_profiles.len() - 1u64
+        if extra > 0u64 {
+            return "VPN · $first +$extra"
+        }
+        return "VPN · $first"
+    }
+    if summary.gateway_enabled {
+        return "VPN · gateway active"
+    }
+    ""
+}
