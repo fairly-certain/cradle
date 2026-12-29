@@ -80,6 +80,10 @@ pub struct WorkerEnv {
     pub hydraulics_server_jar: str = ""
     pub hydraulics_server_path: str = ""
     pub cradle_config: str = ""
+    pub sw_net_socket: str = ""
+    pub cradle_no_sw_net: str = ""
+    pub xdg_state_home: str = ""
+    pub cradle_net_bindings_path: str = ""
     pub child_env: Option<Vec<str>> = .None
 }
 
@@ -118,6 +122,10 @@ pub fn capture_worker_env() -> WorkerEnv needs { Runner } {
         hydraulics_server_jar: Runner.env_var("HYDRAULICS_SERVER_JAR") ?? "",
         hydraulics_server_path: Runner.env_var("HYDRAULICS_SERVER_PATH") ?? "",
         cradle_config: Runner.env_var("CRADLE_CONFIG") ?? "",
+        sw_net_socket: Runner.env_var("SW_NET_SOCKET") ?? "",
+        cradle_no_sw_net: Runner.env_var("CRADLE_NO_SW_NET") ?? "",
+        xdg_state_home: Runner.env_var("XDG_STATE_HOME") ?? "",
+        cradle_net_bindings_path: Runner.env_var("CRADLE_NET_BINDINGS_PATH") ?? "",
         child_env: Runner.child_env(),
     }
 }
@@ -129,60 +137,28 @@ pub fn capture_worker_env_with_child_env(move child_env: Option<Vec<str>>) -> Wo
 }
 
 priv fn worker_env_var(env: WorkerEnv, key: str) -> Option<str> {
-    if key == "ANDROID_HOME" && !env.android_home.is_empty() {
-        return .Some(env.android_home.clone())
-    }
-    if key == "ANDROID_SDK_ROOT" && !env.android_sdk_root.is_empty() {
-        return .Some(env.android_sdk_root.clone())
-    }
-    if key == "HOME" && !env.home_dir.is_empty() {
-        return .Some(env.home_dir.clone())
-    }
-    if key == "XDG_RUNTIME_DIR" && !env.xdg_runtime_dir.is_empty() {
-        return .Some(env.xdg_runtime_dir.clone())
-    }
-    if key == "ANDROID_AVD_HOME" && !env.android_avd_home.is_empty() {
-        return .Some(env.android_avd_home.clone())
-    }
-    if key == "ANDROID_EMULATOR_HOME" && !env.android_emulator_home.is_empty() {
-        return .Some(env.android_emulator_home.clone())
-    }
-    if key == "ANDROID_USER_HOME" && !env.android_user_home.is_empty() {
-        return .Some(env.android_user_home.clone())
-    }
-    if key == "ANDROID_SDK_HOME" && !env.android_sdk_home.is_empty() {
-        return .Some(env.android_sdk_home.clone())
-    }
-    if key == "ADB_SERVER_SOCKET" && !env.adb_server_socket.is_empty() {
-        return .Some(env.adb_server_socket.clone())
-    }
-    if key == "ANDROID_ADB_SERVER_ADDRESS" && !env.adb_server_address.is_empty() {
-        return .Some(env.adb_server_address.clone())
-    }
-    if key == "ANDROID_ADB_SERVER_PORT" && !env.adb_server_port.is_empty() {
-        return .Some(env.adb_server_port.clone())
-    }
-    if key == "ANDROID_ADB_SERVER_SOCKET" && !env.android_adb_server_socket.is_empty() {
-        return .Some(env.android_adb_server_socket.clone())
-    }
-    if key == "HYDRAULICS_MUX_SOCKET" && !env.hydraulics_mux_socket.is_empty() {
-        return .Some(env.hydraulics_mux_socket.clone())
-    }
-    if key == "HYDRAULICS_NO_MUX" && !env.hydraulics_no_mux.is_empty() {
-        return .Some(env.hydraulics_no_mux.clone())
-    }
-    if key == "CRADLE_NO_MUX" && !env.cradle_no_mux.is_empty() {
-        return .Some(env.cradle_no_mux.clone())
-    }
-    if key == "HYDRAULICS_SERVER_JAR" && !env.hydraulics_server_jar.is_empty() {
-        return .Some(env.hydraulics_server_jar.clone())
-    }
-    if key == "HYDRAULICS_SERVER_PATH" && !env.hydraulics_server_path.is_empty() {
-        return .Some(env.hydraulics_server_path.clone())
-    }
-    if key == "CRADLE_CONFIG" && !env.cradle_config.is_empty() {
-        return .Some(env.cradle_config.clone())
-    }
+    if key == "ANDROID_HOME" && !env.android_home.is_empty() { return .Some(env.android_home.clone()) }
+    if key == "ANDROID_SDK_ROOT" && !env.android_sdk_root.is_empty() { return .Some(env.android_sdk_root.clone()) }
+    if key == "HOME" && !env.home_dir.is_empty() { return .Some(env.home_dir.clone()) }
+    if key == "XDG_RUNTIME_DIR" && !env.xdg_runtime_dir.is_empty() { return .Some(env.xdg_runtime_dir.clone()) }
+    if key == "ANDROID_AVD_HOME" && !env.android_avd_home.is_empty() { return .Some(env.android_avd_home.clone()) }
+    if key == "ANDROID_EMULATOR_HOME" && !env.android_emulator_home.is_empty() { return .Some(env.android_emulator_home.clone()) }
+    if key == "ANDROID_USER_HOME" && !env.android_user_home.is_empty() { return .Some(env.android_user_home.clone()) }
+    if key == "ANDROID_SDK_HOME" && !env.android_sdk_home.is_empty() { return .Some(env.android_sdk_home.clone()) }
+    if key == "ADB_SERVER_SOCKET" && !env.adb_server_socket.is_empty() { return .Some(env.adb_server_socket.clone()) }
+    if key == "ANDROID_ADB_SERVER_ADDRESS" && !env.adb_server_address.is_empty() { return .Some(env.adb_server_address.clone()) }
+    if key == "ANDROID_ADB_SERVER_PORT" && !env.adb_server_port.is_empty() { return .Some(env.adb_server_port.clone()) }
+    if key == "ANDROID_ADB_SERVER_SOCKET" && !env.android_adb_server_socket.is_empty() { return .Some(env.android_adb_server_socket.clone()) }
+    if key == "HYDRAULICS_MUX_SOCKET" && !env.hydraulics_mux_socket.is_empty() { return .Some(env.hydraulics_mux_socket.clone()) }
+    if key == "HYDRAULICS_NO_MUX" && !env.hydraulics_no_mux.is_empty() { return .Some(env.hydraulics_no_mux.clone()) }
+    if key == "CRADLE_NO_MUX" && !env.cradle_no_mux.is_empty() { return .Some(env.cradle_no_mux.clone()) }
+    if key == "HYDRAULICS_SERVER_JAR" && !env.hydraulics_server_jar.is_empty() { return .Some(env.hydraulics_server_jar.clone()) }
+    if key == "HYDRAULICS_SERVER_PATH" && !env.hydraulics_server_path.is_empty() { return .Some(env.hydraulics_server_path.clone()) }
+    if key == "CRADLE_CONFIG" && !env.cradle_config.is_empty() { return .Some(env.cradle_config.clone()) }
+    if key == "SW_NET_SOCKET" && !env.sw_net_socket.is_empty() { return .Some(env.sw_net_socket.clone()) }
+    if key == "CRADLE_NO_SW_NET" && !env.cradle_no_sw_net.is_empty() { return .Some(env.cradle_no_sw_net.clone()) }
+    if key == "XDG_STATE_HOME" && !env.xdg_state_home.is_empty() { return .Some(env.xdg_state_home.clone()) }
+    if key == "CRADLE_NET_BINDINGS_PATH" && !env.cradle_net_bindings_path.is_empty() { return .Some(env.cradle_net_bindings_path.clone()) }
     if env.child_env is .Some(entries) {
         let prefix = "$key="
         let i: u64 = 0u64
@@ -283,6 +259,7 @@ pub service Runner {
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str>
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
+    fn unix_http_roundtrip_sw_net(_socket_path: str, _request: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str>
     fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> {
         Runner.adb_tcp_query(host, port, service_cmd, timeout_ms)
@@ -378,6 +355,7 @@ pub shareable service SharedRunner {
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str>
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
+    fn unix_http_roundtrip_sw_net(_socket_path: str, _request: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str>
     fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> {
         SharedRunner.adb_tcp_query(host, port, service_cmd, timeout_ms)
@@ -2545,6 +2523,7 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
+    fn unix_http_roundtrip_sw_net(socket_path: str, request: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_http_roundtrip_sw_net(socket_path, request, timeout_ms, max_bytes) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { sys_adb_tcp_query(host, port, service_cmd, timeout_ms) }
     fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> { sys_adb_tcp_query_cancel(host, port, service_cmd, timeout_ms, stop) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
@@ -2594,6 +2573,7 @@ pub layer Runner.Worker(env: WorkerEnv): Runner needs { std.sys.Process, std.sys
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
+    fn unix_http_roundtrip_sw_net(socket_path: str, request: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_http_roundtrip_sw_net(socket_path, request, timeout_ms, max_bytes) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { sys_adb_tcp_query(host, port, service_cmd, timeout_ms) }
     fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> { sys_adb_tcp_query_cancel(host, port, service_cmd, timeout_ms, stop) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
@@ -2642,6 +2622,7 @@ pub layer SharedRunner.Worker(env: WorkerEnv): SharedRunner needs { std.sys.Proc
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
+    fn unix_http_roundtrip_sw_net(socket_path: str, request: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_http_roundtrip_sw_net(socket_path, request, timeout_ms, max_bytes) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { sys_adb_tcp_query(host, port, service_cmd, timeout_ms) }
     fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> { sys_adb_tcp_query_cancel(host, port, service_cmd, timeout_ms, stop) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
@@ -2691,6 +2672,7 @@ pub layer Runner.FromShared: Runner needs { SharedRunner } {
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { SharedRunner.unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { SharedRunner.unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { SharedRunner.unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
+    fn unix_http_roundtrip_sw_net(socket_path: str, request: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { SharedRunner.unix_http_roundtrip_sw_net(socket_path, request, timeout_ms, max_bytes) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { SharedRunner.adb_tcp_query(host, port, service_cmd, timeout_ms) }
     fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> { SharedRunner.adb_tcp_query_cancel(host, port, service_cmd, timeout_ms, stop) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { SharedRunner.list_avd_inis(dir_path) }

@@ -1,0 +1,321 @@
+namespace cradle_providers
+
+const SW_NET_RAW_HEADER_SLACK_BYTES: u64 = 16_384u64
+const POSIX_S_ISVTX: u16 = 0o1000u16
+
+@derive(Copy, Eq, Show)
+pub struct SwNetVerifiedSocket {
+    pub my_uid: u32
+    pub sock_uid: u32
+    pub in_root_run_dir: bool
+}
+
+priv fn sw_net_is_root_run_dir(dir: str) -> bool {
+    dir == "/run"
+        || dir.starts_with("/run/")
+        || dir == "/var/run"
+        || dir.starts_with("/var/run/")
+        || dir == "/private/var/run"
+        || dir.starts_with("/private/var/run/")
+}
+
+priv fn sw_net_is_allowed_os_symlink(path: str, uid: u32) -> bool needs { std.sys.Fs } {
+    if uid != 0u32 {
+        return false
+    }
+    let link_res: Result<str, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_link(path)?)
+    } catch {
+        e => .Err(e),
+    }
+    let .Ok(target) = link_res else { return false }
+    if path == "/var/run" {
+        return target == "/run" || target == "../run"
+    }
+    if path == "/var" {
+        return target == "private/var" || target == "/private/var"
+    }
+    if path == "/tmp" {
+        return target == "private/tmp" || target == "/private/tmp"
+    }
+    false
+}
+
+priv fn sw_net_uid_allowed(uid: u32, my_uid: u32) -> bool {
+    uid == my_uid || uid == 0u32
+}
+
+/// Validates pure peer-UID trust rule matching `somewhere-net/unix_client/verify.rs`.
+pub fn sw_net_check_peer_uid(peer_uid: u32, meta: SwNetVerifiedSocket) -> Result<(), str> {
+    if !sw_net_uid_allowed(peer_uid, meta.my_uid) {
+        return .Err("SecurityRejected")
+    }
+    let enrolled_root_owner = meta.in_root_run_dir && peer_uid == 0u32 && meta.sock_uid == meta.my_uid
+    if peer_uid != meta.sock_uid && !enrolled_root_owner {
+        return .Err("SecurityRejected")
+    }
+    .Ok(())
+}
+
+/// Validates every ancestor directory strictly above `parent_dir` against symlinks and world-write.
+priv fn verify_sw_net_ancestors(parent_dir: str) -> Result<(), str> needs { std.os.Libc, std.sys.Fs } {
+    let .Some((grand, _)) = cradle_core.split_abs_path(parent_dir) else {
+        return .Ok(())
+    }
+    if grand == "/" {
+        return .Ok(())
+    }
+    let segs = grand.split("/")
+    let cur = "/"
+    let i: u64 = 1u64
+    while i < segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .Err("SecurityRejected")
+        }
+        let anc_fd = std.os.DirFd.open_dir_nofollow(cur) catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT {
+                    return .Err("ConnectUnavailable")
+                }
+                return .Err("SecurityRejected")
+            }
+        }
+        let st_res: Result<std.sys.CStat, std.os.Errno> = try {
+            .Ok(anc_fd.fstatat(seg, std.os.AT_SYMLINK_NOFOLLOW)?)
+        } catch {
+            e => .Err(e),
+        }
+        std.os.DirFd.close_quiet(move anc_fd)
+        let st = match st_res {
+            .Ok(s) => s
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.ENOENT {
+                    return .Err("ConnectUnavailable")
+                }
+                return .Err("SecurityRejected")
+            }
+        }
+        let mode = std.sys.stat_mode(st)
+        let stype = mode & POSIX_S_IFMT
+        let uid = std.sys.stat_uid(st)
+        let next = if cur == "/" { "/$seg" } else { "$cur/$seg" }
+        if stype == POSIX_S_IFLNK {
+            if !sw_net_is_allowed_os_symlink(next, uid) {
+                return .Err("SecurityRejected")
+            }
+            cur = if next == "/var/run" {
+                "/run"
+            } else if next == "/var" {
+                "/private/var"
+            } else if next == "/tmp" {
+                "/private/tmp"
+            } else {
+                return .Err("SecurityRejected")
+            }
+            i += 1u64
+            continue
+        }
+        if stype != POSIX_S_IFDIR {
+            return .Err("SecurityRejected")
+        }
+        if (mode & 0o002u16) != 0u16 {
+            let sticky = (mode & POSIX_S_ISVTX) != 0u16
+            if uid != 0u32 || !sticky {
+                return .Err("SecurityRejected")
+            }
+        }
+        cur = next
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Pre-connect verification matching `somewhere-net/crates/somewhere-net/src/unix_client/verify.rs`.
+/// Returns `"ConnectUnavailable"` when missing; `"SecurityRejected"` on any trust/mode/symlink failure.
+pub fn verify_sw_net_socket_path(socket_path: str) -> Result<SwNetVerifiedSocket, str> needs { std.os.Libc, std.sys.Fs } {
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) {
+        return .Err("SecurityRejected")
+    }
+    if !cradle_core.is_valid_sw_net_socket_path(socket_path) {
+        return .Err("SecurityRejected")
+    }
+    let .Some((parent_dir, base)) = cradle_core.split_abs_path(socket_path) else {
+        return .Err("SecurityRejected")
+    }
+    let .Some(my_uid) = std.os.current_euid() else {
+        return .Err("SecurityRejected")
+    }
+    verify_sw_net_ancestors(parent_dir)?
+
+    // Open parent directory without following symlink at parent_dir itself.
+    let dir_fd = std.os.DirFd.open_dir_nofollow(parent_dir) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT {
+                return .Err("ConnectUnavailable")
+            }
+            return .Err("SecurityRejected")
+        }
+    }
+    defer std.os.DirFd.close_quiet(move dir_fd)
+    let dst = dir_fd.borrow().fstat() catch {
+        std.os.Errno { .. } => return .Err("SecurityRejected"),
+    }
+    let dmode = std.sys.stat_mode(dst)
+    if (dmode & POSIX_S_IFMT) != POSIX_S_IFDIR {
+        return .Err("SecurityRejected")
+    }
+    let dir_uid = std.sys.stat_uid(dst)
+    let dir_perm = dmode & 0o777u16
+    if (dir_perm & 0o002u16) != 0u16 {
+        return .Err("SecurityRejected")
+    }
+    let in_root_run_dir = dir_uid == 0u32 && sw_net_is_root_run_dir(parent_dir)
+    let dir_ok = (dir_uid == my_uid && dir_perm == 0o700u16)
+        || (in_root_run_dir && (dir_perm == 0o700u16 || dir_perm == 0o755u16))
+    if !dir_ok {
+        return .Err("SecurityRejected")
+    }
+
+    let sst = dir_fd.fstatat(base, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT {
+                return .Err("ConnectUnavailable")
+            }
+            return .Err("SecurityRejected")
+        }
+    }
+    let smode = std.sys.stat_mode(sst)
+    let stype = smode & POSIX_S_IFMT
+    if stype == POSIX_S_IFLNK || stype != POSIX_S_IFSOCK {
+        return .Err("SecurityRejected")
+    }
+    let sock_perm = smode & 0o7777u16
+    if (sock_perm & 0o002u16) != 0u16 {
+        return .Err("SecurityRejected")
+    }
+    let sock_uid = std.sys.stat_uid(sst)
+    if !sw_net_uid_allowed(sock_uid, my_uid) {
+        return .Err("SecurityRejected")
+    }
+    let is_root_daemon_socket = sock_uid == 0u32 && in_root_run_dir
+    if !is_root_daemon_socket {
+        if (sock_perm & 0o077u16) != 0u16 {
+            return .Err("SecurityRejected")
+        }
+    } else if (sock_perm & 0o007u16) != 0u16 {
+        return .Err("SecurityRejected")
+    }
+    .Ok(SwNetVerifiedSocket { my_uid, sock_uid, in_root_run_dir })
+}
+
+priv fn sys_unix_http_roundtrip_sw_net(
+    socket_path: str,
+    request: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+) -> Result<str, str> needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if timeout_ms == 0u64 {
+        return .Err("Timeout")
+    }
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    let meta = verify_sw_net_socket_path(socket_path)?
+    if std.sys.Clock.now() >= deadline_ns {
+        return .Err("Timeout")
+    }
+    let fd = unix_connect_bounded(socket_path, deadline_ns, true)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    // Post-connect kernel peer-UID check BEFORE transmitting any bytes.
+    let peer = std.os.unix_peer(fd) catch {
+        std.os.Errno { .. } => return .Err("SecurityRejected"),
+    }
+    sw_net_check_peer_uid(peer.uid(), meta)?
+
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        return .Err("ConnectUnavailable")
+    }
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return .Err("ConnectUnavailable"),
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let write_interest = std.sys.Interest.of(.Writable)
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: UNIX_IPC_POLL_TOKEN }, write_interest)) is .Err(_) {
+        return .Err("ConnectUnavailable")
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let req: [u8] = request
+    let sent: u64 = 0u64
+    while sent < req.len() {
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Err("Timeout")
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_vectored2(fd, req[sent..req.len()], b"")?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0u64) => return .Err("Disconnected")
+            .Ok(n) => sent += n
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .Other { code } && code == std.os.EINTR { continue }
+                if kind is .WouldBlock {
+                    let now_ns = std.sys.Clock.now()
+                    if now_ns >= deadline_ns { return .Err("Timeout") }
+                    events.clear()
+                    let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns)))
+                } else {
+                    return .Err("Disconnected")
+                }
+            }
+        }
+    }
+
+    let read_interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: UNIX_IPC_POLL_TOKEN }, read_interest)) is .Err(_) {
+        return .Err("IoError")
+    }
+    let read_limit = max_bytes.saturating_add(SW_NET_RAW_HEADER_SLACK_BYTES)
+    let cap = if read_limit < 4096u64 { read_limit } else { 4096u64 }
+    let reply = std.bytes.Bytes.with_capacity(cap)
+    loop {
+        if reply.len() > read_limit {
+            return .Err("ResponseTooLarge")
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Err("Timeout")
+        }
+        let rem = read_limit.saturating_add(1u64) - reply.len()
+        let want = if rem > UNIX_IPC_READ_CHUNK_BYTES { UNIX_IPC_READ_CHUNK_BYTES } else { rem }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut reply, want)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0u64) => break
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .Other { code } && code == std.os.EINTR { continue }
+                if kind is .WouldBlock {
+                    let now_ns = std.sys.Clock.now()
+                    if now_ns >= deadline_ns { return .Err("Timeout") }
+                    events.clear()
+                    let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns)))
+                } else {
+                    return .Err("IoError")
+                }
+            }
+        }
+    }
+    let decoded: Result<str, ()> = try { .Ok(reply.to_str()?) } catch { std.Malformed { .. } => .Err(()) }
+    match decoded {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err("MalformedResponse"),
+    }
+}

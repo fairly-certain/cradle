@@ -1,0 +1,530 @@
+namespace cradle_providers
+
+@derive(Eq, Show)
+pub struct SwNetCallError {
+    pub kind: str
+    pub code: str = ""
+    pub message: str
+    pub next_action: str = ""
+}
+
+pub fn is_sw_net_disabled(no_sw_net: bool) -> bool needs { Runner } {
+    if no_sw_net {
+        return true
+    }
+    if Runner.env_var("CRADLE_NO_SW_NET") is .Some(v) {
+        return cradle_core.is_sw_net_disabled_env(v)
+    }
+    false
+}
+
+/// Discovery precedence:
+/// `SW_NET_SOCKET` > `/run/somewhere/netd/control.sock` (Linux) or `/var/run/somewhere/netd/control.sock` (macOS)
+/// > `$XDG_STATE_HOME/somewhere-net/control.sock` > `$HOME/.local/state/somewhere-net/control.sock`.
+pub fn resolve_sw_net_socket_candidates(no_sw_net: bool) -> Vec<str> needs { Runner } {
+    let out = Vec.new<str>()
+    if is_sw_net_disabled(no_sw_net) {
+        return out
+    }
+    if Runner.env_var("SW_NET_SOCKET") is .Some(raw) {
+        let p = raw.trim()
+        if !p.is_empty() {
+            out.push(p)
+        }
+        return out
+    }
+    if std.os.target() is .MacOs {
+        out.push("/var/run/somewhere/netd/control.sock")
+    } else {
+        out.push("/run/somewhere/netd/control.sock")
+    }
+    if Runner.env_var("XDG_STATE_HOME") is .Some(xdg) {
+        let trimmed = xdg.trim()
+        if !trimmed.is_empty() && trimmed.starts_with("/") && !cradle_core.has_ascii_ctl_byte(trimmed) {
+            out.push(std.path.join(std.path.join(trimmed, "somewhere-net"), "control.sock"))
+        }
+    }
+    if Runner.env_var("HOME") is .Some(home) {
+        let trimmed = home.trim()
+        if !trimmed.is_empty() && trimmed.starts_with("/") && !cradle_core.has_ascii_ctl_byte(trimmed) {
+            out.push(std.path.join(std.path.join(std.path.join(trimmed, ".local"), "state"), std.path.join("somewhere-net", "control.sock")))
+        }
+    }
+    out
+}
+
+pub fn resolve_net_bindings_path() -> Option<str> needs { Runner } {
+    if Runner.env_var("CRADLE_NET_BINDINGS_PATH") is .Some(raw) {
+        let p = raw.trim()
+        if !p.is_empty() && p.starts_with("/") && !cradle_core.has_ascii_ctl_byte(p) {
+            return .Some(p)
+        }
+    }
+    if Runner.env_var("XDG_STATE_HOME") is .Some(xdg) {
+        let trimmed = xdg.trim()
+        if !trimmed.is_empty() && trimmed.starts_with("/") && !cradle_core.has_ascii_ctl_byte(trimmed) {
+            return .Some(std.path.join(std.path.join(trimmed, "cradle"), "net-bindings.json"))
+        }
+    }
+    if Runner.env_var("HOME") is .Some(home) {
+        let trimmed = home.trim()
+        if !trimmed.is_empty() && trimmed.starts_with("/") && !cradle_core.has_ascii_ctl_byte(trimmed) {
+            return .Some(std.path.join(std.path.join(std.path.join(trimmed, ".local"), "state"), std.path.join("cradle", "net-bindings.json")))
+        }
+    }
+    if Runner.env_var("XDG_RUNTIME_DIR") is .Some(rt) {
+        let trimmed = rt.trim()
+        if !trimmed.is_empty() && trimmed.starts_with("/") && !cradle_core.has_ascii_ctl_byte(trimmed) {
+            return .Some(std.path.join(std.path.join(trimmed, "cradle"), "net-bindings.json"))
+        }
+    }
+    .None
+}
+
+priv fn sw_net_http_call(
+    method: str,
+    path: str,
+    body: str,
+    timeout_ms: u64,
+    no_sw_net: bool,
+) -> Result<(str, cradle_core.SwNetHttpResponse), SwNetCallError> needs { Runner } {
+    if is_sw_net_disabled(no_sw_net) {
+        return .Err(SwNetCallError { kind: "Disabled", message: "somewhere-net integration disabled" })
+    }
+    let candidates = resolve_sw_net_socket_candidates(false)
+    if candidates.is_empty() {
+        return .Err(SwNetCallError { kind: "Unavailable", message: "no sw-netd socket path configured" })
+    }
+    let req = cradle_core.encode_sw_net_http_request(method, path, body)
+    let last_err = SwNetCallError { kind: "Unavailable", message: "sw-netd socket unavailable" }
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let sock = candidates[i]
+        if !cradle_core.is_valid_sw_net_socket_path(sock) {
+            last_err = SwNetCallError { kind: "SecurityRejected", message: "invalid sw-netd socket path '$sock'" }
+            i += 1u64
+            continue
+        }
+        match Runner.unix_http_roundtrip_sw_net(sock, req, timeout_ms, cradle_core.SW_NET_MAX_HTTP_BYTES) {
+            .Ok(raw_resp) => {
+                match cradle_core.decode_sw_net_http_response(raw_resp, cradle_core.SW_NET_MAX_HTTP_BYTES) {
+                    .Ok(resp) => return .Ok((sock.clone(), resp))
+                    .Err(msg) => return .Err(SwNetCallError { kind: "MalformedResponse", message: msg }),
+                }
+            }
+            .Err(tag) => {
+                if tag == "ConnectUnavailable" {
+                    last_err = SwNetCallError { kind: "Unavailable", message: "sw-netd socket not reachable at '$sock'" }
+                    i += 1u64
+                    continue
+                }
+                if tag == "SecurityRejected" {
+                    return .Err(SwNetCallError { kind: "SecurityRejected", message: "refused untrusted sw-netd socket at '$sock'" })
+                }
+                if tag == "Timeout" {
+                    return .Err(SwNetCallError { kind: "TimedOut", message: "sw-netd request timed out after ${timeout_ms}ms" })
+                }
+                return .Err(SwNetCallError { kind: "Unavailable", message: "sw-netd IPC failed: $tag" })
+            }
+        }
+    }
+    .Err(last_err)
+}
+
+priv fn sw_net_api_error(status: u16, body: str) -> SwNetCallError {
+    match cradle_core.parse_sw_net_error_envelope_json(body) {
+        .Ok(env) => SwNetCallError {
+            kind: "ApiError",
+            code: env.code,
+            message: env.message,
+            next_action: env.next_action,
+        }
+        .Err(_) => SwNetCallError {
+            kind: "ApiError",
+            message: "sw-netd returned HTTP $status",
+        },
+    }
+}
+
+pub fn sw_net_get_status(
+    no_sw_net: bool,
+    timeout_ms: u64,
+) -> Result<(str, cradle_core.SwNetStatusResponse), SwNetCallError> needs { Runner } {
+    let (sock, resp) = sw_net_http_call("GET", "/v1/status", "", timeout_ms, no_sw_net)?
+    if resp.status_code < 200u16 || resp.status_code >= 300u16 {
+        return .Err(sw_net_api_error(resp.status_code, resp.body))
+    }
+    match cradle_core.parse_sw_net_status_json(resp.body) {
+        .Ok(st) => .Ok((sock, st))
+        .Err(msg) => .Err(SwNetCallError { kind: "MalformedResponse", message: msg }),
+    }
+}
+
+pub fn sw_net_dns_resolve(
+    qname: str,
+    profile_id: str,
+    no_sw_net: bool,
+    timeout_ms: u64,
+) -> Result<cradle_core.SwNetDnsResolveResponse, SwNetCallError> needs { Runner } {
+    if !cradle_core.is_valid_sw_net_host(qname) {
+        return .Err(SwNetCallError { kind: "InvalidArgs", message: "invalid hostname '$qname'" })
+    }
+    if !profile_id.is_empty() && !cradle_core.is_valid_sw_net_id(profile_id) {
+        return .Err(SwNetCallError { kind: "InvalidArgs", message: "invalid profile_id '$profile_id'" })
+    }
+    let body = cradle_core.format_sw_net_dns_resolve_json(qname, profile_id)
+    let (_, resp) = sw_net_http_call("POST", "/v1/dns/resolve", body, timeout_ms, no_sw_net)?
+    if resp.status_code < 200u16 || resp.status_code >= 300u16 {
+        return .Err(sw_net_api_error(resp.status_code, resp.body))
+    }
+    match cradle_core.parse_sw_net_dns_resolve_json(resp.body) {
+        .Ok(dns) => .Ok(dns)
+        .Err(msg) => .Err(SwNetCallError { kind: "MalformedResponse", message: msg }),
+    }
+}
+
+pub fn sw_net_create_uplink(
+    profile_id: str,
+    allow_hosts: [str],
+    allow_cidrs: [str],
+    ttl_sec: u64,
+    no_sw_net: bool,
+) -> Result<cradle_core.SwNetUplinkGrant, SwNetCallError> needs { Runner } {
+    if !cradle_core.is_valid_sw_net_id(profile_id) {
+        return .Err(SwNetCallError { kind: "InvalidArgs", message: "invalid profile_id '$profile_id'" })
+    }
+    if allow_hosts.is_empty() && allow_cidrs.is_empty() {
+        return .Err(SwNetCallError { kind: "InvalidArgs", message: "specify at least one --allow-host or --allow-cidr" })
+    }
+    let body = cradle_core.format_sw_net_create_uplink_json(profile_id, allow_hosts, allow_cidrs, ttl_sec)
+    let (_, resp) = sw_net_http_call("POST", "/v1/uplinks", body, cradle_core.SW_NET_ACTION_TIMEOUT_MS, no_sw_net)?
+    if resp.status_code < 200u16 || resp.status_code >= 300u16 {
+        return .Err(sw_net_api_error(resp.status_code, resp.body))
+    }
+    match cradle_core.parse_sw_net_uplink_grant_json(resp.body) {
+        .Ok(grant) => .Ok(grant)
+        .Err(msg) => .Err(SwNetCallError { kind: "MalformedResponse", message: msg }),
+    }
+}
+
+/// Revokes an uplink. Returns `.Ok(false)` when `sw-netd` reports `SW_NET_NOT_FOUND` (already revoked).
+pub fn sw_net_revoke_uplink(uplink_id: str, no_sw_net: bool) -> Result<bool, SwNetCallError> needs { Runner } {
+    if !cradle_core.is_valid_sw_net_id(uplink_id) {
+        return .Err(SwNetCallError { kind: "InvalidArgs", message: "invalid uplink_id '$uplink_id'" })
+    }
+    let (_, resp) = sw_net_http_call("DELETE", "/v1/uplinks/$uplink_id", "", cradle_core.SW_NET_ACTION_TIMEOUT_MS, no_sw_net)?
+    if resp.status_code >= 200u16 && resp.status_code < 300u16 {
+        return .Ok(true)
+    }
+    let err = sw_net_api_error(resp.status_code, resp.body)
+    if err.code == "SW_NET_NOT_FOUND" || resp.status_code == 404u16 {
+        return .Ok(false)
+    }
+    .Err(err)
+}
+
+// ============================================================================
+// Private `0600` Binding Store (`net-bindings.json`, flock-guarded)
+// ============================================================================
+
+priv fn acquire_net_bindings_lock(path: str) -> Result<u64, ProviderError> needs { Runner } {
+    let .Some((parent_dir, _)) = cradle_core.split_abs_path(path) else {
+        return .Err(err_exec_failed("net-bindings", "invalid bindings path '$path'"))
+    }
+    if !Runner.ensure_private_dir(parent_dir) {
+        return .Err(err_exec_failed("net-bindings", "could not create or verify private directory '$parent_dir'"))
+    }
+    let lock_path = "$path.lock"
+    let handle = Runner.acquire_file_lock(lock_path)
+    if handle == 0u64 {
+        return .Err(err_exec_failed("net-bindings", "failed to acquire flock on '$lock_path'"))
+    }
+    .Ok(handle)
+}
+
+priv fn load_net_bindings_unlocked(path: str) -> Result<cradle_core.SwNetBindingStore, ProviderError> needs { Runner } {
+    if !Runner.file_exists(path) {
+        return .Ok(cradle_core.SwNetBindingStore {})
+    }
+    let .Some(raw) = Runner.read_file(path) else {
+        return .Err(err_exec_failed("net-bindings", "bindings file '$path' exists but is unreadable"))
+    }
+    match cradle_core.parse_sw_net_binding_store_json(raw) {
+        .Ok(s) => .Ok(s)
+        .Err(msg) => .Err(err_exec_failed("net-bindings", "corrupt bindings file '$path': $msg")),
+    }
+}
+
+priv fn save_net_bindings_atomic(path: str, store: cradle_core.SwNetBindingStore) -> Result<(), ProviderError> needs { Runner } {
+    let .Some((parent_dir, _)) = cradle_core.split_abs_path(path) else {
+        return .Err(err_exec_failed("net-bindings", "invalid bindings path '$path'"))
+    }
+    if !Runner.ensure_private_dir(parent_dir) {
+        return .Err(err_exec_failed("net-bindings", "could not create or verify private directory '$parent_dir'"))
+    }
+    let ts = Runner.now_ns()
+    let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(6u64).view_of())
+    let tmp_path = "$path.tmp-$ts-$rand_hex"
+    let encoded = cradle_core.format_sw_net_binding_store_json(store)
+    let res: Result<(), ProviderError> = try {
+        Runner.write_private_file_no_clobber(tmp_path, encoded)?
+        Runner.rename_file_replace(tmp_path, path)?
+        .Ok(())
+    } catch {
+        e => {
+            Runner.remove_file_quiet(tmp_path)
+            .Err(e)
+        }
+    }
+    res
+}
+
+pub fn load_net_bindings_checked() -> Result<cradle_core.SwNetBindingStore, ProviderError> needs { Runner } {
+    let .Some(path) = resolve_net_bindings_path() else {
+        return .Ok(cradle_core.SwNetBindingStore {})
+    }
+    load_net_bindings_unlocked(path)
+}
+
+pub fn list_net_bindings() -> Vec<cradle_core.SwNetBinding> needs { Runner } {
+    match load_net_bindings_checked() {
+        .Ok(s) => s.bindings
+        .Err(_) => Vec.new<cradle_core.SwNetBinding>(),
+    }
+}
+
+pub fn find_net_binding_for_target(t: cradle_core.Target) -> Option<cradle_core.SwNetBinding> needs { Runner } {
+    if !t.peer.is_empty() {
+        return .None
+    }
+    let bindings = list_net_bindings()
+    let i: u64 = 0u64
+    while i < bindings.len() {
+        if cradle_core.sw_net_binding_matches_target(bindings[i], t) {
+            return .Some(bindings[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn upsert_net_binding(b: cradle_core.SwNetBinding, t: cradle_core.Target) -> Result<(), ProviderError> needs { Runner } {
+    let .Some(path) = resolve_net_bindings_path() else {
+        return .Err(err_exec_failed("net-bindings", "no state directory configured for net-bindings.json"))
+    }
+    let h = acquire_net_bindings_lock(path)?
+    defer Runner.release_file_lock(h)
+    let store = load_net_bindings_unlocked(path)?
+    let next = Vec.with_capacity<cradle_core.SwNetBinding>(store.bindings.len() + 1u64)
+    let i: u64 = 0u64
+    while i < store.bindings.len() {
+        if !cradle_core.sw_net_binding_matches_target(store.bindings[i], t) {
+            next.push(store.bindings[i].clone())
+        }
+        i += 1u64
+    }
+    next.push(b.clone())
+    save_net_bindings_atomic(path, cradle_core.SwNetBindingStore { version: cradle_core.SW_NET_BINDINGS_VERSION, bindings: next })
+}
+
+priv fn remove_net_binding(t: cradle_core.Target) -> Result<(), ProviderError> needs { Runner } {
+    let .Some(path) = resolve_net_bindings_path() else {
+        return .Ok(())
+    }
+    let h = acquire_net_bindings_lock(path)?
+    defer Runner.release_file_lock(h)
+    let store = load_net_bindings_unlocked(path)?
+    let next = Vec.with_capacity<cradle_core.SwNetBinding>(store.bindings.len())
+    let i: u64 = 0u64
+    while i < store.bindings.len() {
+        if !cradle_core.sw_net_binding_matches_target(store.bindings[i], t) {
+            next.push(store.bindings[i].clone())
+        }
+        i += 1u64
+    }
+    save_net_bindings_atomic(path, cradle_core.SwNetBindingStore { version: cradle_core.SW_NET_BINDINGS_VERSION, bindings: next })
+}
+
+// ============================================================================
+// Device Enrichment & Bundle Network Witness
+// ============================================================================
+
+/// Returns compact `"network"` JSON object when `sw-netd` is reachable and active OR `t` has a binding.
+/// Returns `.None` when disabled, absent, or idle with no binding.
+pub fn probe_network_json_for_target(t: cradle_core.Target, no_sw_net: bool) -> Option<str> needs { Runner } {
+    if is_sw_net_disabled(no_sw_net) {
+        return .None
+    }
+    let binding_opt = find_net_binding_for_target(t)
+    let status_opt: Option<cradle_core.SwNetStatusResponse> = match sw_net_get_status(false, cradle_core.SW_NET_PASSIVE_TIMEOUT_MS) {
+        .Ok((_, st)) => .Some(st)
+        .Err(_) => .None,
+    }
+    let has_activity = match status_opt {
+        .Some(st) => cradle_core.sw_net_status_has_activity(st)
+        .None => false,
+    }
+    if !has_activity && binding_opt.is_none() {
+        return .None
+    }
+    .Some(cradle_core.format_device_network_json(status_opt, binding_opt))
+}
+
+pub fn enrich_device_info_with_network(
+    t: cradle_core.Target,
+    payload: str,
+    no_sw_net: bool,
+) -> str needs { Runner } {
+    let .Some(net_json) = probe_network_json_for_target(t, no_sw_net) else {
+        return payload.clone()
+    }
+    cradle_core.merge_json_object_fields(payload, "{\"network\":$net_json}")
+}
+
+/// Passively collects `network_witness.json` (0600) for `bundle_failure` and returns
+/// `(network_witness_status, possibly_updated_witness)`. Never fails the outer bundle.
+pub fn collect_bundle_network_witness(
+    t: cradle_core.Target,
+    stage_dir: str,
+    mut files: Vec<str>,
+    witness: cradle_core.WitnessMetadata,
+    no_sw_net: bool,
+) -> (cradle_core.BundleNetworkWitnessStatus, cradle_core.WitnessMetadata) needs { Runner } {
+    if is_sw_net_disabled(no_sw_net) {
+        return (
+            cradle_core.BundleNetworkWitnessStatus { ok: false, status: "skipped", error: "somewhere-net disabled" },
+            witness.clone(),
+        )
+    }
+    let binding_opt = find_net_binding_for_target(t)
+    let status_res = sw_net_get_status(false, cradle_core.SW_NET_PASSIVE_TIMEOUT_MS)
+    let status_opt: Option<cradle_core.SwNetStatusResponse> = match status_res {
+        .Ok((_, st)) => .Some(st.clone())
+        .Err(_) => .None,
+    }
+    let routes = Vec.new<cradle_core.PortRoute>()
+    let has_routes = false
+    if is_android_target(t) && t.peer.is_empty() && t.state == "ready" {
+        let opt_r: Option<Vec<cradle_core.PortRoute>> = try { list_routes(t)? }
+        if opt_r is .Some(rs) {
+            has_routes = true
+            routes = rs
+        }
+    }
+
+    let updated_witness = witness.clone()
+    if updated_witness.route_ref.is_empty() {
+        if binding_opt is .Some(b) {
+            updated_witness.route_ref = "sw-net:${b.profile_id}:${b.uplink_id}"
+        }
+    }
+
+    let query_host = if !witness.expected_host.is_empty() {
+        match cradle_core.extract_host_from_ref(witness.expected_host) {
+            .Some(h) => h
+            .None => witness.expected_host.trim()
+        }
+    } else {
+        cradle_core.extract_host_from_ref(witness.backend_ref) ?? ""
+    }
+    let dns_res: Option<Result<cradle_core.SwNetDnsResolveResponse, SwNetCallError>> = if !query_host.is_empty() && status_opt.is_some() {
+        let prof = match binding_opt { .Some(b) => b.profile_id, .None => "" }
+        .Some(sw_net_dns_resolve(query_host, prof, false, cradle_core.SW_NET_PASSIVE_TIMEOUT_MS))
+    } else {
+        .None
+    }
+
+    let has_any_source = status_opt.is_some() || binding_opt.is_some() || has_routes
+    if !has_any_source {
+        let err_msg = match status_res {
+            .Err(e) => e.message
+            .Ok(_) => "no network witness sources available"
+        }
+        return (
+            cradle_core.BundleNetworkWitnessStatus { ok: false, status: "unavailable", error: err_msg },
+            updated_witness,
+        )
+    }
+
+    let mismatch = false
+    let mismatch_reason = ""
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("schema", "cradle.network_witness.v1")
+        w.field_str("target", t.name)
+        w.field_str("serial", t.serial)
+        w.field_bool("sw_net_reachable", status_opt.is_some())
+        if status_opt is .Some(st) {
+            try {
+                w.field_raw("sw_net", cradle_core.format_device_network_json(.Some(st), .None))?
+            } catch { std.json.Bad { .. } => () }
+        }
+        if binding_opt is .Some(b) {
+            try {
+                w.field_raw("binding", cradle_core.format_sw_net_binding_json(b))?
+            } catch { std.json.Bad { .. } => () }
+        }
+        w.field_array("adb_reverse_routes") { mut w =>
+            let i: u64 = 0u64
+            while i < routes.len() {
+                w.object { mut w =>
+                    w.field_str("direction", routes[i].direction)
+                    w.field_str("remote", routes[i].remote)
+                    w.field_str("local", routes[i].local)
+                }
+                i += 1u64
+            }
+        }
+        if !query_host.is_empty() {
+            w.field_str("expected_host", query_host)
+        }
+        if dns_res is .Some(dr) {
+            match dr {
+                .Ok(ans) => {
+                    if !ans.rcode.is_empty() && ans.rcode != "NOERROR" {
+                        mismatch = true
+                        mismatch_reason = "DNS resolve for '$query_host' returned rcode '${ans.rcode}'"
+                    } else if binding_opt is .Some(b) && !ans.profile_id.is_empty() && ans.profile_id != b.profile_id {
+                        mismatch = true
+                        mismatch_reason = "expected_host '$query_host' resolved via profile '${ans.profile_id}' but device is bound to '${b.profile_id}'"
+                    }
+                    w.field_object("dns_verification") { mut w =>
+                        w.field_bool("ok", !mismatch)
+                        w.field_str("canonical_qname", ans.canonical_qname)
+                        w.field_str("profile_id", ans.profile_id)
+                        w.field_str("rcode", ans.rcode)
+                        w.field_str("synthetic_ip", ans.synthetic_ip)
+                        w.field_array("addrs") { mut w =>
+                            let k: u64 = 0u64
+                            while k < ans.addrs.len() { w.str(ans.addrs[k]); k += 1u64 }
+                        }
+                    }
+                }
+                .Err(e) => {
+                    w.field_object("dns_verification") { mut w =>
+                        w.field_bool("ok", false)
+                        w.field_str("error", e.message)
+                    }
+                }
+            }
+        }
+        w.field_bool("mismatch", mismatch)
+        if !mismatch_reason.is_empty() {
+            w.field_str("mismatch_reason", mismatch_reason)
+        }
+    }
+    let out_path = join_abs_child(stage_dir, "network_witness.json")
+    let write_res: Result<(), ProviderError> = try {
+        Runner.write_private_file_no_clobber(out_path, w.finish())?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match write_res {
+        .Ok(()) => {
+            files.push("network_witness.json")
+            (cradle_core.BundleNetworkWitnessStatus { ok: true, status: "ok", file: "network_witness.json" }, updated_witness)
+        }
+        .Err(ProviderError { message, .. }) => {
+            (cradle_core.BundleNetworkWitnessStatus { ok: false, status: "unavailable", error: message }, updated_witness)
+        }
+    }
+}

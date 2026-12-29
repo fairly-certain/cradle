@@ -6245,21 +6245,13 @@ priv fn stage_bundle_into(
         (and_ui, and_shot, and_logcat, and_state, and_ring)
     }
 
+    let (net_status, updated_witness) = collect_bundle_network_witness(t, stage_dir, mut files, options.witness, options.no_sw_net)
     let elapsed_ms = elapsed_ms_since(t0, Runner.now_ns())
     let manifest = cradle_core.BundleManifest {
-        ok: true,
-        target: t.name.clone(),
-        serial: t.serial.clone(),
-        peer: t.peer.clone(),
-        out_dir: final_dir.clone(),
-        elapsed_ms,
-        files,
-        ui: ui_status,
-        screenshot: shot_status,
-        logcat: logcat_status,
-        app_state: state_status,
-        ring: ring_status,
-        witness: options.witness.clone(),
+        ok: true, target: t.name.clone(), serial: t.serial.clone(), peer: t.peer.clone(),
+        out_dir: final_dir.clone(), elapsed_ms, files,
+        ui: ui_status, screenshot: shot_status, logcat: logcat_status, app_state: state_status,
+        ring: ring_status, network_witness: net_status, witness: updated_witness,
     }
     let manifest_json = cradle_core.format_bundle_manifest_json(manifest)
     let manifest_path = join_abs_child(stage_dir, "manifest.json")

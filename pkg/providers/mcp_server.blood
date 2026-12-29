@@ -349,7 +349,8 @@ priv fn run_mcp_tool_resolved(
             .DeviceInfo { target, route } => {
                 let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let (payload, _source) = get_device_info_with(t, no_mux)?
-                cradle_core.format_mcp_tool_ok(id, enrich_device_info_with_controls(t, payload, no_mux))
+                let enriched = enrich_device_info_with_controls(t, payload, no_mux)
+                cradle_core.format_mcp_tool_ok(id, enrich_device_info_with_network(t, enriched, false))
             }
             .UiTree { target, route, compact, diff_against, previous_tag, explicit_compact } => {
                 let t = resolve_or_use_target(srv.config, target, route, no_mux, pre_resolved)?
