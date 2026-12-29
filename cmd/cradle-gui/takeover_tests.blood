@@ -105,13 +105,14 @@ test "cradle-gui ToggleHold toggles Take over and Hand back, renders Held badge 
         assert state.active_holds.len() == 1u64
         assert state.active_holds[0].pid == 0u32
         assert state.view_cache.devices_vm[0].is_held
-        assert state.view_cache.devices_vm[0].hold_inspector_line.contains("Human hold")
-        assert state.action_note.contains("Human hold active")
+        assert state.view_cache.devices_vm[0].hold_inspector_line.contains("You have control")
+        assert state.view_cache.devices_vm[0].hold_inspector_line.contains("min left")
+        assert state.action_note.is_empty()
 
         scene.invalidate()
         let _ = scene.step_with(state, mut shell, text, |s, mut v| draw_gui(s, mut v))
         assert shell.presented > pre_presented
-        // Held row badge + inspector warning line add 2 visible a11y nodes (ok-msg is suppressed while hold-warn shows).
+        // "You have control" row badge + 2-line control status block add 3 visible a11y nodes.
         let held_a11y = scene.a11y_count()
         assert held_a11y > pre_a11y
 

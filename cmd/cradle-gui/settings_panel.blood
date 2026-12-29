@@ -1,0 +1,449 @@
+namespace cradle_gui
+
+@derive(Copy, Eq, Show)
+pub struct DeviceSettingsValues {
+    pub theme_idx: u64 = 0u64       // 0=Auto, 1=Dark, 2=Light
+    pub font_idx: u64 = 1u64        // 0=0.85×, 1=1.0×, 2=1.15×, 3=1.3×
+    pub stay_awake: bool = false    // false=Off, true=On
+    pub network_idx: u64 = 0u64     // 0=Full, 1=LTE, 2=3G, 3=Edge, 4=Offline
+}
+
+pub struct DeviceSettingsState {
+    pub focus_row: u64 = 0u64
+    pub by_device: Map<str, DeviceSettingsValues> = Map.new<str, DeviceSettingsValues>()
+}
+
+pub fn supports_device_settings(d: cradle_core.Device, t: cradle_core.Target) -> bool {
+    t.platform == "android" && d.health != .Stopped && d.health != .Offline && d.health != .NeedsYou
+}
+
+pub fn is_emulator_target(t: cradle_core.Target) -> bool {
+    t.transport == "avd" || t.serial.starts_with("emulator-")
+}
+
+pub fn settings_row_count(is_emu: bool) -> u64 {
+    if is_emu { 5u64 } else { 4u64 }
+}
+
+pub fn settings_reset_row(is_emu: bool) -> u64 {
+    if is_emu { 4u64 } else { 3u64 }
+}
+
+pub fn current_device_settings(state: GuiState, device_id: str) -> DeviceSettingsValues {
+    match state.settings.by_device.lookup(device_id) {
+        .Some(v) => v
+        .None => DeviceSettingsValues {}
+    }
+}
+
+pub fn theme_label(idx: u64) -> str {
+    match idx % 3u64 {
+        1u64 => "Dark"
+        2u64 => "Light"
+        _ => "Auto"
+    }
+}
+
+pub fn theme_mode_arg(idx: u64) -> str {
+    match idx % 3u64 {
+        1u64 => "dark"
+        2u64 => "light"
+        _ => "auto"
+    }
+}
+
+pub fn font_scale_label(idx: u64) -> str {
+    match idx % 4u64 {
+        0u64 => "0.85×"
+        2u64 => "1.15×"
+        3u64 => "1.3×"
+        _ => "1.0×"
+    }
+}
+
+pub fn font_scale_arg(idx: u64) -> f64 {
+    match idx % 4u64 {
+        0u64 => 0.85
+        2u64 => 1.15
+        3u64 => 1.3
+        _ => 1.0
+    }
+}
+
+pub fn network_label(idx: u64) -> str {
+    match idx % 5u64 {
+        1u64 => "LTE"
+        2u64 => "3G"
+        3u64 => "Edge"
+        4u64 => "Offline"
+        _ => "Full"
+    }
+}
+
+pub fn network_profile_arg(idx: u64) -> str {
+    match idx % 5u64 {
+        1u64 => "lte"
+        2u64 => "3g"
+        3u64 => "edge"
+        4u64 => "offline"
+        _ => "full"
+    }
+}
+
+priv fn wrap_cycle(cur: u64, count: u64, delta: i64) -> u64 {
+    if count == 0u64 {
+        return 0u64
+    }
+    if delta < 0 {
+        if cur == 0u64 { count - 1u64 } else { cur - 1u64 }
+    } else {
+        (cur + 1u64) % count
+    }
+}
+
+priv fn build_setting_control_op(
+    row: u64,
+    next: DeviceSettingsValues,
+    is_emu: bool,
+    dry_run: bool,
+) -> Option<cradle_core.DeviceControlOptions> {
+    if row == 0u64 {
+        return .Some(cradle_core.DeviceControlOptions {
+            action: "theme",
+            mode: theme_mode_arg(next.theme_idx),
+            dry_run,
+        })
+    }
+    if row == 1u64 {
+        return .Some(cradle_core.DeviceControlOptions {
+            action: "font_scale",
+            has_scale: true,
+            scale: font_scale_arg(next.font_idx),
+            dry_run,
+        })
+    }
+    if row == 2u64 {
+        return .Some(cradle_core.DeviceControlOptions {
+            action: "stay_awake",
+            has_enabled: true,
+            enabled: next.stay_awake,
+            mode: if next.stay_awake { "on" } else { "off" },
+            dry_run,
+        })
+    }
+    if is_emu && row == 3u64 {
+        return .Some(cradle_core.DeviceControlOptions {
+            action: "network",
+            profile: network_profile_arg(next.network_idx),
+            dry_run,
+        })
+    }
+    .None
+}
+
+pub fn close_settings_panel(mut state: GuiState) {
+    state.settings_open = false
+    state.settings.focus_row = 0u64
+}
+
+pub fn toggle_settings_panel(mut state: GuiState) {
+    if state.settings_open {
+        close_settings_panel(mut state)
+        return ()
+    }
+    if selected_device(state) is .Some(d) {
+        if selected_active_target(state) is .Some(t) {
+            if supports_device_settings(d, t) {
+                state.pair_gen += 1
+                state.pair_session = .None
+                state.pair_qr = .None
+                state.link_open = false
+                state.action_error = ""
+                state.settings_open = true
+                state.settings.focus_row = 0u64
+                return ()
+            }
+        }
+    }
+    state.settings_open = false
+}
+
+pub fn move_settings_focus(mut state: GuiState, delta: i64) {
+    let .Some(t) = selected_active_target(state) else { return () }
+    let count = settings_row_count(is_emulator_target(t))
+    if count == 0u64 {
+        return ()
+    }
+    let cur = if state.settings.focus_row < count { state.settings.focus_row } else { 0u64 }
+    state.settings.focus_row = if delta < 0 {
+        if cur > 0u64 { cur - 1u64 } else { 0u64 }
+    } else if delta > 0 {
+        if cur + 1u64 < count { cur + 1u64 } else { count - 1u64 }
+    } else {
+        cur
+    }
+}
+
+pub fn queue_setting_cycle(mut state: GuiState, row: u64, delta: i64) {
+    let .Some(d) = selected_device(state) else { return () }
+    let .Some(t) = selected_active_target(state) else { return () }
+    if !supports_device_settings(d, t) {
+        close_settings_panel(mut state)
+        return ()
+    }
+    let is_emu = is_emulator_target(t)
+    if row >= settings_reset_row(is_emu) {
+        return ()
+    }
+    state.settings.focus_row = row
+    let cur = current_device_settings(state, d.id)
+    let next = cur
+    if row == 0u64 {
+        next.theme_idx = wrap_cycle(cur.theme_idx, 3u64, delta)
+    } else if row == 1u64 {
+        next.font_idx = wrap_cycle(cur.font_idx, 4u64, delta)
+    } else if row == 2u64 {
+        next.stay_awake = !cur.stay_awake
+    } else if is_emu && row == 3u64 {
+        next.network_idx = wrap_cycle(cur.network_idx, 5u64, delta)
+    } else {
+        return ()
+    }
+    if build_setting_control_op(row, next, is_emu, state.dry_run) is .Some(op) {
+        state.action_error = ""
+        state.pending_control_ops = [op]
+        state.pending_op = .ApplySetting
+        state.pending_target = .Some(t)
+    }
+}
+
+pub fn queue_settings_reset(mut state: GuiState) {
+    let .Some(d) = selected_device(state) else { return () }
+    let .Some(t) = selected_active_target(state) else { return () }
+    if !supports_device_settings(d, t) {
+        close_settings_panel(mut state)
+        return ()
+    }
+    let is_emu = is_emulator_target(t)
+    let cur = current_device_settings(state, d.id)
+    let defaults = DeviceSettingsValues {}
+    let ops = Vec.new<cradle_core.DeviceControlOptions>()
+    if cur.theme_idx != defaults.theme_idx {
+        ops.push(cradle_core.DeviceControlOptions { action: "theme", mode: "auto", dry_run: state.dry_run })
+    }
+    if cur.font_idx != defaults.font_idx {
+        ops.push(cradle_core.DeviceControlOptions { action: "font_scale", has_scale: true, scale: 1.0, dry_run: state.dry_run })
+    }
+    if cur.stay_awake != defaults.stay_awake {
+        ops.push(cradle_core.DeviceControlOptions { action: "stay_awake", has_enabled: true, enabled: false, mode: "off", dry_run: state.dry_run })
+    }
+    if is_emu && cur.network_idx != defaults.network_idx {
+        ops.push(cradle_core.DeviceControlOptions { action: "network", profile: "full", dry_run: state.dry_run })
+    }
+    if ops.is_empty() {
+        state.action_error = ""
+        state.action_note = "Settings already at defaults"
+        return ()
+    }
+    state.action_error = ""
+    state.pending_control_ops = ops
+    state.pending_op = .ApplySetting
+    state.pending_target = .Some(t)
+}
+
+pub fn activate_settings_row(mut state: GuiState, row: u64) {
+    let .Some(t) = selected_active_target(state) else { return () }
+    let is_emu = is_emulator_target(t)
+    if row == settings_reset_row(is_emu) {
+        queue_settings_reset(mut state)
+    } else {
+        queue_setting_cycle(mut state, row, 1)
+    }
+}
+
+priv fn extract_control_error_message(raw_json: str) -> str {
+    let parsed: Option<Option<str>> = try {
+        let c = std.json.Cursor.new(raw_json.trim())
+        c.opt_str("message")?
+    }
+    match parsed ?? .None {
+        .Some(msg) if !msg.is_empty() => msg
+        _ => if raw_json.trim().is_empty() { "device control failed" } else { raw_json.trim() },
+    }
+}
+
+priv fn apply_committed_setting(mut vals: DeviceSettingsValues, op: cradle_core.DeviceControlOptions) {
+    match op.action {
+        "theme" => {
+            vals.theme_idx = match op.mode {
+                "dark" => 1u64
+                "light" => 2u64
+                _ => 0u64
+            }
+        }
+        "font_scale" => {
+            vals.font_idx = if op.scale < 0.92 {
+                0u64
+            } else if op.scale > 1.22 {
+                3u64
+            } else if op.scale > 1.07 {
+                2u64
+            } else {
+                1u64
+            }
+        }
+        "stay_awake" => {
+            vals.stay_awake = if op.has_enabled { op.enabled } else { op.mode == "on" }
+        }
+        "network" => {
+            vals.network_idx = match op.profile {
+                "lte" => 1u64
+                "3g" => 2u64
+                "edge" => 3u64
+                "offline" => 4u64
+                _ => 0u64
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn format_applied_note(op: cradle_core.DeviceControlOptions) -> str {
+    match op.action {
+        "theme" => {
+            let idx = match op.mode { "dark" => 1u64, "light" => 2u64, _ => 0u64 }
+            "Theme: ${theme_label(idx)}"
+        }
+        "font_scale" => {
+            let lbl = if op.scale < 0.92 { "0.85×" } else if op.scale > 1.22 { "1.3×" } else if op.scale > 1.07 { "1.15×" } else { "1.0×" }
+            "Text size: $lbl"
+        }
+        "stay_awake" => {
+            let on = if op.has_enabled { op.enabled } else { op.mode == "on" }
+            if on { "Stay awake: On" } else { "Stay awake: Off" }
+        }
+        "network" => {
+            let lbl = match op.profile { "lte" => "LTE", "3g" => "3G", "edge" => "Edge", "offline" => "Offline", _ => "Full" }
+            "Network: $lbl"
+        }
+        _ => "Setting updated"
+    }
+}
+
+pub fn execute_pending_settings(mut state: GuiState, t: cradle_core.Target) needs { cradle_providers.Runner } {
+    let ops = std.mem.replace(mut state.pending_control_ops, Vec.new<cradle_core.DeviceControlOptions>())
+    if ops.is_empty() {
+        return ()
+    }
+    let dev_id = state.selected_id.clone()
+    let vals = current_device_settings(state, dev_id)
+    let is_reset = ops.len() > 1u64
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let op = ops[i]
+        try {
+            let (raw_json, ok, _dispatched) = cradle_providers.device_control(t, op)?
+            if !ok {
+                state.settings.by_device.insert(dev_id.clone(), vals)
+                state.action_error = extract_control_error_message(raw_json)
+                return ()
+            }
+            apply_committed_setting(mut vals, op)
+            state.settings.by_device.insert(dev_id.clone(), vals)
+            state.action_error = ""
+            state.action_note = if is_reset { "Reset device settings" } else { format_applied_note(op) }
+        } catch {
+            cradle_core.TargetError { message, .. } => {
+                state.settings.by_device.insert(dev_id.clone(), vals)
+                state.action_error = message
+                return ()
+            }
+            cradle_providers.ProviderError { message, .. } => {
+                state.settings.by_device.insert(dev_id.clone(), vals)
+                state.action_error = message
+                return ()
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn draw_setting_row(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    row_idx: u64,
+    label: str,
+    value_label: str,
+    focused: bool,
+    st: FrameStyles,
+) {
+    v.row(
+        key,
+        ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 36.0 },
+            gap: 10.0,
+            align: .Center,
+            pad: ui.Insets.xy(10.0, 0.0),
+            style: if focused { st.route_on } else { st.route_off },
+        },
+        |mut v| {
+            v.col("l", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                v.text("t", label, if focused { st.action_text } else { st.action_muted })
+            })
+            v.text("v", value_label, if focused { st.btn_med_text } else { st.action_chord })
+        },
+    )
+    v.on_click(.SettingsActivate { row: row_idx })
+}
+
+pub fn draw_settings_panel(
+    mut v: ui.View<GuiMsg>,
+    d: cradle_core.Device,
+    t: cradle_core.Target,
+    state: GuiState,
+    st: FrameStyles,
+) {
+    let is_emu = is_emulator_target(t)
+    let vals = current_device_settings(state, d.id)
+    let count = settings_row_count(is_emu)
+    let focus = if state.settings.focus_row < count { state.settings.focus_row } else { 0u64 }
+
+    v.col("settings-panel", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+        v.row("settings-head", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(10.0, 0.0) }, |mut v| {
+            v.text("title", "Device settings", st.sec_hdr)
+            v.row(
+                "done",
+                ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st.logs_close },
+                |mut v| v.text("t", "Esc", st.action_chord),
+            )
+            v.on_click(.CloseSettings)
+        })
+
+        draw_setting_row(mut v, "set-theme", 0u64, "Theme", theme_label(vals.theme_idx), focus == 0u64, st)
+        draw_setting_row(mut v, "set-font", 1u64, "Text size", font_scale_label(vals.font_idx), focus == 1u64, st)
+        draw_setting_row(mut v, "set-awake", 2u64, "Stay awake", if vals.stay_awake { "On" } else { "Off" }, focus == 2u64, st)
+        if is_emu {
+            draw_setting_row(mut v, "set-net", 3u64, "Network", network_label(vals.network_idx), focus == 3u64, st)
+        }
+        let reset_idx = settings_reset_row(is_emu)
+        v.row(
+            "set-reset",
+            ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: 36.0 },
+                align: .Center,
+                pad: ui.Insets.xy(10.0, 0.0),
+                style: if focus == reset_idx { st.route_on } else { st.route_off },
+            },
+            |mut v| v.text("t", "Reset changes", if focus == reset_idx { st.action_text } else { st.action_muted }),
+        )
+        v.on_click(.SettingsReset)
+    })
+
+    if !state.action_error.is_empty() {
+        v.text("err-msg", state.action_error, st.err_text)
+    } else if !state.action_note.is_empty() {
+        v.text("ok-msg", state.action_note, st.detail_muted)
+    }
+}

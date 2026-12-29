@@ -40,13 +40,20 @@ pub fn active_hold_for_device(
     .None
 }
 
+priv fn hold_countdown_minute(hold: cradle_core.HumanHoldRecord, now_ms: u64) -> u64 {
+    if hold.expires_ms > now_ms && now_ms > 0u64 {
+        (hold.expires_ms - now_ms + 59_999u64) / 60_000u64
+    } else {
+        0u64
+    }
+}
+
 pub fn format_hold_inspector_line(hold: cradle_core.HumanHoldRecord, now_ms: u64) -> str {
     if hold.expires_ms > now_ms && now_ms > 0u64 {
-        let rem_ms = hold.expires_ms - now_ms
-        let rem_min = (rem_ms + 59_999u64) / 60_000u64
-        "Human hold · ${rem_min}m left"
+        let rem_min = hold_countdown_minute(hold, now_ms)
+        "You have control · ${rem_min} min left"
     } else {
-        "Human hold active"
+        "You have control"
     }
 }
 
@@ -55,7 +62,12 @@ pub fn refresh_gui_holds(mut state: GuiState) needs { cradle_providers.Runner } 
     state.holds_now_ms = cradle_providers.Runner.wall_ms()
 }
 
-priv fn holds_slice_eq(a: [cradle_core.HumanHoldRecord], b: [cradle_core.HumanHoldRecord]) -> bool {
+priv fn holds_slice_eq(
+    a: [cradle_core.HumanHoldRecord],
+    b: [cradle_core.HumanHoldRecord],
+    prev_now_ms: u64,
+    now_ms: u64,
+) -> bool {
     if a.len() != b.len() {
         return false
     }
@@ -68,6 +80,7 @@ priv fn holds_slice_eq(a: [cradle_core.HumanHoldRecord], b: [cradle_core.HumanHo
             || ha.generation != hb.generation
             || ha.owner != hb.owner
             || ha.reason != hb.reason
+            || hold_countdown_minute(ha, prev_now_ms) != hold_countdown_minute(hb, now_ms)
         {
             return false
         }
@@ -79,13 +92,57 @@ priv fn holds_slice_eq(a: [cradle_core.HumanHoldRecord], b: [cradle_core.HumanHo
 pub fn refresh_gui_holds_if_changed(mut state: GuiState) -> bool needs { cradle_providers.Runner } {
     let next_holds = cradle_providers.list_active_holds()
     let now_ms = cradle_providers.Runner.wall_ms()
-    let changed = !holds_slice_eq(state.active_holds.view_of(), next_holds.view_of())
+    let changed = !holds_slice_eq(state.active_holds.view_of(), next_holds.view_of(), state.holds_now_ms, now_ms)
     state.active_holds = next_holds
     state.holds_now_ms = now_ms
     if changed {
         rebuild_device_vms(mut state)
     }
     changed
+}
+
+/// Quietly renews any detached human hold (< 15 min remaining) on a device that is actively mirroring.
+pub fn maybe_auto_renew_live_holds(mut state: GuiState) -> bool needs { cradle_providers.Runner } {
+    if state.active_holds.is_empty() {
+        return false
+    }
+    let now_ms = if state.holds_now_ms > 0u64 { state.holds_now_ms } else { cradle_providers.Runner.wall_ms() }
+    if now_ms == 0u64 {
+        return false
+    }
+    let renewed = false
+    let di: u64 = 0u64
+    while di < state.devices.len() && di < state.view_cache.devices_vm.len() {
+        let vm = state.view_cache.devices_vm[di]
+        if vm.is_live && vm.is_held {
+            let d = state.devices[di]
+            if active_hold_for_device(d, state.all_targets.view_of(), state.active_holds.view_of(), vm.active_route_idx) is .Some(h) {
+                if h.expires_ms > now_ms && (h.expires_ms - now_ms) < HOLD_AUTO_RENEW_THRESHOLD_MS {
+                    if vm.active_route_idx < d.routes.len() {
+                        let t_idx = d.routes[vm.active_route_idx].target
+                        if t_idx < state.all_targets.len() {
+                            let target = state.all_targets[t_idx]
+                            if cradle_providers.take_over_target(
+                                target,
+                                "gui",
+                                0u32,
+                                cradle_core.HOLD_DEFAULT_TTL_SEC,
+                                "cradle-gui auto-renew",
+                            ).is_ok() {
+                                renewed = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        di += 1u64
+    }
+    if renewed {
+        refresh_gui_holds(mut state)
+        rebuild_device_vms(mut state)
+    }
+    renewed
 }
 
 pub fn toggle_gui_hold(mut state: GuiState, target: cradle_core.Target) needs { cradle_providers.Runner } {
@@ -116,7 +173,7 @@ pub fn toggle_gui_hold(mut state: GuiState, target: cradle_core.Target) needs { 
                 .Ok(_) => {
                     refresh_gui_holds(mut state)
                     rebuild_device_vms(mut state)
-                    state.action_note = "Human hold active on ${target.name}"
+                    state.action_note = ""
                     state.action_error = ""
                 }
                 .Err(cradle_providers.ProviderError { message, .. }) => {
@@ -127,14 +184,35 @@ pub fn toggle_gui_hold(mut state: GuiState, target: cradle_core.Target) needs { 
     }
 }
 
-pub fn draw_hold_action_row(
+priv fn draw_hold_control(
     mut v: ui.View<GuiMsg>,
     is_held: bool,
+    elevated: bool,
     chord: str,
     c: Ink,
     st: FrameStyles,
 ) {
     let label = if is_held { "Hand back" } else { "Take over" }
-    let g: Glyph = if is_held { .Check } else { .Alert }
-    draw_action_row(mut v, "act-hold", g, label, chord, c, st, .ToggleHold)
+    let g: Glyph = if is_held { .Play } else { .Pause }
+    if elevated {
+        v.row(
+            "act-hold",
+            ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: 38.0 },
+                gap: 10.0,
+                align: .Center,
+                pad: ui.Insets.xy(12.0, 0.0),
+                style: st.hold_btn,
+            },
+            |mut v| {
+                glyph(mut v, "g", g, 16.0, c.text)
+                v.col("l", ui.Box { w: .Fill, h: .Hug }, |mut v| v.text("t", label, st.btn_med_text))
+                v.text("k", chord, st.action_chord)
+            },
+        )
+        v.on_click(.ToggleHold)
+    } else {
+        draw_action_row(mut v, "act-hold", g, label, chord, c, st, .ToggleHold)
+    }
 }

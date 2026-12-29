@@ -1,0 +1,507 @@
+namespace cradle_gui
+
+pub const AGENT_ACTIVE_WINDOW_MS: u64 = 60_000u64
+pub const HOLD_AUTO_RENEW_THRESHOLD_MS: u64 = 900_000u64
+pub const PERIODIC_ACTIVE_REFRESH_NS: u64 = 2_000_000_000u64
+pub const PERIODIC_IDLE_REFRESH_NS: u64 = 5_000_000_000u64
+
+@derive(Eq, Show)
+pub struct VirtualDisplaySummary {
+    pub display_id: u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub owner: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum RowStateKind {
+    NeedsYou
+    Held
+    AgentActive
+    Live
+    Offline
+    Stopped
+    IdleReady
+}
+
+pub fn classify_row_state(d: cradle_core.Device, vm: DeviceRowVm) -> RowStateKind {
+    if d.health == .NeedsYou { return .NeedsYou }
+    if vm.is_held { return .Held }
+    if vm.is_agent_active && !vm.agent_row_label.is_empty() { return .AgentActive }
+    if vm.is_live { return .Live }
+    if d.health == .Offline { return .Offline }
+    if d.health == .Stopped { return .Stopped }
+    .IdleReady
+}
+
+pub fn format_agent_action_verb(tool_name: str) -> str {
+    match tool_name {
+        "act" | "tap" | "act_and_observe" => "tapped"
+        "ui_tree" | "ui_dump" | "inspect" => "inspected"
+        "screenshot" => "captured"
+        "swipe" => "swiped"
+        "type_text" | "type" => "typed"
+        "press_key" | "key" => "pressed key"
+        "launch_app" | "launch" => "launched app"
+        "open_url" | "open" => "opened link"
+        "get_logs" | "logs" => "read logs"
+        "app_state" => "checked app"
+        "device_info" => "checked info"
+        "wait_for" | "wait_idle" | "wait_change" => "waited"
+        "device_control" => "changed setting"
+        "virtual_display" => "updated display"
+        "capture_trace" => "captured trace"
+        "bundle_failure" => "bundled failure"
+        "shell" => "ran command"
+        "forward_ports" => "forwarded ports"
+        _ => "acting"
+    }
+}
+
+pub fn format_relative_age(last_ms: u64, now_ms: u64) -> str {
+    if now_ms == 0u64 || last_ms == 0u64 || last_ms >= now_ms {
+        return "just now"
+    }
+    let age_ms = now_ms - last_ms
+    if age_ms < 2_000u64 {
+        "just now"
+    } else if age_ms < 60_000u64 {
+        "${age_ms / 1_000u64} s ago"
+    } else if age_ms < 3_600_000u64 {
+        "${age_ms / 60_000u64} min ago"
+    } else {
+        "${age_ms / 3_600_000u64} h ago"
+    }
+}
+
+pub fn is_activity_active(rec: cradle_core.AgentActivityRecord, now_ms: u64) -> bool {
+    if now_ms == 0u64 || rec.last_ms >= now_ms {
+        return true
+    }
+    (now_ms - rec.last_ms) < AGENT_ACTIVE_WINDOW_MS
+}
+
+pub fn format_hero_subtitle(d: cradle_core.Device, route_labels: [str], active_r: u64) -> str {
+    if route_labels.len() != 1u64 || active_r >= route_labels.len() {
+        return d.detail.clone()
+    }
+    let r_label = route_labels[active_r].trim()
+    if r_label.is_empty() || r_label == d.detail {
+        return d.detail.clone()
+    }
+    if d.detail.is_empty() {
+        return r_label
+    }
+    if r_label.starts_with(d.detail) {
+        return r_label
+    }
+    if d.detail.contains(r_label) {
+        return d.detail.clone()
+    }
+    "${d.detail} · $r_label"
+}
+
+pub fn format_agent_display_line(displays: [VirtualDisplaySummary]) -> str {
+    if displays.is_empty() {
+        return ""
+    }
+    let n = displays.len()
+    let noun = if n == 1u64 { "agent display" } else { "agent displays" }
+    let d0 = displays[0]
+    if d0.width > 0u32 && d0.height > 0u32 {
+        "$n $noun · ${d0.width} × ${d0.height}"
+    } else {
+        "$n $noun"
+    }
+}
+
+pub fn parse_virtual_displays_raw_array(raw_json_array: str) -> Vec<VirtualDisplaySummary> {
+    let out = Vec.new<VirtualDisplaySummary>()
+    let trimmed = raw_json_array.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("[") {
+        return out
+    }
+    let parsed: Option<bool> = try {
+        let it = std.json.Cursor.new(trimmed)
+        loop {
+            let .Some(el) = it.next_elem()? else { break }
+            let did_u64 = el.opt_u64("display_id")?.unwrap_or(0u64)
+            if did_u64 > 0u64 && did_u64 <= std.u32.MAX.to_u64() {
+                let w_u64 = el.opt_u64("width")?.unwrap_or(0u64)
+                let h_u64 = el.opt_u64("height")?.unwrap_or(0u64)
+                let owner = el.opt_str("owner")?.unwrap_or("")
+                let w = if w_u64 <= std.u32.MAX.to_u64() { w_u64.to_u32() } else { 0u32 }
+                let h = if h_u64 <= std.u32.MAX.to_u64() { h_u64.to_u32() } else { 0u32 }
+                out.push(VirtualDisplaySummary { display_id: did_u64.to_u32(), width: w, height: h, owner })
+            }
+        }
+        true
+    }
+    let _ = parsed
+    out
+}
+
+pub fn latest_agent_activity_for_device(
+    d: cradle_core.Device,
+    targets: [cradle_core.Target],
+    activity: [cradle_core.AgentActivityRecord],
+    now_ms: u64,
+) -> Option<cradle_core.AgentActivityRecord> {
+    if activity.is_empty() {
+        return .None
+    }
+    let best: Option<cradle_core.AgentActivityRecord> = .None
+    let ai: u64 = 0u64
+    while ai < activity.len() {
+        let rec = activity[ai]
+        if is_activity_active(rec, now_ms) {
+            let matched = false
+            let ri: u64 = 0u64
+            while ri < d.routes.len() {
+                let t_idx = d.routes[ri].target
+                if t_idx < targets.len() {
+                    let t = targets[t_idx]
+                    let key = cradle_core.canonical_hold_key(t)
+                    if rec.target_id == key {
+                        matched = true
+                        break
+                    }
+                    if !rec.serial.is_empty() && t.serial == rec.serial && t.peer.is_empty() && rec.target_id.starts_with("local:") {
+                        matched = true
+                        break
+                    }
+                }
+                ri += 1u64
+            }
+            if matched {
+                let take = match best {
+                    .None => true
+                    .Some(prev) => rec.last_ms >= prev.last_ms
+                }
+                if take {
+                    best = .Some(rec.clone())
+                }
+            }
+        }
+        ai += 1u64
+    }
+    best
+}
+
+pub fn displays_for_device(
+    d: cradle_core.Device,
+    targets: [cradle_core.Target],
+    active_route: u64,
+    displays_map: Map<str, Vec<VirtualDisplaySummary>>,
+) -> Vec<VirtualDisplaySummary> {
+    if active_route < d.routes.len() {
+        let t_idx = d.routes[active_route].target
+        if t_idx < targets.len() {
+            let key = cradle_core.canonical_hold_key(targets[t_idx])
+            if displays_map.lookup(key) is .Some(xs) {
+                if !xs.is_empty() {
+                    return xs
+                }
+            }
+        }
+    }
+    let ri: u64 = 0u64
+    while ri < d.routes.len() {
+        let t_idx = d.routes[ri].target
+        if t_idx < targets.len() {
+            let key = cradle_core.canonical_hold_key(targets[t_idx])
+            if displays_map.lookup(key) is .Some(xs) {
+                if !xs.is_empty() {
+                    return xs
+                }
+            }
+        }
+        ri += 1u64
+    }
+    Vec.new<VirtualDisplaySummary>()
+}
+
+pub fn build_agent_presence_labels(
+    d: cradle_core.Device,
+    targets: [cradle_core.Target],
+    active_route: u64,
+    activity: [cradle_core.AgentActivityRecord],
+    activity_now_ms: u64,
+    displays_map: Map<str, Vec<VirtualDisplaySummary>>,
+) -> (bool, str, str, str) {
+    let displays = displays_for_device(d, targets, active_route, displays_map)
+    let display_line = format_agent_display_line(displays.view_of())
+    if latest_agent_activity_for_device(d, targets, activity, activity_now_ms) is .Some(rec) {
+        let verb = format_agent_action_verb(rec.last_tool)
+        let age = format_relative_age(rec.last_ms, activity_now_ms)
+        return (true, "${rec.client_name} acting", "${rec.client_name} · $verb $age", display_line)
+    }
+    if active_route < d.routes.len() {
+        let t_idx = d.routes[active_route].target
+        if t_idx < targets.len() && targets[t_idx].owner == "agent" {
+            return (true, "Agent acting", "Agent acting", display_line)
+        }
+    }
+    (false, "", "", display_line)
+}
+
+priv fn build_device_row_vm(
+    d: cradle_core.Device,
+    live_serials: [str],
+    live_session_keys: Option<Vec<str>>,
+    live_stats: Map<str, cradle_core.HydraulicsLiveStats>,
+    preferred_routes: Map<str, str>,
+    mux_status: Option<cradle_core.MuxStatus>,
+    live_device_events: Map<str, MuxDeviceEventHint>,
+    targets: [cradle_core.Target],
+    active_holds: [cradle_core.HumanHoldRecord],
+    holds_now_ms: u64,
+    agent_activity: [cradle_core.AgentActivityRecord],
+    activity_now_ms: u64,
+    virtual_displays: Map<str, Vec<VirtualDisplaySummary>>,
+) -> DeviceRowVm {
+    let active_r = cradle_core.active_route_index(d, preferred_routes)
+    let is_live = is_device_live_for_state(d, live_serials, live_session_keys)
+    let alt_wires = Vec.new<cradle_core.Wire>()
+    let route_labels = Vec.with_capacity<str>(d.routes.len())
+    let route_keys = Vec.with_capacity<str>(d.routes.len())
+    let active_wire_label = ""
+    let live_badge_label = ""
+    let inspector_live_line = ""
+    let mux_warm_label = ""
+    let event_hint_label = ""
+    if active_r < d.routes.len() {
+        let act = d.routes[active_r]
+        active_wire_label = if act.peer.is_empty() || act.wire == .Virtual || act.wire == .Cloud {
+            wire_word(act)
+        } else {
+            "${wire_word(act)}, ${act.peer}"
+        }
+        if is_live {
+            let st_opt = active_live_stats(d, act, live_stats)
+            live_badge_label = format_mirror_status(st_opt)
+            if st_opt is .Some(st) {
+                inspector_live_line = format_inspector_live_line(st)
+            }
+        }
+        mux_warm_label = format_mux_warm_label(d, act, mux_status)
+        if active_device_event_hint(d, act, live_device_events) is .Some(hint) {
+            event_hint_label = format_mux_event_hint(hint)
+        }
+        let r: u64 = 0u64
+        while r < d.routes.len() {
+            let rt = d.routes[r]
+            if r != active_r && rt.wire != act.wire && !alt_wires.contains(rt.wire) {
+                alt_wires.push(rt.wire)
+            }
+            let where_str = if rt.peer.is_empty() { "this computer" } else { rt.peer.clone() }
+            let r_label = if rt.wire == .Virtual {
+                "Runs on $where_str"
+            } else if rt.wire == .Cloud {
+                "Somewhere sandbox"
+            } else {
+                "${wire_word(rt)} on $where_str"
+            }
+            route_labels.push(r_label)
+            route_keys.push(cradle_core.route_pref_key(rt))
+            r += 1u64
+        }
+    }
+    let hold_opt = active_hold_for_device(d, targets, active_holds, active_r)
+    let is_held = hold_opt.is_some()
+    let hold_inspector_line = match hold_opt {
+        .Some(h) => format_hold_inspector_line(h, holds_now_ms)
+        .None => ""
+    }
+    let (is_agent_active, agent_row_label, agent_inspector_line, agent_display_line) = build_agent_presence_labels(
+        d, targets, active_r, agent_activity, activity_now_ms, virtual_displays,
+    )
+    let hero_subtitle = format_hero_subtitle(d, route_labels.view_of(), active_r)
+    DeviceRowVm {
+        row_key: "dev-${d.id}",
+        active_route_idx: active_r,
+        is_live,
+        active_wire_label,
+        alt_wires,
+        live_badge_label,
+        inspector_live_line,
+        mux_warm_label,
+        event_hint_label,
+        is_held,
+        hold_inspector_line,
+        is_agent_active,
+        agent_row_label,
+        agent_inspector_line,
+        agent_display_line,
+        hero_subtitle,
+        route_labels,
+        route_keys,
+    }
+}
+
+priv fn activity_slice_eq(
+    a: [cradle_core.AgentActivityRecord],
+    b: [cradle_core.AgentActivityRecord],
+    prev_now_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let ra = a[i]
+        let rb = b[i]
+        if ra.client_name != rb.client_name
+            || ra.target_id != rb.target_id
+            || ra.serial != rb.serial
+            || ra.last_tool != rb.last_tool
+            || ra.last_ms != rb.last_ms
+            || is_activity_active(ra, prev_now_ms) != is_activity_active(rb, now_ms)
+            || format_relative_age(ra.last_ms, prev_now_ms) != format_relative_age(ra.last_ms, now_ms)
+        {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn displays_map_eq(
+    a: Map<str, Vec<VirtualDisplaySummary>>,
+    b: Map<str, Vec<VirtualDisplaySummary>>,
+) -> bool {
+    let ak = a.keys_view()
+    let bk = b.keys_view()
+    if ak.len() != bk.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ak.len() {
+        let k = ak[i]
+        let .Some(va) = a.get_view(k) else { return false }
+        let .Some(vb) = b.get_view(k) else { return false }
+        if va.len() != vb.len() {
+            return false
+        }
+        let j: u64 = 0u64
+        while j < va.len() {
+            if va[j] != vb[j] {
+                return false
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn has_warm_mux_conn(mux: cradle_core.MuxStatus, serial: str, peer: str) -> bool {
+    let i: u64 = 0u64
+    while i < mux.connections.len() {
+        let conn = mux.connections[i]
+        if conn.serial == serial && conn.peer == peer {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Best-effort probe of active virtual displays for devices with a warm `hydraulics-mux` connection.
+/// Returns true if the display map changed and device VMs were rebuilt.
+pub fn refresh_gui_displays_for_warm_mux(mut state: GuiState) -> bool needs { cradle_providers.Runner } {
+    let next_map = Map.new<str, Vec<VirtualDisplaySummary>>()
+    if state.mux_status is .Some(mux) && mux.running {
+        let ti: u64 = 0u64
+        while ti < state.all_targets.len() {
+            let t = state.all_targets[ti]
+            if t.platform == "android" && has_warm_mux_conn(mux, t.serial, t.peer) {
+                if cradle_providers.fetch_warm_displays_raw_array(t, false) is .Some(raw_arr) {
+                    let parsed = parse_virtual_displays_raw_array(raw_arr)
+                    if !parsed.is_empty() {
+                        next_map.insert(cradle_core.canonical_hold_key(t), parsed)
+                    }
+                }
+            }
+            ti += 1u64
+        }
+    }
+    let changed = !displays_map_eq(state.virtual_displays, next_map)
+    state.virtual_displays = next_map
+    if changed {
+        rebuild_device_vms(mut state)
+    }
+    changed
+}
+
+/// Loads holds and recent MCP agent activity during startup or manual refresh.
+pub fn refresh_gui_presence_and_holds(mut state: GuiState) needs { cradle_providers.Runner } {
+    let now_ms = cradle_providers.Runner.wall_ms()
+    state.active_holds = cradle_providers.list_active_holds()
+    state.holds_now_ms = now_ms
+    state.agent_activity = cradle_providers.list_recent_agent_activity()
+    state.activity_now_ms = now_ms
+}
+
+/// Refreshes holds, auto-renews live mirror holds with < 15 min left, and refreshes agent activity.
+/// Rebuilds device VMs only when displayed state actually changes.
+pub fn refresh_gui_holds_and_activity_if_changed(mut state: GuiState) -> bool needs { cradle_providers.Runner } {
+    let holds_changed = refresh_gui_holds_if_changed(mut state)
+    let renewed = maybe_auto_renew_live_holds(mut state)
+    let next_act = cradle_providers.list_recent_agent_activity()
+    let now_ms = cradle_providers.Runner.wall_ms()
+    let act_changed = !activity_slice_eq(state.agent_activity.view_of(), next_act.view_of(), state.activity_now_ms, now_ms)
+    state.agent_activity = next_act
+    state.activity_now_ms = now_ms
+    if act_changed && !holds_changed && !renewed {
+        rebuild_device_vms(mut state)
+    }
+    holds_changed || renewed || act_changed
+}
+
+/// Throttled periodic refresh driven by the live window loop (zero idle CPU churn).
+pub fn maybe_tick_presence_and_holds(
+    mut state: GuiState,
+    mut last_refresh_ns: u64,
+    now_ns: u64,
+) -> bool needs { cradle_providers.Runner } {
+    let has_active = !state.active_holds.is_empty() || !state.agent_activity.is_empty()
+    let interval_ns = if has_active { PERIODIC_ACTIVE_REFRESH_NS } else { PERIODIC_IDLE_REFRESH_NS }
+    if last_refresh_ns != 0u64 && now_ns >= last_refresh_ns && (now_ns - last_refresh_ns) < interval_ns {
+        return false
+    }
+    last_refresh_ns = now_ns
+    let changed = refresh_gui_holds_and_activity_if_changed(mut state)
+    let disp_changed = if state.mux_status is .Some(mux) && mux.running {
+        refresh_gui_displays_for_warm_mux(mut state)
+    } else {
+        false
+    }
+    changed || disp_changed
+}
+
+/// Renders the calm control-status block ABOVE the primary CTA so transient `action_note`
+/// messages below the buttons can never overwrite hold or agent presence lines.
+pub fn draw_control_status_block(
+    mut v: ui.View<GuiMsg>,
+    vm: DeviceRowVm,
+    st: FrameStyles,
+) {
+    if vm.is_held && !vm.hold_inspector_line.is_empty() {
+        v.col("ctrl-status", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.text("hold-title", vm.hold_inspector_line, st.ctrl_title)
+            v.text("hold-sub", "Agents can look but not act", st.detail_muted)
+            if !vm.agent_display_line.is_empty() {
+                v.text("disp-line", vm.agent_display_line, st.detail_muted)
+            }
+        })
+    } else if vm.is_agent_active && !vm.agent_inspector_line.is_empty() {
+        v.col("ctrl-status", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.text("agent-title", vm.agent_inspector_line, st.ctrl_title)
+            if !vm.agent_display_line.is_empty() {
+                v.text("disp-line", vm.agent_display_line, st.detail_muted)
+            }
+        })
+    }
+}

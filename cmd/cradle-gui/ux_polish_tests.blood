@@ -1,0 +1,466 @@
+namespace cradle_gui
+
+priv struct FakeUxGuiState {
+    pub files: Map<str, str> = Map.new<str, str>()
+    pub wall_ms: u64 = 1_700_000_000_000u64
+    pub control_calls: Vec<str> = []
+    pub fail_next_control: bool = false
+    pub mux_displays_reply: str = ""
+}
+
+layer FakeUxGuiRunner(st: view std.sync.Shared<std.sync.Mutex<FakeUxGuiState>>): cradle_providers.Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        if program == "hydraulics" && args.len() >= 2u64 {
+            let joined = std.text.join(args, " ")
+            if joined.contains("control ") {
+                let should_fail = std.sync.Shared.with_mutex(st, |mut s| {
+                    s.control_calls.push(joined.clone())
+                    let f = s.fail_next_control
+                    s.fail_next_control = false
+                    f
+                })
+                if should_fail {
+                    return cradle_providers.CmdResult {
+                        exit_code: 1,
+                        stdout: r#"{"ok":false,"code":"CommandFailed","message":"control rejected"}"#,
+                        stderr: "",
+                        timed_out: false,
+                        missing: false,
+                    }
+                }
+                return cradle_providers.CmdResult {
+                    exit_code: 0,
+                    stdout: r#"{"ok":true}"#,
+                    stderr: "",
+                    timed_out: false,
+                    missing: false,
+                }
+            }
+        }
+        cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "missing", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_p: str, move _a: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 0u32 }
+    fn run_inherit(_p: str, move _a: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(_p: str, move _a: Vec<str>, _o: str, _t: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/uxgui/xdg") }
+        .None
+    }
+    fn file_exists(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
+    fn read_file(path: str) -> Option<str> { std.sync.Shared.with_mutex(st, |s| s.files.lookup(path)) }
+    fn list_dir(_p: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_p: str) -> bool { true }
+    fn write_file(path: str, content: str) fails { cradle_providers.ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(path.clone(), content.clone()) })
+    }
+    fn write_file_bytes(_p: str, move _d: Vec<u8>) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(path: str, content: str) fails { cradle_providers.ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(path.clone(), content.clone()) })
+    }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0x44u8) }
+    fn now_ns() -> u64 { std.sync.Shared.with_mutex(st, |s| s.wall_ms.saturating_mul(1_000_000u64)) }
+    fn wall_ms() -> u64 { std.sync.Shared.with_mutex(st, |s| s.wall_ms) }
+    fn lstat_exists(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
+    fn lstat_is_regular(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
+    fn canonicalize_dir(path: str) -> Option<str> { .Some(path.clone()) }
+    fn move_file_no_clobber(src: str, dest: str) fails { cradle_providers.ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| {
+            if s.files.remove(src) is .Some(v) { s.files.insert(dest.clone(), v) }
+        })
+    }
+    fn rename_file_replace(src: str, dest: str) fails { cradle_providers.ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| {
+            if s.files.remove(src) is .Some(v) { s.files.insert(dest.clone(), v) }
+        })
+    }
+    fn remove_file_quiet(path: str) {
+        std.sync.Shared.with_mutex(st, |mut s| { let _ = s.files.remove(path) })
+    }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(pid: u32) -> bool { pid == 9001u32 }
+    fn current_pid() -> u32 { 9001u32 }
+    fn unix_roundtrip(_s: str, _p: str, _t: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_s: str, _p: str, _t: u64, _m: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_s: str, _p: str, _t: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_s: str, _p: str, _d: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn adb_tcp_query(_h: str, _p: u16, _c: str, _t: u64) -> Option<str> { .None }
+    fn list_avd_inis(_d: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_p: str) -> Option<str> { .None }
+    fn write_private_cache(_p: str, _c: str) -> bool { false }
+}
+
+priv fn make_ux_list(move targets: Vec<cradle_core.Target>) -> cradle_core.ListOutput {
+    let cfg = cradle_core.default_config()
+    cradle_core.apply_aliases(mut targets, cfg.aliases)
+    cradle_core.assign_unique_slugs(mut targets)
+    let devices = cradle_core.group_devices(targets.view_of(), cfg.aliases)
+    cradle_core.ListOutput { devices, targets, warnings: Vec.new<str>() }
+}
+
+priv fn ux_phone_target(serial: str, model: str, owner: str = "idle") -> cradle_core.Target {
+    cradle_core.Target {
+        name: serial.clone(),
+        serial: serial.clone(),
+        hardware_id: serial.clone(),
+        platform: "android",
+        location: "usb",
+        transport: "usb",
+        state: "ready",
+        owner: owner.clone(),
+        model: model.clone(),
+        peer: "",
+        capabilities: ["mirror", "shot", "forward", "logs", "open"],
+        limitations: Vec.new<str>(),
+    }
+}
+
+priv fn ux_wifi_route(serial: str, model: str) -> cradle_core.Target {
+    cradle_core.Target {
+        name: "${serial}-wifi",
+        serial: "192.0.2.5:5555",
+        hardware_id: serial.clone(),
+        platform: "android",
+        location: "lan:mdns",
+        transport: "wifi-mdns",
+        state: "ready",
+        owner: "idle",
+        model: model.clone(),
+        peer: "",
+        capabilities: ["mirror", "shot", "forward", "logs", "open"],
+        limitations: Vec.new<str>(),
+    }
+}
+
+priv fn ux_emu_target() -> cradle_core.Target {
+    cradle_core.Target {
+        name: "emu-5554",
+        serial: "emulator-5554",
+        platform: "android",
+        location: "local-avd",
+        transport: "usb",
+        state: "ready",
+        owner: "idle",
+        model: "Pixel_Tablet API 35",
+        peer: "",
+        capabilities: ["mirror", "shot", "forward", "logs", "open"],
+        limitations: Vec.new<str>(),
+    }
+}
+
+priv fn ux_stopped_avd_target() -> cradle_core.Target {
+    cradle_core.Target {
+        name: "stopped-avd",
+        serial: "Pixel_Stopped",
+        platform: "android",
+        location: "local-avd",
+        transport: "avd",
+        state: "stopped",
+        owner: "idle",
+        model: "Pixel Stopped API 35",
+        peer: "",
+        capabilities: ["boot"],
+        limitations: Vec.new<str>(),
+    }
+}
+
+priv fn ux_ios_target() -> cradle_core.Target {
+    cradle_core.Target {
+        name: "iphone-15",
+        serial: "IOS001",
+        platform: "ios",
+        location: "usb",
+        transport: "ios-usb",
+        state: "ready",
+        owner: "idle",
+        model: "iPhone 15",
+        peer: "",
+        capabilities: ["mirror"],
+        limitations: Vec.new<str>(),
+    }
+}
+
+test "agent verb, relative age, hero subtitle, and virtual display formatting helpers" {
+    assert format_agent_action_verb("act") == "tapped"
+    assert format_agent_action_verb("tap") == "tapped"
+    assert format_agent_action_verb("act_and_observe") == "tapped"
+    assert format_agent_action_verb("ui_tree") == "inspected"
+    assert format_agent_action_verb("screenshot") == "captured"
+    assert format_agent_action_verb("swipe") == "swiped"
+    assert format_agent_action_verb("type_text") == "typed"
+    assert format_agent_action_verb("device_control") == "changed setting"
+    assert format_agent_action_verb("something_else") == "acting"
+
+    assert format_relative_age(100_000u64, 100_500u64) == "just now"
+    assert format_relative_age(100_000u64, 104_200u64) == "4 s ago"
+    assert format_relative_age(100_000u64, 220_000u64) == "2 min ago"
+    assert format_relative_age(100_000u64, 3_700_000u64) == "1 h ago"
+
+    assert format_agent_display_line(Vec.new<VirtualDisplaySummary>().view_of()) == ""
+    let one = parse_virtual_displays_raw_array(r#"[{"display_id":0,"width":800,"height":600},{"display_id":3,"width":1080,"height":1920,"owner":"cradle-mcp-1"}]"#)
+    assert one.len() == 1u64
+    assert format_agent_display_line(one.view_of()) == "1 agent display · 1080 × 1920"
+    let two = parse_virtual_displays_raw_array(r#"[{"display_id":3,"width":1080,"height":1920},{"display_id":4,"width":1200,"height":1920}]"#)
+    assert format_agent_display_line(two.view_of()) == "2 agent displays · 1080 × 1920"
+
+    let list_single = make_ux_list([ux_phone_target("PH1", "Pixel 9")])
+    assert list_single.devices.len() == 1u64
+    assert format_hero_subtitle(list_single.devices[0], ["USB on this computer"], 0u64) == "Android · USB on this computer"
+    assert format_hero_subtitle(list_single.devices[0], ["Android · USB"], 0u64) == "Android · USB"
+    assert format_hero_subtitle(list_single.devices[0], ["USB on this computer", "Wi-Fi on this computer"], 0u64) == "Android"
+}
+
+test "classify_row_state enforces strict single-state priority order" {
+    let list = make_ux_list([ux_phone_target("PH1", "Pixel 9")])
+    let d_ready = list.devices[0]
+    let d_needs = d_ready.clone(); d_needs.health = .NeedsYou
+    let d_off = d_ready.clone(); d_off.health = .Offline
+    let d_stop = d_ready.clone(); d_stop.health = .Stopped
+
+    let vm_all = DeviceRowVm {
+        row_key: "dev-PH1", active_route_idx: 0u64, is_live: true, active_wire_label: "USB",
+        alt_wires: [], live_badge_label: "Mirroring · 60 fps · h264", inspector_live_line: "60 fps · h264",
+        mux_warm_label: "Mux warm · 14 RPCs", is_held: true, hold_inspector_line: "You have control · 27 min left",
+        is_agent_active: true, agent_row_label: "Claude Code acting", agent_inspector_line: "Claude Code · tapped 4 s ago",
+        route_labels: ["USB on this computer"], route_keys: ["usb"],
+    }
+    assert classify_row_state(d_needs, vm_all) == .NeedsYou
+    assert classify_row_state(d_ready, vm_all) == .Held
+
+    vm_all.is_held = false
+    assert classify_row_state(d_ready, vm_all) == .AgentActive
+
+    vm_all.is_agent_active = false
+    assert classify_row_state(d_ready, vm_all) == .Live
+
+    vm_all.is_live = false
+    assert classify_row_state(d_off, vm_all) == .Offline
+    assert classify_row_state(d_stop, vm_all) == .Stopped
+    assert classify_row_state(d_ready, vm_all) == .IdleReady
+}
+
+test "single-route vs multi-route inspector, mux-warm suppression, stopped takeover guard, and action_note independence" {
+    let st = std.sync.Shared.new_mutex(FakeUxGuiState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { FakeUxGuiRunner(st) } {
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let cmds = ui.Cmds.new<GuiMsg>()
+
+        // 1. Single-route phone folds route into hero_subtitle; no route switcher box.
+        let s1 = new_gui_state(cradle_core.default_config(), make_ux_list([ux_phone_target("PH1", "Pixel 9")]), Vec.new<str>(), true)
+        assert s1.view_cache.devices_vm[0].hero_subtitle == "Android · USB on this computer"
+        let sc1 = ui.Scene.open<GuiMsg>(512, 960.0, 640.0)
+        let _ = sc1.step_with(s1, mut shell, text, |s, mut v| draw_gui(s, mut v))
+        let base_single_a11y = sc1.a11y_count()
+
+        // 2. Adding mux_warm_label must NOT add any inspector text node.
+        s1.view_cache.devices_vm[0].mux_warm_label = "Mux warm · 14 RPCs"
+        sc1.invalidate()
+        let _ = sc1.step_with(s1, mut shell, text, |s, mut v| draw_gui(s, mut v))
+        assert sc1.a11y_count() == base_single_a11y
+
+        // 3. Typing query removes muted placeholder text node.
+        on_gui_msg(mut s1, .QueryChanged { text: "Pixel" }, mut cmds)
+        sc1.invalidate()
+        let _ = sc1.step_with(s1, mut shell, text, |s, mut v| draw_gui(s, mut v))
+        assert sc1.a11y_count() < base_single_a11y
+        on_gui_msg(mut s1, .QueryChanged { text: "" }, mut cmds)
+
+        // 4. Holding control adds control status block + row badge; transient action_note adds on top rather than replacing!
+        on_gui_msg(mut s1, .ToggleHold, mut cmds)
+        execute_pending(mut s1)
+        assert s1.view_cache.devices_vm[0].is_held
+        sc1.invalidate()
+        let _ = sc1.step_with(s1, mut shell, text, |s, mut v| draw_gui(s, mut v))
+        let held_a11y = sc1.a11y_count()
+        assert held_a11y > base_single_a11y
+
+        s1.action_note = "Screenshot saved"
+        sc1.invalidate()
+        let _ = sc1.step_with(s1, mut shell, text, |s, mut v| draw_gui(s, mut v))
+        assert sc1.a11y_count() == held_a11y + 1u64
+
+        // 5. Multi-route phone keeps hero_subtitle == "Android" and renders flat route rows.
+        let s2 = new_gui_state(cradle_core.default_config(), make_ux_list([ux_phone_target("PH1", "Pixel 9"), ux_wifi_route("PH1", "Pixel 9")]), Vec.new<str>(), true)
+        assert s2.devices.len() == 1u64
+        assert s2.devices[0].routes.len() == 2u64
+        assert s2.view_cache.devices_vm[0].hero_subtitle == "Android"
+        let sc2 = ui.Scene.open<GuiMsg>(512, 960.0, 640.0)
+        let _ = sc2.step_with(s2, mut shell, text, |s, mut v| draw_gui(s, mut v))
+        assert sc2.a11y_count() > base_single_a11y
+
+        // 6. Stopped emulator hides Take over and refuses .ToggleHold cleanly.
+        let s_stop = new_gui_state(cradle_core.default_config(), make_ux_list([ux_stopped_avd_target()]), Vec.new<str>(), true)
+        on_gui_msg(mut s_stop, .ToggleHold, mut cmds)
+        assert s_stop.pending_op == .None
+        assert s_stop.active_holds.is_empty()
+        on_gui_msg(mut s_stop, .ToggleSettings, mut cmds)
+        assert !s_stop.settings_open
+    }
+}
+
+test "agent activity presence, 60s expiry, hold minute countdown refresh, and live mirror auto-renewal" {
+    let st = std.sync.Shared.new_mutex(FakeUxGuiState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { FakeUxGuiRunner(st) } {
+        let s = new_gui_state(cradle_core.default_config(), make_ux_list([ux_phone_target("SERACT1", "Pixel 9")]), Vec.new<str>(), false)
+        let t = s.all_targets[0]
+
+        // Record MCP activity 4 s ago -> active row + inspector labels + virtual display line.
+        cradle_providers.record_agent_activity("Claude Code", t, "act")
+        std.sync.Shared.with_mutex(st, |mut x| { x.wall_ms += 4_000u64 })
+        s.virtual_displays.insert(cradle_core.canonical_hold_key(t), parse_virtual_displays_raw_array(r#"[{"display_id":3,"width":1080,"height":1920}]"#))
+        assert refresh_gui_holds_and_activity_if_changed(mut s)
+        let vm = s.view_cache.devices_vm[0]
+        assert vm.is_agent_active
+        assert vm.agent_row_label == "Claude Code acting"
+        assert vm.agent_inspector_line == "Claude Code · tapped 4 s ago"
+        assert vm.agent_display_line == "1 agent display · 1080 × 1920"
+
+        // Advance past 60 s -> agent presence expires.
+        std.sync.Shared.with_mutex(st, |mut x| { x.wall_ms += 60_000u64 })
+        assert refresh_gui_holds_and_activity_if_changed(mut s)
+        assert !s.view_cache.devices_vm[0].is_agent_active
+        assert s.view_cache.devices_vm[0].agent_row_label.is_empty()
+
+        // Hold countdown refreshes on minute change and skips same-minute rebuild.
+        assert cradle_providers.take_over_target(t, "gui", 0u32, 1800u64, "test").is_ok()
+        assert refresh_gui_holds_if_changed(mut s)
+        assert s.view_cache.devices_vm[0].hold_inspector_line == "You have control · 30 min left"
+        std.sync.Shared.with_mutex(st, |mut x| { x.wall_ms += 10_000u64 })
+        assert !refresh_gui_holds_if_changed(mut s)
+        std.sync.Shared.with_mutex(st, |mut x| { x.wall_ms += 55_000u64 })
+        assert refresh_gui_holds_if_changed(mut s)
+        assert s.view_cache.devices_vm[0].hold_inspector_line == "You have control · 29 min left"
+
+        // With 10 min left and NOT live -> does NOT auto-renew.
+        std.sync.Shared.with_mutex(st, |mut x| { x.wall_ms += 1_140_000u64 })
+        assert refresh_gui_holds_and_activity_if_changed(mut s)
+        assert s.view_cache.devices_vm[0].hold_inspector_line == "You have control · 10 min left"
+
+        // Once live -> auto-renews detached hold back to 30 min left!
+        s.live_serials.push("SERACT1")
+        rebuild_device_vms(mut s)
+        assert s.view_cache.devices_vm[0].is_live
+        assert refresh_gui_holds_and_activity_if_changed(mut s)
+        assert s.active_holds[0].pid == 0u32
+        assert s.view_cache.devices_vm[0].hold_inspector_line == "You have control · 30 min left"
+    }
+}
+
+test "Device settings Ctrl . panel keyboard navigation, emulator-only Network, reset, and FakeRunner dispatch" {
+    let st = std.sync.Shared.new_mutex(FakeUxGuiState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { FakeUxGuiRunner(st) } {
+        let s = new_gui_state(
+            cradle_core.default_config(),
+            make_ux_list([ux_phone_target("PH01", "Pixel 9"), ux_emu_target(), ux_ios_target()]),
+            Vec.new<str>(),
+            false,
+        )
+        let cmds = ui.Cmds.new<GuiMsg>()
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let scene = ui.Scene.open<GuiMsg>(512, 960.0, 640.0)
+
+        // Select physical Android phone -> Ctrl . opens panel (4 rows, no Network).
+        on_gui_msg(mut s, .SelectDevice { id: s.devices[0].id.clone() }, mut cmds)
+        on_gui_msg(mut s, .ToggleSettings, mut cmds)
+        assert s.settings_open
+        let .Some(phone_t) = selected_active_target(s) else { assert false; return () }
+        assert settings_row_count(is_emulator_target(phone_t)) == 4u64
+        let _ = scene.step_with(s, mut shell, text, |st0, mut v| draw_gui(st0, mut v))
+
+        // Down arrow moves settings focus (NOT selected device!).
+        let phone_id = s.selected_id.clone()
+        on_gui_msg(mut s, .MoveSelection { delta: 1 }, mut cmds)
+        assert s.selected_id == phone_id
+        assert s.settings.focus_row == 1u64
+        on_gui_msg(mut s, .MoveSelection { delta: -1 }, mut cmds)
+        assert s.settings.focus_row == 0u64
+
+        // Right arrow cycles Theme Auto -> Dark and dispatches device_control.
+        on_gui_msg(mut s, .SettingsStepValue { delta: 1 }, mut cmds)
+        assert s.pending_op == .ApplySetting
+        execute_pending(mut s)
+        assert current_device_settings(s, phone_id).theme_idx == 1u64
+        assert s.action_note == "Theme: Dark"
+
+        // Failure does NOT advance displayed setting and reports action_error.
+        std.sync.Shared.with_mutex(st, |mut x| { x.fail_next_control = true })
+        on_gui_msg(mut s, .SettingsStepValue { delta: 1 }, mut cmds)
+        execute_pending(mut s)
+        assert current_device_settings(s, phone_id).theme_idx == 1u64
+        assert s.action_error.contains("control rejected")
+
+        // Left arrow cycles Theme back Dark -> Auto.
+        on_gui_msg(mut s, .SettingsStepValue { delta: -1 }, mut cmds)
+        execute_pending(mut s)
+        assert current_device_settings(s, phone_id).theme_idx == 0u64
+
+        // Esc closes settings_open without clearing search query.
+        s.query = "Pixel"
+        on_gui_msg(mut s, .EscapePressed, mut cmds)
+        assert !s.settings_open
+        assert s.query == "Pixel"
+        s.query = ""
+
+        // Select emulator -> Ctrl . shows 5 rows including Network.
+        let emu_idx = 1u64
+        on_gui_msg(mut s, .SelectDevice { id: s.devices[emu_idx].id.clone() }, mut cmds)
+        on_gui_msg(mut s, .ToggleSettings, mut cmds)
+        assert s.settings_open
+        let emu_id = s.selected_id.clone()
+        let .Some(emu_t) = selected_active_target(s) else { assert false; return () }
+        assert is_emulator_target(emu_t)
+        assert settings_row_count(true) == 5u64
+
+        // Enter cycles Text size (row 1): 1.0× -> 1.15×; Stay awake (row 2): Off -> On; Network (row 3): Full -> LTE.
+        on_gui_msg(mut s, .MoveSelection { delta: 1 }, mut cmds)
+        on_gui_msg(mut s, .TriggerPrimary, mut cmds)
+        execute_pending(mut s)
+        assert current_device_settings(s, emu_id).font_idx == 2u64
+
+        on_gui_msg(mut s, .MoveSelection { delta: 1 }, mut cmds)
+        on_gui_msg(mut s, .TriggerPrimary, mut cmds)
+        execute_pending(mut s)
+        assert current_device_settings(s, emu_id).stay_awake
+
+        on_gui_msg(mut s, .MoveSelection { delta: 1 }, mut cmds)
+        on_gui_msg(mut s, .TriggerPrimary, mut cmds)
+        execute_pending(mut s)
+        assert current_device_settings(s, emu_id).network_idx == 1u64
+
+        // Row 4 is Reset changes -> resets only the 3 modified emulator settings!
+        on_gui_msg(mut s, .MoveSelection { delta: 1 }, mut cmds)
+        assert s.settings.focus_row == 4u64
+        on_gui_msg(mut s, .TriggerPrimary, mut cmds)
+        assert s.pending_control_ops.len() == 3u64
+        execute_pending(mut s)
+        let reset_vals = current_device_settings(s, emu_id)
+        assert reset_vals.font_idx == 1u64
+        assert !reset_vals.stay_awake
+        assert reset_vals.network_idx == 0u64
+
+        // Switching to iOS closes settings_open and refuses re-opening.
+        on_gui_msg(mut s, .SelectDevice { id: s.devices[2].id.clone() }, mut cmds)
+        assert !s.settings_open
+        on_gui_msg(mut s, .ToggleSettings, mut cmds)
+        assert !s.settings_open
+
+        let calls = std.sync.Shared.with_mutex(st, |x| x.control_calls.clone())
+        assert calls.len() == 9u64
+        assert calls[0].contains("control theme --mode dark")
+        assert calls[3].contains("control font_scale --scale 1.15")
+        assert calls[4].contains("control stay_awake --mode on")
+        assert calls[5].contains("control network --profile lte")
+        assert calls[6].contains("control font_scale --scale 1")
+        assert calls[7].contains("control stay_awake --mode off")
+        assert calls[8].contains("control network --profile full")
+    }
+}
