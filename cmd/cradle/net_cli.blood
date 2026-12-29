@@ -1,0 +1,401 @@
+namespace cradle
+
+priv fn collect_repeated_flag_values(args: [str], flag: str) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == flag {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for $flag")
+            }
+            out.push(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        let prefix = "$flag="
+        if a.starts_with(prefix) {
+            out.push(a[prefix.len()..a.len()].clone())
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn emit_describe_with_network(
+    desc: cradle_core.DescribeOutput,
+    t: cradle_core.Target,
+    as_json: bool,
+    no_sw_net: bool,
+) needs { cradle_providers.Runner, std.sys.Stdio } {
+    let net_opt = cradle_providers.probe_network_json_for_target(t, no_sw_net)
+    if as_json {
+        let base_json = std.json.encode(desc)
+        let out = match net_opt {
+            .Some(net_json) => cradle_core.merge_json_object_fields(base_json, "{\"network\":$net_json}")
+            .None => base_json,
+        }
+        write_line(out)
+    } else {
+        let dt = desc.target
+        write_line("name:         ${dt.name}")
+        write_line("serial:       ${dt.serial}")
+        if !dt.hardware_id.is_empty() {
+            write_line("hardware_id:  ${dt.hardware_id}")
+        }
+        write_line("platform:     ${dt.platform} (${dt.transport}, ${dt.location})")
+        write_line("state:        ${dt.state} (owner: ${dt.owner})")
+        write_line("model:        ${dt.model}")
+        write_line("capabilities: ${std.text.join(dt.capabilities, ", ")}")
+        if dt.limitations.len() > 0 {
+            write_line("limitations:  ${std.text.join(dt.limitations, "; ")}")
+        }
+        write_line("routes:       ${desc.routes.len()}")
+        let i: u64 = 0
+        while i < desc.routes.len() {
+            let r = desc.routes[i]
+            write_line("  ${r.direction}: ${r.remote} -> ${r.local}")
+            i += 1
+        }
+        if net_opt is .Some(net_json) {
+            write_line("network:      $net_json")
+        }
+    }
+}
+
+priv fn format_net_status_json(
+    socket_path: str,
+    status_opt: Option<cradle_core.SwNetStatusResponse>,
+    bindings: [cradle_core.SwNetBinding],
+    disabled: bool,
+    err_opt: Option<cradle_providers.SwNetCallError>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", true)
+        w.field_bool("disabled", disabled)
+        w.field_bool("available", status_opt.is_some())
+        if !socket_path.is_empty() {
+            w.field_str("socket_path", socket_path)
+        }
+        if status_opt is .Some(st) {
+            w.field_str("daemon_instance_id", st.daemon_instance_id)
+            w.field_u64("policy_rev", st.policy_rev)
+            w.field_u64("seq", st.seq)
+            w.field_array("profiles") { mut w =>
+                let i: u64 = 0u64
+                while i < st.profiles.len() {
+                    let p = st.profiles[i]
+                    w.object { mut w =>
+                        w.field_str("id", p.id)
+                        w.field_str("driver", p.driver)
+                        w.field_str("state", p.state)
+                        if !p.mode.is_empty() { w.field_str("mode", p.mode) }
+                    }
+                    i += 1u64
+                }
+            }
+            w.field_array("uplinks") { mut w =>
+                let i: u64 = 0u64
+                while i < st.uplinks.len() {
+                    let u = st.uplinks[i]
+                    w.object { mut w =>
+                        w.field_str("uplink_id", u.uplink_id)
+                        w.field_str("profile_id", u.profile_id)
+                        w.field_str("socket_path", u.socket_path)
+                    }
+                    i += 1u64
+                }
+            }
+            w.field_object("gateway") { mut w =>
+                w.field_bool("enabled", st.gateway.enabled)
+                w.field_str("state", st.gateway.state)
+                if !st.gateway.verification.is_empty() { w.field_str("verification", st.gateway.verification) }
+            }
+        } else if err_opt is .Some(e) {
+            w.field_str("reason", e.message)
+        }
+        w.field_array("bindings") { mut w =>
+            let i: u64 = 0u64
+            while i < bindings.len() {
+                try {
+                    w.raw(cradle_core.format_sw_net_binding_json(bindings[i]))?
+                } catch { std.json.Bad { .. } => () }
+                i += 1u64
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn cmd_net_status(no_sw_net: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let disabled = cradle_providers.is_sw_net_disabled(no_sw_net)
+    let bindings = cradle_providers.list_net_bindings()
+    if disabled {
+        if as_json {
+            write_line(format_net_status_json("", .None, bindings.view_of(), true, .None))
+        } else {
+            write_line("somewhere-net: disabled")
+        }
+        return 0
+    }
+    match cradle_providers.sw_net_get_status(false, cradle_core.SW_NET_ACTION_TIMEOUT_MS) {
+        .Ok((sock, st)) => {
+            if as_json {
+                write_line(format_net_status_json(sock, .Some(st), bindings.view_of(), false, .None))
+            } else {
+                write_line("somewhere-net: connected ($sock, policy_rev=${st.policy_rev})")
+                let connected = cradle_core.sw_net_connected_profile_ids(st)
+                write_line("profiles:      ${st.profiles.len()} (${connected.len()} connected)")
+                write_line("uplinks:       ${st.uplinks.len()}")
+                write_line("gateway:       enabled=${st.gateway.enabled} state=${st.gateway.state}")
+                write_line("bindings:      ${bindings.len()}")
+            }
+            0
+        }
+        .Err(e) => {
+            if as_json {
+                write_line(format_net_status_json("", .None, bindings.view_of(), false, .Some(e)))
+            } else {
+                write_line("somewhere-net: unavailable (${e.message})")
+                if !bindings.is_empty() {
+                    write_line("bindings:      ${bindings.len()}")
+                }
+            }
+            0
+        }
+    }
+}
+
+priv fn cmd_net_verify(args: [str], no_sw_net: bool, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let skip: Vec<str> = ["--profile", "--peer", "--route"]
+    let pos = positional_args(args, skip.view_of())
+    if pos.len() < 2 {
+        emit_error("InvalidArgs", "usage: cradle net verify <host> [--profile ID] [--no-sw-net] [--json]", as_json)
+        return 2
+    }
+    let host = pos[1]
+    let expected_profile = match flag_value_strict(args, "--profile") {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => ""
+        .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+    }
+    match cradle_providers.sw_net_dns_resolve(host, expected_profile, no_sw_net, cradle_core.SW_NET_ACTION_TIMEOUT_MS) {
+        .Ok(ans) => {
+            let matched = expected_profile.is_empty() || ans.profile_id == expected_profile
+            if as_json {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_bool("ok", matched)
+                    w.field_str("host", host)
+                    w.field_str("canonical_qname", ans.canonical_qname)
+                    w.field_str("profile_id", ans.profile_id)
+                    if !expected_profile.is_empty() {
+                        w.field_str("expected_profile", expected_profile)
+                        w.field_bool("matched_profile", matched)
+                    }
+                    w.field_str("rcode", ans.rcode)
+                    w.field_str("synthetic_ip", ans.synthetic_ip)
+                    w.field_array("addrs") { mut w =>
+                        let i: u64 = 0u64
+                        while i < ans.addrs.len() { w.str(ans.addrs[i]); i += 1u64 }
+                    }
+                }
+                write_line(w.finish())
+            } else {
+                let status = if matched { "ok" } else { "mismatch" }
+                write_line("[$status] ${ans.canonical_qname} profile=${ans.profile_id} rcode=${ans.rcode} addrs=${std.text.join(ans.addrs, ",")} synthetic=${ans.synthetic_ip}")
+            }
+            if matched { 0 } else { 1 }
+        }
+        .Err(e) => {
+            emit_error(e.kind, e.message, as_json)
+            1
+        }
+    }
+}
+
+priv fn cmd_net_attach(
+    cfg: cradle_core.CradleConfig,
+    args: [str],
+    route_filter: str,
+    force: bool,
+    dry_run: bool,
+    no_sw_net: bool,
+    no_mux: bool,
+    as_json: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let skip: Vec<str> = ["--peer", "--route", "--profile", "--allow-host", "--allow-cidr", "--port", "--ttl-sec"]
+    let pos = positional_args(args, skip.view_of())
+    if pos.len() < 2 {
+        emit_error("InvalidArgs", "usage: cradle net attach <target> --profile ID (--allow-host HOST | --allow-cidr CIDR) ... [--port N] [--ttl-sec N] [--no-proxy] [--route R] [--peer HOST] [--force] [--dry-run] [--json]", as_json)
+        return 2
+    }
+    let profile_id = match flag_value_strict(args, "--profile") {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => { emit_error("InvalidArgs", "missing required flag --profile ID", as_json); return 2 }
+        .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+    }
+    let allow_hosts = match collect_repeated_flag_values(args, "--allow-host") {
+        .Ok(v) => v
+        .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+    }
+    let allow_cidrs = match collect_repeated_flag_values(args, "--allow-cidr") {
+        .Ok(v) => v
+        .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+    }
+    let (device_port, _) = match parse_u32_flag(args, "--port", cradle_core.SW_NET_DEFAULT_DEVICE_PORT, 1u64, 65535u64) {
+        .Ok(p) => p
+        .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+    }
+    let ttl_sec: u64 = match flag_value_strict(args, "--ttl-sec") {
+        .Ok(.None) => cradle_core.SW_NET_DEFAULT_TTL_SEC
+        .Ok(.Some(raw)) => {
+            let parsed: Option<u64> = try { std.num.parse_u64(raw)? }
+            let .Some(v) = parsed else { emit_error("InvalidArgs", "invalid --ttl-sec '$raw'", as_json); return 2 }
+            if v == 0u64 || v > cradle_core.SW_NET_MAX_TTL_SEC {
+                emit_error("InvalidArgs", "--ttl-sec must be in 1..=${cradle_core.SW_NET_MAX_TTL_SEC}", as_json)
+                return 2
+            }
+            v
+        }
+        .Err(msg) => { emit_error("InvalidArgs", msg, as_json); return 2 }
+    }
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[1], route_filter, no_mux)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    let opts = cradle_providers.SwNetAttachOptions {
+        profile_id,
+        allow_hosts,
+        allow_cidrs,
+        device_port,
+        ttl_sec,
+        no_proxy: has_flag(args, "--no-proxy"),
+        force,
+        dry_run,
+        no_sw_net,
+    }
+    match cradle_providers.attach_device_uplink(t, opts) {
+        .Ok(res) => {
+            if as_json {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_bool("ok", true)
+                    w.field_bool("dry_run", res.dry_run)
+                    w.field_str("target", t.name)
+                    try {
+                        w.field_raw("binding", cradle_core.format_sw_net_binding_json(res.binding))?
+                    } catch { std.json.Bad { .. } => () }
+                    if !res.planned_actions.is_empty() {
+                        w.field_array("planned_actions") { mut w =>
+                            let i: u64 = 0u64
+                            while i < res.planned_actions.len() { w.str(res.planned_actions[i]); i += 1u64 }
+                        }
+                    }
+                    if !res.warning.is_empty() { w.field_str("warning", res.warning) }
+                }
+                write_line(w.finish())
+            } else if res.dry_run {
+                write_line("dry run: would attach uplink on ${t.name}:")
+                let i: u64 = 0u64
+                while i < res.planned_actions.len() { write_line("  ${res.planned_actions[i]}"); i += 1u64 }
+            } else {
+                write_line("attached uplink ${res.binding.uplink_id} (${res.binding.profile_id}) on ${t.name} port ${res.binding.device_port}")
+            }
+            0
+        }
+        .Err(e) => {
+            emit_error(e.kind, e.message, as_json)
+            1
+        }
+    }
+}
+
+priv fn cmd_net_detach(
+    cfg: cradle_core.CradleConfig,
+    args: [str],
+    route_filter: str,
+    force: bool,
+    dry_run: bool,
+    no_sw_net: bool,
+    no_mux: bool,
+    as_json: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let skip: Vec<str> = ["--peer", "--route"]
+    let pos = positional_args(args, skip.view_of())
+    if pos.len() < 2 {
+        emit_error("InvalidArgs", "usage: cradle net detach <target> [--route R] [--peer HOST] [--force] [--dry-run] [--json]", as_json)
+        return 2
+    }
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[1], route_filter, no_mux)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    match cradle_providers.detach_device_uplink(t, cradle_providers.SwNetDetachOptions { force, dry_run, no_sw_net }) {
+        .Ok(res) => {
+            if as_json {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_bool("ok", true)
+                    w.field_bool("dry_run", res.dry_run)
+                    w.field_bool("detached", res.detached)
+                    w.field_str("target", t.name)
+                    if !res.uplink_id.is_empty() { w.field_str("uplink_id", res.uplink_id) }
+                    w.field_bool("uplink_already_revoked", res.uplink_already_revoked)
+                    w.field_bool("proxy_restored", res.proxy_restored)
+                    if !res.warning.is_empty() { w.field_str("warning", res.warning) }
+                    if !res.planned_actions.is_empty() {
+                        w.field_array("planned_actions") { mut w =>
+                            let i: u64 = 0u64
+                            while i < res.planned_actions.len() { w.str(res.planned_actions[i]); i += 1u64 }
+                        }
+                    }
+                }
+                write_line(w.finish())
+            } else if res.dry_run {
+                write_line("dry run: would detach uplink ${res.uplink_id} on ${t.name}:")
+                let i: u64 = 0u64
+                while i < res.planned_actions.len() { write_line("  ${res.planned_actions[i]}"); i += 1u64 }
+            } else if res.detached {
+                write_line("detached uplink ${res.uplink_id} from ${t.name}")
+            } else {
+                write_line("no active uplink binding on ${t.name}")
+            }
+            0
+        }
+        .Err(e) => {
+            emit_error(e.kind, e.message, as_json)
+            1
+        }
+    }
+}
+
+priv fn cmd_net(
+    cfg: cradle_core.CradleConfig,
+    args: [str],
+    route_filter: str,
+    force: bool,
+    dry_run: bool,
+    no_sw_net: bool,
+    no_mux: bool,
+    as_json: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let skip: Vec<str> = ["--peer", "--route", "--profile", "--allow-host", "--allow-cidr", "--port", "--ttl-sec"]
+    let pos = positional_args(args, skip.view_of())
+    let sub = if pos.is_empty() { "status" } else { pos[0] }
+    if sub == "status" {
+        return cmd_net_status(no_sw_net, as_json)
+    }
+    if sub == "verify" {
+        return cmd_net_verify(args, no_sw_net, as_json)
+    }
+    if sub == "attach" {
+        return cmd_net_attach(cfg, args, route_filter, force, dry_run, no_sw_net, no_mux, as_json)
+    }
+    if sub == "detach" {
+        return cmd_net_detach(cfg, args, route_filter, force, dry_run, no_sw_net, no_mux, as_json)
+    }
+    emit_error("InvalidArgs", "usage: cradle net <status|verify|attach|detach> [options]", as_json)
+    2
+}

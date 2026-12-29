@@ -339,7 +339,12 @@ priv fn parse_bundle_witness_flags(args: [str]) -> Result<cradle_core.WitnessMet
         .Ok(.None) => ""
         .Err(msg) => return .Err(msg),
     }
-    let w = cradle_core.WitnessMetadata { backend_ref, route_ref, apk_sha256, boot_id }
+    let expected_host = match flag_value_strict(args, "--expected-host") {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => ""
+        .Err(msg) => return .Err(msg),
+    }
+    let w = cradle_core.WitnessMetadata { backend_ref, route_ref, apk_sha256, boot_id, expected_host }
     cradle_core.validate_witness_metadata(w)?
     .Ok(w)
 }
