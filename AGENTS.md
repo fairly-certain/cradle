@@ -27,8 +27,10 @@
   - `cradle list --json` returns `{ "devices": [...], "targets": [...], "warnings": [...] }`. Use `devices[]` for deduplicated one-row-per-phone views and `routes[]` to inspect available transports.
   - Pass `--route usb|wifi|local|<peer>` to select a specific transport on a multi-route device.
   - Pass `--dry-run --json` before mutating actions to inspect the exact argv Cradle will run.
-- Failed `--json` calls emit `{"ok":false,"error_kind":"...","message":"..."}` on stdout and exit non-zero (`NotFound`, `Ambiguous`, `BusyOwner`, `RouteConflict`, `Unsupported`, `NotInstalled`, `TimedOut`, `CommandFailed`, `ExecFailed`, `InvalidArgs`).
-- Never pass `--force` to override `BusyOwner` or `RouteConflict` without user approval.
+- Failed `--json` calls emit `{"ok":false,"error_kind":"...","message":"..."}` on stdout and exit non-zero (`NotFound`, `Ambiguous`, `BusyOwner`, `HumanHoldActive`, `RouteConflict`, `Unsupported`, `NotInstalled`, `TimedOut`, `CommandFailed`, `ExecFailed`, `InvalidArgs`).
+- Mutating CLI commands (`tap`, `swipe`, `type`, `key`, `open`, `launch`, `act`, `batch`, `replay`, `debug`, mutating `control`, mutating `display`) enforce active human holds (`HumanHoldActive`) unless `--force` is passed.
+- **MCP agent loop (`cradle mcp`):** 21 consolidated annotated tools (`act` defaults to `observe: true`, `wait_for` includes `idle`/`change`, Android `ui_tree` defaults to `compact: true` with `previous_tag`, plus `device_control`, `virtual_display` with `<slug>+d<N>` targets, and `capture_trace`). Unlisted aliases `act_and_observe`, `wait_idle`, and `wait_change` stay accepted. Standalone read-only servers omit always-mutating tools from `tools/list`. MCP schemas omit `force`; mutating `fleet_run` replays require `--allow-control` plus explicit `sessions` pins from `preflight: true`.
+- Never pass `--force` to override `BusyOwner`, `HumanHoldActive`, or `RouteConflict` without user approval.
 - Never commit private device serials, client names, or personal config values into tests or docs.
 
 ## Managed Custody Mode (`swd`)

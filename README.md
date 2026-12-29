@@ -26,7 +26,7 @@ Cradle replaces brittle `adb`, `emulator`, and `simctl` shell aliases with one k
 
 - **One phone, one row.** Deduplicates USB, wireless mDNS (`_adb-tls-connect._tcp`), TCP/IP (`ip:port`), and SSH-peer routes for the same physical hardware via canonical serial extraction and `ro.serialno` verification. Switch transports in the inspector or with `--route usb|wifi|local|<peer>`.
 - **Single-instance Hydraulics mirroring.** Launching `cradle mirror` on a device that is already mirrored queries [Hydraulics](https://github.com/fairly-certain/hydraulics) session IPC v2 and raises the existing window instead of opening duplicates. Peer-hosted Android devices route directly through `hydraulics --peer`, and `cradle-gui` receives push-driven live session telemetry.
-- **Native MCP server (`cradle mcp`).** Zero-dependency JSON-RPC 2.0 / MCP stdio server exposing 10 typed, owner-guard-enforced tools (`list_devices`, `device_info`, `ui_tree`, `screenshot`, `tap`, `swipe`, `type_text`, `press_key`, `open_url`, `launch_app`). Runs read-only by default (opt into mutations with `--allow-control`) and connects through `hydraulics-mux` for millisecond local and SSH-peer responses.
+- **Native MCP server (`cradle mcp`).** Zero-dependency JSON-RPC 2.0 / MCP stdio server exposing 21 typed, annotated, hold- and session-guard-enforced tools (`list_devices`, `device_info`, `ui_tree`, `screenshot`, `act`, `tap`, `swipe`, `type_text`, `press_key`, `open_url`, `launch_app`, `wait_for`, `run_batch`, `get_logs`, `app_state`, `bundle_failure`, `replay_flow`, `fleet_run`, `device_control`, `virtual_display`, `capture_trace`). Runs read-only by default (omitting always-mutating tools from `tools/list`; opt into mutations with `--allow-control`). Emits standalone `initialize` `instructions`, defaults Android `ui_tree` to `compact: true` with `previous_tag`, folds settle/observe into `act` (`observe: true` default), supports `<slug>+d<N>` virtual display targets, and connects through `hydraulics-mux` for millisecond local and SSH-peer responses. Unlisted aliases (`act_and_observe`, `wait_idle`, `wait_change`) remain accepted for backwards compatibility.
 - **Fast agent CLI and device RPCs.** Inspect UI accessibility hierarchies (`cradle ui`), capture PNG/JPEG/WebP or cropped/resized screenshots (`cradle shot`), inject taps, swipes, text, and keys (`tap`, `swipe`, `type`, `key`), open URLs, and launch apps (`launch`). Every command supports `--json`, `--dry-run`, structured JSON errors (`NotFound`, `Ambiguous`, `BusyOwner`, `RouteConflict`, `Unsupported`), busy-owner and port-conflict guards, and `cradle doctor --json` (including Hydraulics daemon and mux health).
 - **Built-in QR wireless pairing.** Zero-dependency ISO/IEC 18004 QR generator (`cradle pair` in the terminal or **Pair phone** in `cradle-gui`). Scan from Android **Developer options -> Wireless debugging -> Pair device with QR code** to pair and auto-connect.
 - **Native GPU desktop app.** Monochrome dark UI built on Blood `pkg/ui` (Metal + AppKit on macOS, Wayland/X11 + `wgpu-native` Vulkan on Linux) with GPU vector icons, spring selection highlight, morphing device portrait, inline deep-link opener, bottom logs drawer, and background discovery on startup.
@@ -56,9 +56,18 @@ cradle list --peer mac --json
 # Capture a hardware-scaled WebP or cropped JPEG screenshot
 cradle shot pixel --format webp --max-size 1024 --out screen.webp --json
 
-# Dump UI hierarchy and preview a guarded tap before executing
-cradle ui pixel --json
-cradle tap pixel 540 1200 --dry-run --json
+# Dump compact UI hierarchy (@eN refs + snapshot tag) and act with if_tag
+cradle ui pixel --compact --json
+cradle act pixel tap --ref @e1 --dry-run --json
+
+# Environment controls, virtual displays, Perfetto traces, and human holds
+cradle control pixel list --json
+cradle control pixel theme --mode dark --json
+cradle display pixel create --width 1080 --height 1920 --dpi 420 --json
+cradle trace pixel --out /tmp/ui.perfetto-trace --preset ui --duration-ms 5000 --json
+cradle takeover pixel --ttl-sec 1800 --json
+cradle holds --json
+cradle handback pixel --json
 ```
 
 When any `--json` command fails, Cradle exits non-zero and writes a structured error envelope to stdout:
@@ -113,12 +122,21 @@ cradle debug <device> [--force] [--dry-run] [--json]
 cradle logs <device> [--lines 100] [--app FILTER] [--follow]
 cradle shot <device> [--out PATH] [--format png|jpeg|webp] [--max-size N] [--crop X,Y,W,H] [--to-shelf] [--json]
 cradle mcp [--peer HOST ...] [--allow-control] [--no-mux] [--shot-dir DIR]
-cradle ui <device> [--route R] [--peer HOST] [--json]
+cradle ui <device> [--compact] [--diff FILE] [--route R] [--peer HOST] [--no-mux] [--json]
+cradle act <device> <tap|long-press|fill|scroll-to> [selector flags...] [--force] [--dry-run] [--json]
+cradle wait <device> <for|idle|change> [--timeout-ms N] [--quiet-ms N] [selector flags...] [--json]
+cradle batch <device> (--file PATH | --steps JSON) [--capture-on-error] [--timeout-ms N] [--force] [--dry-run] [--json]
 cradle tap <device> <x> <y> [--force] [--dry-run] [--json]
 cradle swipe <device> <x1> <y1> <x2> <y2> [duration_ms] [--force] [--dry-run] [--json]
 cradle type <device> <text> [--force] [--dry-run] [--json]
 cradle key <device> <key> [--force] [--dry-run] [--json]
 cradle launch <device> <package> [--force-stop] [--force] [--dry-run] [--json]
+cradle control <device> <action> [flags] [--force] [--dry-run] [--no-mux] [--json]
+cradle display <device> <create|list|destroy> [--width W] [--height H] [--dpi D] [--ttl-ms MS] [--lease-id ID | --display-id N] [--owner S] [--force] [--no-mux] [--json]
+cradle trace <device> --out PATH [--preset ui|full] [--duration-ms MS] [--buffer-kb KB] [--no-mux] [--json]
+cradle takeover <device> [--ttl-sec N] [--reason S] [--route R] [--peer HOST] [--json]
+cradle handback <device> [--route R] [--peer HOST] [--json]
+cradle holds [--json]
 ```
 
 ## Desktop shortcuts (`cradle-gui`)
