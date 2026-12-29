@@ -41,7 +41,7 @@ priv fn p3_expected_required_keys(tool_name: str) -> Vec<str> {
     if tool_name == "press_key" { return ["target", "key"] }
     if tool_name == "open_url" { return ["target", "url"] }
     if tool_name == "launch_app" { return ["target", "package"] }
-    if tool_name == "act" { return ["target", "action"] }
+    if tool_name == "act" || tool_name == "device_control" || tool_name == "virtual_display" { return ["target", "action"] }
     if tool_name == "run_batch" { return ["target", "steps"] }
     if tool_name == "fleet_run" { return ["op"] }
     ["target"]
@@ -137,7 +137,7 @@ test "phase3 std.JsonSchema emits complete Draft 2020-12 schemas for all 21 MCP 
             assert props_c.get_field("desc")?.is_some()
             assert props_c.get_field("class")?.is_some()
         } else if name == "wait_for" {
-            let conds: Vec<str> = ["present", "gone", "enabled", "focused"]
+            let conds: Vec<str> = ["present", "gone", "enabled", "focused", "idle", "change"]
             p3_assert_prop_enum(props_c, "condition", conds.view_of())?
             assert props_c.get_field("enabled")?.is_none()
             let ref_prop = props_c.field("ref")?

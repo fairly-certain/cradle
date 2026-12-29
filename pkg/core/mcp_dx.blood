@@ -1,0 +1,296 @@
+namespace cradle_core
+
+/// Default MCP client identity recorded in `agent-activity.json` when `initialize` omits `clientInfo.name`.
+pub const DEFAULT_MCP_CLIENT_NAME: str = "mcp-agent"
+
+/// Single-line standalone MCP `initialize` `instructions` reflecting `--allow-control`.
+/// Kept strictly single-line because `sanitize_mcp_instruction_field` strips control bytes without inserting spaces.
+pub fn standalone_mcp_instructions(allow_control: bool) -> str {
+    let base = "Cradle drives Android phones and emulators, with fewer tools on iOS. Start with list_devices, then ui_tree for element refs and a tag, then act with ref and if_tag. act waits for the screen to settle and returns the new tree and tag, so continue from its reply instead of calling ui_tree again. Prefer act to tap. Use screenshot when the tree lacks what you need. If a reply says dispatched: true, the action was sent: observe, never repeat it. HumanHoldActive means a person is using the device: reading still works, but stop acting and tell them. Never bypass a hold with adb, hydraulics or the cradle CLI. Use device_control for theme, text size, permissions, locale, battery, GPS and network, and restore what you change. To work off the visible screen, call virtual_display and use the target it returns."
+    if allow_control {
+        "$base Control is enabled."
+    } else {
+        "$base This server is read-only. Ask the user to restart it with --allow-control to act."
+    }
+}
+
+/// Parses optional `params.clientInfo.name` on MCP `initialize`, sanitizing control characters
+/// and bounding length to 64 bytes. Returns `DEFAULT_MCP_CLIENT_NAME` when absent or blank.
+pub fn parse_initialize_client_name(params: std.json.Cursor) -> str {
+    let ci_opt: Option<std.json.Cursor> = match try params.get_field("clientInfo") {
+        .Ok(v) => v
+        .Err(_) => return DEFAULT_MCP_CLIENT_NAME,
+    }
+    let .Some(ci) = ci_opt else { return DEFAULT_MCP_CLIENT_NAME }
+    let kind_opt: Option<std.json.Kind> = try { ci.kind()? }
+    if kind_opt != .Some(.Object) {
+        return DEFAULT_MCP_CLIENT_NAME
+    }
+    let name_opt: Option<std.json.Cursor> = match try ci.get_field("name") {
+        .Ok(v) => v
+        .Err(_) => return DEFAULT_MCP_CLIENT_NAME,
+    }
+    let .Some(nc) = name_opt else { return DEFAULT_MCP_CLIENT_NAME }
+    let .Some(raw) = cursor_strict_str(nc) else { return DEFAULT_MCP_CLIENT_NAME }
+    let clean = sanitize_mcp_instruction_field(raw)
+    if clean.is_empty() {
+        return DEFAULT_MCP_CLIENT_NAME
+    }
+    if clean.len() > 64u64 {
+        clean[0..64u64].clone()
+    } else {
+        clean
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct McpToolAnnotations {
+    pub read_only_hint: bool
+    pub destructive_hint: bool
+    pub idempotent_hint: bool
+    pub open_world_hint: bool = false
+}
+
+/// Returns MCP tool annotations for every listed Cradle tool.
+pub fn mcp_tool_annotations(name: str) -> McpToolAnnotations {
+    if name == "list_devices"
+        || name == "device_info"
+        || name == "ui_tree"
+        || name == "screenshot"
+        || name == "wait_for"
+        || name == "wait_idle"
+        || name == "wait_change"
+        || name == "get_logs"
+        || name == "app_state"
+    {
+        return McpToolAnnotations {
+            read_only_hint: true,
+            destructive_hint: false,
+            idempotent_hint: true,
+        }
+    }
+    if name == "open_url" {
+        return McpToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: false,
+            open_world_hint: true,
+        }
+    }
+    if name == "device_control" {
+        return McpToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: true,
+        }
+    }
+    if name == "virtual_display" || name == "capture_trace" || name == "bundle_failure" {
+        return McpToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: false,
+            idempotent_hint: false,
+        }
+    }
+    McpToolAnnotations {
+        read_only_hint: false,
+        destructive_hint: true,
+        idempotent_hint: false,
+    }
+}
+
+/// Concise task-oriented tool description stating when to use each tool.
+pub fn mcp_tool_description(name: str) -> str {
+    match name {
+        "list_devices" => "List attached phones, emulators, and remote devices with their session IDs, hold state, and active virtual displays."
+        "device_info" => "Read hardware, OS, display, and available environment controls for one target."
+        "ui_tree" => "Read the visible UI hierarchy with element refs (@eN) and a snapshot tag. Defaults to compact mode on Android; pass previous_tag to skip unchanged trees."
+        "screenshot" => "Capture a screenshot when the UI tree lacks visual detail. Supports format, resize, crop, @eN annotation, node crop, and visual diff."
+        "act" => "Tap, long-press, fill or scroll to an element, then return the settled screen. Use this for almost every interaction."
+        "tap" => "Tap raw coordinates. Use only when the element is missing from ui_tree."
+        "swipe" => "Swipe between two coordinate points when scrolling a container with act is not enough."
+        "type_text" => "Type text into the currently focused field when you cannot target it with act fill."
+        "press_key" => "Press a hardware or navigation key such as HOME, BACK, or ENTER."
+        "open_url" => "Open a URL or deep link on the target device."
+        "launch_app" => "Launch an app by Android package name or iOS bundle ID, optionally force-stopping it first."
+        "wait_for" => "Wait until a selector/activity matches (present, gone, enabled, focused), the screen settles (idle), or the UI changes (change)."
+        "run_batch" => "Run a short sequence of 1..32 device steps in one call when individual round-trips are too slow."
+        "get_logs" => "Read bounded structured logs filtered by package, pid, tag, level, buffer, or time."
+        "app_state" => "Inspect foreground activity, screen state, battery, thermal status, gfxinfo frames, and active notifications."
+        "bundle_failure" => "Collect a private diagnostic bundle (info, UI tree, screenshot, logs, app state) inside the configured MCP root."
+        "replay_flow" => "Replay a version 1 semantic flow (1..64 steps). Mutating flows require --allow-control or dry_run: true."
+        "fleet_run" => "Run one operation concurrently across multiple ready Android targets. Use preflight: true first to inspect session pins for mutating replays."
+        "device_control" => "Read or change device settings: list, theme, font_scale, permission, clipboard, locale, stay_awake, battery, and emulator gps/network. Restore what you change."
+        "virtual_display" => "Create, list, or destroy an off-screen virtual display lease. Use the returned <slug>+d<N> target to work without disturbing the visible screen."
+        "capture_trace" => "Capture a bounded Perfetto trace slice (ui or full preset) to a file inside the configured MCP root."
+        _ => "Cradle device tool."
+    }
+}
+
+/// Returns true for tools that only mutate device state and should be omitted from read-only `tools/list`.
+pub fn is_always_mutating_mcp_tool_name(name: str) -> bool {
+    name == "act"
+        || name == "tap"
+        || name == "swipe"
+        || name == "type_text"
+        || name == "press_key"
+        || name == "open_url"
+        || name == "launch_app"
+        || name == "run_batch"
+}
+
+pub fn write_mcp_tool_annotations(mut w: std.json.Writer, ann: McpToolAnnotations) {
+    w.field_object("annotations") { mut w =>
+        w.field_bool("readOnlyHint", ann.read_only_hint)
+        w.field_bool("destructiveHint", ann.destructive_hint)
+        w.field_bool("idempotentHint", ann.idempotent_hint)
+        if ann.open_world_hint {
+            w.field_bool("openWorldHint", true)
+        }
+    }
+}
+
+pub fn write_mcp_tool_def_annotated(
+    mut w: std.json.Writer,
+    name: str,
+    schema: std.json.Value,
+) {
+    let desc = mcp_tool_description(name)
+    let ann = mcp_tool_annotations(name)
+    w.object { mut w =>
+        w.field_str("name", name)
+        w.field_str("description", desc)
+        w.field("inputSchema", schema)
+        write_mcp_tool_annotations(mut w, ann)
+    }
+}
+
+/// Formats standalone `tools/list` with annotations, task-oriented descriptions, consolidated tools,
+/// and read-only filtering when `allow_control` is false.
+pub fn format_mcp_tools_list_result_for(id: JsonRpcId, allow_control: bool) -> str {
+    let names = all_mcp_tool_names()
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        write_jsonrpc_id(mut w, id)
+        w.field_object("result") { mut w =>
+            w.field_array("tools") { mut w =>
+                let i: u64 = 0u64
+                while i < names.len() {
+                    let name = names[i]
+                    if !allow_control && is_always_mutating_mcp_tool_name(name) {
+                        i += 1u64
+                        continue
+                    }
+                    if mcp_tool_input_schema_value(name) is .Some(schema) {
+                        write_mcp_tool_def_annotated(mut w, name, schema)
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Returns `(retry, next_hint)` recovery metadata for structured MCP errors.
+pub fn mcp_error_recovery_hint(error_kind: str, dispatched: bool) -> (str, str) {
+    if dispatched {
+        return ("never", "Action was dispatched. Observe the screen with ui_tree or screenshot instead of repeating it.")
+    }
+    match error_kind {
+        "SnapshotChanged" => ("after_refresh", "Screen changed before acting. Use the attached fresh ui, tag, and snapshot_id to choose the next action.")
+        "SessionChanged" => ("after_refresh", "Call list_devices or ui_tree to read the current session ID before retrying.")
+        "IncompleteSnapshot" => ("after_wait", "Call wait_for with condition 'idle' or retry ui_tree briefly before acting.")
+        "HumanHoldActive" => ("after_human", "A person is using this device. Reading still works, but stop acting and tell them.")
+        "BusyOwner" => ("never", "Another owner currently holds this device. Do not retry or override it; tell the user.")
+        "ControlDisabled" => ("never", "Ask the user to restart cradle mcp with --allow-control to run mutating actions.")
+        "PolicyBlocked" | "TargetNotAuthorized" => ("never", "This session policy does not allow that action on this target.")
+        "NotFound" | "Ambiguous" => ("after_refresh", "Call list_devices to inspect exact target names and active virtual displays.")
+        "Unsupported" | "NotInstalled" => ("never", "This operation is not supported on this target or host setup.")
+        _ => ("after_refresh", "Inspect the error message and refresh device state before deciding whether to retry.")
+    }
+}
+
+/// Removes CLI-only `pass --force` override hints from MCP error messages so models do not ask for force flags.
+pub fn sanitize_mcp_error_message(error_kind: str, message: str) -> str {
+    let cleaned = message
+        .replace(" (pass --force to override)", "")
+        .replace(" (pass --force to overwrite)", "")
+    if error_kind == "BusyOwner" {
+        cleaned.replace("without --force", "")
+    } else {
+        cleaned
+    }
+}
+
+/// Formats an MCP JSON-RPC tool error with `dispatched`, `retry`, and `next` recovery fields.
+pub fn format_mcp_tool_error_with_recovery(
+    id: JsonRpcId,
+    error_kind: str,
+    message: str,
+    dispatched: bool = false,
+) -> str {
+    let clean_msg = sanitize_mcp_error_message(error_kind, message)
+    let (retry, next_hint) = mcp_error_recovery_hint(error_kind, dispatched)
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", false)
+        w.field_str("error_kind", error_kind)
+        w.field_str("message", clean_msg)
+        w.field_bool("dispatched", dispatched)
+        w.field_str("retry", retry)
+        w.field_str("next", next_hint)
+    }
+    format_mcp_tool_error_raw(id, w.finish())
+}
+
+/// Formats a `GuardErrorKind` JSON error enriched with recovery fields and optional fresh recorded UI snapshot.
+pub fn format_guard_error_json_with_recovery(
+    kind: GuardErrorKind,
+    message: str,
+    session: u64,
+    tag: str = "",
+    human_hold: bool = false,
+    hold_expires_ms: u64 = 0u64,
+    snapshot_id: str = "",
+    ui_json: str = "",
+) -> str {
+    let (retry, next_hint) = mcp_error_recovery_hint(kind.code(), false)
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", false)
+        w.field_str("error_kind", kind.code())
+        w.field_str("message", message)
+        w.field_bool("dispatched", false)
+        w.field_str("retry", retry)
+        w.field_str("next", next_hint)
+        if session > 0u64 {
+            w.field_u64("session", session)
+        }
+        if !tag.is_empty() {
+            w.field_str("tag", tag)
+        }
+        if !snapshot_id.is_empty() {
+            w.field_str("snapshot_id", snapshot_id)
+        }
+        if human_hold {
+            w.field_bool("human_hold", true)
+            if hold_expires_ms > 0u64 {
+                w.field_u64("hold_expires_ms", hold_expires_ms)
+            }
+        }
+        let ui_trim = ui_json.trim()
+        if !ui_trim.is_empty() && ui_trim != "null" {
+            if ui_trim.starts_with("{") && is_valid_json_object(ui_trim) {
+                try {
+                    w.field_raw("ui", ui_trim)?
+                } catch {
+                    std.json.Bad { .. } => w.field_str("ui", ui_trim),
+                }
+            } else {
+                w.field_str("ui", ui_trim)
+            }
+        }
+    }
+    w.finish()
+}

@@ -1,0 +1,669 @@
+namespace cradle_core
+
+pub const AGENT_ACTIVITY_STORE_VERSION: u32 = 1u32
+pub const AGENT_ACTIVITY_TTL_MS: u64 = 300_000u64
+pub const VDISPLAY_DEFAULT_WIDTH: u32 = 1080u32
+pub const VDISPLAY_DEFAULT_HEIGHT: u32 = 1920u32
+pub const VDISPLAY_DEFAULT_DPI: u32 = 420u32
+pub const VDISPLAY_MIN_DIM: u32 = 320u32
+pub const VDISPLAY_MAX_DIM: u32 = 2560u32
+pub const VDISPLAY_MIN_DPI: u32 = 120u32
+pub const VDISPLAY_MAX_DPI: u32 = 640u32
+pub const VDISPLAY_MAX_TTL_MS: u64 = 3_600_000u64
+pub const TRACE_DEFAULT_DURATION_MS: u64 = 5_000u64
+pub const TRACE_MIN_DURATION_MS: u64 = 500u64
+pub const TRACE_MAX_DURATION_MS: u64 = 60_000u64
+pub const TRACE_DEFAULT_BUFFER_KB: u64 = 8_192u64
+pub const TRACE_MIN_BUFFER_KB: u64 = 1_024u64
+pub const TRACE_MAX_BUFFER_KB: u64 = 32_768u64
+
+/// Parses `<base>+d<N>` virtual display targets (`N >= 1`, no leading zero).
+/// Returns `(raw, 0)` when no `+d` suffix is present; errors loudly on malformed suffixes.
+pub fn parse_virtual_display_target_checked(raw: str) -> Result<(str, u32), str> {
+    let found_pos: Option<u64> = .None
+    let i: u64 = 0u64
+    while i + 1u64 < raw.len() {
+        if raw.byte(i) == '+' && raw.byte(i + 1u64) == 'd' {
+            found_pos = .Some(i)
+        }
+        i += 1u64
+    }
+    let .Some(pos) = found_pos else {
+        return .Ok((raw.clone(), 0u32))
+    }
+    let base = raw[0..pos].clone()
+    let num_s = raw[pos + 2u64..raw.len()].clone()
+    if base.is_empty() || num_s.is_empty() || num_s.byte(0u64) == '0' {
+        return .Err("invalid virtual display target '$raw' (expected <target>+d<N> with N >= 1)")
+    }
+    let j: u64 = 0u64
+    while j < num_s.len() {
+        let b = num_s.byte(j)
+        if b < '0' || b > '9' {
+            return .Err("invalid virtual display target '$raw' (display id must be a positive integer)")
+        }
+        j += 1u64
+    }
+    let parsed: Option<u64> = try { std.num.parse_u64(num_s)? }
+    let .Some(n) = parsed else {
+        return .Err("invalid virtual display target '$raw' (display id out of range)")
+    }
+    if n == 0u64 || n > std.u32.MAX.to_u64() {
+        return .Err("invalid virtual display target '$raw' (display id must be in 1..=4294967295)")
+    }
+    .Ok((base, n.to_u32()))
+}
+
+pub fn parse_virtual_display_target(raw: str) -> (str, u32) {
+    match parse_virtual_display_target_checked(raw) {
+        .Ok(pair) => pair
+        .Err(_) => (raw.clone(), 0u32),
+    }
+}
+
+pub fn format_virtual_display_target(base_slug: str, display_id: u32) -> str {
+    if display_id == 0u32 {
+        base_slug.clone()
+    } else {
+        "$base_slug+d$display_id"
+    }
+}
+
+/// Computes the per-`(target_key, display_id)` FIFO lock key so agents on different
+/// virtual displays on the same phone do not block each other.
+pub fn target_display_lock_key(t: Target, display_id: u32) -> str {
+    let base = canonical_hold_key(t)
+    if display_id == 0u32 {
+        base
+    } else {
+        "$base+d$display_id"
+    }
+}
+
+/// Replaces `display_id` and injects non-empty `owner` / `previous_tag` / `if_tag` into a top-level
+/// JSON RPC object for `hydraulics-mux` v5 without dropping existing fields.
+pub fn inject_v5_rpc_fields(
+    body_json: str,
+    display_id: u32,
+    owner: str,
+    previous_tag: str = "",
+) -> str {
+    let trimmed = body_json.trim()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        return body_json.clone()
+    }
+    if display_id == 0u32 && owner.is_empty() && previous_tag.is_empty() {
+        return trimmed
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let k_opt: Option<std.json.Kind> = try { c.kind()? }
+    if k_opt != .Some(.Object) {
+        return trimmed
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 96u64)
+    out.push_byte('{')
+    let first = true
+    if display_id > 0u32 {
+        out.push_str("\"display_id\":$display_id")
+        first = false
+    }
+    if !owner.is_empty() {
+        if !first { out.push_byte(',') }
+        out.push_str("\"owner\":")
+        std.json.push_str_with(mut out, owner, std.json.PutStrOptions {})
+        first = false
+    }
+    if !previous_tag.is_empty() {
+        if !first { out.push_byte(',') }
+        out.push_str("\"previous_tag\":")
+        std.json.push_str_with(mut out, previous_tag, std.json.PutStrOptions {})
+        first = false
+    }
+    loop {
+        let f_opt: Option<std.json.Field> = match try c.next_field() {
+            .Ok(v) => v
+            .Err(_) => return trimmed,
+        }
+        let .Some(f) = f_opt else { break }
+        let key: str = match try f.key_str() {
+            .Ok(k) => k
+            .Err(_) => return trimmed,
+        }
+        let skip = (key == "display_id" && display_id > 0u32)
+            || (key == "owner" && !owner.is_empty())
+            || (key == "previous_tag" && !previous_tag.is_empty())
+        if skip {
+            if (try f.value.skip_value()) is .Err(_) {
+                return trimmed
+            }
+            continue
+        }
+        let raw_opt: Option<[u8]> = try { f.value.raw()? }
+        let .Some(raw_val) = raw_opt else { return trimmed }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str_with(mut out, key, std.json.PutStrOptions {})
+        out.push_byte(':')
+        out.push_bytes(raw_val)
+        if (try f.value.skip_value()) is .Err(_) {
+            return trimmed
+        }
+    }
+    out.push_byte('}')
+    out.to_str() ?? trimmed
+}
+
+/// Parameters for building a Hydraulics v5 UI tree RPC body.
+@derive(Eq, Show)
+pub struct UiTreeV5BodyArgs {
+    pub compact: bool = true
+    pub display_id: u32 = 0u32
+    pub previous_tag: str = ""
+    pub peek: bool = false
+}
+
+/// Validates a Hydraulics v5 UI tree request body with optional `compact`, `display_id`, `previous_tag`, and `peek`.
+pub fn build_mux_ui_tree_v5_body(args: UiTreeV5BodyArgs) -> str {
+    let w = std.json.Writer.with_capacity(192u64)
+    w.begin_object()
+    w.field_u64("display_id", args.display_id.to_u64())
+    w.field_u64("max_depth", MUX_DEFAULT_UI_MAX_DEPTH.to_u64())
+    w.field_u64("max_nodes", MUX_DEFAULT_UI_MAX_NODES.to_u64())
+    w.field_bool("include_invisible", false)
+    if args.compact {
+        w.field_bool("compact", true)
+    }
+    if args.peek {
+        w.field_bool("peek", true)
+    }
+    if !args.previous_tag.is_empty() {
+        w.field_str("previous_tag", args.previous_tag)
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Device Control (Hydraulics v5 `control`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct DeviceControlOptions {
+    pub action: str = ""
+    pub mode: str = ""
+    pub has_scale: bool = false
+    pub scale: f64 = 1.0
+    pub op: str = ""
+    pub package_name: str = ""
+    pub permission: str = ""
+    pub has_text: bool = false
+    pub text: str = ""
+    pub tag: str = ""
+    pub has_enabled: bool = false
+    pub enabled: bool = false
+    pub has_level: bool = false
+    pub level: u32 = 0u32
+    pub has_ac: bool = false
+    pub ac: bool = false
+    pub has_usb: bool = false
+    pub usb: bool = false
+    pub reset: bool = false
+    pub has_latitude: bool = false
+    pub latitude: f64 = 0.0
+    pub has_longitude: bool = false
+    pub longitude: f64 = 0.0
+    pub has_altitude: bool = false
+    pub altitude: f64 = 0.0
+    pub profile: str = ""
+    pub dry_run: bool = false
+    pub force: bool = false
+    pub no_mux: bool = false
+}
+
+pub fn is_readonly_device_control(options: DeviceControlOptions) -> bool {
+    options.action == "list" || (options.action == "clipboard" && options.op == "get")
+}
+
+pub fn normalize_control_action(raw: str) -> str {
+    match raw {
+        "font-scale" => "font_scale"
+        "stay-awake" => "stay_awake"
+        _ => raw.clone()
+    }
+}
+
+priv fn is_finite_in_range(v: f64, lo: f64, hi: f64) -> bool {
+    !(v != v) && v >= lo && v <= hi
+}
+
+pub fn validate_device_control_options(options: DeviceControlOptions) -> Result<(), str> {
+    let action = normalize_control_action(options.action)
+    if has_ascii_ctl_byte(options.mode) || has_ascii_ctl_byte(options.op) || has_ascii_ctl_byte(options.package_name)
+        || has_ascii_ctl_byte(options.permission) || has_ascii_ctl_byte(options.tag) || has_ascii_ctl_byte(options.profile)
+    {
+        return .Err("device_control string arguments must not contain control characters")
+    }
+    match action {
+        "list" => .Ok(())
+        "theme" => {
+            if options.mode == "dark" || options.mode == "light" || options.mode == "auto" {
+                .Ok(())
+            } else {
+                .Err("theme requires mode 'dark', 'light', or 'auto'")
+            }
+        }
+        "font_scale" => {
+            if !options.has_scale || !is_finite_in_range(options.scale, 0.5, 2.0) {
+                .Err("font_scale requires 'scale' in 0.5..=2.0")
+            } else {
+                .Ok(())
+            }
+        }
+        "permission" => {
+            if options.op != "grant" && options.op != "revoke" {
+                return .Err("permission requires op 'grant' or 'revoke'")
+            }
+            if !is_valid_app_identifier(options.package_name) {
+                return .Err("permission requires a valid Android 'package'")
+            }
+            if options.permission.len() < 3u64 || options.permission.len() > 128u64 || !options.permission.contains(".") {
+                return .Err("permission requires a dotted Android permission identifier")
+            }
+            .Ok(())
+        }
+        "clipboard" => {
+            if options.op == "get" {
+                if options.has_text {
+                    return .Err("clipboard get does not accept 'text'")
+                }
+                .Ok(())
+            } else if options.op == "set" {
+                if !options.has_text || options.text.len() > 16_384u64 || has_nul_byte(options.text) {
+                    return .Err("clipboard set requires 'text' (<= 16384 bytes, no NUL bytes)")
+                }
+                .Ok(())
+            } else {
+                .Err("clipboard requires op 'get' or 'set'")
+            }
+        }
+        "locale" => {
+            if !is_valid_app_identifier(options.package_name) {
+                return .Err("locale requires a valid Android 'package'")
+            }
+            if options.tag.len() < 2u64 || options.tag.len() > 35u64 {
+                return .Err("locale requires a BCP-47 'tag' (2..=35 chars)")
+            }
+            .Ok(())
+        }
+        "stay_awake" => {
+            if options.has_enabled {
+                .Ok(())
+            } else if options.mode == "on" || options.mode == "off" {
+                .Ok(())
+            } else {
+                .Err("stay_awake requires 'enabled' boolean or mode 'on'|'off'")
+            }
+        }
+        "battery" => {
+            if options.reset {
+                if options.has_level || options.has_ac || options.has_usb {
+                    return .Err("battery reset cannot be combined with level, ac, or usb")
+                }
+                return .Ok(())
+            }
+            if !options.has_level && !options.has_ac && !options.has_usb {
+                return .Err("battery requires reset=true or at least one of level, ac, usb")
+            }
+            if options.has_level && options.level > 100u32 {
+                return .Err("battery level must be in 0..=100")
+            }
+            .Ok(())
+        }
+        "gps" => {
+            if !options.has_latitude || !options.has_longitude {
+                return .Err("gps requires 'latitude' and 'longitude'")
+            }
+            if !is_finite_in_range(options.latitude, -90.0, 90.0) || !is_finite_in_range(options.longitude, -180.0, 180.0) {
+                return .Err("gps latitude must be -90..=90 and longitude -180..=180")
+            }
+            if options.has_altitude && !is_finite_in_range(options.altitude, -1_000.0, 100_000.0) {
+                return .Err("gps altitude must be in -1000..=100000")
+            }
+            .Ok(())
+        }
+        "network" => {
+            match options.profile {
+                "full" | "lte" | "3g" | "edge" | "offline" => .Ok(())
+                _ => .Err("network requires profile 'full', 'lte', '3g', 'edge', or 'offline'"),
+            }
+        }
+        _ => .Err("unknown device_control action '${options.action}'"),
+    }
+}
+
+pub fn build_control_request_json(options: DeviceControlOptions) -> Result<str, str> {
+    let action = normalize_control_action(options.action)
+    validate_device_control_options(options)?
+    let w = std.json.Writer.with_capacity(192u64)
+    w.begin_object()
+    w.field_str("action", action)
+    match action {
+        "list" => ()
+        "theme" => w.field_str("mode", options.mode)
+        "font_scale" => {
+            w.field_raw("scale", "${options.scale}") catch {
+                std.json.Bad { .. } => return .Err("invalid numeric scale"),
+            }
+        }
+        "permission" => {
+            w.field_str("op", options.op)
+            w.field_str("package", options.package_name)
+            w.field_str("permission", options.permission)
+        }
+        "clipboard" => {
+            w.field_str("op", options.op)
+            if options.op == "set" {
+                w.field_str("text", options.text)
+            }
+        }
+        "locale" => {
+            w.field_str("package", options.package_name)
+            w.field_str("tag", options.tag)
+        }
+        "stay_awake" => {
+            let en = if options.has_enabled { options.enabled } else { options.mode == "on" }
+            w.field_bool("enabled", en)
+        }
+        "battery" => {
+            if options.reset { w.field_bool("reset", true) }
+            if options.has_level { w.field_u64("level", options.level.to_u64()) }
+            if options.has_ac { w.field_bool("ac", options.ac) }
+            if options.has_usb { w.field_bool("usb", options.usb) }
+        }
+        "gps" => {
+            w.field_raw("latitude", "${options.latitude}") catch {
+                std.json.Bad { .. } => return .Err("invalid latitude"),
+            }
+            w.field_raw("longitude", "${options.longitude}") catch {
+                std.json.Bad { .. } => return .Err("invalid longitude"),
+            }
+            if options.has_altitude {
+                w.field_raw("altitude", "${options.altitude}") catch {
+                    std.json.Bad { .. } => return .Err("invalid altitude"),
+                }
+            }
+        }
+        "network" => w.field_str("profile", options.profile)
+        _ => return .Err("unknown device_control action '$action'"),
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+// ============================================================================
+// Virtual Display & Perfetto Trace (Hydraulics v5 mux wire encoding)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct VirtualDisplayOptions {
+    pub action: str = "list"
+    pub width: u32 = VDISPLAY_DEFAULT_WIDTH
+    pub height: u32 = VDISPLAY_DEFAULT_HEIGHT
+    pub dpi: u32 = VDISPLAY_DEFAULT_DPI
+    pub ttl_ms: u64 = 0u64
+    pub lease_id: str = ""
+    pub display_id: u32 = 0u32
+    pub owner: str = ""
+    pub force: bool = false
+    pub no_mux: bool = false
+}
+
+pub fn validate_virtual_display_options(options: VirtualDisplayOptions) -> Result<(), str> {
+    if has_ascii_ctl_byte(options.lease_id) || has_ascii_ctl_byte(options.owner) {
+        return .Err("virtual_display identifiers must not contain control characters")
+    }
+    match options.action {
+        "list" => .Ok(())
+        "create" => {
+            if options.width < VDISPLAY_MIN_DIM || options.width > VDISPLAY_MAX_DIM {
+                return .Err("virtual_display width must be in $VDISPLAY_MIN_DIM..=$VDISPLAY_MAX_DIM")
+            }
+            if options.height < VDISPLAY_MIN_DIM || options.height > VDISPLAY_MAX_DIM {
+                return .Err("virtual_display height must be in $VDISPLAY_MIN_DIM..=$VDISPLAY_MAX_DIM")
+            }
+            if options.dpi < VDISPLAY_MIN_DPI || options.dpi > VDISPLAY_MAX_DPI {
+                return .Err("virtual_display dpi must be in $VDISPLAY_MIN_DPI..=$VDISPLAY_MAX_DPI")
+            }
+            if options.ttl_ms > VDISPLAY_MAX_TTL_MS {
+                return .Err("virtual_display ttl_ms must be <= $VDISPLAY_MAX_TTL_MS")
+            }
+            .Ok(())
+        }
+        "destroy" => {
+            if options.lease_id.is_empty() && options.display_id == 0u32 {
+                return .Err("virtual_display destroy requires 'lease_id' or 'display_id'")
+            }
+            .Ok(())
+        }
+        _ => .Err("virtual_display action must be 'create', 'list', or 'destroy'"),
+    }
+}
+
+@derive(Eq, Show)
+pub struct TraceCaptureOptions {
+    pub preset: str = "ui"
+    pub duration_ms: u64 = TRACE_DEFAULT_DURATION_MS
+    pub buffer_kb: u64 = TRACE_DEFAULT_BUFFER_KB
+    pub out_path: str = ""
+    pub no_mux: bool = false
+}
+
+pub fn is_valid_trace_preset(preset: str) -> bool {
+    preset == "ui" || preset == "full"
+}
+
+pub fn validate_trace_capture_options(options: TraceCaptureOptions) -> Result<(), str> {
+    if !is_valid_trace_preset(options.preset) {
+        return .Err("capture_trace preset must be 'ui' or 'full'")
+    }
+    if options.duration_ms < TRACE_MIN_DURATION_MS || options.duration_ms > TRACE_MAX_DURATION_MS {
+        return .Err("capture_trace duration_ms must be in $TRACE_MIN_DURATION_MS..=$TRACE_MAX_DURATION_MS")
+    }
+    if options.buffer_kb < TRACE_MIN_BUFFER_KB || options.buffer_kb > TRACE_MAX_BUFFER_KB {
+        return .Err("capture_trace buffer_kb must be in $TRACE_MIN_BUFFER_KB..=$TRACE_MAX_BUFFER_KB")
+    }
+    if !options.out_path.is_empty() && !is_safe_mcp_out_path(options.out_path) {
+        return .Err("capture_trace out_path must be an absolute path without '.', '..', or control characters")
+    }
+    .Ok(())
+}
+
+/// Target addressing fields shared by all Hydraulics v5 mux request lines.
+@derive(Eq, Show)
+pub struct V5MuxTarget {
+    pub serial: str
+    pub peer: str = ""
+    pub adb_endpoint: str = ""
+}
+
+priv fn push_v5_target(mut w: std.json.Writer, target: V5MuxTarget) {
+    if !target.serial.is_empty() { w.field_str("serial", target.serial) }
+    if !target.peer.is_empty() { w.field_str("peer", target.peer) }
+    if !target.adb_endpoint.is_empty() { w.field_str("adb_endpoint", target.adb_endpoint) }
+}
+
+pub fn encode_v5_mux_control(target: V5MuxTarget, request_json: str) -> str {
+    let w = std.json.Writer.with_capacity(192u64 + request_json.len())
+    w.begin_object()
+    w.field_str("op", "control")
+    push_v5_target(mut w, target)
+    w.field_str("request_json", request_json)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+pub fn encode_v5_mux_display_create(
+    target: V5MuxTarget,
+    owner: str,
+    width: u32,
+    height: u32,
+    dpi: u32,
+    ttl_ms: u64,
+) -> str {
+    let w = std.json.Writer.with_capacity(224u64)
+    w.begin_object()
+    w.field_str("op", "display_create")
+    push_v5_target(mut w, target)
+    w.field_str("owner", owner)
+    w.field_u64("width", width.to_u64())
+    w.field_u64("height", height.to_u64())
+    w.field_u64("dpi", dpi.to_u64())
+    w.field_u64("ttl_ms", ttl_ms)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+pub fn encode_v5_mux_display_list(target: V5MuxTarget) -> str {
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.field_str("op", "display_list")
+    push_v5_target(mut w, target)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+pub fn encode_v5_mux_display_destroy(
+    target: V5MuxTarget,
+    lease_id: str,
+    owner: str,
+    force: bool,
+) -> str {
+    let w = std.json.Writer.with_capacity(192u64)
+    w.begin_object()
+    w.field_str("op", "display_destroy")
+    push_v5_target(mut w, target)
+    w.field_str("lease_id", lease_id)
+    w.field_str("owner", owner)
+    w.field_bool("force", force)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+pub fn encode_v5_mux_trace_capture(
+    target: V5MuxTarget,
+    options: TraceCaptureOptions,
+    out_path: str,
+) -> str {
+    let w = std.json.Writer.with_capacity(256u64 + out_path.len())
+    w.begin_object()
+    w.field_str("op", "trace_capture")
+    push_v5_target(mut w, target)
+    w.field_str("preset", options.preset)
+    w.field_u64("duration_ms", options.duration_ms)
+    w.field_u64("buffer_kb", options.buffer_kb)
+    w.field_str("out_path", out_path)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+// ============================================================================
+// Standalone MCP Agent Activity Store (`agent-activity.json`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct AgentActivityRecord {
+    pub client_name: str
+    pub target_id: str
+    pub serial: str
+    pub last_tool: str
+    pub last_ms: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct AgentActivityStore {
+    pub version: u32 = AGENT_ACTIVITY_STORE_VERSION
+    pub entries: Vec<AgentActivityRecord> = []
+}
+
+pub fn format_agent_activity_json(store: AgentActivityStore) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("version", store.version.to_u64())
+        w.field_array("entries") { mut w =>
+            let i: u64 = 0u64
+            while i < store.entries.len() {
+                let e = store.entries[i]
+                w.object { mut w =>
+                    w.field_str("client_name", e.client_name)
+                    w.field_str("target_id", e.target_id)
+                    w.field_str("serial", e.serial)
+                    w.field_str("last_tool", e.last_tool)
+                    w.field_u64("last_ms", e.last_ms)
+                }
+                i += 1u64
+            }
+        }
+    }
+    w.finish()
+}
+
+pub fn parse_agent_activity_json(raw: str) -> Result<AgentActivityStore, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || !is_valid_json_object(trimmed) {
+        return .Err("agent activity store must be a valid JSON object")
+    }
+    let root = std.json.Cursor.new(trimmed)
+    let (ver, has_ver) = opt_u32_range(root, "version", AGENT_ACTIVITY_STORE_VERSION, 1i64, 100i64)?
+    let entries: Vec<AgentActivityRecord> = Vec.new<AgentActivityRecord>()
+    let arr_opt: Option<std.json.Cursor> = try { root.get_field("entries")? } catch {
+        _ => return .Err("invalid 'entries' field"),
+    }
+    if arr_opt is .Some(ac) {
+        let ak_opt: Option<std.json.Kind> = try { ac.kind()? }
+        if ak_opt != .Some(.Array) {
+            return .Err("agent activity 'entries' must be an array")
+        }
+        let it = ac
+        loop {
+            let el_res: Result<Option<std.json.Cursor>, std.json.Bad> = try { .Ok(it.next_elem()?) } catch {
+                _ => return .Err("malformed agent activity 'entries' array"),
+            }
+            let .Ok(el_opt) = el_res else { return .Err("malformed agent activity 'entries' array") }
+            let .Some(el) = el_opt else { break }
+            let client_name = opt_str_arg(el, "client_name", "")?
+            let target_id = opt_str_arg(el, "target_id", "")?
+            let serial = opt_str_arg(el, "serial", "")?
+            let last_tool = opt_str_arg(el, "last_tool", "")?
+            let (last_ms, _) = opt_u64_arg(el, "last_ms")?
+            if !client_name.is_empty() && !target_id.is_empty()
+                && !has_ascii_ctl_byte(client_name) && !has_ascii_ctl_byte(target_id)
+                && !has_ascii_ctl_byte(serial) && !has_ascii_ctl_byte(last_tool)
+            {
+                entries.push(AgentActivityRecord { client_name, target_id, serial, last_tool, last_ms })
+            }
+        }
+    }
+    .Ok(AgentActivityStore {
+        version: if has_ver { ver } else { AGENT_ACTIVITY_STORE_VERSION },
+        entries,
+    })
+}
+
+/// Prunes entries older than `AGENT_ACTIVITY_TTL_MS` (5 minutes).
+pub fn prune_agent_activity(store: AgentActivityStore, now_ms: u64) -> AgentActivityStore {
+    let kept: Vec<AgentActivityRecord> = Vec.with_capacity(store.entries.len())
+    let i: u64 = 0u64
+    while i < store.entries.len() {
+        let e = store.entries[i]
+        if now_ms == 0u64 || e.last_ms >= now_ms || (now_ms - e.last_ms) < AGENT_ACTIVITY_TTL_MS {
+            kept.push(e.clone())
+        }
+        i += 1u64
+    }
+    AgentActivityStore { version: store.version, entries: kept }
+}

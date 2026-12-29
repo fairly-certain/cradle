@@ -46,6 +46,7 @@ pub fn mcp_tool_policy_checked(tool_name: str) -> Option<McpToolPolicy> {
         || tool_name == "get_logs"
         || tool_name == "app_state"
         || tool_name == "bundle_failure"
+        || tool_name == "capture_trace"
     {
         return .Some(.Passive)
     }
@@ -59,6 +60,8 @@ pub fn mcp_tool_policy_checked(tool_name: str) -> Option<McpToolPolicy> {
         || tool_name == "run_batch"
         || tool_name == "replay_flow"
         || tool_name == "fleet_run"
+        || tool_name == "device_control"
+        || tool_name == "virtual_display"
     {
         return .Some(.Action)
     }
@@ -93,18 +96,27 @@ pub fn validate_guard_precondition(guard: GuardPrecondition) -> Result<(), str> 
 @derive(Eq, Show)
 pub struct ExpectCondition {
     pub text: str = ""
+    pub text_contains: str = ""
     pub resource_id: str = ""
+    pub desc: str = ""
     pub activity: str = ""
     pub absent_text: str = ""
 }
 
 pub fn expect_is_empty(e: ExpectCondition) -> bool {
-    e.text.is_empty() && e.resource_id.is_empty() && e.activity.is_empty() && e.absent_text.is_empty()
+    e.text.is_empty()
+        && e.text_contains.is_empty()
+        && e.resource_id.is_empty()
+        && e.desc.is_empty()
+        && e.activity.is_empty()
+        && e.absent_text.is_empty()
 }
 
 pub fn validate_expect_condition(e: ExpectCondition) -> Result<(), str> {
     if has_ascii_ctl_byte(e.text) { return .Err("expect 'text' must not contain control characters") }
-    if has_ascii_ctl_byte(e.resource_id) { return .Err("expect 'resource_id' must not contain control characters") }
+    if has_ascii_ctl_byte(e.text_contains) { return .Err("expect 'text_contains' must not contain control characters") }
+    if has_ascii_ctl_byte(e.resource_id) { return .Err("expect 'id'/'resource_id' must not contain control characters") }
+    if has_ascii_ctl_byte(e.desc) { return .Err("expect 'desc' must not contain control characters") }
     if has_ascii_ctl_byte(e.activity) { return .Err("expect 'activity' must not contain control characters") }
     if has_ascii_ctl_byte(e.absent_text) { return .Err("expect 'absent_text' must not contain control characters") }
     .Ok(())
@@ -496,7 +508,9 @@ pub struct ActAndObserveOutput {
     pub session: u64
     pub pre_tag: str = ""
     pub tag: str = ""
+    pub snapshot_id: str = ""
     pub ui_json: str = "null"
+    pub omit_unchanged_ui: bool = false
     pub error: str = ""
     pub observation_error: str = ""
     pub screenshot_path: str = ""
@@ -516,20 +530,34 @@ pub fn format_act_and_observe_json(out: ActAndObserveOutput) -> str {
         w.field_u64("session", out.session)
         w.field_str("pre_tag", out.pre_tag)
         w.field_str("tag", out.tag)
-        let ui_trim = out.ui_json.trim()
-        if ui_trim.is_empty() || ui_trim == "null" {
-            w.field_null("ui")
-        } else if ui_trim.starts_with("{") && is_valid_json_object(ui_trim) {
-            try {
-                w.field_raw("ui", ui_trim)?
-            } catch {
-                std.json.Bad { .. } => w.field_str("ui", ui_trim),
+        if !out.snapshot_id.is_empty() || out.omit_unchanged_ui {
+            w.field_str("snapshot_id", out.snapshot_id)
+        }
+        let skip_ui = out.omit_unchanged_ui && !out.changed && out.observation_error.is_empty() && !out.pre_tag.is_empty() && !out.tag.is_empty()
+        if !skip_ui {
+            let ui_trim = out.ui_json.trim()
+            if ui_trim.is_empty() || ui_trim == "null" {
+                w.field_null("ui")
+            } else if ui_trim.starts_with("{") && is_valid_json_object(ui_trim) {
+                try {
+                    w.field_raw("ui", ui_trim)?
+                } catch {
+                    std.json.Bad { .. } => w.field_str("ui", ui_trim),
+                }
+            } else {
+                w.field_str("ui", ui_trim)
             }
-        } else {
-            w.field_str("ui", ui_trim)
         }
         if !out.error.is_empty() {
             w.field_str("error", out.error)
+        }
+        if !out.ok {
+            let (retry, next_hint) = mcp_error_recovery_hint(
+                if !out.observation_error.is_empty() { "IncompleteSnapshot" } else { "CommandFailed" },
+                out.dispatched,
+            )
+            w.field_str("retry", retry)
+            w.field_str("next", next_hint)
         }
         if !out.screenshot_path.is_empty() {
             w.field_str("screenshot_path", out.screenshot_path)

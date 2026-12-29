@@ -1,0 +1,181 @@
+namespace cradle_core
+
+test "v5 virtual display target parsing and lock keys" {
+    assert parse_virtual_display_target_checked("pixel-7") == .Ok(("pixel-7", 0u32))
+    assert parse_virtual_display_target_checked("pixel-7+d3") == .Ok(("pixel-7", 3u32))
+    assert parse_virtual_display_target_checked("local:emu-5554+d12") == .Ok(("local:emu-5554", 12u32))
+    assert parse_virtual_display_target_checked("pixel-7+d0").is_err()
+    assert parse_virtual_display_target_checked("pixel-7+d03").is_err()
+    assert parse_virtual_display_target_checked("pixel-7+dabc").is_err()
+    assert parse_virtual_display_target_checked("+d3").is_err()
+    assert format_virtual_display_target("pixel-7", 0u32) == "pixel-7"
+    assert format_virtual_display_target("pixel-7", 3u32) == "pixel-7+d3"
+
+    let t = Target {
+        name: "pixel-7",
+        serial: "SER123",
+        platform: "android",
+        location: "usb",
+        transport: "adb",
+        state: "ready",
+        owner: "none",
+        model: "Pixel 7",
+        peer: "",
+        capabilities: [],
+        limitations: [],
+    }
+    assert target_display_lock_key(t, 0u32) == "local:SER123"
+    assert target_display_lock_key(t, 3u32) == "local:SER123+d3"
+}
+
+test "v5 rpc field injection and ui tree body builder" {
+    let base = "{\"display_id\":0,\"kind\":\"tap\",\"x\":10,\"y\":20}"
+    let injected = inject_v5_rpc_fields(base, 4u32, "cradle-mcp-99", "0123456789abcdef")
+    assert injected.contains("\"display_id\":4")
+    assert injected.contains("\"owner\":\"cradle-mcp-99\"")
+    assert injected.contains("\"previous_tag\":\"0123456789abcdef\"")
+    assert injected.contains("\"kind\":\"tap\"")
+    assert injected.contains("\"x\":10")
+
+    let ui_body = build_mux_ui_tree_v5_body(UiTreeV5BodyArgs {
+        compact: true,
+        display_id: 2u32,
+        previous_tag: "abcdef0123456789",
+        peek: false,
+    })
+    assert ui_body.contains("\"display_id\":2")
+    assert ui_body.contains("\"compact\":true")
+    assert ui_body.contains("\"previous_tag\":\"abcdef0123456789\"")
+    assert !ui_body.contains("\"peek\"")
+}
+
+test "v5 device_control, virtual_display, trace validation and wire encoding" {
+    assert is_readonly_device_control(DeviceControlOptions { action: "list" })
+    assert is_readonly_device_control(DeviceControlOptions { action: "clipboard", op: "get" })
+    assert !is_readonly_device_control(DeviceControlOptions { action: "clipboard", op: "set", has_text: true, text: "hi" })
+    assert !is_readonly_device_control(DeviceControlOptions { action: "theme", mode: "dark" })
+
+    let theme_json = build_control_request_json(DeviceControlOptions { action: "theme", mode: "dark" })
+    assert theme_json == .Ok("{\"action\":\"theme\",\"mode\":\"dark\"}")
+    assert build_control_request_json(DeviceControlOptions { action: "theme", mode: "neon" }).is_err()
+    assert build_control_request_json(DeviceControlOptions { action: "font_scale", has_scale: true, scale: 1.5 }).is_ok()
+    assert build_control_request_json(DeviceControlOptions { action: "font_scale", has_scale: true, scale: 3.0 }).is_err()
+    assert build_control_request_json(DeviceControlOptions { action: "battery", reset: true, has_level: true, level: 50u32 }).is_err()
+    assert build_control_request_json(DeviceControlOptions { action: "network", profile: "lte" }).is_ok()
+
+    let vt = V5MuxTarget { serial: "SER1", peer: "mac", adb_endpoint: "" }
+    let ctrl_wire = encode_v5_mux_control(vt, "{\"action\":\"list\"}")
+    assert ctrl_wire.starts_with("{") && ctrl_wire.ends_with("\n")
+    assert ctrl_wire.contains("\"op\":\"control\"") && ctrl_wire.contains("\"peer\":\"mac\"")
+
+    let dc_wire = encode_v5_mux_display_create(vt, "cradle-mcp-1", 1080u32, 1920u32, 420u32, 60000u64)
+    assert dc_wire.contains("\"op\":\"display_create\"") && dc_wire.contains("\"owner\":\"cradle-mcp-1\"")
+    assert encode_v5_mux_display_list(vt).contains("\"op\":\"display_list\"")
+    assert encode_v5_mux_display_destroy(vt, "vd-1-s0", "cradle-mcp-1", false).contains("\"op\":\"display_destroy\"")
+
+    let tr_opts = TraceCaptureOptions { preset: "ui", duration_ms: 3000u64, buffer_kb: 4096u64 }
+    assert validate_trace_capture_options(tr_opts).is_ok()
+    assert validate_trace_capture_options(TraceCaptureOptions { preset: "bad" }).is_err()
+    assert validate_trace_capture_options(TraceCaptureOptions { preset: "ui", duration_ms: 100u64 }).is_err()
+    assert validate_trace_capture_options(TraceCaptureOptions { preset: "ui", buffer_kb: 128u64 }).is_err()
+    assert encode_v5_mux_trace_capture(vt, tr_opts, "/tmp/a.perfetto-trace").contains("\"op\":\"trace_capture\"")
+}
+
+test "mcp_dx standalone instructions, annotations, read-only filtering, and no force schemas" {
+    let ro_instr = standalone_mcp_instructions(false)
+    let rw_instr = standalone_mcp_instructions(true)
+    assert !ro_instr.contains("\n") && !rw_instr.contains("\n")
+    assert ro_instr.ends_with("This server is read-only. Ask the user to restart it with --allow-control to act.")
+    assert rw_instr.ends_with("Control is enabled.")
+
+    let names = all_mcp_tool_names()
+    assert names.len() == 21u64
+    assert !names.contains("act_and_observe")
+    assert !names.contains("wait_idle")
+    assert !names.contains("wait_change")
+    assert names.contains("device_control")
+    assert names.contains("virtual_display")
+    assert names.contains("capture_trace")
+
+    let rw_list = format_mcp_tools_list_result_for(.Int(1), true)
+    assert rw_list.contains("\"annotations\"")
+    assert rw_list.contains("\"openWorldHint\":true")
+    assert !rw_list.contains("\"force\":{")
+    assert !rw_list.contains("\"name\":\"act_and_observe\"")
+    assert !rw_list.contains("\"name\":\"wait_idle\"")
+    assert !rw_list.contains("\"name\":\"wait_change\"")
+
+    let ro_list = format_mcp_tools_list_result_for(.Int(2), false)
+    assert ro_list.contains("\"name\":\"list_devices\"")
+    assert ro_list.contains("\"name\":\"device_control\"")
+    assert ro_list.contains("\"name\":\"virtual_display\"")
+    assert ro_list.contains("\"name\":\"capture_trace\"")
+    assert !ro_list.contains("\"name\":\"tap\"")
+    assert !ro_list.contains("\"name\":\"act\"")
+    assert !ro_list.contains("\"name\":\"launch_app\"")
+    assert !ro_list.contains("\"name\":\"run_batch\"")
+
+    assert mcp_tool_annotations("ui_tree").read_only_hint
+    assert mcp_tool_annotations("open_url").open_world_hint
+    assert mcp_tool_annotations("device_control").idempotent_hint
+    assert !mcp_tool_annotations("virtual_display").destructive_hint
+    assert !mcp_tool_annotations("capture_trace").destructive_hint
+    assert !mcp_tool_annotations("bundle_failure").destructive_hint
+}
+
+test "mcp_dx consolidated tool aliases, gold defaults, expect semantics, and recovery hints" {
+    // initialize captures clientInfo.name
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"clientInfo\":{\"name\":\"Claude Code\"}}}") {
+        .Initialize { client_name, .. } => assert client_name == "Claude Code"
+        _ => assert false
+    }
+    // ui_tree defaults compact=true and accepts previous_tag; explicit compact=false honoured.
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"pixel\",\"previous_tag\":\"0123456789abcdef\"}}}") {
+        .ToolsCall { call: .UiTree { compact, previous_tag, explicit_compact, .. }, .. } => {
+            assert compact && !explicit_compact && previous_tag == "0123456789abcdef"
+        }
+        _ => assert false
+    }
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_tree\",\"arguments\":{\"target\":\"pixel\",\"compact\":false}}}") {
+        .ToolsCall { call: .UiTree { compact, explicit_compact, .. }, .. } => {
+            assert !compact && explicit_compact
+        }
+        _ => assert false
+    }
+    // act defaults observe=true and rejects force.
+    match parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"act\",\"arguments\":{\"target\":\"pixel\",\"action\":\"tap\",\"ref\":\"@e1\",\"expect\":{\"text\":\"Done\",\"id\":\"com.ex:id/ok\"}}}}") {
+        .ToolsCall { call: .Act { observe, expect, .. }, .. } => {
+            assert observe && expect.text == "Done" && expect.resource_id == "com.ex:id/ok"
+        }
+        _ => assert false
+    }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"pixel\",\"x\":1,\"y\":2,\"force\":true}}}") is .Error { .. }
+    // unlisted aliases stay accepted.
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_idle\",\"arguments\":{\"target\":\"pixel\"}}}") is .ToolsCall { call: .WaitIdle { .. }, .. }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_change\",\"arguments\":{\"target\":\"pixel\"}}}") is .ToolsCall { call: .WaitChange { .. }, .. }
+    assert parse_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_for\",\"arguments\":{\"target\":\"pixel\",\"condition\":\"idle\",\"quiet_ms\":200}}}") is .ToolsCall { call: .WaitFor { .. }, .. }
+
+    // expect exact text vs text_contains vs desc
+    let ui = "{\"ok\":true,\"display_id\":0,\"width\":1080,\"height\":2400,\"truncated\":false,\"elements\":[{\"class\":\"android.widget.TextView\",\"package\":\"com.ex\",\"text\":\"Hello World\",\"content_desc\":\"Greeting\",\"resource_id\":\"com.ex:id/hi\",\"bounds\":[0,0,100,50],\"clickable\":true,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false}]}"
+    assert !ui_matches_expect(ui, ExpectCondition { text: "Hello" })
+    assert ui_matches_expect(ui, ExpectCondition { text: "Hello World" })
+    assert ui_matches_expect(ui, ExpectCondition { text_contains: "Hello" })
+    assert ui_matches_expect(ui, ExpectCondition { desc: "Greet" })
+
+    // recovery metadata strips CLI force hints on BusyOwner
+    let err_json = format_mcp_tool_error_with_recovery(.Int(9), "BusyOwner", "target 'p' is currently owned by bob (pass --force to override)")
+    assert err_json.contains("\\\"retry\\\":\\\"never\\\"") && err_json.contains("\\\"dispatched\\\":false") && !err_json.contains("--force")
+
+    // agent-activity codec & 5-minute pruning
+    let store = AgentActivityStore {
+        entries: [
+            AgentActivityRecord { client_name: "old", target_id: "local:S1", serial: "S1", last_tool: "tap", last_ms: 1_000u64 },
+            AgentActivityRecord { client_name: "Claude Code", target_id: "local:S2", serial: "S2", last_tool: "act", last_ms: 500_000u64 },
+        ],
+    }
+    let enc = format_agent_activity_json(store)
+    let .Ok(dec) = parse_agent_activity_json(enc) else { assert false; return }
+    let pruned = prune_agent_activity(dec, 510_000u64)
+    assert pruned.entries.len() == 1u64
+    assert pruned.entries[0].client_name == "Claude Code"
+}

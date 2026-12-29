@@ -147,7 +147,7 @@ priv fn bench_fold_mcp_call(acc: u64, call: McpToolCall) -> u64 {
         .ListDevices { raw, fresh } => {
             bench_fold_u64(h, (if raw { 1u64 } else { 0u64 }) | (if fresh { 2u64 } else { 0u64 }))
         }
-        .Act { target, route, options } => {
+        .Act { target, route, options, .. } => {
             let h1 = bench_fold_str(bench_fold_str(bench_fold_str(h, target), route), options.action)
             let h2 = bench_fold_str(bench_fold_str(h1, options.selector.resource_id), options.selector.text_contains)
             let val = options.value ?? ""

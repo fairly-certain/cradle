@@ -1,0 +1,325 @@
+namespace cradle_core
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub enum DeviceControlActionSchema {
+    @std.Json(rename: "list")
+    List
+    @std.Json(rename: "theme")
+    Theme
+    @std.Json(rename: "font_scale")
+    FontScale
+    @std.Json(rename: "permission")
+    Permission
+    @std.Json(rename: "clipboard")
+    Clipboard
+    @std.Json(rename: "locale")
+    Locale
+    @std.Json(rename: "stay_awake")
+    StayAwake
+    @std.Json(rename: "battery")
+    Battery
+    @std.Json(rename: "gps")
+    Gps
+    @std.Json(rename: "network")
+    Network
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub enum VirtualDisplayActionSchema {
+    @std.Json(rename: "create")
+    Create
+    @std.Json(rename: "list")
+    List
+    @std.Json(rename: "destroy")
+    Destroy
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub enum TracePresetSchema {
+    @std.Json(rename: "ui")
+    Ui
+    @std.Json(rename: "full")
+    Full
+}
+
+@derive(Copy)
+pub struct BatteryLevelRange {}
+impl std.JsonSchema for BatteryLevelRange {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(0i64, 100i64)
+    }
+}
+
+@derive(Copy)
+pub struct FontScaleRange {}
+impl std.JsonSchema for FontScaleRange {
+    fn json_schema() -> std.json.Value {
+        schema_num_range(0.5, 2.0)
+    }
+}
+
+@derive(Copy)
+pub struct VDisplayDimRange {}
+impl std.JsonSchema for VDisplayDimRange {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(VDISPLAY_MIN_DIM.to_i64(), VDISPLAY_MAX_DIM.to_i64())
+    }
+}
+
+@derive(Copy)
+pub struct VDisplayDpiRange {}
+impl std.JsonSchema for VDisplayDpiRange {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(VDISPLAY_MIN_DPI.to_i64(), VDISPLAY_MAX_DPI.to_i64())
+    }
+}
+
+@derive(Copy)
+pub struct VDisplayTtlRange {}
+impl std.JsonSchema for VDisplayTtlRange {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(0i64, VDISPLAY_MAX_TTL_MS.to_i64())
+    }
+}
+
+@derive(Copy)
+pub struct TraceDurationRange {}
+impl std.JsonSchema for TraceDurationRange {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(TRACE_MIN_DURATION_MS.to_i64(), TRACE_MAX_DURATION_MS.to_i64())
+    }
+}
+
+@derive(Copy)
+pub struct TraceBufferRange {}
+impl std.JsonSchema for TraceBufferRange {
+    fn json_schema() -> std.json.Value {
+        schema_int_range(TRACE_MIN_BUFFER_KB.to_i64(), TRACE_MAX_BUFFER_KB.to_i64())
+    }
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct DeviceControlSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Optional transport route filter
+    pub route: str = ""
+    /// Control action (list and clipboard get are read-only; others require --allow-control or dry_run: true)
+    pub action: DeviceControlActionSchema
+    /// Theme mode ('dark', 'light', 'auto') or stay_awake mode ('on', 'off')
+    pub mode: str = ""
+    /// System font scale (0.5..=2.0)
+    pub scale: FontScaleRange = FontScaleRange {}
+    /// Sub-operation ('grant'|'revoke' for permission, 'get'|'set' for clipboard)
+    pub op: str = ""
+    /// Android package name for permission or locale
+    @std.Json(rename: "package")
+    pub package_name: str = ""
+    /// Android permission identifier (e.g. android.permission.CAMERA)
+    pub permission: str = ""
+    /// Clipboard UTF-8 text for clipboard set
+    pub text: str = ""
+    /// BCP-47 locale tag for per-app locale (e.g. en-IE)
+    pub tag: str = ""
+    /// Boolean flag for stay_awake
+    pub enabled: bool = false
+    /// Simulated battery level (0..=100)
+    pub level: BatteryLevelRange = BatteryLevelRange {}
+    /// Simulate AC charging state
+    pub ac: bool = false
+    /// Simulate USB charging state
+    pub usb: bool = false
+    /// Reset simulated battery state back to real hardware
+    pub reset: bool = false
+    /// Emulator GPS latitude (-90..=90)
+    pub latitude: f64 = 0.0
+    /// Emulator GPS longitude (-180..=180)
+    pub longitude: f64 = 0.0
+    /// Optional emulator GPS altitude in metres
+    pub altitude: f64 = 0.0
+    /// Emulator network profile ('full', 'lte', '3g', 'edge', 'offline')
+    pub profile: str = ""
+    /// Optional monotonic session pin returned by list_devices or ui_tree
+    pub session: SessionIdSchema = SessionIdSchema {}
+    /// Preview the control request without changing device state
+    pub dry_run: bool = false
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct VirtualDisplaySchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Optional transport route filter
+    pub route: str = ""
+    /// Virtual display action ('create', 'list', or 'destroy')
+    pub action: VirtualDisplayActionSchema
+    /// Display width in pixels (320..=2560, default 1080)
+    pub width: VDisplayDimRange = VDisplayDimRange {}
+    /// Display height in pixels (320..=2560, default 1920)
+    pub height: VDisplayDimRange = VDisplayDimRange {}
+    /// Display density in DPI (120..=640, default 420)
+    pub dpi: VDisplayDpiRange = VDisplayDpiRange {}
+    /// Lease TTL in ms (0 uses server default, max 3600000)
+    pub ttl_ms: VDisplayTtlRange = VDisplayTtlRange {}
+    /// Lease ID returned by create (for destroy)
+    pub lease_id: str = ""
+    /// Virtual display ID returned by create (alternative selector for destroy)
+    pub display_id: IntRange0ToI32 = IntRange0ToI32 {}
+}
+
+@derive(std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct CaptureTraceSchema {
+    /// Target name, slug, serial, or alias
+    pub target: str
+    /// Optional transport route filter
+    pub route: str = ""
+    /// Perfetto trace preset ('ui' or 'full')
+    pub preset: TracePresetSchema = .Ui
+    /// Capture duration in milliseconds (500..=60000, default 5000)
+    pub duration_ms: TraceDurationRange = TraceDurationRange {}
+    /// Ring buffer size in KiB (1024..=32768, default 8192)
+    pub buffer_kb: TraceBufferRange = TraceBufferRange {}
+    /// Optional absolute destination path inside the configured MCP root
+    pub out_path: str = ""
+}
+
+pub fn parse_device_control_call(args: std.json.Cursor) -> Result<McpToolCall, str> {
+    let allowed: Vec<str> = [
+        "target", "route", "action", "mode", "scale", "op", "package", "permission",
+        "text", "tag", "enabled", "level", "ac", "usb", "reset", "latitude", "longitude",
+        "altitude", "profile", "session", "dry_run",
+    ]
+    ensure_allowed_keys(args, allowed.view_of())?
+    let target = req_nonempty_target(args)?
+    let route = opt_route(args)?
+    let action = normalize_control_action(req_str_arg(args, "action")?)
+    let mode = opt_str_arg(args, "mode", "")?
+    let scale_opt: Option<std.json.Cursor> = try { args.get_field("scale")? } catch { _ => return .Err("invalid 'scale' field") }
+    let (has_scale, scale): (bool, f64) = match scale_opt {
+        .None => (false, 1.0)
+        .Some(sc) => {
+            let .Some(v) = cursor_strict_f64(sc) else { return .Err("argument 'scale' must be a number in 0.5..=2.0") }
+            (true, v)
+        }
+    }
+    let op = opt_str_arg(args, "op", "")?
+    let package_name = opt_str_arg(args, "package", "")?
+    let permission = opt_str_arg(args, "permission", "")?
+    let text_opt: Option<std.json.Cursor> = try { args.get_field("text")? } catch { _ => return .Err("invalid 'text' field") }
+    let (has_text, text) = match text_opt {
+        .None => (false, "")
+        .Some(tc) => {
+            let .Some(s) = cursor_strict_str(tc) else { return .Err("argument 'text' must be a string") }
+            (true, s)
+        }
+    }
+    let tag = opt_str_arg(args, "tag", "")?
+    let en_opt: Option<std.json.Cursor> = try { args.get_field("enabled")? } catch { _ => return .Err("invalid 'enabled' field") }
+    let (has_enabled, enabled) = match en_opt {
+        .None => (false, false)
+        .Some(ec) => {
+            let .Some(b) = cursor_strict_bool(ec) else { return .Err("argument 'enabled' must be a boolean") }
+            (true, b)
+        }
+    }
+    let (level, has_level) = opt_u32_range(args, "level", 0u32, 0i64, 100i64)?
+    let ac_opt: Option<std.json.Cursor> = try { args.get_field("ac")? } catch { _ => return .Err("invalid 'ac' field") }
+    let (has_ac, ac) = match ac_opt {
+        .None => (false, false)
+        .Some(c) => {
+            let .Some(b) = cursor_strict_bool(c) else { return .Err("argument 'ac' must be a boolean") }
+            (true, b)
+        }
+    }
+    let usb_opt: Option<std.json.Cursor> = try { args.get_field("usb")? } catch { _ => return .Err("invalid 'usb' field") }
+    let (has_usb, usb) = match usb_opt {
+        .None => (false, false)
+        .Some(c) => {
+            let .Some(b) = cursor_strict_bool(c) else { return .Err("argument 'usb' must be a boolean") }
+            (true, b)
+        }
+    }
+    let reset = opt_bool_arg(args, "reset", false)?
+    let lat_opt: Option<std.json.Cursor> = try { args.get_field("latitude")? } catch { _ => return .Err("invalid 'latitude' field") }
+    let (has_latitude, latitude): (bool, f64) = match lat_opt {
+        .None => (false, 0.0)
+        .Some(c) => {
+            let .Some(v) = cursor_strict_f64(c) else { return .Err("argument 'latitude' must be a number") }
+            (true, v)
+        }
+    }
+    let lon_opt: Option<std.json.Cursor> = try { args.get_field("longitude")? } catch { _ => return .Err("invalid 'longitude' field") }
+    let (has_longitude, longitude): (bool, f64) = match lon_opt {
+        .None => (false, 0.0)
+        .Some(c) => {
+            let .Some(v) = cursor_strict_f64(c) else { return .Err("argument 'longitude' must be a number") }
+            (true, v)
+        }
+    }
+    let alt_opt: Option<std.json.Cursor> = try { args.get_field("altitude")? } catch { _ => return .Err("invalid 'altitude' field") }
+    let (has_altitude, altitude): (bool, f64) = match alt_opt {
+        .None => (false, 0.0)
+        .Some(c) => {
+            let .Some(v) = cursor_strict_f64(c) else { return .Err("argument 'altitude' must be a number") }
+            (true, v)
+        }
+    }
+    let profile = opt_str_arg(args, "profile", "")?
+    let dry_run = opt_bool_arg(args, "dry_run", false)?
+    let guard = parse_guard_precondition_args(args)?
+    let options = DeviceControlOptions {
+        action, mode, has_scale, scale, op, package_name, permission,
+        has_text, text, tag, has_enabled, enabled, has_level, level,
+        has_ac, ac, has_usb, usb, reset, has_latitude, latitude,
+        has_longitude, longitude, has_altitude, altitude, profile, dry_run,
+    }
+    validate_device_control_options(options)?
+    .Ok(.DeviceControl { target, route, options, guard })
+}
+
+pub fn parse_virtual_display_call(args: std.json.Cursor) -> Result<McpToolCall, str> {
+    let allowed: Vec<str> = ["target", "route", "action", "width", "height", "dpi", "ttl_ms", "lease_id", "display_id"]
+    ensure_allowed_keys(args, allowed.view_of())?
+    let target = req_nonempty_target(args)?
+    let route = opt_route(args)?
+    let action = req_str_arg(args, "action")?
+    let (width, _) = opt_u32_range(args, "width", VDISPLAY_DEFAULT_WIDTH, VDISPLAY_MIN_DIM.to_i64(), VDISPLAY_MAX_DIM.to_i64())?
+    let (height, _) = opt_u32_range(args, "height", VDISPLAY_DEFAULT_HEIGHT, VDISPLAY_MIN_DIM.to_i64(), VDISPLAY_MAX_DIM.to_i64())?
+    let (dpi, _) = opt_u32_range(args, "dpi", VDISPLAY_DEFAULT_DPI, VDISPLAY_MIN_DPI.to_i64(), VDISPLAY_MAX_DPI.to_i64())?
+    let (ttl_ms, has_ttl) = opt_u64_arg(args, "ttl_ms")?
+    let lease_id = opt_str_arg(args, "lease_id", "")?
+    let (display_id, _) = opt_u32_range(args, "display_id", 0u32, 0i64, std.i32.MAX.to_i64())?
+    let options = VirtualDisplayOptions {
+        action,
+        width,
+        height,
+        dpi,
+        ttl_ms: if has_ttl { ttl_ms } else { 0u64 },
+        lease_id,
+        display_id,
+    }
+    validate_virtual_display_options(options)?
+    .Ok(.VirtualDisplay { target, route, options })
+}
+
+pub fn parse_capture_trace_call(args: std.json.Cursor) -> Result<McpToolCall, str> {
+    let allowed: Vec<str> = ["target", "route", "preset", "duration_ms", "buffer_kb", "out_path"]
+    ensure_allowed_keys(args, allowed.view_of())?
+    let target = req_nonempty_target(args)?
+    let route = opt_route(args)?
+    let preset = opt_str_arg(args, "preset", "ui")?
+    let (duration_ms, has_dur) = opt_u64_arg(args, "duration_ms")?
+    let (buffer_kb, has_buf) = opt_u64_arg(args, "buffer_kb")?
+    let out_path = opt_str_arg(args, "out_path", "")?
+    let options = TraceCaptureOptions {
+        preset,
+        duration_ms: if has_dur { duration_ms } else { TRACE_DEFAULT_DURATION_MS },
+        buffer_kb: if has_buf { buffer_kb } else { TRACE_DEFAULT_BUFFER_KB },
+        out_path,
+    }
+    validate_trace_capture_options(options)?
+    .Ok(.CaptureTrace { target, route, options })
+}

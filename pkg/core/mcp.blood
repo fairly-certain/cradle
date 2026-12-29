@@ -41,6 +41,7 @@ pub struct ShotOptions {
 pub struct UiOptions {
     pub compact: bool = false
     pub diff_path: str = ""
+    pub previous_tag: str = ""
     pub no_mux: bool = false
 }
 
@@ -561,15 +562,22 @@ pub fn validate_wait_options(options: WaitOptions) -> Result<(), str> {
         && options.condition != "gone"
         && options.condition != "enabled"
         && options.condition != "focused"
+        && options.condition != "idle"
+        && options.condition != "change"
     {
-        return .Err("argument 'condition' must be present, gone, enabled, or focused (got '${options.condition}')")
+        return .Err("argument 'condition' must be present, gone, enabled, focused, idle, or change (got '${options.condition}')")
     }
     if !options.activity.is_empty() && has_ascii_ctl_byte(options.activity) {
         return .Err("argument 'activity' must not contain control characters")
     }
     validate_semantic_selector(options.selector)?
-    if options.mode == "for" && !selector_has_predicate(options.selector) && options.activity.is_empty() {
-        return .Err("wait for requires a semantic selector predicate or non-empty activity")
+    if options.mode == "for"
+        && options.condition != "idle"
+        && options.condition != "change"
+        && !selector_has_predicate(options.selector)
+        && options.activity.is_empty()
+    {
+        return .Err("wait for requires a semantic selector predicate or non-empty activity (or condition 'idle'/'change')")
     }
     .Ok(())
 }
@@ -1128,7 +1136,7 @@ pub enum JsonRpcId {
 pub enum McpToolCall {
     ListDevices { raw: bool, fresh: bool }
     DeviceInfo { target: str, route: str }
-    UiTree { target: str, route: str, compact: bool, diff_against: str }
+    UiTree { target: str, route: str, compact: bool, diff_against: str, previous_tag: str = "", explicit_compact: bool = false }
     Screenshot { target: str, route: str, out_path: str, options: ShotOptions }
     Tap { target: str, route: str, x: i32, y: i32, force: bool, dry_run: bool, guard: GuardPrecondition = GuardPrecondition {} }
     Swipe { target: str, route: str, x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: u32, force: bool, dry_run: bool, guard: GuardPrecondition = GuardPrecondition {} }
@@ -1136,7 +1144,7 @@ pub enum McpToolCall {
     PressKey { target: str, route: str, key: str, force: bool, dry_run: bool, guard: GuardPrecondition = GuardPrecondition {} }
     OpenUrl { target: str, route: str, url: str, force: bool, dry_run: bool, guard: GuardPrecondition = GuardPrecondition {} }
     LaunchApp { target: str, route: str, package_name: str, force_stop: bool, force: bool, dry_run: bool, guard: GuardPrecondition = GuardPrecondition {} }
-    Act { target: str, route: str, options: ActOptions, guard: GuardPrecondition = GuardPrecondition {} }
+    Act { target: str, route: str, options: ActOptions, guard: GuardPrecondition = GuardPrecondition {}, observe: bool = false, expect: ExpectCondition = ExpectCondition {}, timeout_ms: u32 = ACT_OBSERVE_DEFAULT_TIMEOUT_MS, include_screenshot: bool = false }
     ActAndObserve { target: str, route: str, peer: str, options: ActAndObserveOptions }
     WaitFor { target: str, route: str, options: WaitOptions }
     WaitIdle { target: str, route: str, timeout_ms: u32, quiet_ms: u32 }
@@ -1147,6 +1155,9 @@ pub enum McpToolCall {
     BundleFailure { target: str, route: str, out_dir: str, package_name: str, witness: WitnessMetadata = WitnessMetadata {}, to_shelf: bool = false }
     ReplayFlow { target: str, route: str, flow_file: str, flow_json: str, has_mutations: bool, capture_on_error: bool, bundle_on_error: str, no_fallback_coords: bool, timeout_ms: u32, force: bool, dry_run: bool, guard: GuardPrecondition = GuardPrecondition {} }
     FleetRun { op: str, targets: Vec<str>, select_all: bool, concurrency: u32, compact: bool, package_name: str, out_dir: str, flow_file: str, flow_json: str, logcat: LogcatOptions, capture_on_error: bool, no_fallback_coords: bool, timeout_ms: u32, force: bool, dry_run: bool, preflight: bool = false, sessions: Vec<TargetSessionPin> = [] }
+    DeviceControl { target: str, route: str, options: DeviceControlOptions, guard: GuardPrecondition = GuardPrecondition {} }
+    VirtualDisplay { target: str, route: str, options: VirtualDisplayOptions }
+    CaptureTrace { target: str, route: str, options: TraceCaptureOptions }
 }
 
 pub fn mcp_tool_guard(call: McpToolCall) -> GuardPrecondition {
@@ -1161,33 +1172,21 @@ pub fn mcp_tool_guard(call: McpToolCall) -> GuardPrecondition {
         .ActAndObserve { options, .. } => options.guard.clone()
         .RunBatch { guard, .. } => guard.clone()
         .ReplayFlow { guard, .. } => guard.clone()
+        .DeviceControl { guard, .. } => guard.clone()
         _ => GuardPrecondition {}
     }
 }
 
 pub fn is_mutating_mcp_tool(call: McpToolCall) -> bool {
     match call {
-        .ListDevices { .. } => false
-        .DeviceInfo { .. } => false
-        .UiTree { .. } => false
-        .Screenshot { .. } => false
-        .WaitFor { .. } => false
-        .WaitIdle { .. } => false
-        .WaitChange { .. } => false
-        .GetLogs { .. } => false
-        .AppState { .. } => false
-        .BundleFailure { .. } => false
-        .Tap { .. } => true
-        .Swipe { .. } => true
-        .TypeText { .. } => true
-        .PressKey { .. } => true
-        .OpenUrl { .. } => true
-        .LaunchApp { .. } => true
-        .Act { .. } => true
-        .ActAndObserve { .. } => true
-        .RunBatch { .. } => true
+        .ListDevices { .. } | .DeviceInfo { .. } | .UiTree { .. } | .Screenshot { .. }
+        | .WaitFor { .. } | .WaitIdle { .. } | .WaitChange { .. } | .GetLogs { .. }
+        | .AppState { .. } | .BundleFailure { .. } | .CaptureTrace { .. } => false
+        .DeviceControl { options, .. } => !is_readonly_device_control(options)
+        .VirtualDisplay { options, .. } => options.action != "list"
         .ReplayFlow { has_mutations, .. } => has_mutations
         .FleetRun { op, preflight, .. } => !preflight && is_mutating_fleet_op(op)
+        _ => true
     }
 }
 
@@ -1214,23 +1213,21 @@ pub fn mcp_tool_name(call: McpToolCall) -> str {
         .BundleFailure { .. } => "bundle_failure"
         .ReplayFlow { .. } => "replay_flow"
         .FleetRun { .. } => "fleet_run"
+        .DeviceControl { .. } => "device_control"
+        .VirtualDisplay { .. } => "virtual_display"
+        .CaptureTrace { .. } => "capture_trace"
     }
 }
 
 pub fn mcp_tool_dry_run(call: McpToolCall) -> bool {
     match call {
-        .Tap { dry_run, .. } => dry_run
-        .Swipe { dry_run, .. } => dry_run
-        .TypeText { dry_run, .. } => dry_run
-        .PressKey { dry_run, .. } => dry_run
-        .OpenUrl { dry_run, .. } => dry_run
-        .LaunchApp { dry_run, .. } => dry_run
+        .Tap { dry_run, .. } | .Swipe { dry_run, .. } | .TypeText { dry_run, .. }
+        | .PressKey { dry_run, .. } | .OpenUrl { dry_run, .. } | .LaunchApp { dry_run, .. }
+        | .RunBatch { dry_run, .. } | .ReplayFlow { dry_run, .. } | .FleetRun { dry_run, .. } => dry_run
         .Screenshot { options, .. } => options.dry_run
         .Act { options, .. } => options.dry_run
         .ActAndObserve { options, .. } => options.dry_run
-        .RunBatch { dry_run, .. } => dry_run
-        .ReplayFlow { dry_run, .. } => dry_run
-        .FleetRun { dry_run, .. } => dry_run
+        .DeviceControl { options, .. } => options.dry_run
         _ => false
     }
 }
@@ -1453,7 +1450,7 @@ pub fn parse_mcp_resource_uri(raw: str) -> Result<McpResourceUri, str> {
 
 @derive(Eq, Show)
 pub enum McpRequest {
-    Initialize { id: JsonRpcId, protocol_version: str }
+    Initialize { id: JsonRpcId, protocol_version: str, client_name: str = "" }
     NoReply
     Ping { id: JsonRpcId }
     ToolsList { id: JsonRpcId }
@@ -1795,11 +1792,18 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         return .Ok(.DeviceInfo { target, route })
     }
     if name == "ui_tree" {
-        let allowed: Vec<str> = ["target", "route", "compact", "diff_against"]
+        let allowed: Vec<str> = ["target", "route", "compact", "diff_against", "previous_tag"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
-        let compact = opt_bool_arg(args, "compact", false)?
+        let compact_opt: Option<std.json.Cursor> = try { args.get_field("compact")? } catch { _ => return .Err("invalid 'compact' field") }
+        let (compact, explicit_compact) = match compact_opt {
+            .None => (true, false)
+            .Some(cc) => {
+                let .Some(b) = cursor_strict_bool(cc) else { return .Err("argument 'compact' must be a boolean") }
+                (b, true)
+            }
+        }
         let diff_against = opt_str_arg(args, "diff_against", "")?
         if !diff_against.is_empty() {
             if diff_against.starts_with("{") {
@@ -1810,7 +1814,11 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
                 return .Err("argument 'diff_against' must be an absolute file path without '.', '..', or control characters (or an inline JSON object)")
             }
         }
-        return .Ok(.UiTree { target, route, compact, diff_against })
+        let previous_tag = opt_str_arg(args, "previous_tag", "")?
+        if !previous_tag.is_empty() && (previous_tag.len() > 128u64 || has_ascii_ctl_byte(previous_tag)) {
+            return .Err("argument 'previous_tag' must be 1..=128 printable bytes without control characters")
+        }
+        return .Ok(.UiTree { target, route, compact, diff_against, previous_tag, explicit_compact })
     }
     if name == "screenshot" {
         let allowed: Vec<str> = ["target", "route", "out_path", "format", "max_size", "crop", "annotate", "node", "diff_against", "diff_threshold"]
@@ -1885,19 +1893,18 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         })
     }
     if name == "tap" {
-        let allowed: Vec<str> = ["target", "route", "x", "y", "force", "dry_run", "session", "if_tag"]
+        let allowed: Vec<str> = ["target", "route", "x", "y", "dry_run", "session", "if_tag"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
         let x = req_nonneg_i32(args, "x")?
         let y = req_nonneg_i32(args, "y")?
-        let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
         let guard = parse_guard_precondition_args(args)?
-        return .Ok(.Tap { target, route, x, y, force, dry_run, guard })
+        return .Ok(.Tap { target, route, x, y, force: false, dry_run, guard })
     }
     if name == "swipe" {
-        let allowed: Vec<str> = ["target", "route", "x1", "y1", "x2", "y2", "duration_ms", "force", "dry_run", "session", "if_tag"]
+        let allowed: Vec<str> = ["target", "route", "x1", "y1", "x2", "y2", "duration_ms", "dry_run", "session", "if_tag"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
@@ -1908,88 +1915,71 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         let duration_ms: u32 = match try { args.get_field("duration_ms")? } catch { _ => return .Err("invalid 'duration_ms' field") } {
             .None => 300u32
             .Some(fc) => {
-                let .Some(v) = cursor_strict_i64(fc) else {
-                    return .Err("argument 'duration_ms' must be an integer in 1..=5000")
-                }
-                if v < 1i64 || v > 5000i64 {
-                    return .Err("argument 'duration_ms' must be in 1..=5000")
-                }
+                let .Some(v) = cursor_strict_i64(fc) else { return .Err("argument 'duration_ms' must be an integer in 1..=5000") }
+                if v < 1i64 || v > 5000i64 { return .Err("argument 'duration_ms' must be in 1..=5000") }
                 v.to_u32()
             }
         }
-        let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
         let guard = parse_guard_precondition_args(args)?
-        return .Ok(.Swipe { target, route, x1, y1, x2, y2, duration_ms, force, dry_run, guard })
+        return .Ok(.Swipe { target, route, x1, y1, x2, y2, duration_ms, force: false, dry_run, guard })
     }
     if name == "type_text" {
-        let allowed: Vec<str> = ["target", "route", "text", "force", "dry_run", "session", "if_tag"]
+        let allowed: Vec<str> = ["target", "route", "text", "dry_run", "session", "if_tag"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
         let text = req_str_arg(args, "text")?
-        if text.is_empty() || has_nul_byte(text) {
-            return .Err("argument 'text' must be non-empty and contain no NUL bytes")
-        }
-        let force = opt_bool_arg(args, "force", false)?
+        if text.is_empty() || has_nul_byte(text) { return .Err("argument 'text' must be non-empty and contain no NUL bytes") }
         let dry_run = opt_bool_arg(args, "dry_run", false)?
         let guard = parse_guard_precondition_args(args)?
-        return .Ok(.TypeText { target, route, text, force, dry_run, guard })
+        return .Ok(.TypeText { target, route, text, force: false, dry_run, guard })
     }
     if name == "press_key" {
-        let allowed: Vec<str> = ["target", "route", "key", "force", "dry_run", "session", "if_tag"]
+        let allowed: Vec<str> = ["target", "route", "key", "dry_run", "session", "if_tag"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
         let key = req_str_arg(args, "key")?
-        if !is_valid_key_spec(key) {
-            return .Err("argument 'key' must be a numeric keycode or [A-Za-z0-9_]+ name (len 1..=64)")
-        }
-        let force = opt_bool_arg(args, "force", false)?
+        if !is_valid_key_spec(key) { return .Err("argument 'key' must be a numeric keycode or [A-Za-z0-9_]+ name (len 1..=64)") }
         let dry_run = opt_bool_arg(args, "dry_run", false)?
         let guard = parse_guard_precondition_args(args)?
-        return .Ok(.PressKey { target, route, key, force, dry_run, guard })
+        return .Ok(.PressKey { target, route, key, force: false, dry_run, guard })
     }
     if name == "open_url" {
-        let allowed: Vec<str> = ["target", "route", "url", "force", "dry_run", "session", "if_tag"]
+        let allowed: Vec<str> = ["target", "route", "url", "dry_run", "session", "if_tag"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
         let url = req_str_arg(args, "url")?
-        if !is_valid_open_url(url) {
-            return .Err("argument 'url' must be a valid RFC 3986 URL with a scheme and no whitespace or control characters")
-        }
-        let force = opt_bool_arg(args, "force", false)?
+        if !is_valid_open_url(url) { return .Err("argument 'url' must be a valid RFC 3986 URL with a scheme and no whitespace or control characters") }
         let dry_run = opt_bool_arg(args, "dry_run", false)?
         let guard = parse_guard_precondition_args(args)?
-        return .Ok(.OpenUrl { target, route, url, force, dry_run, guard })
+        return .Ok(.OpenUrl { target, route, url, force: false, dry_run, guard })
     }
     if name == "launch_app" {
-        let allowed: Vec<str> = ["target", "route", "package", "force_stop", "force", "dry_run", "session", "if_tag"]
+        let allowed: Vec<str> = ["target", "route", "package", "force_stop", "dry_run", "session", "if_tag"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
         let package_name = req_str_arg(args, "package")?
-        if !is_valid_app_identifier(package_name) {
-            return .Err("argument 'package' must be a valid Android package name or iOS bundle ID")
-        }
+        if !is_valid_app_identifier(package_name) { return .Err("argument 'package' must be a valid Android package name or iOS bundle ID") }
         let force_stop = opt_bool_arg(args, "force_stop", false)?
-        let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
         let guard = parse_guard_precondition_args(args)?
-        return .Ok(.LaunchApp { target, route, package_name, force_stop, force, dry_run, guard })
+        return .Ok(.LaunchApp { target, route, package_name, force_stop, force: false, dry_run, guard })
     }
     if name == "act" {
         let allowed: Vec<str> = [
             "target", "route", "action", "ref", "snapshot_id", "text", "text_contains",
             "id", "desc", "class", "index", "clickable", "enabled", "value", "no_clear",
-            "max_scrolls", "direction", "duration_ms", "force", "dry_run", "session", "if_tag",
+            "max_scrolls", "direction", "duration_ms", "observe", "expect", "timeout_ms",
+            "include_screenshot", "dry_run", "session", "if_tag",
         ]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
-        let action_raw = req_str_arg(args, "action")?
-        let action = normalize_act_action(action_raw)
+        let action = normalize_act_action(req_str_arg(args, "action")?)
         let selector = parse_selector_args(args, true)?
         let val_opt: Option<std.json.Cursor> = try { args.get_field("value")? } catch { _ => return .Err("invalid 'value' field") }
         let value: Option<str> = match val_opt {
@@ -2010,51 +2000,36 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
             }
         }
         let (duration_ms, has_duration_ms) = opt_u32_range(args, "duration_ms", 600u32, 100i64, 5000i64)?
-        let force = opt_bool_arg(args, "force", false)?
+        let observe = opt_bool_arg(args, "observe", true)?
+        let expect = parse_expect_arg(args)?
+        let (timeout_ms, _) = opt_u32_range(args, "timeout_ms", ACT_OBSERVE_DEFAULT_TIMEOUT_MS, 1i64, ACT_OBSERVE_MAX_TIMEOUT_MS.to_i64())?
+        let include_screenshot = opt_bool_arg(args, "include_screenshot", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
         let guard = parse_guard_precondition_args(args)?
         let options = ActOptions {
-            action,
-            selector,
-            value,
-            no_clear,
-            max_scrolls,
-            has_max_scrolls,
-            direction,
-            has_direction,
-            duration_ms,
-            has_duration_ms,
-            force,
-            dry_run,
-            no_mux: false,
+            action, selector, value, no_clear, max_scrolls, has_max_scrolls,
+            direction, has_direction, duration_ms, has_duration_ms, force: false, dry_run, no_mux: false,
         }
         validate_act_options(options)?
-        return .Ok(.Act { target, route, options, guard })
+        return .Ok(.Act { target, route, options, guard, observe, expect, timeout_ms, include_screenshot })
     }
     if name == "act_and_observe" {
         return parse_act_and_observe_call(args)
     }
     if name == "wait_for" {
         let allowed: Vec<str> = [
-            "target", "route", "timeout_ms", "condition", "activity",
+            "target", "route", "timeout_ms", "quiet_ms", "condition", "activity",
             "ref", "snapshot_id", "text", "text_contains", "id", "desc", "class", "index", "clickable",
         ]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
         let (timeout_ms, _) = opt_u32_range(args, "timeout_ms", 5000u32, 1i64, 30000i64)?
+        let (quiet_ms, _) = opt_u32_range(args, "quiet_ms", 150u32, 10i64, 10000i64)?
         let condition = opt_str_arg(args, "condition", "present")?
         let activity = opt_str_arg(args, "activity", "")?
         let selector = parse_selector_args(args, false)?
-        let options = WaitOptions {
-            mode: "for",
-            timeout_ms,
-            quiet_ms: 150u32,
-            condition,
-            activity,
-            selector,
-            no_mux: false,
-        }
+        let options = WaitOptions { mode: "for", timeout_ms, quiet_ms, condition, activity, selector, no_mux: false }
         validate_wait_options(options)?
         return .Ok(.WaitFor { target, route, options })
     }
@@ -2076,7 +2051,7 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         return .Ok(.WaitChange { target, route, timeout_ms })
     }
     if name == "run_batch" {
-        let allowed: Vec<str> = ["target", "route", "steps", "capture_on_error", "timeout_ms", "force", "dry_run", "session", "if_tag"]
+        let allowed: Vec<str> = ["target", "route", "steps", "capture_on_error", "timeout_ms", "dry_run", "session", "if_tag"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
@@ -2099,10 +2074,9 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         let _ = validate_batch_steps_json(steps_json)?
         let capture_on_error = opt_bool_arg(args, "capture_on_error", false)?
         let (timeout_ms, _) = opt_u32_range(args, "timeout_ms", 30000u32, 1i64, 60000i64)?
-        let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
         let guard = parse_guard_precondition_args(args)?
-        return .Ok(.RunBatch { target, route, steps_json, capture_on_error, timeout_ms, force, dry_run, guard })
+        return .Ok(.RunBatch { target, route, steps_json, capture_on_error, timeout_ms, force: false, dry_run, guard })
     }
     if name == "get_logs" {
         let allowed: Vec<str> = [
@@ -2184,7 +2158,7 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
     if name == "replay_flow" {
         let allowed: Vec<str> = [
             "target", "route", "flow_file", "flow_json", "capture_on_error",
-            "bundle_on_error", "no_fallback_coords", "timeout_ms", "force", "dry_run",
+            "bundle_on_error", "no_fallback_coords", "timeout_ms", "dry_run",
             "session", "if_tag",
         ]
         ensure_allowed_keys(args, allowed.view_of())?
@@ -2194,53 +2168,34 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         let flow_json = opt_flow_json_arg(args, "flow_json")?
         let has_file = !flow_file.is_empty()
         let has_json = !flow_json.is_empty()
-        if has_file == has_json {
-            return .Err("specify exactly one of 'flow_file' or 'flow_json'")
-        }
+        if has_file == has_json { return .Err("specify exactly one of 'flow_file' or 'flow_json'") }
         let has_mutations = true
         if has_file {
-            if !is_safe_mcp_out_path(flow_file) {
-                return .Err("argument 'flow_file' must be an absolute file path without '.', '..', or control characters")
-            }
+            if !is_safe_mcp_out_path(flow_file) { return .Err("argument 'flow_file' must be an absolute file path without '.', '..', or control characters") }
         } else {
             let summary = validate_replay_flow_json(flow_json)?
             has_mutations = summary.has_mutations
         }
         let bundle_raw = opt_str_arg(args, "bundle_on_error", "")?
-        let bundle_on_error = if bundle_raw.is_empty() {
-            ""
-        } else {
-            if !is_safe_abs_dir_path(bundle_raw) {
-                return .Err("argument 'bundle_on_error' must be an absolute directory path without '.', '..', or control characters")
-            }
+        let bundle_on_error = if bundle_raw.is_empty() { "" } else {
+            if !is_safe_abs_dir_path(bundle_raw) { return .Err("argument 'bundle_on_error' must be an absolute directory path without '.', '..', or control characters") }
             strip_trailing_slashes(bundle_raw)
         }
         let capture_on_error = opt_bool_arg(args, "capture_on_error", false)?
         let no_fallback_coords = opt_bool_arg(args, "no_fallback_coords", false)?
         let (timeout_ms, _) = opt_u32_range(args, "timeout_ms", REPLAY_DEFAULT_TIMEOUT_MS, 1i64, 60_000i64)?
-        let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
         let guard = parse_guard_precondition_args(args)?
         return .Ok(.ReplayFlow {
-            target,
-            route,
-            flow_file,
-            flow_json,
-            has_mutations,
-            capture_on_error,
-            bundle_on_error,
-            no_fallback_coords,
-            timeout_ms,
-            force,
-            dry_run,
-            guard,
+            target, route, flow_file, flow_json, has_mutations, capture_on_error,
+            bundle_on_error, no_fallback_coords, timeout_ms, force: false, dry_run, guard,
         })
     }
     if name == "fleet_run" {
         let allowed: Vec<str> = [
             "op", "targets", "all", "concurrency", "compact", "package", "out_dir",
             "lines", "level", "buffer", "flow_file", "flow_json", "capture_on_error",
-            "no_fallback_coords", "timeout_ms", "force", "dry_run", "preflight", "sessions",
+            "no_fallback_coords", "timeout_ms", "dry_run", "preflight", "sessions",
         ]
         ensure_allowed_keys(args, allowed.view_of())?
         let op = req_str_arg(args, "op")?
@@ -2300,30 +2255,18 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         } else if !flow_file.is_empty() || !flow_json.is_empty() {
             return .Err("'flow_file' and 'flow_json' are only valid when op is 'replay'")
         }
-        let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
         let preflight = opt_bool_arg(args, "preflight", false)?
         let sessions = parse_sessions_map_arg(args)?
         return .Ok(.FleetRun {
-            op,
-            targets,
-            select_all,
-            concurrency,
-            compact,
-            package_name,
-            out_dir,
-            flow_file,
-            flow_json,
-            logcat,
-            capture_on_error,
-            no_fallback_coords,
-            timeout_ms,
-            force,
-            dry_run,
-            preflight,
-            sessions,
+            op, targets, select_all, concurrency, compact, package_name, out_dir,
+            flow_file, flow_json, logcat, capture_on_error, no_fallback_coords,
+            timeout_ms, force: false, dry_run, preflight, sessions,
         })
     }
+    if name == "device_control" { return parse_device_control_call(args) }
+    if name == "virtual_display" { return parse_virtual_display_call(args) }
+    if name == "capture_trace" { return parse_capture_trace_call(args) }
     .Err("unknown tool '$name'")
 }
 
@@ -2392,6 +2335,7 @@ pub fn parse_mcp_request(raw: str) -> McpRequest {
 
     if method == "initialize" {
         let negotiated = MCP_PROTOCOL_VERSION_2025
+        let client_name = DEFAULT_MCP_CLIENT_NAME
         let params_opt: Option<std.json.Cursor> = match try root.get_field("params") {
             .Ok(v) => v
             .Err(_) => return .Error { id, code: JSONRPC_INVALID_PARAMS, message: "invalid 'params' field" }
@@ -2413,8 +2357,9 @@ pub fn parse_mcp_request(raw: str) -> McpRequest {
                     negotiated = MCP_PROTOCOL_VERSION_2024
                 }
             }
+            client_name = parse_initialize_client_name(pc)
         }
-        return .Initialize { id, protocol_version: negotiated }
+        return .Initialize { id, protocol_version: negotiated, client_name }
     }
 
     if method == "ping" {
@@ -2912,37 +2857,7 @@ pub fn format_managed_mcp_tools_list_result(
 }
 
 pub fn format_mcp_tools_list_result(id: JsonRpcId) -> str {
-    let w = std.json.Writer.new()
-    w.object { mut w =>
-        w.field_str("jsonrpc", "2.0")
-        write_jsonrpc_id(mut w, id)
-        w.field_object("result") { mut w =>
-            w.field_array("tools") { mut w =>
-                write_mcp_tool_def(mut w, "list_devices", "Discover deduplicated local, wireless, sw, and peer mobile devices", ListDevicesSchema.json_schema())
-                write_mcp_tool_def(mut w, "device_info", "Read detailed device metadata via hydraulics daemon or cradle describe", DeviceInfoSchema.json_schema())
-                write_mcp_tool_def(mut w, "ui_tree", "Dump the visible UI accessibility hierarchy (optional compact refs or diff)", UiTreeSchema.json_schema())
-                write_mcp_tool_def(mut w, "screenshot", "Capture a screenshot with optional format, max_size, crop, annotation, node crop, or visual diff", ScreenshotSchema.json_schema())
-                write_mcp_tool_def(mut w, "tap", "Tap screen coordinates (requires --allow-control or dry_run)", TapSchema.json_schema())
-                write_mcp_tool_def(mut w, "swipe", "Swipe between coordinates (requires --allow-control or dry_run)", SwipeSchema.json_schema())
-                write_mcp_tool_def(mut w, "type_text", "Type text on target (requires --allow-control or dry_run)", TypeTextSchema.json_schema())
-                write_mcp_tool_def(mut w, "press_key", "Send a key name or numeric keycode (requires --allow-control or dry_run)", PressKeySchema.json_schema())
-                write_mcp_tool_def(mut w, "open_url", "Open a URL or deep link on target (requires --allow-control or dry_run)", OpenUrlSchema.json_schema())
-                write_mcp_tool_def(mut w, "launch_app", "Launch an Android package or iOS bundle ID (requires --allow-control or dry_run)", LaunchAppSchema.json_schema())
-                write_mcp_tool_def(mut w, "act", "Perform a semantic UI action (tap, long-press, fill, scroll-to) via hydraulics daemon (requires --allow-control or dry_run)", act_input_schema())
-                write_mcp_tool_def(mut w, "act_and_observe", "Perform one guarded UI action and observe the resulting snapshot/expectation without retrying after dispatch", act_and_observe_input_schema())
-                write_mcp_tool_def(mut w, "wait_for", "Wait for a UI selector condition or foreground activity via hydraulics daemon", wait_for_input_schema())
-                write_mcp_tool_def(mut w, "wait_idle", "Wait for UI hierarchy to settle (quiet period) via hydraulics daemon", WaitIdleSchema.json_schema())
-                write_mcp_tool_def(mut w, "wait_change", "Wait for the UI hierarchy to change via hydraulics daemon", WaitChangeSchema.json_schema())
-                write_mcp_tool_def(mut w, "run_batch", "Execute a 1..32 step batch via hydraulics daemon (requires --allow-control or dry_run)", RunBatchSchema.json_schema())
-                write_mcp_tool_def(mut w, "get_logs", "Read bounded structured logs via hydraulics daemon (Android) or simctl log show (iOS simulator)", GetLogsSchema.json_schema())
-                write_mcp_tool_def(mut w, "app_state", "Inspect foreground activity, display, battery, thermal status, gfxinfo, and notifications via hydraulics daemon", AppStateSchema.json_schema())
-                write_mcp_tool_def(mut w, "bundle_failure", "Collect an atomic private diagnostic bundle on Android or iOS simulator inside the configured MCP root", BundleFailureSchema.json_schema())
-                write_mcp_tool_def(mut w, "replay_flow", "Replay a version 1 semantic flow (1..64 steps) via hydraulics daemon (mutating flows require --allow-control or dry_run)", replay_flow_input_schema())
-                write_mcp_tool_def(mut w, "fleet_run", "Run an operation concurrently across multiple ready Android targets (mutating replay requires --allow-control and force: true, or dry_run: true)", fleet_run_input_schema())
-            }
-        }
-    }
-    w.finish()
+    format_mcp_tools_list_result_for(id, true)
 }
 
 pub fn format_mcp_tool_ok(id: JsonRpcId, text_content: str) -> str {
@@ -3400,6 +3315,9 @@ pub fn mcp_tool_target(call: McpToolCall) -> str {
         .AppState { target, .. } => target.clone()
         .BundleFailure { target, .. } => target.clone()
         .ReplayFlow { target, .. } => target.clone()
+        .DeviceControl { target, .. } => target.clone()
+        .VirtualDisplay { target, .. } => target.clone()
+        .CaptureTrace { target, .. } => target.clone()
         .FleetRun { .. } => ""
     }
 }
@@ -3471,6 +3389,9 @@ pub fn check_managed_mcp_policy(
         .ActAndObserve { .. } => {
             return .Err(("Unsupported", "act_and_observe is not supported in managed custody mode (backend lacks ui_tree and semantic act)"))
         }
+        .DeviceControl { .. } | .VirtualDisplay { .. } | .CaptureTrace { .. } => {
+            return .Err(("Unsupported", "tool '$tool' is not supported in managed custody mode"))
+        }
         .ReplayFlow { flow_file, flow_json, capture_on_error, bundle_on_error, dry_run, .. } => {
             if !flow_file.is_empty() {
                 return .Err(("PolicyBlocked", "flow_file is disabled in managed session mode; pass inline flow_json"))
@@ -3528,7 +3449,7 @@ priv fn write_managed_tool_request_body(mut w: std.json.Writer, call: McpToolCal
             w.field_str("target", target)
             if !route.is_empty() { w.field_str("route", route) }
         }
-        .UiTree { target, route, compact, diff_against } => {
+        .UiTree { target, route, compact, diff_against, .. } => {
             w.field_str("target", target)
             if !route.is_empty() { w.field_str("route", route) }
             w.field_bool("compact", compact)
@@ -3594,7 +3515,7 @@ priv fn write_managed_tool_request_body(mut w: std.json.Writer, call: McpToolCal
             w.field_bool("force", force)
             w.field_bool("dry_run", dry_run)
         }
-        .Act { target, route, options } => {
+        .Act { target, route, options, .. } => {
             w.field_str("target", target)
             if !route.is_empty() { w.field_str("route", route) }
             w.field_str("action", options.action)
@@ -3691,7 +3612,7 @@ priv fn write_managed_tool_request_body(mut w: std.json.Writer, call: McpToolCal
             w.field_bool("force", force)
             w.field_bool("dry_run", dry_run)
         }
-        .FleetRun { .. } => ()
+        .FleetRun { .. } | .DeviceControl { .. } | .VirtualDisplay { .. } | .CaptureTrace { .. } => ()
     }
 }
 

@@ -215,6 +215,10 @@ pub enum WaitConditionSchema {
     Enabled
     @std.Json(rename: "focused")
     Focused
+    @std.Json(rename: "idle")
+    Idle
+    @std.Json(rename: "change")
+    Change
 }
 
 @derive(Copy, std.Json, std.JsonSchema)
@@ -290,10 +294,12 @@ pub struct UiTreeSchema {
     pub target: str
     /// Optional transport route filter
     pub route: str = ""
-    /// Emit compact UI tree with @eN element references (requires hydraulics)
-    pub compact: bool = false
-    /// Previous UI JSON object or absolute path within shot root (requires hydraulics)
+    /// Emit compact UI tree with @eN element references (defaults to true on Android)
+    pub compact: bool = true
+    /// Previous UI JSON object or absolute path within shot root
     pub diff_against: str = ""
+    /// Optional 16-hex tag from an earlier ui_tree/act call; returns unchanged: true when the screen has not changed
+    pub previous_tag: str = ""
 }
 
 @derive(std.JsonSchema)
@@ -332,8 +338,6 @@ pub struct TapSchema {
     pub y: IntRange0ToI32
     /// Optional transport route filter (usb, wifi, local, or SSH peer)
     pub route: str = ""
-    /// Override owner guard on agent-owned targets (default false)
-    pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
     /// Optional monotonic session pin returned by list_devices or ui_tree
@@ -359,8 +363,6 @@ pub struct SwipeSchema {
     pub duration_ms: IntRange1To5000 = IntRange1To5000 {}
     /// Optional transport route filter (usb, wifi, local, or SSH peer)
     pub route: str = ""
-    /// Override owner guard on agent-owned targets (default false)
-    pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
     /// Optional monotonic session pin returned by list_devices or ui_tree
@@ -378,8 +380,6 @@ pub struct TypeTextSchema {
     pub text: str
     /// Optional transport route filter (usb, wifi, local, or SSH peer)
     pub route: str = ""
-    /// Override owner guard on agent-owned targets (default false)
-    pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
     /// Optional monotonic session pin returned by list_devices or ui_tree
@@ -397,8 +397,6 @@ pub struct PressKeySchema {
     pub key: str
     /// Optional transport route filter (usb, wifi, local, or SSH peer)
     pub route: str = ""
-    /// Override owner guard on agent-owned targets (default false)
-    pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
     /// Optional monotonic session pin returned by list_devices or ui_tree
@@ -416,8 +414,6 @@ pub struct OpenUrlSchema {
     pub url: str
     /// Optional transport route filter (usb, wifi, local, or SSH peer)
     pub route: str = ""
-    /// Override owner guard on agent-owned targets (default false)
-    pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
     /// Optional monotonic session pin returned by list_devices or ui_tree
@@ -438,8 +434,6 @@ pub struct LaunchAppSchema {
     pub force_stop: bool = false
     /// Optional transport route filter (usb, wifi, local, or SSH peer)
     pub route: str = ""
-    /// Override owner guard on agent-owned targets (default false)
-    pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
     /// Optional monotonic session pin returned by list_devices or ui_tree
@@ -489,10 +483,16 @@ pub struct ActSchema {
     pub direction: ScrollDirectionSchema = .Down
     /// Duration in ms for long-press (default 600)
     pub duration_ms: IntRange100To5000 = IntRange100To5000 {}
+    /// Wait for the screen to settle and return the updated ui tree, tag, and snapshot_id (default true)
+    pub observe: bool = true
+    /// Optional post-action UI assertions (text, text_contains, id/resource_id, desc, activity, absent_text)
+    pub expect: ExpectSchema = ExpectSchema {}
+    /// Bounded settle timeout in ms when observe is true (default 5000, max 30000)
+    pub timeout_ms: IntRange1To30000 = IntRange1To30000 {}
+    /// Capture a follow-up screenshot path inside MCP root when observe is true
+    pub include_screenshot: bool = false
     /// Optional transport route filter (usb, wifi, local, or SSH peer)
     pub route: str = ""
-    /// Override owner guard on agent-owned targets (default false)
-    pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
     /// Optional monotonic session pin returned by list_devices or ui_tree
@@ -510,7 +510,9 @@ pub struct WaitForSchema {
     pub route: str = ""
     /// Timeout in milliseconds (default 5000)
     pub timeout_ms: IntRange1To30000 = IntRange1To30000 {}
-    /// Wait condition (default present)
+    /// Quiet period in milliseconds when condition is 'idle' (default 150)
+    pub quiet_ms: IntRange10To10000 = IntRange10To10000 {}
+    /// Wait condition (present, gone, enabled, focused, idle, or change; default present)
     pub condition: WaitConditionSchema = .Present
     /// Optional foreground activity name to match
     pub activity: str = ""
@@ -575,8 +577,6 @@ pub struct RunBatchSchema {
     pub timeout_ms: IntRange1To60000 = IntRange1To60000 {}
     /// Optional transport route filter (usb, wifi, local, or SSH peer)
     pub route: str = ""
-    /// Override owner guard on agent-owned targets (default false)
-    pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
     /// Optional monotonic session pin returned by list_devices or ui_tree
@@ -668,8 +668,6 @@ pub struct ReplayFlowSchema {
     pub timeout_ms: IntRange1To60000 = IntRange1To60000 {}
     /// Optional transport route filter (usb, wifi, local, or SSH peer)
     pub route: str = ""
-    /// Override owner guard on agent-owned targets (default false)
-    pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
     /// Optional monotonic session pin returned by list_devices or ui_tree
@@ -713,13 +711,11 @@ pub struct FleetRunSchema {
     pub no_fallback_coords: bool = false
     /// Overall replay timeout in ms (default 30000)
     pub timeout_ms: IntRange1To60000 = IntRange1To60000 {}
-    /// Required for mutating fleet operations (unless dry_run: true) and overrides owner guard on agent-owned targets (default false)
-    pub force: bool = false
     /// Preview fleet plan without executing mutations (default false)
     pub dry_run: bool = false
     /// Validate targets, capabilities, human holds, and session pins without executing any step
     pub preflight: bool = false
-    /// Optional map of target name/slug/serial to expected monotonic session ID
+    /// Map of target name/slug/serial to expected monotonic session ID (required for mutating replay)
     pub sessions: FleetSessionsSchema = FleetSessionsSchema {}
 }
 
@@ -729,23 +725,23 @@ pub fn all_mcp_tool_names() -> Vec<str> {
         "device_info",
         "ui_tree",
         "screenshot",
+        "act",
         "tap",
         "swipe",
         "type_text",
         "press_key",
         "open_url",
         "launch_app",
-        "act",
-        "act_and_observe",
         "wait_for",
-        "wait_idle",
-        "wait_change",
         "run_batch",
         "get_logs",
         "app_state",
         "bundle_failure",
         "replay_flow",
         "fleet_run",
+        "device_control",
+        "virtual_display",
+        "capture_trace",
     ]
     names
 }
@@ -766,10 +762,13 @@ pub fn act_input_schema() -> std.json.Value {
 }
 
 pub fn wait_for_input_schema() -> std.json.Value {
+    let branches = schema_selector_predicate_list(true, false)
+    schema_list_push(mut branches, schema_required_prop("condition", schema_const_str("idle")))
+    schema_list_push(mut branches, schema_required_prop("condition", schema_const_str("change")))
     schema_extend_three(
         WaitForSchema.json_schema(),
         "anyOf",
-        .List { items: schema_selector_predicate_list(true, false) },
+        .List { items: branches },
         "if",
         schema_required_prop("snapshot_id", schema_str_minlen(1i64)),
         "then",
@@ -872,6 +871,9 @@ pub fn mcp_tool_input_schema_value(tool_name: str) -> Option<std.json.Value> {
     if tool_name == "bundle_failure" { return .Some(BundleFailureSchema.json_schema()) }
     if tool_name == "replay_flow" { return .Some(replay_flow_input_schema()) }
     if tool_name == "fleet_run" { return .Some(fleet_run_input_schema()) }
+    if tool_name == "device_control" { return .Some(DeviceControlSchema.json_schema()) }
+    if tool_name == "virtual_display" { return .Some(VirtualDisplaySchema.json_schema()) }
+    if tool_name == "capture_trace" { return .Some(CaptureTraceSchema.json_schema()) }
     .None
 }
 

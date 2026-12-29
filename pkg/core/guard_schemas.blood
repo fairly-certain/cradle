@@ -341,7 +341,13 @@ impl std.JsonSchema for ExpectSchema {
         let pvals = std.buf.new<std.json.Value>()
         std.buf.push(mut pkeys, "text")
         std.buf.push(mut pvals, .Object { keys: str_t.clone(), values: str_v.clone() })
+        std.buf.push(mut pkeys, "text_contains")
+        std.buf.push(mut pvals, .Object { keys: str_t.clone(), values: str_v.clone() })
+        std.buf.push(mut pkeys, "id")
+        std.buf.push(mut pvals, .Object { keys: str_t.clone(), values: str_v.clone() })
         std.buf.push(mut pkeys, "resource_id")
+        std.buf.push(mut pvals, .Object { keys: str_t.clone(), values: str_v.clone() })
+        std.buf.push(mut pkeys, "desc")
         std.buf.push(mut pvals, .Object { keys: str_t.clone(), values: str_v.clone() })
         std.buf.push(mut pkeys, "activity")
         std.buf.push(mut pvals, .Object { keys: str_t.clone(), values: str_v.clone() })
@@ -460,14 +466,12 @@ pub struct ActAndObserveSchema {
     pub direction: ScrollDirectionSchema = .Down
     /// Duration in ms for long-press (default 600)
     pub duration_ms: IntRange100To5000 = IntRange100To5000 {}
-    /// Optional post-action UI assertions (text, resource_id, activity, absent_text)
+    /// Optional post-action UI assertions (text, text_contains, id/resource_id, desc, activity, absent_text)
     pub expect: ExpectSchema = ExpectSchema {}
     /// Bounded observation timeout in ms (default 5000, max 30000)
     pub timeout_ms: IntRange1To30000 = IntRange1To30000 {}
     /// Capture a follow-up screenshot path inside MCP root when true
     pub include_screenshot: bool = false
-    /// Override owner guard on agent-owned targets (default false)
-    pub force: bool = false
     /// Preview the guarded action without mutating device state (default false)
     pub dry_run: bool = false
 }
@@ -493,11 +497,18 @@ pub fn parse_expect_arg(args: std.json.Cursor) -> Result<ExpectCondition, str> {
     if ek_opt != .Some(.Object) {
         return .Err("argument 'expect' must be an object")
     }
-    let allowed: Vec<str> = ["text", "resource_id", "activity", "absent_text"]
+    let allowed: Vec<str> = ["text", "text_contains", "id", "resource_id", "desc", "activity", "absent_text"]
     ensure_allowed_keys(ec, allowed.view_of())?
+    let id_val = opt_str_arg(ec, "id", "")?
+    let rid_val = opt_str_arg(ec, "resource_id", "")?
+    if !id_val.is_empty() && !rid_val.is_empty() && id_val != rid_val {
+        return .Err("expect 'id' and 'resource_id' must not disagree")
+    }
     let e = ExpectCondition {
         text: opt_str_arg(ec, "text", "")?,
-        resource_id: opt_str_arg(ec, "resource_id", "")?,
+        text_contains: opt_str_arg(ec, "text_contains", "")?,
+        resource_id: if !id_val.is_empty() { id_val } else { rid_val },
+        desc: opt_str_arg(ec, "desc", "")?,
         activity: opt_str_arg(ec, "activity", "")?,
         absent_text: opt_str_arg(ec, "absent_text", "")?,
     }
@@ -564,7 +575,7 @@ pub fn parse_act_and_observe_call(args: std.json.Cursor) -> Result<McpToolCall, 
         "action", "ref", "snapshot_id", "text", "text_contains", "id", "desc", "class",
         "index", "clickable", "enabled", "value", "no_clear", "max_scrolls",
         "direction", "duration_ms", "expect", "timeout_ms", "include_screenshot",
-        "force", "dry_run",
+        "dry_run",
     ]
     ensure_allowed_keys(args, allowed.view_of())?
     let target = req_nonempty_target(args)?
@@ -607,7 +618,6 @@ pub fn parse_act_and_observe_call(args: std.json.Cursor) -> Result<McpToolCall, 
     let expect = parse_expect_arg(args)?
     let (timeout_ms, _) = opt_u32_range(args, "timeout_ms", ACT_OBSERVE_DEFAULT_TIMEOUT_MS, 1i64, ACT_OBSERVE_MAX_TIMEOUT_MS.to_i64())?
     let include_screenshot = opt_bool_arg(args, "include_screenshot", false)?
-    let force = opt_bool_arg(args, "force", false)?
     let dry_run = opt_bool_arg(args, "dry_run", false)?
     let options = ActAndObserveOptions {
         has_coords,
@@ -626,7 +636,7 @@ pub fn parse_act_and_observe_call(args: std.json.Cursor) -> Result<McpToolCall, 
         expect,
         timeout_ms,
         include_screenshot,
-        force,
+        force: false,
         dry_run,
         guard,
     }
