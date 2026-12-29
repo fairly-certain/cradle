@@ -3029,8 +3029,8 @@ pub fn is_valid_managed_session_socket(path: str) -> bool {
 
 pub fn managed_tool_timeout_ms(call: McpToolCall) -> u64 {
     let tool_ms: u64 = match call {
-        .Act { timeout_ms, observe, .. } => {
-            let base = if observe { timeout_ms.to_u64() } else { 0u64 }
+        .Act { timeout_ms, observe, expect, .. } => {
+            let base = if observe || !expect_is_empty(expect) { timeout_ms.to_u64() } else { 0u64 }
             base.saturating_add(15_000u64)
         }
         .ActAndObserve { options, .. } => options.timeout_ms.to_u64().saturating_add(15_000u64)

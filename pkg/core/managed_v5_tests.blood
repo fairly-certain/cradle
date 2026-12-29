@@ -436,4 +436,13 @@ test "managed v5 regressions: review fixes for expect/observe, +d<N> scope, if_t
         target: "local:emulator-5554", route: "", steps_json: "[{\"op\":\"ui\",\"display_id\":2}]",
         capture_on_error: false, timeout_ms: 5000u32, force: false, dry_run: false,
     }, true) is .Err(("Unsupported", _))
+
+    // 12. Timeout for act with observe=false and non-empty expect includes timeout_ms.
+    let expect_only_timeout = managed_tool_timeout_ms(.Act {
+        target: "local:emulator-5554", route: "",
+        options: ActOptions { action: "tap", selector: SemanticSelector { ref_id: "@e1" } },
+        guard: GuardPrecondition {}, observe: false,
+        expect: ExpectCondition { text: "Done" }, timeout_ms: 30_000u32, include_screenshot: false,
+    })
+    assert expect_only_timeout == 50_000u64
 }
