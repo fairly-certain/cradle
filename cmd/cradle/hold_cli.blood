@@ -88,6 +88,17 @@ priv fn cmd_fleet(
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
     if opts.preflight {
+        if opts.op == "replay" {
+            let flow_res: Result<(str, cradle_core.ReplayFlowSummary), cradle_providers.ProviderError> = try {
+                .Ok(cradle_providers.load_and_validate_replay_flow(opts.file_path, opts.flow_json)?)
+            } catch {
+                e => .Err(e),
+            }
+            if flow_res is .Err(cradle_providers.ProviderError { kind, message }) {
+                emit_error(kind.code(), message, as_json)
+                return 1
+            }
+        }
         if cradle_providers.validate_fleet_caps_for_preflight(targets.view_of(), opts.op, opts.force) is .Err((kind, msg)) {
             emit_error(kind, msg, as_json)
             return 1
@@ -95,9 +106,16 @@ priv fn cmd_fleet(
         let i: u64 = 0u64
         while i < targets.len() {
             let t = targets[i]
-            if cradle_providers.active_hold_for_target(t) is .Some(h) {
-                emit_error("HumanHoldActive", "human hold active on '${t.name}' until ${h.expires_ms}", as_json)
-                return 1
+            match cradle_providers.active_hold_for_target_checked(t) {
+                .Ok(.Some(h)) => {
+                    emit_error("HumanHoldActive", "human hold active on '${t.name}' until ${h.expires_ms}", as_json)
+                    return 1
+                }
+                .Ok(.None) => ()
+                .Err(cradle_providers.ProviderError { kind, message }) => {
+                    emit_error(kind.code(), message, as_json)
+                    return 1
+                }
             }
             i += 1u64
         }
@@ -251,7 +269,13 @@ priv fn cmd_handback(
 }
 
 priv fn cmd_holds(as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
-    let holds = cradle_providers.list_active_holds()
+    let holds = match cradle_providers.list_active_holds_checked() {
+        .Ok(h) => h
+        .Err(cradle_providers.ProviderError { kind, message }) => {
+            emit_error(kind.code(), message, as_json)
+            return 1
+        }
+    }
     if as_json {
         let w = std.json.Writer.new()
         w.object { mut w =>

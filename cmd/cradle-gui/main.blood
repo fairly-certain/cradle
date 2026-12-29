@@ -1994,6 +1994,7 @@ fn handle_gui_msg_with_workers(
     on_gui_msg(mut s, move msg, mut cmds)
     if s.pending_op == .Refresh {
         s.pending_op = .None
+        let _ = refresh_gui_holds_if_changed(mut s)
         s.discovery_gen += 1u64
         s.refreshing_remotes = true
         s.loading = s.devices.is_empty()
@@ -2001,6 +2002,7 @@ fn handle_gui_msg_with_workers(
         let _ = disc_req.try_send(DiscoveryRequest { gen: s.discovery_gen, fresh: true, stop: false })
     } else if s.pending_op == .RefreshLiveSessions {
         s.pending_op = .None
+        let _ = refresh_gui_holds_if_changed(mut s)
         if !s.loading {
             if request_live_force_reconcile(live_req) {
                 s.live_poll_inflight = true
@@ -2180,6 +2182,7 @@ pub fn main() -> u8 {
                 let defer_bg = has_pending_bg && should_defer_bg_present(scene.wants_frame_now() || host_active, has_ui_input, last_present_ns, now_ns)
                 if has_pending_bg && !defer_bg {
                     if flush_staged_background_updates(mut state, mut staged_bg) {
+                        let _ = refresh_gui_holds_if_changed(mut state)
                         scene.invalidate()
                     }
                 }
@@ -2188,6 +2191,7 @@ pub fn main() -> u8 {
                 let will_present = !(step_kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || wants_now || host_active
                 if will_present && staged_bg_has_pending(staged_bg) {
                     if flush_staged_background_updates(mut state, mut staged_bg) {
+                        let _ = refresh_gui_holds_if_changed(mut state)
                         scene.invalidate()
                         step_kind = scene.step_host_with(state, mut sh, |s, mut v| draw_gui(s, mut v))
                         wants_now = scene.wants_frame_now()

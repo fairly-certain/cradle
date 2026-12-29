@@ -55,6 +55,39 @@ pub fn refresh_gui_holds(mut state: GuiState) needs { cradle_providers.Runner } 
     state.holds_now_ms = cradle_providers.Runner.wall_ms()
 }
 
+priv fn holds_slice_eq(a: [cradle_core.HumanHoldRecord], b: [cradle_core.HumanHoldRecord]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let ha = a[i]
+        let hb = b[i]
+        if ha.target_id != hb.target_id
+            || ha.expires_ms != hb.expires_ms
+            || ha.generation != hb.generation
+            || ha.owner != hb.owner
+            || ha.reason != hb.reason
+        {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn refresh_gui_holds_if_changed(mut state: GuiState) -> bool needs { cradle_providers.Runner } {
+    let next_holds = cradle_providers.list_active_holds()
+    let now_ms = cradle_providers.Runner.wall_ms()
+    let changed = !holds_slice_eq(state.active_holds.view_of(), next_holds.view_of())
+    state.active_holds = next_holds
+    state.holds_now_ms = now_ms
+    if changed {
+        rebuild_device_vms(mut state)
+    }
+    changed
+}
+
 pub fn toggle_gui_hold(mut state: GuiState, target: cradle_core.Target) needs { cradle_providers.Runner } {
     let existing = cradle_providers.active_hold_for_target(target)
     match existing {

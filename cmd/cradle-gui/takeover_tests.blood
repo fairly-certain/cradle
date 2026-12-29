@@ -129,5 +129,15 @@ test "cradle-gui ToggleHold toggles Take over and Hand back, renders Held badge 
         // ok-msg remains visible ("Handed back ..."), while held badge and hold-warn are gone.
         assert scene.a11y_count() == pre_a11y + 1u64
         assert scene.a11y_count() < held_a11y
+
+        // External CLI takeover/handback appears live via refresh_gui_holds_if_changed.
+        assert !refresh_gui_holds_if_changed(mut state)
+        assert cradle_providers.take_over_target(t, "cli", 0u32, 600u64, "cli external").is_ok()
+        assert refresh_gui_holds_if_changed(mut state)
+        assert state.view_cache.devices_vm[0].is_held
+        assert !refresh_gui_holds_if_changed(mut state)
+        assert cradle_providers.hand_back_target(t).is_ok()
+        assert refresh_gui_holds_if_changed(mut state)
+        assert !state.view_cache.devices_vm[0].is_held
     }
 }
