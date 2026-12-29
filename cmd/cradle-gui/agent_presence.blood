@@ -444,23 +444,24 @@ pub fn refresh_gui_presence_and_holds(mut state: GuiState) needs { cradle_provid
     state.activity_now_ms = now_ms
 }
 
-/// Refreshes holds, auto-renews live mirror holds with < 15 min left, and refreshes agent activity.
-/// Rebuilds device VMs only when displayed state actually changes.
+/// Refreshes holds, auto-renews eligible detached GUI holds on live mirrors, and refreshes
+/// agent activity atomically, rebuilding device VMs at most ONCE after both are loaded.
 pub fn refresh_gui_holds_and_activity_if_changed(mut state: GuiState) -> bool needs { cradle_providers.Runner } {
-    let holds_changed = refresh_gui_holds_if_changed(mut state)
-    let renewed = maybe_auto_renew_live_holds(mut state)
+    let holds_changed = refresh_gui_holds_no_rebuild(mut state)
+    let renewed = maybe_auto_renew_live_holds_no_rebuild(mut state)
     let next_act = cradle_providers.list_recent_agent_activity()
-    let now_ms = cradle_providers.Runner.wall_ms()
-    let act_changed = !activity_slice_eq(state.agent_activity.view_of(), next_act.view_of(), state.activity_now_ms, now_ms)
+    let act_now = cradle_providers.Runner.wall_ms()
+    let act_changed = !activity_slice_eq(state.agent_activity.view_of(), next_act.view_of(), state.activity_now_ms, act_now)
     state.agent_activity = next_act
-    state.activity_now_ms = now_ms
-    if act_changed && !holds_changed && !renewed {
+    state.activity_now_ms = act_now
+    if holds_changed || renewed || act_changed {
         rebuild_device_vms(mut state)
     }
     holds_changed || renewed || act_changed
 }
 
-/// Throttled periodic refresh driven by the live window loop (zero idle CPU churn).
+/// Throttled local-file refresh driven by the live window loop (zero socket I/O on the GUI thread;
+/// warm virtual display probing runs inside `live_job`).
 pub fn maybe_tick_presence_and_holds(
     mut state: GuiState,
     mut last_refresh_ns: u64,
@@ -472,13 +473,7 @@ pub fn maybe_tick_presence_and_holds(
         return false
     }
     last_refresh_ns = now_ns
-    let changed = refresh_gui_holds_and_activity_if_changed(mut state)
-    let disp_changed = if state.mux_status is .Some(mux) && mux.running {
-        refresh_gui_displays_for_warm_mux(mut state)
-    } else {
-        false
-    }
-    changed || disp_changed
+    refresh_gui_holds_and_activity_if_changed(mut state)
 }
 
 /// Renders the calm control-status block ABOVE the primary CTA so transient `action_note`

@@ -89,20 +89,28 @@ priv fn holds_slice_eq(
     true
 }
 
-pub fn refresh_gui_holds_if_changed(mut state: GuiState) -> bool needs { cradle_providers.Runner } {
+pub fn refresh_gui_holds_no_rebuild(mut state: GuiState) -> bool needs { cradle_providers.Runner } {
     let next_holds = cradle_providers.list_active_holds()
     let now_ms = cradle_providers.Runner.wall_ms()
     let changed = !holds_slice_eq(state.active_holds.view_of(), next_holds.view_of(), state.holds_now_ms, now_ms)
     state.active_holds = next_holds
     state.holds_now_ms = now_ms
+    changed
+}
+
+priv fn refresh_gui_holds_if_changed(mut state: GuiState) -> bool needs { cradle_providers.Runner } {
+    let changed = refresh_gui_holds_no_rebuild(mut state)
     if changed {
         rebuild_device_vms(mut state)
     }
     changed
 }
 
-/// Quietly renews any detached human hold (< 15 min remaining) on a device that is actively mirroring.
-pub fn maybe_auto_renew_live_holds(mut state: GuiState) -> bool needs { cradle_providers.Runner } {
+/// Quietly renews any detached GUI human hold (`owner == "gui"`, `pid == 0`, `< 15 min` remaining)
+/// on a device that is actively mirroring, without rebuilding VMs.
+/// Uses `renew_gui_hold_if_active` under `flock` so CLI holds, PID-bound holds, and handed-back
+/// holds are never touched or resurrected.
+pub fn maybe_auto_renew_live_holds_no_rebuild(mut state: GuiState) -> bool needs { cradle_providers.Runner } {
     if state.active_holds.is_empty() {
         return false
     }
@@ -117,18 +125,20 @@ pub fn maybe_auto_renew_live_holds(mut state: GuiState) -> bool needs { cradle_p
         if vm.is_live && vm.is_held {
             let d = state.devices[di]
             if active_hold_for_device(d, state.all_targets.view_of(), state.active_holds.view_of(), vm.active_route_idx) is .Some(h) {
-                if h.expires_ms > now_ms && (h.expires_ms - now_ms) < HOLD_AUTO_RENEW_THRESHOLD_MS {
+                if h.owner == "gui"
+                    && h.pid == 0u32
+                    && h.expires_ms > now_ms
+                    && (h.expires_ms - now_ms) < HOLD_AUTO_RENEW_THRESHOLD_MS
+                {
                     if vm.active_route_idx < d.routes.len() {
                         let t_idx = d.routes[vm.active_route_idx].target
                         if t_idx < state.all_targets.len() {
                             let target = state.all_targets[t_idx]
-                            if cradle_providers.take_over_target(
+                            if cradle_providers.renew_gui_hold_if_active(
                                 target,
-                                "gui",
-                                0u32,
+                                h.generation,
                                 cradle_core.HOLD_DEFAULT_TTL_SEC,
-                                "cradle-gui auto-renew",
-                            ).is_ok() {
+                            ) is .Ok(.Some(_)) {
                                 renewed = true
                             }
                         }
@@ -140,6 +150,13 @@ pub fn maybe_auto_renew_live_holds(mut state: GuiState) -> bool needs { cradle_p
     }
     if renewed {
         refresh_gui_holds(mut state)
+    }
+    renewed
+}
+
+pub fn maybe_auto_renew_live_holds(mut state: GuiState) -> bool needs { cradle_providers.Runner } {
+    let renewed = maybe_auto_renew_live_holds_no_rebuild(mut state)
+    if renewed {
         rebuild_device_vms(mut state)
     }
     renewed

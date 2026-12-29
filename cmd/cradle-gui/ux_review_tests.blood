@@ -1,0 +1,226 @@
+namespace cradle_gui
+
+test "renew_gui_hold_if_active skips CLI, PID-bound, and handed-back holds, renewing only detached gui holds" {
+    let st = std.sync.Shared.new_mutex(FakeUxGuiState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { FakeUxGuiRunner(st) } {
+        let s = new_gui_state(cradle_core.default_config(), make_ux_list([ux_phone_target("SERH1", "Pixel 9")]), ["SERH1"], false)
+        let t = s.all_targets[0]
+
+        // 1. CLI hold (owner == "cli") expiring in 10 min must NOT be renewed.
+        let cli_h = cradle_providers.take_over_target(t, "cli", 0u32, 1800u64, "cli hold")
+        assert cli_h.is_ok()
+        let .Ok(cli_rec) = cli_h else { assert false; return () }
+        std.sync.Shared.with_mutex(st, |mut x| { x.wall_ms += 1_200_000u64 })
+        assert refresh_gui_holds_and_activity_if_changed(mut s)
+        assert s.active_holds.len() == 1u64
+        assert s.active_holds[0].owner == "cli"
+        assert s.active_holds[0].expires_ms == cli_rec.expires_ms
+        assert cradle_providers.renew_gui_hold_if_active(t, cli_rec.generation, 1800u64) == .Ok(.None)
+
+        // 2. PID-bound GUI hold (pid != 0) expiring in 10 min must NOT be renewed.
+        let pid_h = cradle_providers.take_over_target(t, "gui", 9001u32, 1800u64, "pid bound")
+        assert pid_h.is_ok()
+        let .Ok(pid_rec) = pid_h else { assert false; return () }
+        std.sync.Shared.with_mutex(st, |mut x| { x.wall_ms += 1_200_000u64 })
+        assert refresh_gui_holds_and_activity_if_changed(mut s)
+        assert s.active_holds[0].pid == 9001u32
+        assert s.active_holds[0].expires_ms == pid_rec.expires_ms
+        assert cradle_providers.renew_gui_hold_if_active(t, pid_rec.generation, 1800u64) == .Ok(.None)
+
+        // 3. Detached GUI hold (owner == "gui", pid == 0) with stale expected_gen is rejected.
+        let gui_h = cradle_providers.take_over_target(t, "gui", 0u32, 1800u64, "gui hold")
+        assert gui_h.is_ok()
+        let .Ok(gui_rec) = gui_h else { assert false; return () }
+        let stale_gen = gui_rec.generation - 1u64
+        assert cradle_providers.renew_gui_hold_if_active(t, stale_gen, 1800u64) == .Ok(.None)
+
+        // 4. Matching detached GUI hold on a live mirror IS renewed in place (same generation & created_ms).
+        std.sync.Shared.with_mutex(st, |mut x| { x.wall_ms += 1_200_000u64 })
+        assert refresh_gui_holds_and_activity_if_changed(mut s)
+        assert s.active_holds.len() == 1u64
+        assert s.active_holds[0].owner == "gui"
+        assert s.active_holds[0].pid == 0u32
+        assert s.active_holds[0].generation == gui_rec.generation
+        assert s.active_holds[0].created_ms == gui_rec.created_ms
+        assert s.active_holds[0].expires_ms > gui_rec.expires_ms
+        assert s.view_cache.devices_vm[0].hold_inspector_line == "You have control · 30 min left"
+
+        // 5. After hand_back, renew_gui_hold_if_active does NOT resurrect the hold.
+        assert cradle_providers.hand_back_target(t).is_ok()
+        assert cradle_providers.renew_gui_hold_if_active(t, gui_rec.generation, 1800u64) == .Ok(.None)
+        assert cradle_providers.list_active_holds().is_empty()
+    }
+}
+
+test "inspector modes are mutually exclusive and search focus/typing closes Device settings" {
+    let st = std.sync.Shared.new_mutex(FakeUxGuiState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { FakeUxGuiRunner(st) } {
+        let s = new_gui_state(cradle_core.default_config(), make_ux_list([ux_phone_target("PHMX1", "Pixel 9")]), Vec.new<str>(), true)
+        let cmds = ui.Cmds.new<GuiMsg>()
+
+        // Open settings -> opening link closes settings.
+        on_gui_msg(mut s, .ToggleSettings, mut cmds)
+        assert s.settings_open
+        on_gui_msg(mut s, .ToggleLinkInput, mut cmds)
+        assert s.link_open
+        assert !s.settings_open
+
+        // Opening pair QR closes link and settings.
+        on_gui_msg(mut s, .OpenPairQr, mut cmds)
+        execute_pending(mut s)
+        assert s.pair_session.is_some()
+        assert s.pair_qr.is_some()
+        assert !s.link_open
+        assert !s.settings_open
+
+        // Opening link closes pair QR and settings.
+        on_gui_msg(mut s, .ToggleLinkInput, mut cmds)
+        assert s.link_open
+        assert s.pair_session.is_none()
+        assert s.pair_qr.is_none()
+        assert !s.settings_open
+
+        // Opening settings closes link and pair QR.
+        on_gui_msg(mut s, .OpenPairQr, mut cmds)
+        execute_pending(mut s)
+        assert s.pair_qr.is_some()
+        on_gui_msg(mut s, .ToggleSettings, mut cmds)
+        assert s.settings_open
+        assert s.pair_session.is_none()
+        assert s.pair_qr.is_none()
+        assert !s.link_open
+
+        // FocusSearch closes settings so Left/Right stay inside search input.
+        on_gui_msg(mut s, .FocusSearch, mut cmds)
+        assert !s.settings_open
+
+        // QueryChanged also closes settings if user clicked the search box directly and typed.
+        on_gui_msg(mut s, .ToggleSettings, mut cmds)
+        assert s.settings_open
+        on_gui_msg(mut s, .QueryChanged { text: "P" }, mut cmds)
+        assert !s.settings_open
+        assert s.query == "P"
+    }
+}
+
+test "simultaneous hold and activity refresh rebuilds both cleanly, and stopping mux clears virtual displays" {
+    let st = std.sync.Shared.new_mutex(FakeUxGuiState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { FakeUxGuiRunner(st) } {
+        let s = new_gui_state(cradle_core.default_config(), make_ux_list([ux_phone_target("PHSYNC1", "Pixel 9")]), Vec.new<str>(), false)
+        let t = s.all_targets[0]
+
+        // Populate warm mux + virtual display.
+        let mux_on = cradle_core.MuxStatus { running: true, pid: 100u32, connections: [], peer_tunnels: [] }
+        apply_live_ipc_push(mut s, .MuxStatus { status: .Some(mux_on) })
+        let disp_entries: Vec<DeviceDisplaysEntry> = [DeviceDisplaysEntry {
+            target_key: cradle_core.canonical_hold_key(t),
+            displays: parse_virtual_displays_raw_array(r#"[{"display_id":3,"width":1080,"height":1920}]"#),
+        }]
+        apply_live_ipc_push(mut s, .WarmDisplays { entries: disp_entries })
+        assert s.view_cache.devices_vm[0].agent_display_line == "1 agent display · 1080 × 1920"
+
+        // Mutate BOTH holds.json and agent-activity.json before calling refresh_gui_holds_and_activity_if_changed ONCE.
+        assert cradle_providers.take_over_target(t, "gui", 0u32, 1800u64, "simultaneous").is_ok()
+        cradle_providers.record_agent_activity("Claude Code", t, "act")
+        std.sync.Shared.with_mutex(st, |mut x| { x.wall_ms += 4_000u64 })
+        assert refresh_gui_holds_and_activity_if_changed(mut s)
+        let vm = s.view_cache.devices_vm[0]
+        assert vm.is_held
+        assert vm.hold_inspector_line == "You have control · 30 min left"
+        assert vm.is_agent_active
+        assert vm.agent_inspector_line == "Claude Code · tapped 4 s ago"
+
+        // Stopping mux (running: false or .None) immediately clears stale virtual displays.
+        let mux_off = cradle_core.MuxStatus { running: false, pid: 0u32, connections: [], peer_tunnels: [] }
+        apply_live_ipc_push(mut s, .MuxStatus { status: .Some(mux_off) })
+        assert s.virtual_displays.is_empty()
+        assert s.view_cache.devices_vm[0].agent_display_line.is_empty()
+
+        let disp_entries2: Vec<DeviceDisplaysEntry> = [DeviceDisplaysEntry {
+            target_key: cradle_core.canonical_hold_key(t),
+            displays: parse_virtual_displays_raw_array(r#"[{"display_id":4,"width":1080,"height":1920}]"#),
+        }]
+        apply_live_ipc_push(mut s, .WarmDisplays { entries: disp_entries2 })
+        assert !s.virtual_displays.is_empty()
+        apply_live_ipc_push(mut s, .MuxStatus { status: .None })
+        assert s.virtual_displays.is_empty()
+        assert s.view_cache.devices_vm[0].agent_display_line.is_empty()
+    }
+}
+
+test "dry-run Device settings previews without mutating committed values, and stale async completions are ignored" {
+    let st = std.sync.Shared.new_mutex(FakeUxGuiState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { FakeUxGuiRunner(st) } {
+        let s = new_gui_state(
+            cradle_core.default_config(),
+            make_ux_list([ux_phone_target("PHA1", "Pixel 9"), ux_phone_target("PHB2", "Pixel 8")]),
+            Vec.new<str>(),
+            true,
+        )
+        let cmds = ui.Cmds.new<GuiMsg>()
+        let dev_a = s.devices[0].id.clone()
+        let dev_b = s.devices[1].id.clone()
+
+        on_gui_msg(mut s, .SelectDevice { id: dev_a.clone() }, mut cmds)
+        on_gui_msg(mut s, .ToggleSettings, mut cmds)
+        on_gui_msg(mut s, .SettingsStepValue { delta: 1 }, mut cmds)
+        execute_pending(mut s)
+        // dry-run must show preview note and leave committed theme_idx at default (0 = Auto).
+        assert current_device_settings(s, dev_a).theme_idx == 0u64
+        assert s.action_note.contains("Dry run:")
+        assert s.action_note.contains("Theme: Dark")
+
+        // Switch to non-dry-run and test async worker dispatch + stale completion ignoring after device switch.
+        s.dry_run = false
+        let disc_req = std.sync.Channel.new<DiscoveryRequest>(1)
+        let live_req = std.sync.Channel.new<LiveIpcRequest>(1)
+        let settings_req = std.sync.Channel.new<SettingsJobRequest>(4)
+        defer {
+            std.sync.Channel.release(move disc_req)
+            std.sync.Channel.release(move live_req)
+            std.sync.Channel.release(move settings_req)
+        }
+        handle_gui_msg_with_settings_worker(
+            mut s,
+            .SettingsStepValue { delta: 1 },
+            mut cmds,
+            disc_req,
+            live_req,
+            settings_req,
+        )
+        assert s.settings_busy
+        let .Ok { value: req } = settings_req.try_recv() else { assert false; return () }
+        assert req.device_id == dev_a
+        let done = execute_settings_ops_worker(req.seq, req.device_id, req.target, req.ops.view_of(), req.dry_run)
+        assert done.ok
+
+        // User switches to device B BEFORE device A's async reply arrives -> stale reply MUST be ignored.
+        on_gui_msg(mut s, .SelectDevice { id: dev_b.clone() }, mut cmds)
+        assert !s.settings_busy
+        apply_live_ipc_push(mut s, .SettingsDone { result: done })
+        assert current_device_settings(s, dev_a).theme_idx == 0u64
+        assert current_device_settings(s, dev_b).theme_idx == 0u64
+        assert s.action_note.is_empty()
+
+        // Same device B with matching inflight_seq DOES apply.
+        on_gui_msg(mut s, .ToggleSettings, mut cmds)
+        let t_b = s.all_targets[1]
+        s.pending_control_ops = [cradle_core.DeviceControlOptions { action: "theme", mode: "light" }]
+        enqueue_settings_job(mut s, t_b, settings_req)
+        assert s.settings_busy
+        let .Ok { value: req_b } = settings_req.try_recv() else { assert false; return () }
+        let done_b = execute_settings_ops_worker(req_b.seq, req_b.device_id, req_b.target, req_b.ops.view_of(), false)
+        apply_live_ipc_push(mut s, .SettingsDone { result: done_b })
+        assert !s.settings_busy
+        assert current_device_settings(s, dev_b).theme_idx == 2u64
+        assert s.action_note == "Theme: Light"
+    }
+}

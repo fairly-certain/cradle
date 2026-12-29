@@ -10,6 +10,7 @@ pub struct DeviceSettingsValues {
 
 pub struct DeviceSettingsState {
     pub focus_row: u64 = 0u64
+    pub inflight_seq: u64 = 0u64
     pub by_device: Map<str, DeviceSettingsValues> = Map.new<str, DeviceSettingsValues>()
 }
 
@@ -143,7 +144,9 @@ priv fn build_setting_control_op(
 
 pub fn close_settings_panel(mut state: GuiState) {
     state.settings_open = false
+    state.settings_busy = false
     state.settings.focus_row = 0u64
+    state.settings.inflight_seq += 1u64
 }
 
 pub fn toggle_settings_panel(mut state: GuiState) {
@@ -185,6 +188,9 @@ pub fn move_settings_focus(mut state: GuiState, delta: i64) {
 }
 
 pub fn queue_setting_cycle(mut state: GuiState, row: u64, delta: i64) {
+    if state.settings_busy {
+        return ()
+    }
     let .Some(d) = selected_device(state) else { return () }
     let .Some(t) = selected_active_target(state) else { return () }
     if !supports_device_settings(d, t) {
@@ -218,6 +224,9 @@ pub fn queue_setting_cycle(mut state: GuiState, row: u64, delta: i64) {
 }
 
 pub fn queue_settings_reset(mut state: GuiState) {
+    if state.settings_busy {
+        return ()
+    }
     let .Some(d) = selected_device(state) else { return () }
     let .Some(t) = selected_active_target(state) else { return () }
     if !supports_device_settings(d, t) {
@@ -335,37 +344,15 @@ pub fn execute_pending_settings(mut state: GuiState, t: cradle_core.Target) need
     if ops.is_empty() {
         return ()
     }
-    let dev_id = state.selected_id.clone()
-    let vals = current_device_settings(state, dev_id)
-    let is_reset = ops.len() > 1u64
-    let i: u64 = 0u64
-    while i < ops.len() {
-        let op = ops[i]
-        try {
-            let (raw_json, ok, _dispatched) = cradle_providers.device_control(t, op)?
-            if !ok {
-                state.settings.by_device.insert(dev_id.clone(), vals)
-                state.action_error = extract_control_error_message(raw_json)
-                return ()
-            }
-            apply_committed_setting(mut vals, op)
-            state.settings.by_device.insert(dev_id.clone(), vals)
-            state.action_error = ""
-            state.action_note = if is_reset { "Reset device settings" } else { format_applied_note(op) }
-        } catch {
-            cradle_core.TargetError { message, .. } => {
-                state.settings.by_device.insert(dev_id.clone(), vals)
-                state.action_error = message
-                return ()
-            }
-            cradle_providers.ProviderError { message, .. } => {
-                state.settings.by_device.insert(dev_id.clone(), vals)
-                state.action_error = message
-                return ()
-            }
-        }
-        i += 1u64
-    }
+    state.settings.inflight_seq += 1u64
+    let res = execute_settings_ops_worker(
+        state.settings.inflight_seq,
+        state.selected_id,
+        t,
+        ops.view_of(),
+        state.dry_run,
+    )
+    apply_settings_job_result(mut state, move res)
 }
 
 priv fn draw_setting_row(
@@ -436,13 +423,15 @@ pub fn draw_settings_panel(
                 pad: ui.Insets.xy(10.0, 0.0),
                 style: if focus == reset_idx { st.route_on } else { st.route_off },
             },
-            |mut v| v.text("t", "Reset changes", if focus == reset_idx { st.action_text } else { st.action_muted }),
+            |mut v| v.text("t", "Reset to defaults", if focus == reset_idx { st.action_text } else { st.action_muted }),
         )
         v.on_click(.SettingsReset)
     })
 
     if !state.action_error.is_empty() {
         v.text("err-msg", state.action_error, st.err_text)
+    } else if state.settings_busy {
+        v.text("busy-msg", "Saving...", st.detail_muted)
     } else if !state.action_note.is_empty() {
         v.text("ok-msg", state.action_note, st.detail_muted)
     }

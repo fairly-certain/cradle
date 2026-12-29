@@ -1270,7 +1270,7 @@ priv fn run_disconnect_case(reject_reply: Option<str>, suffix: str, sess_pid: u3
                         .Stats { .. } => ()
                         .MuxStatus { .. } => ()
                         .MuxStreamState { .. } => ()
-                        .DeviceEvent { .. } => ()
+                        .DeviceEvent { .. } | .WarmDisplays { .. } | .SettingsDone { .. } => ()
                     }
                 }
                 .Err { .. } => break
@@ -1401,7 +1401,7 @@ test "run_live_ipc_worker drops silent unacknowledged subscription after ack tim
                             .Stats { .. } => ()
                             .MuxStatus { .. } => ()
                             .MuxStreamState { .. } => ()
-                            .DeviceEvent { .. } => ()
+                            .DeviceEvent { .. } | .WarmDisplays { .. } | .SettingsDone { .. } => ()
                         }
                     }
                     .Err { .. } => break

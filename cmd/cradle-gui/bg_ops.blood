@@ -1,0 +1,317 @@
+namespace cradle_gui
+
+@derive(Eq, Show)
+pub struct DeviceDisplaysEntry {
+    pub target_key: str
+    pub displays: Vec<VirtualDisplaySummary>
+}
+
+pub struct SettingsJobRequest {
+    pub seq: u64
+    pub device_id: str
+    pub target: cradle_core.Target
+    pub ops: Vec<cradle_core.DeviceControlOptions>
+    pub dry_run: bool
+    pub stop: bool = false
+}
+
+@derive(Show)
+pub struct SettingsJobResult {
+    pub seq: u64
+    pub device_id: str
+    pub applied_ops: Vec<cradle_core.DeviceControlOptions>
+    pub dry_run: bool
+    pub ok: bool
+    pub is_reset: bool
+    pub error_msg: str
+}
+
+priv fn mux_telemetry_changed(prev: Option<cradle_core.MuxStatus>, next: Option<cradle_core.MuxStatus>) -> bool {
+    match (prev, next) {
+        (.None, .None) => false
+        (.Some(_), .None) => true
+        (.None, .Some(_)) => true
+        (.Some(a), .Some(b)) => {
+            a.running != b.running
+                || a.pid != b.pid
+                || a.connections != b.connections
+                || a.peer_tunnels != b.peer_tunnels
+        }
+    }
+}
+
+priv fn same_str_vec(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn displays_entries_eq(a: [DeviceDisplaysEntry], b: [DeviceDisplaysEntry]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn probe_warm_displays_entries(mux_opt: Option<cradle_core.MuxStatus>) -> Vec<DeviceDisplaysEntry> needs { cradle_providers.Runner } {
+    let out = Vec.new<DeviceDisplaysEntry>()
+    let .Some(mux) = mux_opt else { return out }
+    if !mux.running {
+        return out
+    }
+    let ci: u64 = 0u64
+    while ci < mux.connections.len() {
+        let conn = mux.connections[ci]
+        if !conn.serial.is_empty() {
+            let t = cradle_core.Target {
+                name: conn.serial.clone(),
+                serial: conn.serial.clone(),
+                platform: "android",
+                location: if conn.peer.is_empty() { "local" } else { conn.peer.clone() },
+                transport: "usb",
+                state: "ready",
+                owner: "idle",
+                model: "",
+                peer: conn.peer.clone(),
+                capabilities: Vec.new<str>(),
+                limitations: Vec.new<str>(),
+            }
+            if cradle_providers.fetch_warm_displays_raw_array(t, false) is .Some(raw_arr) {
+                let parsed = parse_virtual_displays_raw_array(raw_arr)
+                if !parsed.is_empty() {
+                    out.push(DeviceDisplaysEntry {
+                        target_key: cradle_core.canonical_hold_key(t),
+                        displays: parsed,
+                    })
+                }
+            }
+        }
+        ci += 1u64
+    }
+    out
+}
+
+priv fn maybe_push_warm_displays(
+    mux_opt: Option<cradle_core.MuxStatus>,
+    push_ch: std.sync.Channel<LiveIpcPush>,
+    mut last_sent: Vec<DeviceDisplaysEntry>,
+    wake_fd: i32,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { cradle_providers.Runner, std.os.Libc } {
+    let next = probe_warm_displays_entries(mux_opt)
+    if !displays_entries_eq(last_sent.view_of(), next.view_of()) {
+        if push_live_event(push_ch, .WarmDisplays { entries: next.clone() }, wake_fd, wake_pipe_ok) {
+            last_sent = next
+        }
+    }
+}
+
+priv fn displays_entries_to_map(entries: [DeviceDisplaysEntry]) -> Map<str, Vec<VirtualDisplaySummary>> {
+    let out = Map.new<str, Vec<VirtualDisplaySummary>>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        out.insert(entries[i].target_key.clone(), entries[i].displays.clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn execute_settings_ops_worker(
+    seq: u64,
+    device_id: str,
+    target: cradle_core.Target,
+    ops: [cradle_core.DeviceControlOptions],
+    dry_run: bool,
+) -> SettingsJobResult needs { cradle_providers.Runner } {
+    let applied = Vec.new<cradle_core.DeviceControlOptions>()
+    let is_reset = ops.len() > 1u64
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let op = ops[i]
+        try {
+            let (raw_json, ok, _dispatched) = cradle_providers.device_control(target, op)?
+            if !ok {
+                return SettingsJobResult {
+                    seq,
+                    device_id: device_id.clone(),
+                    applied_ops: applied,
+                    dry_run,
+                    ok: false,
+                    is_reset,
+                    error_msg: extract_control_error_message(raw_json),
+                }
+            }
+            applied.push(op.clone())
+        } catch {
+            cradle_core.TargetError { message, .. } => {
+                return SettingsJobResult { seq, device_id: device_id.clone(), applied_ops: applied, dry_run, ok: false, is_reset, error_msg: message }
+            }
+            cradle_providers.ProviderError { message, .. } => {
+                return SettingsJobResult { seq, device_id: device_id.clone(), applied_ops: applied, dry_run, ok: false, is_reset, error_msg: message }
+            }
+        }
+        i += 1u64
+    }
+    SettingsJobResult { seq, device_id: device_id.clone(), applied_ops: applied, dry_run, ok: true, is_reset, error_msg: "" }
+}
+
+priv fn send_settings_result_reliable(
+    push_ch: std.sync.Channel<LiveIpcPush>,
+    move result: SettingsJobResult,
+    wake_fd: i32,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let pending: Option<LiveIpcPush> = .Some(.SettingsDone { result })
+    let deadline_ns = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+    while !is_stop_set(stop) {
+        let .Some(cur) = std.mem.replace(mut pending, .None) else { return () }
+        match push_ch.try_send(move cur) {
+            .Ok { .. } => {
+                let _ = signal_wake_fd_tracked(wake_fd, wake_pipe_ok)
+                return ()
+            }
+            .Err { error } => match error {
+                .Full { item } => {
+                    pending = .Some(move item)
+                    if std.sys.Clock.now() >= deadline_ns { return () }
+                    std.tasks.sleep(std.time.millis(5)) catch {
+                        std.tasks.Cancelled { .. } => return (),
+                    }
+                }
+                .Closed { .. } => return (),
+            },
+        }
+    }
+}
+
+pub fn run_settings_worker(
+    req_ch: std.sync.Channel<SettingsJobRequest>,
+    push_ch: std.sync.Channel<LiveIpcPush>,
+    wake_fd: i32,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_pipe_ok: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { cradle_providers.Runner, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    while !is_stop_set(stop) {
+        let req_opt: Option<SettingsJobRequest> = try { req_ch.recv()? }
+        let .Some(req) = req_opt else { break }
+        if req.stop || is_stop_set(stop) { break }
+        let res = execute_settings_ops_worker(req.seq, req.device_id, req.target, req.ops.view_of(), req.dry_run)
+        if is_stop_set(stop) { break }
+        send_settings_result_reliable(push_ch, move res, wake_fd, stop, wake_pipe_ok)
+    }
+}
+
+priv fn signal_stop_settings_worker(req_ch: std.sync.Channel<SettingsJobRequest>) {
+    let dummy_t = cradle_core.Target {
+        name: "", serial: "", platform: "", location: "", transport: "",
+        state: "", owner: "", model: "", peer: "", capabilities: [], limitations: [],
+    }
+    while req_ch.try_recv() is .Ok { .. } {}
+    let _ = req_ch.try_send(SettingsJobRequest { seq: 0u64, device_id: "", target: dummy_t, ops: [], dry_run: true, stop: true })
+    std.sync.Channel.close(req_ch)
+}
+
+pub fn enqueue_settings_job(
+    mut state: GuiState,
+    target: cradle_core.Target,
+    req_ch: std.sync.Channel<SettingsJobRequest>,
+) {
+    let ops = std.mem.replace(mut state.pending_control_ops, Vec.new<cradle_core.DeviceControlOptions>())
+    if ops.is_empty() { return () }
+    state.settings.inflight_seq += 1u64
+    let seq = state.settings.inflight_seq
+    let req = SettingsJobRequest {
+        seq,
+        device_id: state.selected_id.clone(),
+        target: target.clone(),
+        ops,
+        dry_run: state.dry_run,
+    }
+    match req_ch.try_send(move req) {
+        .Ok { .. } => {
+            state.settings_busy = true
+            state.action_error = ""
+            state.action_note = ""
+        }
+        .Err { error } => match error {
+            .Full { .. } => {
+                state.settings_busy = false
+                state.action_error = "Settings update already in progress"
+            }
+            .Closed { .. } => {
+                state.settings_busy = false
+                state.action_error = "Settings worker stopped"
+            }
+        },
+    }
+}
+
+pub fn apply_settings_job_result(mut state: GuiState, move res: SettingsJobResult) {
+    if res.seq != state.settings.inflight_seq {
+        return ()
+    }
+    state.settings_busy = false
+    if res.device_id != state.selected_id {
+        return ()
+    }
+    let vals = current_device_settings(state, res.device_id)
+    if !res.dry_run && !res.applied_ops.is_empty() {
+        let i: u64 = 0u64
+        while i < res.applied_ops.len() {
+            apply_committed_setting(mut vals, res.applied_ops[i])
+            i += 1u64
+        }
+        state.settings.by_device.insert(res.device_id.clone(), vals)
+    }
+    if !res.ok {
+        state.action_error = res.error_msg
+        return ()
+    }
+    state.action_error = ""
+    if res.applied_ops.is_empty() { return () }
+    let last_op = res.applied_ops[res.applied_ops.len() - 1u64]
+    if res.dry_run {
+        state.action_note = if res.is_reset {
+            "Dry run: would reset to defaults"
+        } else {
+            "Dry run: would set ${format_applied_note(last_op)}"
+        }
+    } else {
+        state.action_note = if res.is_reset { "Reset to defaults" } else { format_applied_note(last_op) }
+    }
+}
+
+fn handle_gui_msg_with_settings_worker(
+    mut s: GuiState,
+    move msg: GuiMsg,
+    mut cmds: ui.Cmds<GuiMsg>,
+    disc_req: std.sync.Channel<DiscoveryRequest>,
+    live_req: std.sync.Channel<LiveIpcRequest>,
+    settings_req: std.sync.Channel<SettingsJobRequest>,
+) needs { cradle_providers.Runner } {
+    on_gui_msg(mut s, move msg, mut cmds)
+    if s.pending_op == .ApplySetting {
+        s.pending_op = .None
+        if std.mem.replace(mut s.pending_target, .None) is .Some(t) {
+            enqueue_settings_job(mut s, t, settings_req)
+        }
+        return ()
+    }
+    dispatch_pending_with_workers(mut s, mut cmds, disc_req, live_req)
+}

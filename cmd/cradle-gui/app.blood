@@ -124,6 +124,8 @@ pub enum LiveIpcPush {
     MuxStatus { status: Option<cradle_core.MuxStatus> }
     MuxStreamState { active: bool }
     DeviceEvent { serial: str, peer: str, hint: MuxDeviceEventHint }
+    WarmDisplays { entries: Vec<DeviceDisplaysEntry> }
+    SettingsDone { result: SettingsJobResult }
 }
 
 pub struct DeviceRowVm {
@@ -347,8 +349,22 @@ pub fn apply_live_ipc_push(mut state: GuiState, move ev: LiveIpcPush) {
             rebuild_device_vms(mut state)
         }
         .MuxStatus { status } => {
+            let mux_running = if status is .Some(m) { m.running } else { false }
             state.mux_status = status
+            if !mux_running {
+                state.virtual_displays = Map.new<str, Vec<VirtualDisplaySummary>>()
+            }
             rebuild_device_vms(mut state)
+        }
+        .WarmDisplays { entries } => {
+            let next_map = displays_entries_to_map(entries.view_of())
+            if !displays_map_eq(state.virtual_displays, next_map) {
+                state.virtual_displays = next_map
+                rebuild_device_vms(mut state)
+            }
+        }
+        .SettingsDone { result } => {
+            apply_settings_job_result(mut state, move result)
         }
         .MuxStreamState { active } => {
             state.live_transport = if active { .MuxStreamReserved } else { .PerSessionPollAndPush }
@@ -578,6 +594,7 @@ pub struct GuiState {
     pub activity_now_ms: u64 = 0u64
     pub virtual_displays: Map<str, Vec<VirtualDisplaySummary>> = Map.new<str, Vec<VirtualDisplaySummary>>()
     pub settings_open: bool = false
+    pub settings_busy: bool = false
     pub settings: DeviceSettingsState = DeviceSettingsState {}
     pub pending_control_ops: Vec<cradle_core.DeviceControlOptions> = []
     pub view_cache: GuiViewCache = GuiViewCache {}
@@ -1133,10 +1150,12 @@ pub fn on_gui_msg(mut state: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMs
             }
         }
         .QueryChanged { text } => {
+            close_settings_panel(mut state)
             state.query = text
             recompute_visible(mut state)
         }
         .FocusSearch => {
+            close_settings_panel(mut state)
             cmds.focus(ui.key("root").child("main").child("bar").child("find").child("search-wrap").child("search-input"))
         }
         .SelectDevice { id } => {
@@ -1256,6 +1275,12 @@ pub fn on_gui_msg(mut state: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMs
             state.link_open = !state.link_open
             state.action_error = ""
             if state.link_open {
+                close_settings_panel(mut state)
+                if state.pair_session.is_some() {
+                    state.pair_gen += 1
+                    state.pair_session = .None
+                    state.pair_qr = .None
+                }
                 cmds.focus(ui.key("root").child("side").child("actions").child("link-box").child("link-input"))
             }
         }
@@ -1320,6 +1345,7 @@ pub fn on_gui_msg(mut state: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMs
         }
         .OpenPairQr => {
             close_settings_panel(mut state)
+            state.link_open = false
             state.pair_gen += 1
             state.action_error = ""
             state.action_note = ""
@@ -2083,10 +2109,6 @@ pub fn draw_gui(state: GuiState, mut v: ui.View<GuiMsg>) {
                             v.on_key(.Up, ui.Mods {}, .MoveSelection { delta: -1 })
                             v.on_key(.Enter, ui.Mods {}, .TriggerPrimary)
                             v.on_key(.Escape, ui.Mods {}, .EscapePressed)
-                            if state.settings_open {
-                                v.on_key(.Left, ui.Mods {}, .SettingsStepValue { delta: -1 })
-                                v.on_key(.Right, ui.Mods {}, .SettingsStepValue { delta: 1 })
-                            }
                         })
                     },
                 )

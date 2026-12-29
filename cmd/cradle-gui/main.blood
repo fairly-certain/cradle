@@ -1108,34 +1108,6 @@ priv fn drain_mux_event_conn(
     (alive, sent_any)
 }
 
-priv fn mux_telemetry_changed(prev: Option<cradle_core.MuxStatus>, next: Option<cradle_core.MuxStatus>) -> bool {
-    match (prev, next) {
-        (.None, .None) => false
-        (.Some(_), .None) => true
-        (.None, .Some(_)) => true
-        (.Some(a), .Some(b)) => {
-            a.running != b.running
-                || a.pid != b.pid
-                || a.connections != b.connections
-                || a.peer_tunnels != b.peer_tunnels
-        }
-    }
-}
-
-priv fn same_str_vec(a: [str], b: [str]) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
-
 /// Fallback polling loop used when `std.sys.Poll.open()` fails (and tested directly).
 /// Runs an immediate initial reconcile + mux status snapshot, then loops on interruptible
 /// `live_req.recv_timeout(...)` for periodic + forced reconciliation until stopped.
@@ -1151,6 +1123,7 @@ pub fn run_live_ipc_fallback_worker_with_config(
     let had_delivered_reconcile = false
     let last_sent_reconcile_keys = Vec.new<str>()
     let last_sent_mux_status: Option<cradle_core.MuxStatus> = .None
+    let last_sent_displays = Vec.new<DeviceDisplaysEntry>()
     let pending_closing = Vec.new<LiveIpcPush>()
     let pending_sub_push: Option<bool> = .None
     let pending_reconcile_push: Option<(Vec<str>, Vec<str>, Vec<cradle_core.HydraulicsLiveStats>)> = .None
@@ -1202,8 +1175,9 @@ pub fn run_live_ipc_fallback_worker_with_config(
             if !is_stop_set(stop) {
                 let next_mux = probe_mux_telemetry_if_enabled()
                 if mux_telemetry_changed(last_sent_mux_status, next_mux) || pending_mux_push.is_some() {
-                    pending_mux_push = .Some(next_mux)
+                    pending_mux_push = .Some(next_mux.clone())
                 }
+                if !is_stop_set(stop) { maybe_push_warm_displays(next_mux, push_ch, mut last_sent_displays, wake_fd, wake_pipe_ok) }
             }
             flush_pending_live_pushes(
                 push_ch,
@@ -1282,6 +1256,7 @@ pub fn run_live_ipc_worker_with_config_cancel(
     let pending_reconcile = false
     let last_sent_reconcile_keys = Vec.new<str>()
     let last_sent_mux_status: Option<cradle_core.MuxStatus> = .None
+    let last_sent_displays = Vec.new<DeviceDisplaysEntry>()
     let had_delivered_reconcile = false
     let pending_closing = Vec.new<LiveIpcPush>()
     let pending_sub_push: Option<bool> = .None
@@ -1405,6 +1380,7 @@ pub fn run_live_ipc_worker_with_config_cancel(
             if mux_telemetry_changed(last_sent_mux_status, next_mux) || pending_mux_push.is_some() {
                 pending_mux_push = .Some(next_mux.clone())
             }
+            maybe_push_warm_displays(next_mux, push_ch, mut last_sent_displays, wake_fd, wake_pipe_ok)
 
             last_discovered_count = discovered.len()
             prune_cooldown_map(mut retry_after_ns, discovered.view_of())
@@ -1984,14 +1960,12 @@ priv fn drain_background_channels(
     changed
 }
 
-fn handle_gui_msg_with_workers(
+fn dispatch_pending_with_workers(
     mut s: GuiState,
-    move msg: GuiMsg,
     mut cmds: ui.Cmds<GuiMsg>,
     disc_req: std.sync.Channel<DiscoveryRequest>,
     live_req: std.sync.Channel<LiveIpcRequest>,
 ) needs { cradle_providers.Runner } {
-    on_gui_msg(mut s, move msg, mut cmds)
     if s.pending_op == .Refresh {
         s.pending_op = .None
         let _ = refresh_gui_holds_and_activity_if_changed(mut s)
@@ -2032,6 +2006,17 @@ fn handle_gui_msg_with_workers(
             }
         }
     }
+}
+
+priv fn handle_gui_msg_with_workers(
+    mut s: GuiState,
+    move msg: GuiMsg,
+    mut cmds: ui.Cmds<GuiMsg>,
+    disc_req: std.sync.Channel<DiscoveryRequest>,
+    live_req: std.sync.Channel<LiveIpcRequest>,
+) needs { cradle_providers.Runner } {
+    on_gui_msg(mut s, move msg, mut cmds)
+    dispatch_pending_with_workers(mut s, mut cmds, disc_req, live_req)
 }
 
 pub fn main() -> u8 {
@@ -2077,6 +2062,7 @@ pub fn main() -> u8 {
         let results = std.sync.Channel.new<DiscoveryBatch>(8)
         let disc_req = std.sync.Channel.new<DiscoveryRequest>(1)
         let live_req = std.sync.Channel.new<LiveIpcRequest>(1)
+        let settings_req = std.sync.Channel.new<SettingsJobRequest>(4)
         let live_push = std.sync.Channel.new<LiveIpcPush>(32)
         let stop_flag = std.sync.Shared.new_atomic(false)
         let (wake_r_fd, wake_w_fd): (i32, i32) = match try { std.os.unix_pair_nonblocking()? } {
@@ -2109,6 +2095,7 @@ pub fn main() -> u8 {
         let has_clean_env = clean_child_env.is_some()
         worker_env.child_env = cradle_providers.clone_opt_str_vec(clean_child_env)
         let live_worker_env = worker_env.clone()
+        let settings_worker_env = worker_env.clone()
         let main_worker_env = worker_env.clone()
         let mode = ui.SurfaceMode.Standard {
             min_w_pt: 760.0,
@@ -2119,6 +2106,7 @@ pub fn main() -> u8 {
             std.sync.Channel.release(move results)
             std.sync.Channel.release(move disc_req)
             std.sync.Channel.release(move live_req)
+            std.sync.Channel.release(move settings_req)
             std.sync.Channel.release(move live_push)
             return 2
         }
@@ -2153,6 +2141,12 @@ pub fn main() -> u8 {
                 provide { cradle_providers.Runner.Worker(live_worker_env) } {
                     run_live_ipc_worker_waking(live_req, live_push, wake_w_fd, live_stop, live_wake_ok)
                 }
+            }
+
+            let settings_job = fork {
+                let s_stop = std.sync.Shared.share(stop_flag); let s_wake = std.sync.Shared.share(wake_pipe_ok)
+                defer std.sync.Shared.release_atomic(move s_stop); defer std.sync.Shared.release_atomic(move s_wake)
+                provide { cradle_providers.Runner.Worker(settings_worker_env) } { run_settings_worker(settings_req, live_push, wake_w_fd, s_stop, s_wake) }
             }
 
             let wake_watch: Option<ui.FdWake> = if wake_r_fd >= 0i32 { sh.watch_fd(wake_r_fd, 0u32) } else { .None }
@@ -2221,10 +2215,10 @@ pub fn main() -> u8 {
                         }
                         if has_clean_env {
                             provide { cradle_providers.Runner.Worker(main_worker_env) } {
-                                handle_gui_msg_with_workers(mut s, move msg, mut cmds, disc_req, live_req)
+                                handle_gui_msg_with_settings_worker(mut s, move msg, mut cmds, disc_req, live_req, settings_req)
                             }
                         } else {
-                            handle_gui_msg_with_workers(mut s, move msg, mut cmds, disc_req, live_req)
+                            handle_gui_msg_with_settings_worker(mut s, move msg, mut cmds, disc_req, live_req, settings_req)
                         }
                         cmds
                     },
@@ -2243,10 +2237,10 @@ pub fn main() -> u8 {
                             |mut s, move msg, move cmds| {
                                 if has_clean_env {
                                     provide { cradle_providers.Runner.Worker(main_worker_env) } {
-                                        handle_gui_msg_with_workers(mut s, move msg, mut cmds, disc_req, live_req)
+                                        handle_gui_msg_with_settings_worker(mut s, move msg, mut cmds, disc_req, live_req, settings_req)
                                     }
                                 } else {
-                                    handle_gui_msg_with_workers(mut s, move msg, mut cmds, disc_req, live_req)
+                                    handle_gui_msg_with_settings_worker(mut s, move msg, mut cmds, disc_req, live_req, settings_req)
                                 }
                                 cmds
                             },
@@ -2261,13 +2255,16 @@ pub fn main() -> u8 {
             sh.close()
             std.sync.Shared.with(stop_flag, |a| { a.store(true, .SeqCst) })
             signal_stop_live_worker(live_req)
+            signal_stop_settings_worker(settings_req)
             signal_stop_discovery_worker(disc_req)
             std.tasks.Task.join_ok(move live_job)
+            std.tasks.Task.join_ok(move settings_job)
             std.tasks.Task.join_ok(move disc_job)
         }
         std.sync.Channel.release(move results)
         std.sync.Channel.release(move disc_req)
         std.sync.Channel.release(move live_req)
+        std.sync.Channel.release(move settings_req)
         std.sync.Channel.release(move live_push)
         0
         }
