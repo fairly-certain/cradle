@@ -204,7 +204,22 @@ pub fn sw_net_create_uplink(
     }
     match cradle_core.parse_sw_net_uplink_grant_json(resp.body) {
         .Ok(grant) => .Ok(grant)
-        .Err(msg) => .Err(SwNetCallError { kind: "MalformedResponse", message: msg }),
+        .Err(msg) => {
+            // Best-effort compensation if the grant carried a valid uplink_id alongside a bad socket_path.
+            let extra = ""
+            if cradle_core.is_valid_json_object(resp.body.trim()) {
+                let c = std.json.Cursor.new(resp.body.trim())
+                let id_res: Result<Option<str>, ()> = try { .Ok(c.opt_str("uplink_id")?) } catch { std.json.Bad { .. } => .Err(()) }
+                if id_res is .Ok(.Some(uid)) && cradle_core.is_valid_sw_net_id(uid) {
+                    if sw_net_revoke_uplink(uid, no_sw_net) is .Err(re) {
+                        extra = " (compensating revoke of '$uid' failed: ${re.message})"
+                    } else {
+                        extra = " (revoked uplink '$uid')"
+                    }
+                }
+            }
+            .Err(SwNetCallError { kind: "MalformedResponse", message: "$msg$extra" })
+        }
     }
 }
 

@@ -386,53 +386,56 @@ pub fn parse_sw_net_binding_store_json(raw: str) -> Result<SwNetBindingStore, st
         return .Err("net-bindings store must be a JSON object")
     }
     let root = std.json.Cursor.new(trimmed)
+    let allowed_top: Vec<str> = ["version", "bindings"]
+    ensure_allowed_keys(root, allowed_top.view_of())?
     let (ver, has_ver) = opt_u64_arg(root, "version")?
-    if has_ver && ver != SW_NET_BINDINGS_VERSION.to_u64() {
-        return .Err("unsupported net-bindings version $ver")
+    if !has_ver || ver != SW_NET_BINDINGS_VERSION.to_u64() {
+        return .Err("net-bindings store must have integer version == $SW_NET_BINDINGS_VERSION")
     }
-    let bindings = Vec.new<SwNetBinding>()
     let bc_opt: Option<std.json.Cursor> = try { root.get_field("bindings")? } catch {
         _ => return .Err("invalid 'bindings' field"),
     }
-    if bc_opt is .Some(bc) {
-        let bk: Option<std.json.Kind> = try { bc.kind()? }
-        if bk != .Some(.Array) {
-            return .Err("net-bindings 'bindings' must be an array")
+    let .Some(bc) = bc_opt else {
+        return .Err("net-bindings store missing required 'bindings' array")
+    }
+    let bk: Option<std.json.Kind> = try { bc.kind()? }
+    if bk != .Some(.Array) {
+        return .Err("net-bindings 'bindings' must be an array")
+    }
+    let bindings = Vec.new<SwNetBinding>()
+    let it = bc
+    loop {
+        let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch {
+            _ => return .Err("malformed net-bindings array"),
         }
-        let it = bc
-        loop {
-            let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch {
-                _ => return .Err("malformed net-bindings array"),
-            }
-            let .Some(el) = el_opt else { break }
-            let target_id = opt_str_arg(el, "target_id", "")?
-            let serial = opt_str_arg(el, "serial", "")?
-            let uplink_id = opt_str_arg(el, "uplink_id", "")?
-            let profile_id = opt_str_arg(el, "profile_id", "")?
-            let socket_path = opt_str_arg(el, "socket_path", "")?
-            let (port_u64, _) = opt_u64_arg(el, "device_port")?
-            let (created_ms, _) = opt_u64_arg(el, "created_ms")?
-            let (expires_ms, _) = opt_u64_arg(el, "expires_ms")?
-            if target_id.is_empty() || !is_valid_sw_net_id(uplink_id) || !is_valid_sw_net_id(profile_id)
-                || !is_valid_sw_net_socket_path(socket_path) || port_u64 == 0u64 || port_u64 > 65535u64
-            {
-                return .Err("invalid binding record in net-bindings.json")
-            }
-            bindings.push(SwNetBinding {
-                target_id,
-                serial,
-                uplink_id,
-                profile_id,
-                socket_path,
-                device_port: port_u64.to_u32(),
-                allow_hosts: read_opt_str_vec(el, "allow_hosts")?,
-                allow_cidrs: read_opt_str_vec(el, "allow_cidrs")?,
-                proxy_applied: opt_bool_arg(el, "proxy_applied", false)?,
-                previous_http_proxy: opt_str_arg(el, "previous_http_proxy", "")?,
-                created_ms,
-                expires_ms,
-            })
+        let .Some(el) = el_opt else { break }
+        let target_id = opt_str_arg(el, "target_id", "")?
+        let serial = opt_str_arg(el, "serial", "")?
+        let uplink_id = opt_str_arg(el, "uplink_id", "")?
+        let profile_id = opt_str_arg(el, "profile_id", "")?
+        let socket_path = opt_str_arg(el, "socket_path", "")?
+        let (port_u64, _) = opt_u64_arg(el, "device_port")?
+        let (created_ms, _) = opt_u64_arg(el, "created_ms")?
+        let (expires_ms, _) = opt_u64_arg(el, "expires_ms")?
+        if target_id.is_empty() || !is_valid_sw_net_id(uplink_id) || !is_valid_sw_net_id(profile_id)
+            || !is_valid_sw_net_socket_path(socket_path) || port_u64 == 0u64 || port_u64 > 65535u64
+        {
+            return .Err("invalid binding record in net-bindings.json")
         }
+        bindings.push(SwNetBinding {
+            target_id,
+            serial,
+            uplink_id,
+            profile_id,
+            socket_path,
+            device_port: port_u64.to_u32(),
+            allow_hosts: read_opt_str_vec(el, "allow_hosts")?,
+            allow_cidrs: read_opt_str_vec(el, "allow_cidrs")?,
+            proxy_applied: opt_bool_arg(el, "proxy_applied", false)?,
+            previous_http_proxy: opt_str_arg(el, "previous_http_proxy", "")?,
+            created_ms,
+            expires_ms,
+        })
     }
     .Ok(SwNetBindingStore { version: SW_NET_BINDINGS_VERSION, bindings })
 }

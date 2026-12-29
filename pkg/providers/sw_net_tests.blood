@@ -171,7 +171,10 @@ priv struct NetAttachState {
     pub last_dns_req: str = ""
     pub lock_events: Vec<str> = []
     pub next_uplink_id: str = "up-42"
+    pub next_socket_path: str = ""
     pub live_uplinks_json: str = "[]"
+    pub fail_new_reverse_once: bool = false
+    pub hold_on_lock: bool = false
 }
 
 priv fn net_set_file(mut files: Vec<(str, str)>, path: str, content: str) {
@@ -200,7 +203,10 @@ priv layer SwNetAttachRunner(st: view std.sync.Shared<std.sync.Mutex<NetAttachSt
         .None
     }
     fn acquire_file_lock(path: str) -> u64 {
-        std.sync.Shared.with_mutex(st, |mut s| { s.lock_events.push("lock:$path") })
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.lock_events.push("lock:$path")
+            if s.hold_on_lock { s.hold_active = true }
+        })
         1u64
     }
     fn release_file_lock(_h: u64) {
@@ -210,8 +216,12 @@ priv layer SwNetAttachRunner(st: view std.sync.Shared<std.sync.Mutex<NetAttachSt
         let is_down = std.sync.Shared.with_mutex(st, |s| s.daemon_down)
         if is_down { return .Err("ConnectUnavailable") }
         if req.starts_with("POST /v1/uplinks ") {
-            let uid = std.sync.Shared.with_mutex(st, |mut s| { s.calls.push("POST /v1/uplinks"); s.next_uplink_id.clone() })
-            let b = "{\"uplink_id\":\"$uid\",\"profile_id\":\"vsware-qa\",\"socket_path\":\"/run/somewhere/netd/$uid.sock\",\"allow_hosts\":[\"api.qa.example.test\"],\"allow_cidrs\":[],\"reject_quic\":false,\"created_at\":\"2026-01-01T00:00:00Z\"}"
+            let (uid, sp) = std.sync.Shared.with_mutex(st, |mut s| {
+                s.calls.push("POST /v1/uplinks")
+                let sock = if s.next_socket_path.is_empty() { "/run/somewhere/netd/${s.next_uplink_id}.sock" } else { s.next_socket_path.clone() }
+                (s.next_uplink_id.clone(), sock)
+            })
+            let b = "{\"uplink_id\":\"$uid\",\"profile_id\":\"vsware-qa\",\"socket_path\":\"$sp\",\"allow_hosts\":[\"api.qa.example.test\"],\"allow_cidrs\":[],\"reject_quic\":false,\"created_at\":\"2026-01-01T00:00:00Z\"}"
             return .Ok(fake_http_ok_cl(b))
         }
         if req.starts_with("DELETE /v1/uplinks/") {
@@ -257,12 +267,15 @@ priv layer SwNetAttachRunner(st: view std.sync.Shared<std.sync.Mutex<NetAttachSt
         }
         if program == "adb" && joined.contains("reverse ") {
             let fail_r = std.sync.Shared.with_mutex(st, |mut s| {
-                if !s.fail_reverse && args.len() >= 2u64 {
+                let fail_once = s.fail_new_reverse_once
+                if fail_once { s.fail_new_reverse_once = false }
+                let do_fail = s.fail_reverse || fail_once
+                if !do_fail && args.len() >= 2u64 {
                     let local = args[args.len() - 1u64].clone()
                     let remote = args[args.len() - 2u64].clone()
                     s.reverse_list = "UsbFfs $remote $local\n"
                 }
-                s.fail_reverse
+                do_fail
             })
             return if fail_r {
                 CmdResult { exit_code: 1, stdout: "", stderr: "cannot bind", timed_out: false, missing: false }
@@ -276,7 +289,7 @@ priv layer SwNetAttachRunner(st: view std.sync.Shared<std.sync.Mutex<NetAttachSt
         }
         if program == "adb" && joined.contains("settings put global http_proxy") {
             let fail_p = std.sync.Shared.with_mutex(st, |mut s| {
-                if !s.fail_set_proxy && args.len() >= 7u64 { s.cur_proxy = args[6u64].clone() }
+                if !s.fail_set_proxy && args.len() >= 8u64 { s.cur_proxy = args[7u64].clone() }
                 s.fail_set_proxy
             })
             return if fail_p {
@@ -486,5 +499,51 @@ test "sw_net review fixes: locks, corrupt fail-closed, reverse conflict, safe fo
         let .Ok(det_ok) = detach_device_uplink(t, SwNetDetachOptions {}) else { assert false; return () }
         assert det_ok.detached && det_ok.uplink_already_revoked && !det_ok.proxy_restored
         assert find_net_binding_for_target(t) is .None
+    }
+}
+
+test "sw_net re-review fixes: same-port rollback, --force --no-proxy restore, detach lock hold & disabled fail-fast, bad socket revoke" {
+    let t = make_sw_net_test_target()
+    let st = std.sync.Shared.new_mutex(NetAttachState {})
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { SwNetAttachRunner(st) } {
+        // 1. Invalid returned socket_path still revokes uplink_id
+        std.sync.Shared.with_mutex(st, |mut s| { s.next_uplink_id = "up-bad"; s.next_socket_path = "relative.sock"; s.calls.clear() })
+        let bad_res = sw_net_create_uplink("vsware-qa", ["api.qa.example.test"], [], 60u64, false)
+        assert bad_res is .Err(SwNetCallError { kind: "MalformedResponse", .. })
+        assert std.sync.Shared.with_mutex(st, |mut s| {
+            let ok = s.calls.contains("DELETE")
+            s.next_uplink_id = "up-42"; s.next_socket_path = ""; s.calls.clear()
+            ok
+        })
+
+        // 2. Establish proxied binding up-42 on 18080
+        let opts = SwNetAttachOptions { profile_id: "vsware-qa", allow_hosts: ["api.qa.example.test"] }
+        assert attach_device_uplink(t, opts) is .Ok(_)
+
+        // 3. Same-port --force replace fails on new reverse -> restores old reverse up-42 & reports revoke error
+        std.sync.Shared.with_mutex(st, |mut s| { s.next_uplink_id = "up-43"; s.fail_new_reverse_once = true; s.delete_fail = true })
+        let rep_err = attach_device_uplink(t, SwNetAttachOptions { profile_id: "vsware-qa", allow_hosts: ["api.qa.example.test"], force: true })
+        assert rep_err is .Err(SwNetCallError { kind: "CommandFailed", message: _, .. })
+        let .Err(SwNetCallError { message: em, .. }) = rep_err else { assert false; return () }
+        assert em.contains("incomplete rollback") && em.contains("uplink revoke failed")
+        assert std.sync.Shared.with_mutex(st, |s| s.reverse_list.contains("up-42.sock"))
+
+        // 4. --force --no-proxy replace restores previous_http_proxy (:0)
+        std.sync.Shared.with_mutex(st, |mut s| { s.delete_fail = false; s.next_uplink_id = "up-44" })
+        let np_res = attach_device_uplink(t, SwNetAttachOptions { profile_id: "vsware-qa", allow_hosts: ["api.qa.example.test"], force: true, no_proxy: true })
+        assert np_res is .Ok(_)
+        assert std.sync.Shared.with_mutex(st, |s| s.cur_proxy == ":0")
+
+        // 5. Detach with no_sw_net fails fast WITHOUT mutating reverse or proxy
+        std.sync.Shared.with_mutex(st, |mut s| { s.calls.clear() })
+        assert detach_device_uplink(t, SwNetDetachOptions { no_sw_net: true }) is .Err(SwNetCallError { kind: "Disabled", .. })
+        assert std.sync.Shared.with_mutex(st, |s| s.calls.is_empty())
+
+        // 6. Detach rechecks hold AFTER acquiring flock
+        std.sync.Shared.with_mutex(st, |mut s| { s.hold_on_lock = true; s.hold_active = false; s.calls.clear() })
+        assert detach_device_uplink(t, SwNetDetachOptions {}) is .Err(SwNetCallError { kind: "HumanHoldActive", .. })
+        assert std.sync.Shared.with_mutex(st, |s| s.calls.is_empty())
     }
 }

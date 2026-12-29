@@ -322,24 +322,41 @@ pub fn attach_device_uplink(
     }
 
     // 5. If replacing our own existing binding on the same port, remove old reverse first (verified match).
+    let old_rev_removed = false
     if is_own_existing_rev {
         if existing is .Some(old) {
             if adb_remove_reverse_if_matches(t, old.device_port, old.socket_path) is .Err(ProviderError { message, .. }) {
-                let _ = sw_net_revoke_uplink(grant.uplink_id, options.no_sw_net)
-                return .Err(SwNetCallError { kind: "CommandFailed", message: "failed to remove previous reverse tcp:${old.device_port} before replace: $message" })
+                let extra = match sw_net_revoke_uplink(grant.uplink_id, options.no_sw_net) {
+                    .Err(re) => " (revoke failed: ${re.message})"
+                    .Ok(_) => " (uplink revoked)"
+                }
+                return .Err(SwNetCallError { kind: "CommandFailed", message: "failed to remove previous reverse tcp:${old.device_port} before replace: $message$extra" })
             }
+            old_rev_removed = true
         }
     }
 
-    // 6. Bind new reverse with --no-rebind.
+    // 6. Bind new reverse with --no-rebind; on failure during same-port replace, restore old reverse too.
     if adb_add_reverse_unix(t, options.device_port, grant.socket_path, true) is .Err(ProviderError { message, .. }) {
-        let err = compensate_attach_failure(t, options.device_port, grant.socket_path, grant.uplink_id, false, "", false, options.no_sw_net, "adb reverse failed: $message")
-        return .Err(err)
+        let comp_errs = ""
+        if old_rev_removed {
+            if existing is .Some(old) {
+                if adb_add_reverse_unix(t, old.device_port, old.socket_path, true) is .Err(ProviderError { message: rm, .. }) {
+                    comp_errs = append_note(comp_errs, "old reverse restore failed: $rm")
+                }
+            }
+        }
+        if sw_net_revoke_uplink(grant.uplink_id, options.no_sw_net) is .Err(re) {
+            comp_errs = append_note(comp_errs, "uplink revoke failed: ${re.message}")
+        }
+        let tail = if comp_errs.is_empty() { " (rolled back cleanly)" } else { " (incomplete rollback: $comp_errs)" }
+        return .Err(SwNetCallError { kind: "CommandFailed", message: "adb reverse failed: $message$tail" })
     }
 
     // 7. Read/save previous proxy (preserving original previous_http_proxy on --force replace) & apply new proxy.
     let prev_proxy = ""
     let proxy_applied = false
+    let proxy_cleanup_warn = ""
     if !options.no_proxy {
         match existing {
             .Some(old) => {
@@ -367,6 +384,23 @@ pub fn attach_device_uplink(
             return .Err(compensate_attach_failure(t, options.device_port, grant.socket_path, grant.uplink_id, false, "", true, options.no_sw_net, "failed to set http_proxy: $message"))
         }
         proxy_applied = true
+    } else if existing is .Some(old) && old.proxy_applied {
+        // Replacing a proxied binding with --no-proxy: restore old proxy if it still points at old port.
+        let old_expected = "127.0.0.1:${old.device_port}"
+        match adb_get_http_proxy(t) {
+            .Ok(cur) => {
+                if cur == old_expected {
+                    if adb_set_http_proxy(t, old.previous_http_proxy) is .Err(ProviderError { message, .. }) {
+                        proxy_cleanup_warn = append_note(proxy_cleanup_warn, "failed to restore previous http_proxy: $message")
+                    }
+                } else {
+                    proxy_cleanup_warn = append_note(proxy_cleanup_warn, "left http_proxy unchanged ('$cur' != '$old_expected')")
+                }
+            }
+            .Err(ProviderError { message, .. }) => {
+                proxy_cleanup_warn = append_note(proxy_cleanup_warn, "could not check old http_proxy: $message")
+            }
+        }
     }
 
     let now_ms = Runner.wall_ms()
@@ -389,7 +423,7 @@ pub fn attach_device_uplink(
     }
 
     // 8. Clean up old uplink (and old port reverse if port changed) after new binding is persisted.
-    let warn = ""
+    let warn = proxy_cleanup_warn
     if existing is .Some(old) {
         if old.device_port != options.device_port {
             if adb_remove_reverse_if_matches(t, old.device_port, old.socket_path) is .Err(ProviderError { message, .. }) {
@@ -409,6 +443,9 @@ pub fn detach_device_uplink(
 ) -> Result<SwNetDetachResult, SwNetCallError> needs { Runner } {
     validate_local_android_net_target(t)?
     check_net_mutation_guards(t, options.force, options.dry_run)?
+    if !options.dry_run && is_sw_net_disabled(options.no_sw_net) {
+        return .Err(SwNetCallError { kind: "Disabled", message: "somewhere-net integration disabled" })
+    }
 
     let .Some(bindings_path) = resolve_net_bindings_path() else {
         return .Ok(SwNetDetachResult { detached: false, warning: "no active uplink binding for '${t.name}'" })
@@ -418,6 +455,9 @@ pub fn detach_device_uplink(
         .Err(ProviderError { message, .. }) => return .Err(SwNetCallError { kind: "ExecFailed", message }),
     }
     defer Runner.release_file_lock(lock_handle)
+
+    // Recheck human holds/guards AFTER acquiring flock and immediately before mutating ADB/proxy.
+    check_net_mutation_guards(t, options.force, options.dry_run)?
 
     let store = match load_net_bindings_unlocked(bindings_path) {
         .Ok(s) => s

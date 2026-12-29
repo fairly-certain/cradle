@@ -62,26 +62,76 @@ pub fn is_valid_sw_net_socket_path(path: str) -> bool {
     segs.len() >= 3u64
 }
 
-/// Validates a DNS hostname or wildcard pattern allowed on an uplink or DNS resolve call.
+/// Validates a DNS hostname or leading wildcard pattern (`*.example.test`) allowed on an uplink or DNS resolve call.
 pub fn is_valid_sw_net_host(raw: str) -> bool {
     let h = raw.trim()
     if h.is_empty() || h.len() > SW_NET_MAX_HOST_BYTES || has_ascii_ctl_byte(h) {
         return false
     }
-    if h.starts_with(".") || h.ends_with("..") {
+    let body = if h.starts_with("*.") {
+        let rest = h[2u64..h.len()].clone()
+        if rest.is_empty() || rest.contains("*") {
+            return false
+        }
+        rest
+    } else if h.contains("*") {
+        return false
+    } else {
+        h.clone()
+    }
+    if body.starts_with(".") || body.ends_with(".") || body.contains("..") {
+        return false
+    }
+    let labels = body.split(".")
+    let li: u64 = 0u64
+    while li < labels.len() {
+        let lbl = labels[li]
+        if lbl.is_empty() || lbl.len() > 63u64 || lbl.starts_with("-") || lbl.ends_with("-") {
+            return false
+        }
+        let j: u64 = 0u64
+        while j < lbl.len() {
+            let b = lbl.byte(j)
+            let ok = (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9')
+                || b == '-'
+                || b == '_'
+            if !ok {
+                return false
+            }
+            j += 1u64
+        }
+        li += 1u64
+    }
+    true
+}
+
+priv fn is_valid_ipv4_addr(ip: str) -> bool {
+    let octs = ip.split(".")
+    if octs.len() != 4u64 {
         return false
     }
     let i: u64 = 0u64
-    while i < h.len() {
-        let b = h.byte(i)
-        let ok = (b >= 'a' && b <= 'z')
-            || (b >= 'A' && b <= 'Z')
-            || (b >= '0' && b <= '9')
-            || b == '.'
-            || b == '-'
-            || b == '_'
-            || b == '*'
-        if !ok {
+    while i < 4u64 {
+        let o = octs[i]
+        if o.is_empty() || o.len() > 3u64 {
+            return false
+        }
+        if o.len() > 1u64 && o.byte(0u64) == '0' {
+            return false
+        }
+        let j: u64 = 0u64
+        while j < o.len() {
+            let b = o.byte(j)
+            if b < '0' || b > '9' {
+                return false
+            }
+            j += 1u64
+        }
+        let parsed: Option<u64> = try { std.num.parse_u64(o)? }
+        let .Some(v) = parsed else { return false }
+        if v > 255u64 {
             return false
         }
         i += 1u64
@@ -89,7 +139,52 @@ pub fn is_valid_sw_net_host(raw: str) -> bool {
     true
 }
 
-/// Validates a CIDR prefix string (e.g. `10.0.0.0/8` or `fd00::/48`).
+priv fn is_valid_ipv6_addr(ip: str) -> bool {
+    if ip.is_empty() || ip.len() > 45u64 || ip.contains(":::") {
+        return false
+    }
+    if (ip.starts_with(":") && !ip.starts_with("::")) || (ip.ends_with(":") && !ip.ends_with("::")) {
+        return false
+    }
+    let dbl_count: u64 = 0u64
+    let si: u64 = 0u64
+    while si + 1u64 < ip.len() {
+        if ip.byte(si) == ':' && ip.byte(si + 1u64) == ':' {
+            dbl_count += 1u64
+        }
+        si += 1u64
+    }
+    if dbl_count > 1u64 {
+        return false
+    }
+    let groups = ip.split(":")
+    let non_empty: u64 = 0u64
+    let i: u64 = 0u64
+    while i < groups.len() {
+        let g = groups[i]
+        if g.is_empty() {
+            i += 1u64
+            continue
+        }
+        if g.len() > 4u64 {
+            return false
+        }
+        let j: u64 = 0u64
+        while j < g.len() {
+            let b = g.byte(j)
+            let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if !ok {
+                return false
+            }
+            j += 1u64
+        }
+        non_empty += 1u64
+        i += 1u64
+    }
+    if dbl_count == 1u64 { non_empty < 8u64 } else { non_empty == 8u64 }
+}
+
+/// Strictly validates an IPv4 or IPv6 CIDR prefix string (e.g. `10.0.0.0/8` or `fd00::/48`).
 pub fn is_valid_sw_net_cidr(raw: str) -> bool {
     let c = raw.trim()
     if c.is_empty() || c.len() > 64u64 || has_ascii_ctl_byte(c) {
@@ -102,20 +197,23 @@ pub fn is_valid_sw_net_cidr(raw: str) -> bool {
     }
     let ip_part = c[0u64..pos].clone()
     let prefix_part = c[pos + 1u64..c.len()].clone()
-    let i: u64 = 0u64
-    while i < ip_part.len() {
-        let b = ip_part.byte(i)
-        let ok = (b >= '0' && b <= '9')
-            || (b >= 'a' && b <= 'f')
-            || (b >= 'A' && b <= 'F')
-            || b == '.'
-            || b == ':'
-        if !ok {
+    if prefix_part.contains("/") {
+        return false
+    }
+    let pi: u64 = 0u64
+    while pi < prefix_part.len() {
+        let b = prefix_part.byte(pi)
+        if b < '0' || b > '9' {
             return false
         }
-        i += 1u64
+        pi += 1u64
     }
     let is_v6 = ip_part.contains(":")
+    if is_v6 {
+        if !is_valid_ipv6_addr(ip_part) { return false }
+    } else if !is_valid_ipv4_addr(ip_part) {
+        return false
+    }
     let parsed: Option<u64> = try { std.num.parse_u64(prefix_part)? }
     let .Some(bits) = parsed else { return false }
     let max_bits: u64 = if is_v6 { 128u64 } else { 32u64 }

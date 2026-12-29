@@ -30,13 +30,23 @@ test "sw_net identifier, socket path, host, cidr, and env validation" {
     assert is_valid_sw_net_host("*.example.test")
     assert !is_valid_sw_net_host("")
     assert !is_valid_sw_net_host(".example.test")
+    assert !is_valid_sw_net_host("a..test")
+    assert !is_valid_sw_net_host("api.example.test.")
+    assert !is_valid_sw_net_host("-bad.example.test")
+    assert !is_valid_sw_net_host("a.*.test")
     assert !is_valid_sw_net_host("bad host")
     assert !is_valid_sw_net_host("https://api.example.test")
 
     assert is_valid_sw_net_cidr("10.20.0.0/16")
     assert is_valid_sw_net_cidr("fd00::/48")
+    assert is_valid_sw_net_cidr("2001:db8::1/128")
     assert !is_valid_sw_net_cidr("10.20.0.0/33")
+    assert !is_valid_sw_net_cidr("999.999.999.999/32")
+    assert !is_valid_sw_net_cidr("01.02.03.04/8")
+    assert !is_valid_sw_net_cidr("10.0.0/24")
+    assert !is_valid_sw_net_cidr("10.0.0.0/8/1")
     assert !is_valid_sw_net_cidr("fd00::/129")
+    assert !is_valid_sw_net_cidr("fd00:::1/64")
     assert !is_valid_sw_net_cidr("10.20.0.0")
     assert !is_valid_sw_net_cidr("not-a-cidr/24")
 
@@ -162,9 +172,13 @@ test "sw_net strict JSON parsing for status, uplink, dns, error, and bindings" {
     assert format_gui_network_line(.Some(SwNetGuiSummary { connected_profiles: [], gateway_enabled: false, bindings: [] }), t) == ""
     assert format_gui_network_line(.None, t) == ""
 
-    // Invalid uplink/binding rejected
+    // Invalid uplink/binding & strict store schema rejected
     assert parse_sw_net_uplink_grant_json("{\"uplink_id\":\"BAD\",\"profile_id\":\"qa\",\"socket_path\":\"/run/x.sock\"}") is .Err(_)
     assert parse_sw_net_binding_store_json("{\"version\":2,\"bindings\":[]}") is .Err(_)
+    assert parse_sw_net_binding_store_json("{\"version\":1,\"other\":[]}") is .Err(_)
+    assert parse_sw_net_binding_store_json("{\"bindings\":[]}") is .Err(_)
+    assert parse_sw_net_binding_store_json("{\"version\":1,\"bindings\":{}}") is .Err(_)
+    assert parse_sw_net_binding_store_json("{\"version\":1,\"bindings\":[],\"extra\":1}") is .Err(_)
 
     // Witness expected_host validation
     assert validate_witness_metadata(WitnessMetadata { expected_host: "api.qa.example.test" }) is .Ok(())
