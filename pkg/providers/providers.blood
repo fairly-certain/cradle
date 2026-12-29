@@ -6259,6 +6259,7 @@ priv fn stage_bundle_into(
         logcat: logcat_status,
         app_state: state_status,
         ring: ring_status,
+        witness: options.witness.clone(),
     }
     let manifest_json = cradle_core.format_bundle_manifest_json(manifest)
     let manifest_path = join_abs_child(stage_dir, "manifest.json")
@@ -6326,7 +6327,7 @@ pub fn bundle_failure(
                 e => .Err(e)
             }
             match pub_res {
-                .Ok(()) => manifest_json
+                .Ok(()) => apply_bundle_shelf_handoff(t, final_dir, manifest_json, options.to_shelf)
                 .Err(e) => {
                     Runner.remove_dir_tree_quiet(stage_dir)
                     fail e
@@ -6762,6 +6763,14 @@ priv fn preflight_fleet(
         }
         if is_mutating_replay {
             cradle_core.check_owner_guard(t, opts.force)?
+        }
+        if opts.preflight || is_mutating_replay {
+            if active_hold_for_target(t) is .Some(h) {
+                fail cradle_core.TargetError {
+                    kind: .BusyOwner,
+                    message: "human hold active on '${t.name}' until ${h.expires_ms}",
+                }
+            }
         }
         i += 1u64
     }

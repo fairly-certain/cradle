@@ -280,11 +280,7 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
         match call {
             .ListDevices { raw, fresh } => {
                 let out = discover_all_with_discovery_options(srv.config, DiscoveryOptions { fresh, no_mux })
-                let body = if raw {
-                    std.json.encode(out)
-                } else {
-                    std.json.encode(McpDevicesOnlyOutput { devices: out.devices, warnings: out.warnings })
-                }
+                let body = if raw { std.json.encode(out) } else { std.json.encode(McpDevicesOnlyOutput { devices: out.devices, warnings: out.warnings }) }
                 cradle_core.format_mcp_tool_ok(id, body)
             }
             .DeviceInfo { target, route } => {
@@ -550,7 +546,7 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                 let payload = get_app_state(t, st_opts)?
                 cradle_core.format_mcp_tool_ok(id, payload)
             }
-            .BundleFailure { target, route, out_dir, package_name } => {
+            .BundleFailure { target, route, out_dir, package_name, witness, to_shelf } => {
                 let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let canonical_root = resolve_mcp_shot_dir(srv)?
                 let safe_dir = if out_dir.is_empty() {
@@ -563,8 +559,13 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                         .Err((kind, msg)) => return cradle_core.format_mcp_tool_error(id, kind, msg)
                     }
                 }
-                let manifest_json = bundle_failure(t, cradle_core.BundleFailureOptions { out_dir: safe_dir, package_name: package_name.clone(), no_mux })?
+                let manifest_json = bundle_failure(t, cradle_core.BundleFailureOptions { out_dir: safe_dir, package_name: package_name.clone(), no_mux, witness: witness.clone(), to_shelf })?
                 cradle_core.format_mcp_tool_ok(id, manifest_json)
+            }
+            .ActAndObserve { target, route, peer, options } => {
+                let reg = std.sync.Shared.new_mutex(new_guard_registry())
+                defer std.sync.Shared.release_mutex(move reg)
+                run_act_and_observe_standalone(id, target, route, peer, options, srv, reg)
             }
             .ReplayFlow { target, route, flow_file, flow_json, capture_on_error, bundle_on_error, no_fallback_coords, timeout_ms, force, dry_run, .. } => {
                 let safe_flow_file = ""
@@ -615,7 +616,7 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                     cradle_core.format_mcp_tool_error_raw(id, raw_json)
                 }
             }
-            .FleetRun { op, targets, select_all, concurrency, compact, package_name, out_dir, flow_file, flow_json, logcat, capture_on_error, no_fallback_coords, timeout_ms, force, dry_run } => {
+            .FleetRun { op, targets, select_all, concurrency, compact, package_name, out_dir, flow_file, flow_json, logcat, capture_on_error, no_fallback_coords, timeout_ms, force, dry_run, preflight, sessions } => {
                 let effective_flow_json = flow_json.clone()
                 if op == "replay" {
                     if !flow_file.is_empty() {
@@ -672,14 +673,12 @@ priv fn run_mcp_tool(id: cradle_core.JsonRpcId, call: cradle_core.McpToolCall, s
                     force,
                     dry_run,
                     no_mux,
+                    preflight,
+                    sessions: sessions.clone(),
                 }
                 let fleet_out = run_fleet_with_runner(selected.view_of(), fleet_opts)?
                 let body = cradle_core.format_fleet_output_json(fleet_out)
-                if fleet_out.ok {
-                    cradle_core.format_mcp_tool_ok(id, body)
-                } else {
-                    cradle_core.format_mcp_tool_error_raw(id, body)
-                }
+                if fleet_out.ok { cradle_core.format_mcp_tool_ok(id, body) } else { cradle_core.format_mcp_tool_error_raw(id, body) }
             }
         }
     } catch {
@@ -803,7 +802,7 @@ pub fn handle_mcp_message_parallel(
             }
             .Some(cradle_core.format_mcp_tool_ok(id, body))
         }
-        .ToolsCall { id, call: .FleetRun { op, targets, select_all, concurrency, compact, package_name, out_dir, flow_file, flow_json, logcat, capture_on_error, no_fallback_coords, timeout_ms, force, dry_run } } => {
+        .ToolsCall { id, call: .FleetRun { op, targets, select_all, concurrency, compact, package_name, out_dir, flow_file, flow_json, logcat, capture_on_error, no_fallback_coords, timeout_ms, force, dry_run, preflight, sessions } } => {
             if !srv.managed_session_socket.is_empty() {
                 return .Some(cradle_core.format_mcp_tool_error(
                     id,
@@ -876,14 +875,12 @@ pub fn handle_mcp_message_parallel(
                     force,
                     dry_run,
                     no_mux,
+                    preflight,
+                    sessions,
                 }
                 let fleet_out = run_fleet_parallel(selected.view_of(), fleet_opts)?
                 let body = cradle_core.format_fleet_output_json(fleet_out)
-                if fleet_out.ok {
-                    cradle_core.format_mcp_tool_ok(id, body)
-                } else {
-                    cradle_core.format_mcp_tool_error_raw(id, body)
-                }
+                if fleet_out.ok { cradle_core.format_mcp_tool_ok(id, body) } else { cradle_core.format_mcp_tool_error_raw(id, body) }
             } catch {
                 cradle_core.TargetError { kind, message } => cradle_core.format_mcp_tool_error(id, kind.code(), message)
                 ProviderError { kind, message } => cradle_core.format_mcp_tool_error(id, kind.code(), message)

@@ -1,0 +1,517 @@
+namespace cradle_providers
+
+@derive(Eq, Show)
+pub struct McpGuardTargetState {
+    pub key: str
+    pub session: u64 = 1u64
+    pub identity: str
+    pub last_release_gen: u64 = 0u64
+    pub last_tag: str = ""
+    pub next_ticket: u64 = 0u64
+    pub serving_ticket: u64 = 0u64
+}
+
+pub struct McpGuardRegistry {
+    pub targets: Vec<McpGuardTargetState> = []
+}
+
+pub fn new_guard_registry() -> McpGuardRegistry {
+    McpGuardRegistry {}
+}
+
+priv fn find_guard_target_idx(reg: McpGuardRegistry, key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < reg.targets.len() {
+        if reg.targets[i].key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn target_identity_string(t: cradle_core.Target, boot_id: str) -> str {
+    "${t.peer}|${t.transport}|${t.serial}|$boot_id"
+}
+
+/// Synchronizes per-target monotonic `session` inside `guard_reg`.
+/// Increments `session` on initial registration (`1`), target identity / `boot_id` change,
+/// or persisted hold release (`release_gen > last_release_gen`).
+pub fn sync_target_session(
+    guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+    t: cradle_core.Target,
+    boot_id: str,
+) -> u64 needs { Runner } {
+    let key = cradle_core.canonical_hold_key(t)
+    let identity = target_identity_string(t, boot_id)
+    let release_gen = hold_release_gen_for_target(t)
+    std.sync.Shared.with_mutex(guard_reg, |mut reg| {
+        match find_guard_target_idx(reg, key) {
+            .Some(idx) => {
+                let cur = reg.targets[idx].clone()
+                if cur.identity != identity || release_gen > cur.last_release_gen {
+                    cur.session = cur.session.saturating_add(1u64)
+                    cur.identity = identity
+                    cur.last_release_gen = release_gen
+                    cur.last_tag = ""
+                    reg.targets[idx] = cur
+                }
+                reg.targets[idx].session
+            }
+            .None => {
+                reg.targets.push(McpGuardTargetState {
+                    key,
+                    session: 1u64,
+                    identity,
+                    last_release_gen: release_gen,
+                })
+                1u64
+            }
+        }
+    })
+}
+
+/// Acquires a per-target FIFO turn so concurrent MCP mutations on the same target
+/// execute strictly in arrival order while unrelated targets run in parallel.
+pub fn acquire_target_fifo_turn(
+    guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+    key: str,
+) -> u64 needs { Runner } {
+    let my_ticket = std.sync.Shared.with_mutex(guard_reg, |mut reg| {
+        match find_guard_target_idx(reg, key) {
+            .Some(idx) => {
+                let t = reg.targets[idx].next_ticket
+                reg.targets[idx].next_ticket = t.saturating_add(1u64)
+                t
+            }
+            .None => {
+                reg.targets.push(McpGuardTargetState {
+                    key: key.clone(),
+                    session: 1u64,
+                    identity: "",
+                    last_release_gen: 0u64,
+                    next_ticket: 1u64,
+                    serving_ticket: 0u64,
+                })
+                0u64
+            }
+        }
+    })
+    loop {
+        let ready = std.sync.Shared.with_mutex(guard_reg, |reg| {
+            match find_guard_target_idx(reg, key) {
+                .Some(idx) => reg.targets[idx].serving_ticket == my_ticket
+                .None => true
+            }
+        })
+        if ready {
+            break
+        }
+        Runner.sleep_ms(1u64)
+    }
+    my_ticket
+}
+
+pub fn release_target_fifo_turn(
+    guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+    key: str,
+    my_ticket: u64,
+) {
+    std.sync.Shared.with_mutex(guard_reg, |mut reg| {
+        if find_guard_target_idx(reg, key) is .Some(idx) {
+            if reg.targets[idx].serving_ticket == my_ticket {
+                reg.targets[idx].serving_ticket = my_ticket.saturating_add(1u64)
+            }
+        }
+    })
+}
+
+priv fn extract_existing_tag_field(raw_json: str) -> str {
+    let trimmed = raw_json.trim()
+    if !trimmed.starts_with("{") {
+        return ""
+    }
+    let parsed: Option<str> = try {
+        let c = std.json.Cursor.new(trimmed)
+        c.opt_str("tag")? ?? ""
+    }
+    parsed ?? ""
+}
+
+priv fn resolve_ui_snapshot_tag(payload: str) -> str {
+    let existing = extract_existing_tag_field(payload)
+    if !existing.is_empty() {
+        existing
+    } else {
+        cradle_core.compute_ui_tree_tag(payload)
+    }
+}
+
+priv fn enrich_ui_tree_body(
+    body_json: str,
+    t: cradle_core.Target,
+    boot_id: str,
+    guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+) -> (str, u64, str) needs { Runner } {
+    let session = sync_target_session(guard_reg, t, boot_id)
+    let existing_tag = extract_existing_tag_field(body_json)
+    let tag = if !existing_tag.is_empty() {
+        existing_tag.clone()
+    } else {
+        cradle_core.compute_ui_tree_tag(body_json)
+    }
+    let key = cradle_core.canonical_hold_key(t)
+    std.sync.Shared.with_mutex(guard_reg, |mut reg| {
+        if find_guard_target_idx(reg, key) is .Some(idx) {
+            reg.targets[idx].last_tag = tag.clone()
+        }
+    })
+    let extra = std.json.Writer.new()
+    extra.object { mut w =>
+        w.field_u64("session", session)
+        if existing_tag.is_empty() {
+            w.field_str("tag", tag)
+        }
+    }
+    (cradle_core.merge_json_object_fields(body_json, extra.finish()), session, tag)
+}
+
+priv fn enrich_list_devices_body(
+    out: cradle_core.ListOutput,
+    raw_mode: bool,
+    boot_id: str,
+    guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+) -> str needs { Runner } {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_array("devices") { mut w =>
+            let i: u64 = 0u64
+            while i < out.devices.len() {
+                let d = out.devices[i]
+                let base = std.json.encode(d)
+                let enriched = if d.routes.len() > 0u64 && d.routes[0].target < out.targets.len() {
+                    let t = out.targets[d.routes[0].target]
+                    let sess = sync_target_session(guard_reg, t, boot_id)
+                    let hold_opt = active_hold_for_target(t)
+                    let extra = std.json.Writer.new()
+                    extra.object { mut w =>
+                        w.field_u64("session", sess)
+                        match hold_opt {
+                            .Some(h) => {
+                                w.field_bool("human_hold", true)
+                                w.field_u64("hold_expires_ms", h.expires_ms)
+                            }
+                            .None => w.field_bool("human_hold", false),
+                        }
+                    }
+                    cradle_core.merge_json_object_fields(base, extra.finish())
+                } else {
+                    base
+                }
+                try {
+                    w.raw(enriched)?
+                } catch {
+                    std.json.Bad { .. } => w.str(enriched),
+                }
+                i += 1u64
+            }
+        }
+        if raw_mode {
+            w.field_raw("targets", std.json.encode(out.targets)) catch {
+                std.json.Bad { .. } => w.field_array("targets") { _ => () },
+            }
+        }
+        w.field_raw("warnings", std.json.encode(out.warnings)) catch {
+            std.json.Bad { .. } => w.field_array("warnings") { _ => () },
+        }
+    }
+    w.finish()
+}
+
+priv fn read_ui_snapshot_for_guard(
+    t: cradle_core.Target,
+    no_mux: bool,
+) -> Result<str, str> needs { Runner } {
+    let ui_res: Result<(str, str), str> = try {
+        .Ok(dump_ui_tree_options(t, cradle_core.UiOptions { compact: true, no_mux })?)
+    } catch {
+        cradle_core.TargetError { message, .. } => .Err(message)
+        ProviderError { message, .. } => .Err(message)
+    }
+    match ui_res {
+        .Ok((payload, _src)) => .Ok(payload)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Validates active human hold, monotonic `session`, and optional `if_tag` strictly BEFORE
+/// injecting any mutation. Caller must hold the target FIFO turn.
+priv fn check_mutation_preconditions(
+    id: cradle_core.JsonRpcId,
+    t: cradle_core.Target,
+    boot_id: str,
+    guard: cradle_core.GuardPrecondition,
+    no_mux: bool,
+    dry_run: bool,
+    guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+) -> Result<(u64, str, str), str> needs { Runner } {
+    let session = sync_target_session(guard_reg, t, boot_id)
+    if active_hold_for_target(t) is .Some(h) {
+        let body = cradle_core.format_guard_error_json(
+            .HumanHoldActive,
+            "human hold active on '${t.name}' until ${h.expires_ms} (owner: ${h.owner})",
+            session,
+            "",
+            true,
+            h.expires_ms,
+        )
+        return .Err(cradle_core.format_mcp_tool_error_raw(id, body))
+    }
+    if guard.has_session && guard.session != session {
+        let body = cradle_core.format_guard_error_json(
+            .SessionChanged,
+            "session changed for '${t.name}': expected ${guard.session}, current is $session",
+            session,
+        )
+        return .Err(cradle_core.format_mcp_tool_error_raw(id, body))
+    }
+    let pre_tag = ""
+    let pre_ui = ""
+    if !guard.if_tag.is_empty() && !dry_run {
+        let snap = match read_ui_snapshot_for_guard(t, no_mux) {
+            .Ok(s) => s
+            .Err(msg) => {
+                let body = cradle_core.format_guard_error_json(
+                    .IncompleteSnapshot,
+                    "failed to read fresh UI snapshot before action: $msg",
+                    session,
+                )
+                return .Err(cradle_core.format_mcp_tool_error_raw(id, body))
+            }
+        }
+        if !cradle_core.is_complete_ui_tree(snap) {
+            let body = cradle_core.format_guard_error_json(
+                .IncompleteSnapshot,
+                "fresh UI snapshot for '${t.name}' is empty, malformed, or truncated",
+                session,
+            )
+            return .Err(cradle_core.format_mcp_tool_error_raw(id, body))
+        }
+        let fresh_tag = resolve_ui_snapshot_tag(snap)
+        if fresh_tag != guard.if_tag {
+            let body = cradle_core.format_guard_error_json(
+                .SnapshotChanged,
+                "UI snapshot changed for '${t.name}': expected tag '${guard.if_tag}', got '$fresh_tag'",
+                session,
+                fresh_tag,
+            )
+            return .Err(cradle_core.format_mcp_tool_error_raw(id, body))
+        }
+        pre_tag = fresh_tag
+        pre_ui = snap
+    }
+    .Ok((session, pre_tag, pre_ui))
+}
+
+/// Guard-aware MCP dispatcher enforcing monotonic `session`, `if_tag`, active human holds,
+/// per-target FIFO serialisation, `act_and_observe`, `fleet_run` `preflight`, and `bundle_failure` witness/shelf.
+pub fn handle_mcp_message_guarded(
+    raw_json: str,
+    srv: McpServerConfig,
+    guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+) -> Option<str> needs { Runner } {
+    let req = cradle_core.parse_mcp_request(raw_json)
+    match req {
+        .ToolsCall { id, call } => {
+            if !srv.managed_session_socket.is_empty() {
+                if call is .ActAndObserve { target, route, options, .. } {
+                    let info = match fetch_managed_session_info(srv.managed_session_socket) {
+                        .Ok(v) => v
+                        .Err((kind, msg)) => return .Some(cradle_core.format_mcp_tool_error(id, kind, msg)),
+                    }
+                    return .Some(run_act_and_observe_managed(id, info, target, route, options, srv, guard_reg))
+                }
+                if call is .ListDevices { raw, .. } {
+                    let info = match fetch_managed_session_info(srv.managed_session_socket) {
+                        .Ok(v) => v
+                        .Err((kind, msg)) => return .Some(cradle_core.format_mcp_tool_error(id, kind, msg)),
+                    }
+                    let out = cradle_core.managed_session_to_list_output(info)
+                    return .Some(cradle_core.format_mcp_tool_ok(id, enrich_list_devices_body(out, raw, info.boot_id, guard_reg)))
+                }
+                let policy = cradle_core.mcp_tool_policy(cradle_core.mcp_tool_name(call))
+                if policy is .Action || policy is .CheckedAction {
+                    let info = match fetch_managed_session_info(srv.managed_session_socket) {
+                        .Ok(v) => v
+                        .Err((kind, msg)) => return .Some(cradle_core.format_mcp_tool_error(id, kind, msg)),
+                    }
+                    let t = managed_info_to_target(info)
+                    let key = cradle_core.canonical_hold_key(t)
+                    let ticket = acquire_target_fifo_turn(guard_reg, key)
+                    defer release_target_fifo_turn(guard_reg, key, ticket)
+                    if check_mutation_preconditions(id, t, info.boot_id, cradle_core.mcp_tool_guard(call), true, cradle_core.mcp_tool_dry_run(call), guard_reg) is .Err(err_reply) {
+                        return .Some(err_reply)
+                    }
+                    return .Some(run_managed_mcp_tool(id, call, srv))
+                }
+                return handle_mcp_message(raw_json, srv)
+            }
+            let no_mux = !srv.auto_mux
+            match call {
+                .ListDevices { raw, fresh } => {
+                    let out = discover_all_with_discovery_options(srv.config, DiscoveryOptions { fresh, no_mux })
+                    return .Some(cradle_core.format_mcp_tool_ok(id, enrich_list_devices_body(out, raw, "", guard_reg)))
+                }
+                .UiTree { target, route, .. } => {
+                    let reply_opt = handle_mcp_message(raw_json, srv)
+                    let .Some(reply) = reply_opt else { return .None }
+                    if reply.contains("\"isError\":false") {
+                        let t_opt: Option<cradle_core.Target> = try { resolve_target_local_first(srv.config, target, route, no_mux)? }
+                        if t_opt is .Some(t) {
+                            if extract_mcp_result_text(reply) is .Some(inner_text) {
+                                let (enriched, _s, _tag) = enrich_ui_tree_body(inner_text, t, "", guard_reg)
+                                return .Some(cradle_core.format_mcp_tool_ok(id, enriched))
+                            }
+                        }
+                    }
+                    return .Some(reply)
+                }
+                .ActAndObserve { target, route, peer, options } => {
+                    return .Some(run_act_and_observe_standalone(id, target, route, peer, options, srv, guard_reg))
+                }
+                .FleetRun { op, targets, select_all, force, preflight, sessions, .. } => {
+                    let sel_res: Result<Vec<cradle_core.Target>, str> = try {
+                        .Ok(resolve_fleet_targets_with_options(srv.config, targets.view_of(), FleetResolveOptions { select_all, no_mux })?)
+                    } catch {
+                        cradle_core.TargetError { kind, message } => .Err(cradle_core.format_mcp_tool_error(id, kind.code(), message)),
+                    }
+                    let selected = match sel_res {
+                        .Ok(v) => v
+                        .Err(e) => return .Some(e),
+                    }
+                    if preflight {
+                        if validate_fleet_caps_for_preflight(selected.view_of(), op, force) is .Err((kind, msg)) {
+                            return .Some(cradle_core.format_mcp_tool_error(id, kind, msg))
+                        }
+                    }
+                    match check_fleet_sessions_and_holds(id, selected.view_of(), op, preflight, sessions.view_of(), guard_reg) {
+                        .Ok(pf_json) => {
+                            if preflight {
+                                return .Some(cradle_core.format_mcp_tool_ok(id, pf_json))
+                            }
+                        }
+                        .Err(err_reply) => return .Some(err_reply),
+                    }
+                    return handle_mcp_message(raw_json, srv)
+                }
+                _ => {
+                    let policy = cradle_core.mcp_tool_policy(cradle_core.mcp_tool_name(call))
+                    if policy is .Action {
+                        let target_q = cradle_core.mcp_tool_target(call)
+                        if !target_q.is_empty() {
+                            let route = mcp_call_route(call)
+                            let t_res: Result<cradle_core.Target, str> = try {
+                                .Ok(resolve_target_local_first(srv.config, target_q, route, no_mux)?)
+                            } catch {
+                                cradle_core.TargetError { kind, message } => .Err(cradle_core.format_mcp_tool_error(id, kind.code(), message)),
+                            }
+                            let t = match t_res {
+                                .Ok(v) => v
+                                .Err(e) => return .Some(e),
+                            }
+                            let key = cradle_core.canonical_hold_key(t)
+                            let ticket = acquire_target_fifo_turn(guard_reg, key)
+                            defer release_target_fifo_turn(guard_reg, key, ticket)
+                            if check_mutation_preconditions(id, t, "", cradle_core.mcp_tool_guard(call), no_mux, cradle_core.mcp_tool_dry_run(call), guard_reg) is .Err(err_reply) {
+                                return .Some(err_reply)
+                            }
+                            return handle_mcp_message(raw_json, srv)
+                        }
+                    }
+                    return handle_mcp_message(raw_json, srv)
+                }
+            }
+        }
+        _ => handle_mcp_message(raw_json, srv),
+    }
+}
+
+priv fn mcp_call_route(call: cradle_core.McpToolCall) -> str {
+    match call {
+        .Tap { route, .. } => route.clone()
+        .Swipe { route, .. } => route.clone()
+        .TypeText { route, .. } => route.clone()
+        .PressKey { route, .. } => route.clone()
+        .OpenUrl { route, .. } => route.clone()
+        .LaunchApp { route, .. } => route.clone()
+        .Act { route, .. } => route.clone()
+        .ActAndObserve { route, .. } => route.clone()
+        .RunBatch { route, .. } => route.clone()
+        .ReplayFlow { route, .. } => route.clone()
+        _ => ""
+    }
+}
+
+priv fn extract_mcp_result_text(reply_json: str) -> Option<str> {
+    try {
+        let c = std.json.Cursor.new(reply_json)
+        let content = c.field("result")?.field("content")?
+        let .Some(first) = content.next_elem()? else { return .None }
+        first.field("text")?.as_str()?
+    }
+}
+
+pub fn handle_mcp_message_parallel_guarded(
+    raw_json: str,
+    srv: McpServerConfig,
+    guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+    sub_reg: view std.sync.Shared<std.sync.Mutex<McpSubRegistry>>,
+    wake_ch: std.sync.Channel<bool>,
+) -> Option<str> needs { Runner, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, RenameNoClobberSys } {
+    match cradle_core.parse_mcp_request(raw_json) {
+        .ResourcesSubscribe { .. } | .ResourcesUnsubscribe { .. } | .ResourcesList { .. } => {
+            handle_mcp_message_parallel_with_subscriptions(raw_json, srv, sub_reg, wake_ch)
+        }
+        .ToolsCall { id, call: .ListDevices { raw, fresh } } => {
+            if !srv.managed_session_socket.is_empty() {
+                return handle_mcp_message_guarded(raw_json, srv, guard_reg)
+            }
+            let out = discover_all_parallel_with_options(
+                srv.config,
+                .None,
+                ParallelDiscoveryOptions { fresh, emit_mid_batch: false, no_mux: !srv.auto_mux },
+            )
+            .Some(cradle_core.format_mcp_tool_ok(id, enrich_list_devices_body(out, raw, "", guard_reg)))
+        }
+        .ToolsCall { id, call: .FleetRun { op, targets, select_all, force, preflight, sessions, .. } } => {
+            if !srv.managed_session_socket.is_empty() {
+                return handle_mcp_message_parallel_with_subscriptions(raw_json, srv, sub_reg, wake_ch)
+            }
+            let no_mux = !srv.auto_mux
+            let sel_res: Result<Vec<cradle_core.Target>, str> = try {
+                .Ok(resolve_fleet_targets_with_options(srv.config, targets.view_of(), FleetResolveOptions { select_all, no_mux })?)
+            } catch {
+                cradle_core.TargetError { kind, message } => .Err(cradle_core.format_mcp_tool_error(id, kind.code(), message)),
+            }
+            let selected = match sel_res {
+                .Ok(v) => v
+                .Err(e) => return .Some(e),
+            }
+            if preflight {
+                if validate_fleet_caps_for_preflight(selected.view_of(), op, force) is .Err((kind, msg)) {
+                    return .Some(cradle_core.format_mcp_tool_error(id, kind, msg))
+                }
+            }
+            match check_fleet_sessions_and_holds(id, selected.view_of(), op, preflight, sessions.view_of(), guard_reg) {
+                .Ok(pf_json) => {
+                    if preflight {
+                        return .Some(cradle_core.format_mcp_tool_ok(id, pf_json))
+                    }
+                }
+                .Err(err_reply) => return .Some(err_reply),
+            }
+            handle_mcp_message_parallel_with_subscriptions(raw_json, srv, sub_reg, wake_ch)
+        }
+        _ => handle_mcp_message_guarded(raw_json, srv, guard_reg),
+    }
+}
