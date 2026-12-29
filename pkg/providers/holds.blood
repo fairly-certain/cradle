@@ -226,6 +226,68 @@ pub fn take_over_target(
     .Ok(rec)
 }
 
+/// Renews an existing detached GUI human hold under `holds.json.lock` only if it still
+/// matches `t`, `owner == "gui"`, `pid == 0`, and `generation == expected_gen`.
+/// Never creates a hold, never touches CLI/PID-bound holds, and never resurrects a handed-back hold.
+pub fn renew_gui_hold_if_active(
+    t: cradle_core.Target,
+    expected_gen: u64,
+    ttl_sec: u64,
+) -> Result<Option<cradle_core.HumanHoldRecord>, ProviderError> needs { Runner } {
+    let bounded_ttl = if ttl_sec == 0u64 {
+        cradle_core.HOLD_DEFAULT_TTL_SEC
+    } else if ttl_sec > cradle_core.HOLD_MAX_TTL_SEC {
+        cradle_core.HOLD_MAX_TTL_SEC
+    } else {
+        ttl_sec
+    }
+    let .Some(path) = resolve_holds_file_path() else {
+        return .Err(err_exec_failed("holds", "neither CRADLE_HOLDS_PATH, XDG_RUNTIME_DIR, nor HOME is set"))
+    }
+    let lock_handle = acquire_holds_lock(path)?
+    defer Runner.release_file_lock(lock_handle)
+
+    let (store, _) = load_hold_store_unlocked(path)?
+    let now_ms = Runner.wall_ms()
+    let expires_ms = now_ms.saturating_add(bounded_ttl.saturating_mul(1000u64))
+    let updated_rec: Option<cradle_core.HumanHoldRecord> = .None
+    let next_holds: Vec<cradle_core.HumanHoldRecord> = Vec.with_capacity(store.holds.len())
+    let i: u64 = 0u64
+    while i < store.holds.len() {
+        let cur = store.holds[i]
+        if cradle_core.hold_record_matches_target(cur, t) {
+            if cur.owner == "gui" && cur.pid == 0u32 && cur.generation == expected_gen {
+                let renewed = cradle_core.HumanHoldRecord {
+                    target_id: cur.target_id.clone(),
+                    serial: cur.serial.clone(),
+                    owner: cur.owner.clone(),
+                    pid: cur.pid,
+                    created_ms: cur.created_ms,
+                    expires_ms,
+                    reason: cur.reason.clone(),
+                    generation: cur.generation,
+                }
+                next_holds.push(renewed.clone())
+                updated_rec = .Some(renewed)
+            } else {
+                return .Ok(.None)
+            }
+        } else {
+            next_holds.push(cur.clone())
+        }
+        i += 1u64
+    }
+    let .Some(rec) = updated_rec else {
+        return .Ok(.None)
+    }
+    save_hold_store_atomic(cradle_core.HoldStore {
+        version: cradle_core.HOLD_STORE_VERSION,
+        holds: next_holds,
+        release_gens: store.release_gens,
+    })?
+    .Ok(.Some(rec))
+}
+
 /// Releases any active human hold matching `t` (canonical ID or serial) under `flock`
 /// and bumps `release_gens`.
 pub fn hand_back_target(t: cradle_core.Target) -> Result<(bool, u64), ProviderError> needs { Runner } {
