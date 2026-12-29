@@ -46,6 +46,22 @@ test "sw_net identifier, socket path, host, cidr, and env validation" {
     assert extract_host_from_ref("127.0.0.1:8080") == .None
     assert extract_host_from_ref("http://localhost:3000/") == .None
     assert extract_host_from_ref("") == .None
+    // userinfo@ inside path/query/fragment must NEVER override authority host
+    assert extract_host_from_ref("https://api.example.test/users/me@other.example.test") == .Some("api.example.test")
+    assert extract_host_from_ref("https://user:pass@real.example.test:8443/path?mail=a@evil.test") == .Some("real.example.test")
+    assert extract_host_from_ref("https://api.example.test#section@other.test") == .Some("api.example.test")
+}
+
+test "sw_net chunked decoding reassembles split multi-byte UTF-8 before validation" {
+    // {"msg":"café"} where 'é' (0xC3 0xA9) is split across two HTTP chunks.
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nc\r\n{\"msg\":\"caf")
+    raw.push_byte(0xC3u8)
+    raw.push_str("\r\n3\r\n")
+    raw.push_byte(0xA9u8)
+    raw.push_str("\"}\r\n0\r\n\r\n")
+    let res = decode_sw_net_http_response_bytes(raw.view_of(), SW_NET_MAX_HTTP_BYTES)
+    assert res == .Ok(SwNetHttpResponse { status_code: 200u16, body: "{\"msg\":\"café\"}" })
 }
 
 test "sw_net HTTP/1.1 request encoding and Content-Length + chunked response decoding" {

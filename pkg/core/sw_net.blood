@@ -122,8 +122,8 @@ pub fn is_valid_sw_net_cidr(raw: str) -> bool {
     bits <= max_bits
 }
 
-/// Extracts a bare hostname from a URL (`https://host:port/path`), `host:port`, or bare hostname.
-/// Returns `.None` for empty strings, invalid host characters, or bare IPv4 literals.
+/// Extracts a bare hostname from a URL (`https://user@host:port/path`), `host:port`, or bare hostname.
+/// Returns `.None` for empty strings, invalid host characters, or bare IPv4/localhost literals.
 pub fn extract_host_from_ref(raw: str) -> Option<str> {
     let s = raw.trim()
     if s.is_empty() || has_ascii_ctl_byte(s) {
@@ -136,19 +136,31 @@ pub fn extract_host_from_ref(raw: str) -> Option<str> {
     } else {
         s.clone()
     }
-    let at_pos: Option<u64> = try { rest.find("@")? }
-    let host_start = if at_pos is .Some(ap) { rest[ap + 1u64..rest.len()].clone() } else { rest }
-    let end = host_start.len()
+    // Isolate authority BEFORE stripping optional userinfo@ so '@' in path/query/fragment is ignored.
+    let end = rest.len()
     let i: u64 = 0u64
-    while i < host_start.len() {
-        let b = host_start.byte(i)
+    while i < rest.len() {
+        let b = rest.byte(i)
         if b == '/' || b == '?' || b == '#' {
             end = i
             break
         }
         i += 1u64
     }
-    let authority = host_start[0u64..end].clone()
+    let raw_authority = rest[0u64..end].clone()
+    let at_pos: Option<u64> = try { raw_authority.find("@")? }
+    let authority = if at_pos is .Some(ap) {
+        // Use the last '@' inside authority in case userinfo contains encoded/literal separators.
+        let last_at = ap
+        let ai = ap + 1u64
+        while ai < raw_authority.len() {
+            if raw_authority.byte(ai) == '@' { last_at = ai }
+            ai += 1u64
+        }
+        raw_authority[last_at + 1u64..raw_authority.len()].clone()
+    } else {
+        raw_authority
+    }
     if authority.is_empty() || authority.starts_with("[") {
         return .None
     }
@@ -213,16 +225,28 @@ pub fn encode_sw_net_http_request(method: str, path: str, body: str) -> str {
     }
 }
 
-priv fn parse_hex_size(raw: str) -> Result<u64, str> {
-    let semi: Option<u64> = try { raw.find(";")? }
-    let hex_part = (if semi is .Some(pos) { raw[0u64..pos].clone() } else { raw.clone() }).trim()
-    if hex_part.is_empty() || hex_part.len() > 16u64 {
-        return .Err("invalid chunk size '$raw'")
+priv fn parse_hex_size_bytes(raw: [u8]) -> Result<u64, str> {
+    let end = raw.len()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == ';' {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    let lo: u64 = 0u64
+    let hi = end
+    while lo < hi && (raw[lo] == ' ' || raw[lo] == '\t') { lo += 1u64 }
+    while hi > lo && (raw[hi - 1u64] == ' ' || raw[hi - 1u64] == '\t') { hi -= 1u64 }
+    let hex_len = hi - lo
+    if hex_len == 0u64 || hex_len > 16u64 {
+        return .Err("invalid chunk size")
     }
     let acc: u64 = 0u64
-    let i: u64 = 0u64
-    while i < hex_part.len() {
-        let b = hex_part.byte(i)
+    let k = lo
+    while k < hi {
+        let b = raw[k]
         let digit: u64 = if b >= '0' && b <= '9' {
             (b - '0').to_u64()
         } else if b >= 'a' && b <= 'f' {
@@ -230,16 +254,15 @@ priv fn parse_hex_size(raw: str) -> Result<u64, str> {
         } else if b >= 'A' && b <= 'F' {
             (b - 'A').to_u64() + 10u64
         } else {
-            return .Err("invalid hex digit in chunk size '$raw'")
+            return .Err("invalid hex digit in chunk size")
         }
         acc = (acc << 4u64) | digit
-        i += 1u64
+        k += 1u64
     }
     .Ok(acc)
 }
 
-priv fn decode_chunked_body(raw: str, max_bytes: u64) -> Result<str, str> {
-    let bytes: [u8] = raw
+priv fn decode_chunked_bytes(bytes: [u8], max_bytes: u64) -> Result<str, str> {
     let out = std.bytes.Bytes.with_capacity(if bytes.len() < 4096u64 { bytes.len() } else { 4096u64 })
     let pos: u64 = 0u64
     loop {
@@ -255,8 +278,7 @@ priv fn decode_chunked_body(raw: str, max_bytes: u64) -> Result<str, str> {
         let .Some(le) = line_end else {
             return .Err("malformed chunked response: missing chunk size CRLF")
         }
-        let size_line = raw[pos..le].clone()
-        let chunk_len = parse_hex_size(size_line)?
+        let chunk_len = parse_hex_size_bytes(bytes[pos..le])?
         pos = le + 2u64
         if chunk_len == 0u64 {
             if pos + 1u64 >= bytes.len() {
@@ -300,20 +322,34 @@ priv fn decode_chunked_body(raw: str, max_bytes: u64) -> Result<str, str> {
     }
 }
 
-/// Strictly decodes an HTTP/1.1 response supporting both `Content-Length` and `Transfer-Encoding: chunked`.
-pub fn decode_sw_net_http_response(raw: str, max_bytes: u64) -> Result<SwNetHttpResponse, str> {
+/// Strictly decodes a raw byte HTTP/1.1 response supporting `Content-Length` and
+/// `Transfer-Encoding: chunked`. UTF-8 is validated only after chunks are reassembled.
+pub fn decode_sw_net_http_response_bytes(raw: [u8], max_bytes: u64) -> Result<SwNetHttpResponse, str> {
     if raw.is_empty() {
         return .Err("empty HTTP response")
     }
     if raw.len() > max_bytes.saturating_add(16_384u64) {
         return .Err("raw HTTP response exceeds maximum allowed size")
     }
-    let sep_opt: Option<u64> = try { raw.find("\r\n\r\n")? }
+    let sep_opt: Option<u64> = .None
+    let s_i: u64 = 0u64
+    while s_i + 3u64 < raw.len() {
+        if raw[s_i] == '\r' && raw[s_i + 1u64] == '\n'
+            && raw[s_i + 2u64] == '\r' && raw[s_i + 3u64] == '\n'
+        {
+            sep_opt = .Some(s_i)
+            break
+        }
+        s_i += 1u64
+    }
     let .Some(sep) = sep_opt else {
         return .Err("malformed HTTP response: missing header terminator")
     }
-    let head = raw[0u64..sep].clone()
-    let body_raw = raw[sep + 4u64..raw.len()].clone()
+    let head_res: Result<str, ()> = try { .Ok(std.text.from_utf8_slice(raw[0u64..sep])?) } catch { std.Malformed { .. } => .Err(()) }
+    let .Ok(head) = head_res else {
+        return .Err("malformed HTTP response: headers are not valid UTF-8")
+    }
+    let body_raw = raw[sep + 4u64..raw.len()]
     let lines = head.split("\r\n")
     if lines.is_empty() {
         return .Err("malformed HTTP response: empty status line")
@@ -376,17 +412,27 @@ pub fn decode_sw_net_http_response(raw: str, max_bytes: u64) -> Result<SwNetHttp
         return .Err("ambiguous HTTP response: both Transfer-Encoding and Content-Length present")
     }
     let decoded = if is_chunked {
-        decode_chunked_body(body_raw, max_bytes)?
+        decode_chunked_bytes(body_raw, max_bytes)?
     } else if content_length is .Some(cl) {
         if body_raw.len() != cl {
             return .Err("HTTP body length (${body_raw.len()}) does not match Content-Length ($cl)")
         }
-        body_raw
+        let utf_res: Result<str, ()> = try { .Ok(std.text.from_utf8_slice(body_raw)?) } catch { std.Malformed { .. } => .Err(()) }
+        let .Ok(s) = utf_res else { return .Err("HTTP response body is not valid UTF-8") }
+        s
     } else {
         if body_raw.len() > max_bytes {
             return .Err("HTTP response body exceeds maximum allowed size ($max_bytes bytes)")
         }
-        body_raw
+        let utf_res: Result<str, ()> = try { .Ok(std.text.from_utf8_slice(body_raw)?) } catch { std.Malformed { .. } => .Err(()) }
+        let .Ok(s) = utf_res else { return .Err("HTTP response body is not valid UTF-8") }
+        s
     }
     .Ok(SwNetHttpResponse { status_code: code_u64.to_u16(), body: decoded })
+}
+
+/// Strictly decodes an HTTP/1.1 response string (delegates to byte-level decoder).
+pub fn decode_sw_net_http_response(raw: str, max_bytes: u64) -> Result<SwNetHttpResponse, str> {
+    let raw_bytes: [u8] = raw
+    decode_sw_net_http_response_bytes(raw_bytes, max_bytes)
 }

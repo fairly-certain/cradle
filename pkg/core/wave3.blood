@@ -109,6 +109,7 @@ pub struct ReplayOptions {
     pub force: bool = false
     pub dry_run: bool = false
     pub no_mux: bool = false
+    pub no_sw_net: bool = false
 }
 
 @derive(Eq, Show)

@@ -437,6 +437,29 @@ pub fn parse_sw_net_binding_store_json(raw: str) -> Result<SwNetBindingStore, st
     .Ok(SwNetBindingStore { version: SW_NET_BINDINGS_VERSION, bindings })
 }
 
+/// Returns true if a saved binding is non-expired and still present in live `sw-netd` status.
+pub fn sw_net_binding_is_live(b: SwNetBinding, status: SwNetStatusResponse, now_ms: u64) -> bool {
+    if b.expires_ms > 0u64 && now_ms >= b.expires_ms {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < status.uplinks.len() {
+        if status.uplinks[i].uplink_id == b.uplink_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns true only when DNS resolution succeeded with NOERROR, non-empty answer, and matching profile.
+pub fn sw_net_dns_answer_verified(ans: SwNetDnsResolveResponse, expected_profile: str) -> bool {
+    let has_answer = !ans.addrs.is_empty() || !ans.synthetic_ip.is_empty()
+    let rcode_ok = ans.rcode == "NOERROR"
+    let prof_ok = expected_profile.is_empty() || ans.profile_id == expected_profile
+    rcode_ok && has_answer && prof_ok
+}
+
 pub fn sw_net_connected_profile_ids(status: SwNetStatusResponse) -> Vec<str> {
     let out = Vec.new<str>()
     let i: u64 = 0u64
