@@ -1,0 +1,360 @@
+namespace cradle_core
+
+// ============================================================================
+// Shared FNV-1a 64-bit hashing, PNG dimension helper & UI snapshot tagging
+// ============================================================================
+
+priv fn hash_json_bytes_canonical(start: u64, vb: [u8], prime: u64) -> u64 {
+    let acc = start
+    let in_string = false
+    let escaped = false
+    let vi: u64 = 0u64
+    while vi < vb.len() {
+        let b = vb[vi]
+        if in_string {
+            acc = (acc ^ b.to_u64()).wrapping_mul(prime)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+        } else if b == '"' {
+            in_string = true
+            acc = (acc ^ b.to_u64()).wrapping_mul(prime)
+        } else if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            acc = (acc ^ b.to_u64()).wrapping_mul(prime)
+        }
+        vi += 1u64
+    }
+    acc
+}
+
+priv fn u64_to_hex16(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    for k in 0..16 {
+        let shift = (15 - k) * 4
+        let nib = ((v >> shift) & 0x0f).to_u8()
+        out.push_byte(if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) })
+    }
+    out.into_str_lossy()
+}
+
+/// Computes a 64-bit FNV-1a lowercase hex digest over raw bytes.
+pub fn fnv1a_64_bytes_hex(bytes: [u8]) -> str {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let prime: u64 = 0x0000_0100_0000_01b3
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(prime)
+        i += 1u64
+    }
+    u64_to_hex16(h)
+}
+
+/// Parses `(width, height)` from a PNG IHDR chunk (bytes 16..24, big-endian u32).
+pub fn parse_png_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24u64 {
+        return .None
+    }
+    if bytes[0] != 0x89u8 || bytes[1] != 0x50u8 || bytes[2] != 0x4eu8 || bytes[3] != 0x47u8
+        || bytes[4] != 0x0du8 || bytes[5] != 0x0au8 || bytes[6] != 0x1au8 || bytes[7] != 0x0au8
+    {
+        return .None
+    }
+    if bytes[12] != 'I' || bytes[13] != 'H' || bytes[14] != 'D' || bytes[15] != 'R' {
+        return .None
+    }
+    let w = (bytes[16].to_u32() << 24)
+        | (bytes[17].to_u32() << 16)
+        | (bytes[18].to_u32() << 8)
+        | bytes[19].to_u32()
+    let h = (bytes[20].to_u32() << 24)
+        | (bytes[21].to_u32() << 16)
+        | (bytes[22].to_u32() << 8)
+        | bytes[23].to_u32()
+    if w == 0u32 || h == 0u32 {
+        return .None
+    }
+    .Some((w, h))
+}
+
+priv fn is_volatile_ui_tag_key(key: str) -> bool {
+    key == "elapsed_ms"
+        || key == "timestamp_ms"
+        || key == "snapshot_id"
+        || key == "captured_at_ms"
+        || key == "session"
+        || key == "tag"
+        || key == "human_hold"
+        || key == "hold_expires_ms"
+}
+
+/// Returns `true` when `tree_json` represents a complete, non-empty UI hierarchy
+/// (either a complete `<hierarchy>...</hierarchy>` XML dump or a valid non-truncated
+/// JSON object with non-empty `nodes`, `elements`, `tree`, or `xml`).
+pub fn is_complete_ui_tree(tree_json: str) -> bool {
+    let trimmed = tree_json.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    if trimmed.starts_with("<") {
+        return trimmed.contains("<hierarchy") && trimmed.ends_with("</hierarchy>")
+    }
+    if !is_valid_json_object(trimmed) {
+        return false
+    }
+    let ok_opt: Option<bool> = try {
+        let c = std.json.Cursor.new(trimmed)
+        if c.get_field("ok")? is .Some(ok_c) {
+            if ok_c.kind()? != .Bool || !ok_c.as_bool()? {
+                return false
+            }
+        }
+        if c.get_field("truncated")? is .Some(tr_c) {
+            if tr_c.kind()? == .Bool && tr_c.as_bool()? {
+                return false
+            }
+        }
+        let has_content = false
+        if c.get_field("nodes")? is .Some(nodes_c) {
+            if nodes_c.kind()? == .Array {
+                let it = nodes_c
+                if it.next_elem()?.is_some() {
+                    has_content = true
+                }
+            }
+        }
+        if !has_content {
+            if c.get_field("elements")? is .Some(el_c) {
+                if el_c.kind()? == .Array {
+                    let it = el_c
+                    if it.next_elem()?.is_some() {
+                        has_content = true
+                    }
+                }
+            }
+        }
+        if !has_content {
+            if c.get_field("xml")? is .Some(xml_c) {
+                if xml_c.kind()? == .Str {
+                    let x = xml_c.as_str()?.trim()
+                    if x.contains("<hierarchy") && x.ends_with("</hierarchy>") {
+                        has_content = true
+                    }
+                }
+            }
+        }
+        if !has_content {
+            if c.get_field("tree")? is .Some(tree_c) {
+                if tree_c.kind()? == .Object {
+                    let it = tree_c
+                    if it.next_field()?.is_some() {
+                        has_content = true
+                    }
+                }
+            }
+        }
+        has_content
+    }
+    ok_opt ?? false
+}
+
+priv fn fnv_push_str(start: u64, s: str, prime: u64) -> u64 {
+    let acc = start
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len() {
+        acc = (acc ^ bs[i].to_u64()).wrapping_mul(prime)
+        i += 1u64
+    }
+    acc
+}
+
+priv fn canonical_json_hash(start: u64, c: std.json.Cursor, depth: u64, top_level: bool, prime: u64) -> u64 {
+    if depth > 32u64 {
+        let raw_opt: Option<[u8]> = try { c.raw()? }
+        return match raw_opt {
+            .Some(rb) => hash_json_bytes_canonical(start, rb, prime)
+            .None => start
+        }
+    }
+    let kind_opt: Option<std.json.Kind> = try { c.kind()? }
+    match kind_opt {
+        .Some(.Object) => {
+            let keys: Vec<str> = Vec.new<str>()
+            let raws: Vec<str> = Vec.new<str>()
+            let collect_ok: Option<bool> = try {
+                let iter = c
+                loop {
+                    let .Some(f) = iter.next_field()? else { break }
+                    let k = f.key_str()?
+                    if top_level && is_volatile_ui_tag_key(k) {
+                        continue
+                    }
+                    let rb = f.value.raw()?
+                    let rs = std.text.from_utf8_slice(rb)?
+                    keys.push(k)
+                    raws.push(rs)
+                }
+                true
+            }
+            if collect_ok != .Some(true) {
+                let raw_opt: Option<[u8]> = try { c.raw()? }
+                return match raw_opt {
+                    .Some(rb) => hash_json_bytes_canonical(start, rb, prime)
+                    .None => start
+                }
+            }
+            let order: Vec<u64> = Vec.with_capacity(keys.len())
+            let i: u64 = 0u64
+            while i < keys.len() {
+                order.push(i)
+                i += 1u64
+            }
+            let a: u64 = 0u64
+            while a < order.len() {
+                let b = a + 1u64
+                while b < order.len() {
+                    if keys[order[b]] < keys[order[a]] {
+                        let tmp = order[a]
+                        order[a] = order[b]
+                        order[b] = tmp
+                    }
+                    b += 1u64
+                }
+                a += 1u64
+            }
+            let acc = fnv_push_str(start, "{", prime)
+            let oi: u64 = 0u64
+            while oi < order.len() {
+                let idx = order[oi]
+                if oi > 0u64 {
+                    acc = fnv_push_str(acc, ",", prime)
+                }
+                acc = fnv_push_str(acc, std.json.encode(keys[idx]), prime)
+                acc = fnv_push_str(acc, ":", prime)
+                let val_c = std.json.Cursor.new(raws[idx])
+                acc = canonical_json_hash(acc, val_c, depth + 1u64, false, prime)
+                oi += 1u64
+            }
+            fnv_push_str(acc, "}", prime)
+        }
+        .Some(.Array) => {
+            let acc = fnv_push_str(start, "[", prime)
+            let first = true
+            let arr_ok: Option<bool> = try {
+                let iter = c
+                loop {
+                    let .Some(el) = iter.next_elem()? else { break }
+                    if !first {
+                        acc = fnv_push_str(acc, ",", prime)
+                    }
+                    first = false
+                    let rb = el.raw()?
+                    let rs = std.text.from_utf8_slice(rb)?
+                    let el_c = std.json.Cursor.new(rs)
+                    acc = canonical_json_hash(acc, el_c, depth + 1u64, false, prime)
+                }
+                true
+            }
+            if arr_ok != .Some(true) {
+                let raw_opt: Option<[u8]> = try { c.raw()? }
+                return match raw_opt {
+                    .Some(rb) => hash_json_bytes_canonical(start, rb, prime)
+                    .None => start
+                }
+            }
+            fnv_push_str(acc, "]", prime)
+        }
+        _ => {
+            let raw_opt: Option<[u8]> = try { c.raw()? }
+            match raw_opt {
+                .Some(rb) => hash_json_bytes_canonical(start, rb, prime)
+                .None => start
+            }
+        }
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a lowercase 16-hex UI snapshot tag.
+/// Canonicalises JSON object key ordering, ignores whitespace outside strings, and excludes
+/// volatile top-level metadata (`elapsed_ms`, `timestamp_ms`, `snapshot_id`, `captured_at_ms`,
+/// `session`, `tag`, `human_hold`, `hold_expires_ms`).
+pub fn compute_ui_tree_tag(tree_json: str) -> str {
+    let trimmed = tree_json.trim()
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let prime: u64 = 0x0000_0100_0000_01b3
+    if trimmed.starts_with("{") && is_valid_json_object(trimmed) {
+        let c = std.json.Cursor.new(trimmed)
+        let digest = canonical_json_hash(h, c, 0u64, true, prime)
+        return u64_to_hex16(digest)
+    }
+    let bs: [u8] = trimmed
+    fnv1a_64_bytes_hex(bs)
+}
+
+/// Checks whether a UI snapshot JSON (or XML dump) satisfies `expect`.
+pub fn ui_matches_expect(ui_json: str, expect: ExpectCondition) -> bool {
+    if expect_is_empty(expect) {
+        return true
+    }
+    if !expect.text.is_empty() && !ui_json.contains(expect.text) {
+        return false
+    }
+    if !expect.resource_id.is_empty() && !ui_json.contains(expect.resource_id) {
+        return false
+    }
+    if !expect.absent_text.is_empty() && ui_json.contains(expect.absent_text) {
+        return false
+    }
+    if !expect.activity.is_empty() {
+        let trimmed = ui_json.trim()
+        if trimmed.starts_with("{") && is_valid_json_object(trimmed) {
+            let act_opt: Option<str> = try {
+                let c = std.json.Cursor.new(trimmed)
+                let a1 = c.opt_str("activity")? ?? ""
+                if !a1.is_empty() {
+                    a1
+                } else {
+                    c.opt_str("foreground_activity")? ?? ""
+                }
+            }
+            let act = act_opt ?? ""
+            if !act.is_empty() {
+                if !act.contains(expect.activity) {
+                    return false
+                }
+            } else if !ui_json.contains(expect.activity) {
+                return false
+            }
+        } else if !ui_json.contains(expect.activity) {
+            return false
+        }
+    }
+    true
+}
+
+/// Inserts extra JSON object fields (given as a JSON object string `"{...}"`) into
+/// `raw_json` without discarding existing fields.
+pub fn merge_json_object_fields(raw_json: str, extra_obj_json: str) -> str {
+    let trimmed = raw_json.trim()
+    let extra_trim = extra_obj_json.trim()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        return raw_json.clone()
+    }
+    if !extra_trim.starts_with("{") || !extra_trim.ends_with("}") || extra_trim.len() <= 2u64 {
+        return trimmed
+    }
+    let extra_inner = extra_trim[1..extra_trim.len() - 1u64].trim()
+    if extra_inner.is_empty() {
+        return trimmed
+    }
+    let inner = trimmed[0..trimmed.len() - 1u64].trim()
+    if inner.len() > 1u64 {
+        "$inner,$extra_inner}"
+    } else {
+        "{$extra_inner}"
+    }
+}

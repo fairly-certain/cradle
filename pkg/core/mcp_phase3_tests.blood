@@ -47,9 +47,9 @@ priv fn p3_expected_required_keys(tool_name: str) -> Vec<str> {
     ["target"]
 }
 
-test "phase3 std.JsonSchema emits complete Draft 2020-12 schemas for all 20 MCP tools" {
+test "phase3 std.JsonSchema emits complete Draft 2020-12 schemas for all 21 MCP tools" {
     let registered = all_mcp_tool_names()
-    assert registered.len() == 20u64
+    assert registered.len() == 21u64
     assert mcp_tool_input_schema_json("no_such_tool").is_none()
 
     let list_json = format_mcp_tools_list_result(.Int(42i64))
@@ -201,7 +201,7 @@ test "phase3 managed tools/list preserves filtering with std.JsonSchema" {
     }
     let want_rw: Vec<str> = [
         "list_devices", "device_info", "tap", "swipe", "type_text",
-        "press_key", "open_url", "launch_app", "get_logs", "app_state",
+        "press_key", "act_and_observe", "open_url", "launch_app", "get_logs", "app_state",
     ]
     p3_assert_str_vec_eq(rw_names.view_of(), want_rw.view_of())
 

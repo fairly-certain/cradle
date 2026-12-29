@@ -1,0 +1,255 @@
+namespace cradle_core
+
+test "guard compute_ui_tree_tag is deterministic 16-hex, key-order invariant, and ignores volatile fields" {
+    let t1 = r#"{"ok":true,"elapsed_ms":12,"timestamp_ms":100,"snapshot_id":"s1","session":1,"tag":"deadbeefdeadbeef","nodes":[{"ref":"@e1","text":"Sign in"}]}"#
+    let t2 = r#"{  "nodes" : [ { "text" : "Sign in" , "ref" : "@e1" } ] , "ok" : true , "elapsed_ms" : 999 , "snapshot_id" : "s99" , "session" : 7 , "human_hold" : true , "hold_expires_ms" : 555 }"#
+    let t3 = r#"{"ok":true,"nodes":[{"ref":"@e1","text":"Sign out"}]}"#
+
+    let tag1 = compute_ui_tree_tag(t1)
+    let tag2 = compute_ui_tree_tag(t2)
+    let tag3 = compute_ui_tree_tag(t3)
+
+    assert tag1.len() == 16u64
+    assert tag1 == tag2
+    assert tag1 != tag3
+
+    // Verify strictly lowercase hex digits.
+    let i: u64 = 0u64
+    while i < tag1.len() {
+        let b = tag1.byte(i)
+        assert (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        i += 1u64
+    }
+
+    // XML fallback is also deterministic 16-hex.
+    let xml = "<hierarchy rotation=\"0\"><node text=\"OK\"/></hierarchy>"
+    let xtag = compute_ui_tree_tag(xml)
+    assert xtag.len() == 16u64
+    assert xtag == compute_ui_tree_tag("  $xml  ")
+}
+
+test "guard is_complete_ui_tree accepts valid JSON/XML and rejects empty, malformed, or truncated snapshots" {
+    assert is_complete_ui_tree(r#"{"ok":true,"nodes":[{"ref":"@e1","text":"OK"}]}"#)
+    assert is_complete_ui_tree(r#"{"ok":true,"elements":[{"text":"Hello"}]}"#)
+    assert is_complete_ui_tree(r#"{"ok":true,"tree":{"class":"FrameLayout"}}"#)
+    assert is_complete_ui_tree(r#"{"ok":true,"xml":"<hierarchy><node text=\"A\"/></hierarchy>"}"#)
+    assert is_complete_ui_tree("<hierarchy rotation=\"0\"><node text=\"A\"/></hierarchy>")
+
+    assert !is_complete_ui_tree("")
+    assert !is_complete_ui_tree("   ")
+    assert !is_complete_ui_tree("{")
+    assert !is_complete_ui_tree(r#"{"ok":true}"#)
+    assert !is_complete_ui_tree(r#"{"ok":true,"nodes":[]}"#)
+    assert !is_complete_ui_tree(r#"{"ok":false,"nodes":[{"text":"OK"}]}"#)
+    assert !is_complete_ui_tree(r#"{"ok":true,"truncated":true,"nodes":[{"text":"OK"}]}"#)
+    assert !is_complete_ui_tree(r#"{"ok":true,"ok":true,"nodes":[{"text":"OK"}]}"#)
+    assert !is_complete_ui_tree("<hierarchy><node text=\"cut off")
+}
+
+test "guard mcp_tool_policy exhaustively classifies every registered MCP tool" {
+    let names = all_mcp_tool_names()
+    assert names.len() == 21u64
+    let i: u64 = 0u64
+    while i < names.len() {
+        assert mcp_tool_policy_checked(names[i]).is_some()
+        i += 1u64
+    }
+    assert mcp_tool_policy("list_devices") == .HostRead
+    assert mcp_tool_policy("device_info") == .Passive
+    assert mcp_tool_policy("ui_tree") == .Passive
+    assert mcp_tool_policy("screenshot") == .Passive
+    assert mcp_tool_policy("wait_for") == .Passive
+    assert mcp_tool_policy("wait_idle") == .Passive
+    assert mcp_tool_policy("wait_change") == .Passive
+    assert mcp_tool_policy("get_logs") == .Passive
+    assert mcp_tool_policy("app_state") == .Passive
+    assert mcp_tool_policy("bundle_failure") == .Passive
+    assert mcp_tool_policy("tap") == .Action
+    assert mcp_tool_policy("swipe") == .Action
+    assert mcp_tool_policy("type_text") == .Action
+    assert mcp_tool_policy("press_key") == .Action
+    assert mcp_tool_policy("open_url") == .Action
+    assert mcp_tool_policy("launch_app") == .Action
+    assert mcp_tool_policy("act") == .Action
+    assert mcp_tool_policy("run_batch") == .Action
+    assert mcp_tool_policy("replay_flow") == .Action
+    assert mcp_tool_policy("fleet_run") == .Action
+    assert mcp_tool_policy("act_and_observe") == .CheckedAction
+    // Unknown tool fails closed to Action.
+    assert mcp_tool_policy_checked("no_such_tool").is_none()
+    assert mcp_tool_policy("no_such_tool") == .Action
+
+    // Exact error kind codes.
+    assert GuardErrorKind.code(.SessionChanged) == "SessionChanged"
+    assert GuardErrorKind.code(.SnapshotChanged) == "SnapshotChanged"
+    assert GuardErrorKind.code(.IncompleteSnapshot) == "IncompleteSnapshot"
+    assert GuardErrorKind.code(.HumanHoldActive) == "HumanHoldActive"
+}
+
+test "guard HoldStore round-trips JSON, enforces expiry and stale-PID checks, and canonicalises keys" {
+    let store = HoldStore {}
+    store.holds.push(HumanHoldRecord {
+        target_id: "local:SER123",
+        serial: "SER123",
+        owner: "gui",
+        pid: 4242u32,
+        created_ms: 1000u64,
+        expires_ms: 5000u64,
+        reason: "manual review",
+        generation: 3u64,
+    })
+    store.holds.push(HumanHoldRecord {
+        target_id: "mac:emulator-5554",
+        serial: "emulator-5554",
+        owner: "cli",
+        pid: 0u32,
+        created_ms: 2000u64,
+        expires_ms: 9000u64,
+        reason: "debugging",
+        generation: 1u64,
+    })
+    set_release_gen(mut store, "local:SER123", 4u64)
+    let encoded = format_hold_store_json(store)
+    let parsed = match parse_hold_store_json(encoded) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return () }
+    }
+    assert parsed.version == HOLD_STORE_VERSION
+    assert parsed.holds.len() == 2u64
+    assert parsed.holds[0].target_id == "local:SER123"
+    assert parsed.holds[0].pid == 4242u32
+    assert parsed.holds[0].generation == 3u64
+    assert parsed.holds[1].pid == 0u32
+    assert lookup_release_gen(parsed, "local:SER123") == 4u64
+    assert lookup_release_gen(parsed, "missing") == 0u64
+
+    // Active / expired / stale-PID checks.
+    assert hold_is_active(parsed.holds[0], 4999u64, true)
+    assert !hold_is_active(parsed.holds[0], 5000u64, true)
+    assert !hold_is_active(parsed.holds[0], 2000u64, false)
+    // Detached CLI hold (pid == 0) survives when pid_alive is false until expires_ms.
+    assert hold_is_active(parsed.holds[1], 8999u64, false)
+    assert !hold_is_active(parsed.holds[1], 9000u64, false)
+
+    // Duplicate-key JSON rejected.
+    assert parse_hold_store_json(r#"{"version":1,"version":2,"holds":[]}"#).is_err()
+
+    // Canonical hold key collapses USB/Wi-Fi routes on same scope & isolates peers.
+    let usb = Target {
+        name: "pixel", serial: "SER123", platform: "android", location: "local",
+        transport: "usb", state: "ready", owner: "idle", model: "Pixel", peer: "",
+        hardware_id: "SER123", capabilities: [], limitations: [],
+    }
+    let mdns = Target {
+        name: "pixel-w", serial: "adb-SER123-abc._adb-tls-connect._tcp", platform: "android",
+        location: "local", transport: "wifi-mdns", state: "ready", owner: "idle",
+        model: "Pixel", peer: "", hardware_id: "", capabilities: [], limitations: [],
+    }
+    let local_emu = Target {
+        name: "emu-l", serial: "emulator-5554", platform: "android", location: "local",
+        transport: "emulator", state: "ready", owner: "idle", model: "Emu", peer: "",
+        hardware_id: "", capabilities: [], limitations: [],
+    }
+    let mac_emu = Target {
+        name: "emu-m", serial: "emulator-5554", platform: "android", location: "mac",
+        transport: "emulator", state: "ready", owner: "idle", model: "Emu", peer: "mac",
+        hardware_id: "", capabilities: [], limitations: [],
+    }
+    assert canonical_hold_key(usb) == "local:SER123"
+    assert canonical_hold_key(mdns) == "local:SER123"
+    assert canonical_hold_key(local_emu) == "local:emulator-5554"
+    assert canonical_hold_key(mac_emu) == "mac:emulator-5554"
+    assert canonical_hold_key(local_emu) != canonical_hold_key(mac_emu)
+}
+
+test "guard parses session and if_tag preconditions on all mutating MCP tools and act_and_observe" {
+    let tap_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tap","arguments":{"target":"pixel","x":10,"y":20,"session":3,"if_tag":"0123456789abcdef"}}}"#
+    match parse_mcp_request(tap_req) {
+        .ToolsCall { call, .. } => {
+            let g = mcp_tool_guard(call)
+            assert g.has_session && g.session == 3u64
+            assert g.if_tag == "0123456789abcdef"
+        }
+        _ => assert false,
+    }
+
+    // session: 0 rejected.
+    let bad_sess = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tap","arguments":{"target":"pixel","x":1,"y":2,"session":0}}}"#
+    assert parse_mcp_request(bad_sess) is .Error { code: -32602, .. }
+
+    // act_and_observe semantic mode with expect.
+    let ao_sem = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"pixel","peer":"mac","session":2,"if_tag":"aaaaaaaaaaaaaaaa","action":"tap","text":"Continue","expect":{"text":"Home","activity":"HomeActivity","absent_text":"Loading"},"timeout_ms":8000,"include_screenshot":true,"dry_run":true}}}"#
+    match parse_mcp_request(ao_sem) {
+        .ToolsCall { call: .ActAndObserve { target, peer, options, .. }, .. } => {
+            assert target == "pixel"
+            assert peer == "mac"
+            assert options.guard.session == 2u64
+            assert options.guard.if_tag == "aaaaaaaaaaaaaaaa"
+            assert !options.has_coords
+            assert options.action == "tap"
+            assert options.selector.text == "Continue"
+            assert options.expect.text == "Home"
+            assert options.expect.activity == "HomeActivity"
+            assert options.expect.absent_text == "Loading"
+            assert options.timeout_ms == 8000u32
+            assert options.include_screenshot
+            assert options.dry_run
+        }
+        _ => assert false,
+    }
+
+    // act_and_observe coordinate mode.
+    let ao_xy = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"pixel","x":100,"y":200}}}"#
+    match parse_mcp_request(ao_xy) {
+        .ToolsCall { call: .ActAndObserve { options, .. }, .. } => {
+            assert options.has_coords && options.x == 100 && options.y == 200
+            assert options.timeout_ms == ACT_OBSERVE_DEFAULT_TIMEOUT_MS
+        }
+        _ => assert false,
+    }
+
+    // Mixed coords + semantic rejected; partial x rejected; timeout > 30000 rejected.
+    assert parse_mcp_request(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"pixel","x":1,"y":2,"action":"tap","text":"OK"}}}"#) is .Error { code: -32602, .. }
+    assert parse_mcp_request(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"pixel","x":1}}}"#) is .Error { code: -32602, .. }
+    assert parse_mcp_request(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"pixel","x":1,"y":2,"timeout_ms":30001}}}"#) is .Error { code: -32602, .. }
+
+    // ui_matches_expect checks text, resource_id, activity, and absent_text.
+    let ui = r#"{"ok":true,"activity":"com.example.HomeActivity","nodes":[{"resource_id":"btn_home","text":"Welcome"}]}"#
+    assert ui_matches_expect(ui, ExpectCondition { text: "Welcome", resource_id: "btn_home", activity: "HomeActivity", absent_text: "Error" })
+    assert !ui_matches_expect(ui, ExpectCondition { text: "Missing" })
+    assert !ui_matches_expect(ui, ExpectCondition { absent_text: "Welcome" })
+    assert !ui_matches_expect(ui, ExpectCondition { activity: "LoginActivity" })
+}
+
+test "guard parses fleet_run preflight/sessions and bundle_failure witness/to_shelf" {
+    let fl_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"ui","targets":["a","b"],"preflight":true,"sessions":{"a":2,"b":5}}}}"#
+    match parse_mcp_request(fl_req) {
+        .ToolsCall { call: .FleetRun { preflight, sessions, .. }, .. } => {
+            assert preflight
+            assert lookup_session_pin(sessions.view_of(), "a") == .Some(2u64)
+            assert lookup_session_pin(sessions.view_of(), "b") == .Some(5u64)
+            assert !is_mutating_mcp_tool(.FleetRun {
+                op: "replay", targets: [], select_all: true, concurrency: 2u32, compact: false,
+                package_name: "", out_dir: "", flow_file: "", flow_json: "", logcat: LogcatOptions {},
+                capture_on_error: false, no_fallback_coords: false, timeout_ms: 5000u32,
+                force: false, dry_run: false, preflight: true, sessions: [],
+            })
+        }
+        _ => assert false,
+    }
+    assert parse_mcp_request(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"ui","targets":["a"],"sessions":{"a":0}}}}"#) is .Error { code: -32602, .. }
+
+    let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let bf_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bundle_failure\",\"arguments\":{\"target\":\"pixel\",\"to_shelf\":true,\"witness\":{\"backend_ref\":\"hyd-v2\",\"route_ref\":\"usb:1-2\",\"apk_sha256\":\"$sha\",\"boot_id\":\"boot-9\"}}}}"
+    match parse_mcp_request(bf_req) {
+        .ToolsCall { call: .BundleFailure { witness, to_shelf, .. }, .. } => {
+            assert to_shelf
+            assert witness.backend_ref == "hyd-v2"
+            assert witness.route_ref == "usb:1-2"
+            assert witness.apk_sha256 == sha
+            assert witness.boot_id == "boot-9"
+        }
+        _ => assert false,
+    }
+    assert parse_mcp_request(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bundle_failure","arguments":{"target":"pixel","witness":{"apk_sha256":"not-hex"}}}}"#) is .Error { code: -32602, .. }
+}

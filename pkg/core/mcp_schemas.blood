@@ -1,326 +1,6 @@
 namespace cradle_core
 
-// ============================================================================
-// Typed Draft 2020-12 JSON Schema definitions for all 20 Cradle MCP tools.
-// Generated directly via Blood 0.0.25 `std.JsonSchema` with zero hand-written
-// raw JSON schema strings.
-// ============================================================================
-
-priv fn schema_int_range(min_v: i64, max_v: i64) -> std.json.Value {
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "type")
-    std.buf.push(mut values, .Str { value: "integer" })
-    std.buf.push(mut keys, "minimum")
-    std.buf.push(mut values, std.json.Value.from_i64(min_v))
-    std.buf.push(mut keys, "maximum")
-    std.buf.push(mut values, std.json.Value.from_i64(max_v))
-    .Object { keys, values }
-}
-
-priv fn schema_int_range_default(default_v: i64, min_v: i64, max_v: i64) -> std.json.Value {
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "type")
-    std.buf.push(mut values, .Str { value: "integer" })
-    std.buf.push(mut keys, "default")
-    std.buf.push(mut values, std.json.Value.from_i64(default_v))
-    std.buf.push(mut keys, "minimum")
-    std.buf.push(mut values, std.json.Value.from_i64(min_v))
-    std.buf.push(mut keys, "maximum")
-    std.buf.push(mut values, std.json.Value.from_i64(max_v))
-    .Object { keys, values }
-}
-
-priv fn schema_num_range(min_v: f64, max_v: f64) -> std.json.Value {
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "type")
-    std.buf.push(mut values, .Str { value: "number" })
-    std.buf.push(mut keys, "minimum")
-    std.buf.push(mut values, std.json.Value.from_f64(min_v))
-    std.buf.push(mut keys, "maximum")
-    std.buf.push(mut values, std.json.Value.from_f64(max_v))
-    .Object { keys, values }
-}
-
-priv fn schema_list_push(mut items: buf<std.json.Value>, move v: std.json.Value) {
-    std.buf.push(mut items, move v)
-}
-
-priv fn schema_str_list(vals: [str]) -> std.json.Value {
-    let items = std.buf.new<std.json.Value>()
-    let i: u64 = 0u64
-    while i < vals.len() {
-        std.buf.push(mut items, .Str { value: vals[i].clone() })
-        i += 1u64
-    }
-    .List { items }
-}
-
-priv fn schema_str_minlen(min_len: i64) -> std.json.Value {
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "type")
-    std.buf.push(mut values, .Str { value: "string" })
-    std.buf.push(mut keys, "minLength")
-    std.buf.push(mut values, std.json.Value.from_i64(min_len))
-    .Object { keys, values }
-}
-
-priv fn schema_str_len_range(min_len: i64, max_len: i64) -> std.json.Value {
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "type")
-    std.buf.push(mut values, .Str { value: "string" })
-    std.buf.push(mut keys, "minLength")
-    std.buf.push(mut values, std.json.Value.from_i64(min_len))
-    std.buf.push(mut keys, "maxLength")
-    std.buf.push(mut values, std.json.Value.from_i64(max_len))
-    .Object { keys, values }
-}
-
-priv fn schema_ui_ref() -> std.json.Value {
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "type")
-    std.buf.push(mut values, .Str { value: "string" })
-    std.buf.push(mut keys, "pattern")
-    std.buf.push(mut values, .Str { value: "^@e[1-9][0-9]*$" })
-    std.buf.push(mut keys, "maxLength")
-    std.buf.push(mut values, std.json.Value.from_i64(12i64))
-    .Object { keys, values }
-}
-
-priv fn schema_const_bool(b: bool) -> std.json.Value {
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "const")
-    std.buf.push(mut values, .Bool { value: b })
-    .Object { keys, values }
-}
-
-priv fn schema_const_str(s: str) -> std.json.Value {
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "const")
-    std.buf.push(mut values, .Str { value: s.clone() })
-    .Object { keys, values }
-}
-
-priv fn schema_required_only(req: [str]) -> std.json.Value {
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "required")
-    std.buf.push(mut values, schema_str_list(req))
-    .Object { keys, values }
-}
-
-priv fn schema_required_prop(prop: str, move prop_schema: std.json.Value) -> std.json.Value {
-    let pkeys = std.buf.new<str>()
-    let pvals = std.buf.new<std.json.Value>()
-    std.buf.push(mut pkeys, prop.clone())
-    std.buf.push(mut pvals, move prop_schema)
-    let req: Vec<str> = [prop.clone()]
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "required")
-    std.buf.push(mut values, schema_str_list(req.view_of()))
-    std.buf.push(mut keys, "properties")
-    std.buf.push(mut values, .Object { keys: pkeys, values: pvals })
-    .Object { keys, values }
-}
-
-priv fn schema_if_then(move cond: std.json.Value, move then_s: std.json.Value) -> std.json.Value {
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "if")
-    std.buf.push(mut values, move cond)
-    std.buf.push(mut keys, "then")
-    std.buf.push(mut values, move then_s)
-    .Object { keys, values }
-}
-
-priv fn schema_not(move inner: std.json.Value) -> std.json.Value {
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "not")
-    std.buf.push(mut values, move inner)
-    .Object { keys, values }
-}
-
-priv fn schema_one_of(move items: buf<std.json.Value>) -> std.json.Value {
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "oneOf")
-    std.buf.push(mut values, .List { items: move items })
-    .Object { keys, values }
-}
-
-priv fn schema_any_of(move items: buf<std.json.Value>) -> std.json.Value {
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "anyOf")
-    std.buf.push(mut values, .List { items: move items })
-    .Object { keys, values }
-}
-
-priv fn schema_selector_predicate_list(include_activity: bool, include_enabled: bool) -> buf<std.json.Value> {
-    let branches = std.buf.new<std.json.Value>()
-    if include_activity {
-        schema_list_push(mut branches, schema_required_prop("activity", schema_str_minlen(1i64)))
-    }
-    schema_list_push(mut branches, schema_required_prop("ref", schema_ui_ref()))
-    schema_list_push(mut branches, schema_required_prop("text", schema_str_minlen(1i64)))
-    schema_list_push(mut branches, schema_required_prop("text_contains", schema_str_minlen(1i64)))
-    schema_list_push(mut branches, schema_required_prop("id", schema_str_minlen(1i64)))
-    schema_list_push(mut branches, schema_required_prop("desc", schema_str_minlen(1i64)))
-    schema_list_push(mut branches, schema_required_prop("class", schema_str_minlen(1i64)))
-    schema_list_push(mut branches, schema_required_prop("clickable", schema_const_bool(true)))
-    if include_enabled {
-        schema_list_push(mut branches, schema_required_prop("enabled", schema_const_bool(true)))
-    }
-    branches
-}
-
-priv fn schema_extend_one(move base: std.json.Value, k0: str, move v0: std.json.Value) -> std.json.Value {
-    match move base {
-        .Object { keys, values } => {
-            let ks = move keys
-            let vs = move values
-            std.buf.push(mut ks, k0.clone())
-            std.buf.push(mut vs, move v0)
-            .Object { keys: ks, values: vs }
-        }
-        other => other
-    }
-}
-
-priv fn schema_extend_three(
-    move base: std.json.Value,
-    k0: str,
-    move v0: std.json.Value,
-    k1: str,
-    move v1: std.json.Value,
-    k2: str,
-    move v2: std.json.Value,
-) -> std.json.Value {
-    match move base {
-        .Object { keys, values } => {
-            let ks = move keys
-            let vs = move values
-            std.buf.push(mut ks, k0.clone())
-            std.buf.push(mut vs, move v0)
-            std.buf.push(mut ks, k1.clone())
-            std.buf.push(mut vs, move v1)
-            std.buf.push(mut ks, k2.clone())
-            std.buf.push(mut vs, move v2)
-            .Object { keys: ks, values: vs }
-        }
-        other => other
-    }
-}
-
-priv fn schema_batch_step_item() -> std.json.Value {
-    let ops: Vec<str> = ["tap", "swipe", "key", "text", "semantic", "open", "launch", "wait", "ui", "shot"]
-    let op_keys = std.buf.new<str>()
-    let op_vals = std.buf.new<std.json.Value>()
-    std.buf.push(mut op_keys, "type")
-    std.buf.push(mut op_vals, .Str { value: "string" })
-    std.buf.push(mut op_keys, "enum")
-    std.buf.push(mut op_vals, schema_str_list(ops.view_of()))
-
-    let pkeys = std.buf.new<str>()
-    let pvals = std.buf.new<std.json.Value>()
-    std.buf.push(mut pkeys, "op")
-    std.buf.push(mut pvals, .Object { keys: op_keys, values: op_vals })
-
-    let req: Vec<str> = ["op"]
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "type")
-    std.buf.push(mut values, .Str { value: "object" })
-    std.buf.push(mut keys, "properties")
-    std.buf.push(mut values, .Object { keys: pkeys, values: pvals })
-    std.buf.push(mut keys, "required")
-    std.buf.push(mut values, schema_str_list(req.view_of()))
-    .Object { keys, values }
-}
-
-priv fn schema_flow_source_one_of() -> std.json.Value {
-    let branches = std.buf.new<std.json.Value>()
-    schema_list_push(mut branches, schema_required_prop("flow_file", schema_str_minlen(1i64)))
-    let fj_req: Vec<str> = ["flow_json"]
-    schema_list_push(mut branches, schema_required_only(fj_req.view_of()))
-    schema_one_of(move branches)
-}
-
-priv fn schema_snapshot_requires_ref() -> std.json.Value {
-    schema_if_then(
-        schema_required_prop("snapshot_id", schema_str_minlen(1i64)),
-        schema_required_prop("ref", schema_ui_ref()),
-    )
-}
-
-priv fn schema_selector_predicates(include_activity: bool, include_enabled: bool) -> std.json.Value {
-    schema_any_of(schema_selector_predicate_list(include_activity, include_enabled))
-}
-
-priv fn schema_replay_flow_object() -> std.json.Value {
-    let ver_keys = std.buf.new<str>()
-    let ver_vals = std.buf.new<std.json.Value>()
-    std.buf.push(mut ver_keys, "type")
-    std.buf.push(mut ver_vals, .Str { value: "integer" })
-    std.buf.push(mut ver_keys, "const")
-    std.buf.push(mut ver_vals, std.json.Value.from_i64(1i64))
-
-    let step_pkeys = std.buf.new<str>()
-    let step_pvals = std.buf.new<std.json.Value>()
-    std.buf.push(mut step_pkeys, "op")
-    std.buf.push(mut step_pvals, schema_str_minlen(1i64))
-    let step_req: Vec<str> = ["op"]
-    let step_keys = std.buf.new<str>()
-    let step_vals = std.buf.new<std.json.Value>()
-    std.buf.push(mut step_keys, "type")
-    std.buf.push(mut step_vals, .Str { value: "object" })
-    std.buf.push(mut step_keys, "properties")
-    std.buf.push(mut step_vals, .Object { keys: step_pkeys, values: step_pvals })
-    std.buf.push(mut step_keys, "required")
-    std.buf.push(mut step_vals, schema_str_list(step_req.view_of()))
-
-    let steps_keys = std.buf.new<str>()
-    let steps_vals = std.buf.new<std.json.Value>()
-    std.buf.push(mut steps_keys, "type")
-    std.buf.push(mut steps_vals, .Str { value: "array" })
-    std.buf.push(mut steps_keys, "minItems")
-    std.buf.push(mut steps_vals, std.json.Value.from_i64(1i64))
-    std.buf.push(mut steps_keys, "maxItems")
-    std.buf.push(mut steps_vals, std.json.Value.from_i64(64i64))
-    std.buf.push(mut steps_keys, "items")
-    std.buf.push(mut steps_vals, .Object { keys: step_keys, values: step_vals })
-
-    let pkeys = std.buf.new<str>()
-    let pvals = std.buf.new<std.json.Value>()
-    std.buf.push(mut pkeys, "version")
-    std.buf.push(mut pvals, .Object { keys: ver_keys, values: ver_vals })
-    std.buf.push(mut pkeys, "name")
-    std.buf.push(mut pvals, schema_str_len_range(1i64, 128i64))
-    std.buf.push(mut pkeys, "steps")
-    std.buf.push(mut pvals, .Object { keys: steps_keys, values: steps_vals })
-
-    let req: Vec<str> = ["version", "steps"]
-    let keys = std.buf.new<str>()
-    let values = std.buf.new<std.json.Value>()
-    std.buf.push(mut keys, "type")
-    std.buf.push(mut values, .Str { value: "object" })
-    std.buf.push(mut keys, "additionalProperties")
-    std.buf.push(mut values, .Bool { value: false })
-    std.buf.push(mut keys, "properties")
-    std.buf.push(mut values, .Object { keys: pkeys, values: pvals })
-    std.buf.push(mut keys, "required")
-    std.buf.push(mut values, schema_str_list(req.view_of()))
-    .Object { keys, values }
-}
+// Schema builder helpers moved to guard_schemas.blood.
 
 // ----------------------------------------------------------------------------
 // Bounded newtype schema markers (composed inside @derive(std.JsonSchema))
@@ -656,6 +336,10 @@ pub struct TapSchema {
     pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
+    /// Optional monotonic session pin returned by list_devices or ui_tree
+    pub session: SessionIdSchema = SessionIdSchema {}
+    /// Optional 16-hex UI snapshot tag precondition
+    pub if_tag: str = ""
 }
 
 @derive(std.JsonSchema)
@@ -679,6 +363,10 @@ pub struct SwipeSchema {
     pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
+    /// Optional monotonic session pin returned by list_devices or ui_tree
+    pub session: SessionIdSchema = SessionIdSchema {}
+    /// Optional 16-hex UI snapshot tag precondition
+    pub if_tag: str = ""
 }
 
 @derive(std.JsonSchema)
@@ -694,6 +382,10 @@ pub struct TypeTextSchema {
     pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
+    /// Optional monotonic session pin returned by list_devices or ui_tree
+    pub session: SessionIdSchema = SessionIdSchema {}
+    /// Optional 16-hex UI snapshot tag precondition
+    pub if_tag: str = ""
 }
 
 @derive(std.JsonSchema)
@@ -709,6 +401,10 @@ pub struct PressKeySchema {
     pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
+    /// Optional monotonic session pin returned by list_devices or ui_tree
+    pub session: SessionIdSchema = SessionIdSchema {}
+    /// Optional 16-hex UI snapshot tag precondition
+    pub if_tag: str = ""
 }
 
 @derive(std.JsonSchema)
@@ -724,6 +420,10 @@ pub struct OpenUrlSchema {
     pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
+    /// Optional monotonic session pin returned by list_devices or ui_tree
+    pub session: SessionIdSchema = SessionIdSchema {}
+    /// Optional 16-hex UI snapshot tag precondition
+    pub if_tag: str = ""
 }
 
 @derive(std.JsonSchema)
@@ -742,6 +442,10 @@ pub struct LaunchAppSchema {
     pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
+    /// Optional monotonic session pin returned by list_devices or ui_tree
+    pub session: SessionIdSchema = SessionIdSchema {}
+    /// Optional 16-hex UI snapshot tag precondition
+    pub if_tag: str = ""
 }
 
 @derive(std.JsonSchema)
@@ -791,6 +495,10 @@ pub struct ActSchema {
     pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
+    /// Optional monotonic session pin returned by list_devices or ui_tree
+    pub session: SessionIdSchema = SessionIdSchema {}
+    /// Optional 16-hex UI snapshot tag precondition
+    pub if_tag: str = ""
 }
 
 @derive(std.JsonSchema)
@@ -871,6 +579,10 @@ pub struct RunBatchSchema {
     pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
+    /// Optional monotonic session pin returned by list_devices or ui_tree
+    pub session: SessionIdSchema = SessionIdSchema {}
+    /// Optional 16-hex UI snapshot tag precondition
+    pub if_tag: str = ""
 }
 
 @derive(std.JsonSchema)
@@ -931,6 +643,10 @@ pub struct BundleFailureSchema {
     /// Optional Android package name or iOS bundle ID filter
     @std.Json(rename: "package")
     pub package_name: str = ""
+    /// Optional witness provenance metadata recorded in manifest.json
+    pub witness: WitnessSchema = WitnessSchema {}
+    /// Optional Fairly Certain shelf hand-off after bundle creation
+    pub to_shelf: bool = false
 }
 
 @derive(std.JsonSchema)
@@ -997,6 +713,10 @@ pub struct FleetRunSchema {
     pub force: bool = false
     /// Preview fleet plan without executing mutations (default false)
     pub dry_run: bool = false
+    /// Validate targets, capabilities, human holds, and session pins without executing any step
+    pub preflight: bool = false
+    /// Optional map of target name/slug/serial to expected monotonic session ID
+    pub sessions: FleetSessionsSchema = FleetSessionsSchema {}
 }
 
 pub fn all_mcp_tool_names() -> Vec<str> {
@@ -1012,6 +732,7 @@ pub fn all_mcp_tool_names() -> Vec<str> {
         "open_url",
         "launch_app",
         "act",
+        "act_and_observe",
         "wait_for",
         "wait_idle",
         "wait_change",
@@ -1137,6 +858,7 @@ pub fn mcp_tool_input_schema_value(tool_name: str) -> Option<std.json.Value> {
     if tool_name == "open_url" { return .Some(OpenUrlSchema.json_schema()) }
     if tool_name == "launch_app" { return .Some(LaunchAppSchema.json_schema()) }
     if tool_name == "act" { return .Some(act_input_schema()) }
+    if tool_name == "act_and_observe" { return .Some(act_and_observe_input_schema()) }
     if tool_name == "wait_for" { return .Some(wait_for_input_schema()) }
     if tool_name == "wait_idle" { return .Some(WaitIdleSchema.json_schema()) }
     if tool_name == "wait_change" { return .Some(WaitChangeSchema.json_schema()) }

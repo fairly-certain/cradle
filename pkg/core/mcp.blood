@@ -1130,22 +1130,38 @@ pub enum McpToolCall {
     DeviceInfo { target: str, route: str }
     UiTree { target: str, route: str, compact: bool, diff_against: str }
     Screenshot { target: str, route: str, out_path: str, options: ShotOptions }
-    Tap { target: str, route: str, x: i32, y: i32, force: bool, dry_run: bool }
-    Swipe { target: str, route: str, x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: u32, force: bool, dry_run: bool }
-    TypeText { target: str, route: str, text: str, force: bool, dry_run: bool }
-    PressKey { target: str, route: str, key: str, force: bool, dry_run: bool }
-    OpenUrl { target: str, route: str, url: str, force: bool, dry_run: bool }
-    LaunchApp { target: str, route: str, package_name: str, force_stop: bool, force: bool, dry_run: bool }
-    Act { target: str, route: str, options: ActOptions }
+    Tap { target: str, route: str, x: i32, y: i32, force: bool, dry_run: bool, guard: GuardPrecondition = GuardPrecondition {} }
+    Swipe { target: str, route: str, x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: u32, force: bool, dry_run: bool, guard: GuardPrecondition = GuardPrecondition {} }
+    TypeText { target: str, route: str, text: str, force: bool, dry_run: bool, guard: GuardPrecondition = GuardPrecondition {} }
+    PressKey { target: str, route: str, key: str, force: bool, dry_run: bool, guard: GuardPrecondition = GuardPrecondition {} }
+    OpenUrl { target: str, route: str, url: str, force: bool, dry_run: bool, guard: GuardPrecondition = GuardPrecondition {} }
+    LaunchApp { target: str, route: str, package_name: str, force_stop: bool, force: bool, dry_run: bool, guard: GuardPrecondition = GuardPrecondition {} }
+    Act { target: str, route: str, options: ActOptions, guard: GuardPrecondition = GuardPrecondition {} }
+    ActAndObserve { target: str, route: str, peer: str, options: ActAndObserveOptions }
     WaitFor { target: str, route: str, options: WaitOptions }
     WaitIdle { target: str, route: str, timeout_ms: u32, quiet_ms: u32 }
     WaitChange { target: str, route: str, timeout_ms: u32 }
-    RunBatch { target: str, route: str, steps_json: str, capture_on_error: bool, timeout_ms: u32, force: bool, dry_run: bool }
+    RunBatch { target: str, route: str, steps_json: str, capture_on_error: bool, timeout_ms: u32, force: bool, dry_run: bool, guard: GuardPrecondition = GuardPrecondition {} }
     GetLogs { target: str, route: str, options: LogcatOptions }
     AppState { target: str, route: str, options: AppStateOptions }
-    BundleFailure { target: str, route: str, out_dir: str, package_name: str }
+    BundleFailure { target: str, route: str, out_dir: str, package_name: str, witness: WitnessMetadata = WitnessMetadata {}, to_shelf: bool = false }
     ReplayFlow { target: str, route: str, flow_file: str, flow_json: str, has_mutations: bool, capture_on_error: bool, bundle_on_error: str, no_fallback_coords: bool, timeout_ms: u32, force: bool, dry_run: bool }
-    FleetRun { op: str, targets: Vec<str>, select_all: bool, concurrency: u32, compact: bool, package_name: str, out_dir: str, flow_file: str, flow_json: str, logcat: LogcatOptions, capture_on_error: bool, no_fallback_coords: bool, timeout_ms: u32, force: bool, dry_run: bool }
+    FleetRun { op: str, targets: Vec<str>, select_all: bool, concurrency: u32, compact: bool, package_name: str, out_dir: str, flow_file: str, flow_json: str, logcat: LogcatOptions, capture_on_error: bool, no_fallback_coords: bool, timeout_ms: u32, force: bool, dry_run: bool, preflight: bool = false, sessions: Vec<TargetSessionPin> = [] }
+}
+
+pub fn mcp_tool_guard(call: McpToolCall) -> GuardPrecondition {
+    match call {
+        .Tap { guard, .. } => guard.clone()
+        .Swipe { guard, .. } => guard.clone()
+        .TypeText { guard, .. } => guard.clone()
+        .PressKey { guard, .. } => guard.clone()
+        .OpenUrl { guard, .. } => guard.clone()
+        .LaunchApp { guard, .. } => guard.clone()
+        .Act { guard, .. } => guard.clone()
+        .ActAndObserve { options, .. } => options.guard.clone()
+        .RunBatch { guard, .. } => guard.clone()
+        _ => GuardPrecondition {}
+    }
 }
 
 pub fn is_mutating_mcp_tool(call: McpToolCall) -> bool {
@@ -1167,9 +1183,10 @@ pub fn is_mutating_mcp_tool(call: McpToolCall) -> bool {
         .OpenUrl { .. } => true
         .LaunchApp { .. } => true
         .Act { .. } => true
+        .ActAndObserve { .. } => true
         .RunBatch { .. } => true
         .ReplayFlow { has_mutations, .. } => has_mutations
-        .FleetRun { op, .. } => is_mutating_fleet_op(op)
+        .FleetRun { op, preflight, .. } => !preflight && is_mutating_fleet_op(op)
     }
 }
 
@@ -1186,6 +1203,7 @@ pub fn mcp_tool_name(call: McpToolCall) -> str {
         .OpenUrl { .. } => "open_url"
         .LaunchApp { .. } => "launch_app"
         .Act { .. } => "act"
+        .ActAndObserve { .. } => "act_and_observe"
         .WaitFor { .. } => "wait_for"
         .WaitIdle { .. } => "wait_idle"
         .WaitChange { .. } => "wait_change"
@@ -1208,6 +1226,7 @@ pub fn mcp_tool_dry_run(call: McpToolCall) -> bool {
         .LaunchApp { dry_run, .. } => dry_run
         .Screenshot { options, .. } => options.dry_run
         .Act { options, .. } => options.dry_run
+        .ActAndObserve { options, .. } => options.dry_run
         .RunBatch { dry_run, .. } => dry_run
         .ReplayFlow { dry_run, .. } => dry_run
         .FleetRun { dry_run, .. } => dry_run
@@ -1865,7 +1884,7 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         })
     }
     if name == "tap" {
-        let allowed: Vec<str> = ["target", "route", "x", "y", "force", "dry_run"]
+        let allowed: Vec<str> = ["target", "route", "x", "y", "force", "dry_run", "session", "if_tag"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
@@ -1873,10 +1892,11 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         let y = req_nonneg_i32(args, "y")?
         let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
-        return .Ok(.Tap { target, route, x, y, force, dry_run })
+        let guard = parse_guard_precondition_args(args)?
+        return .Ok(.Tap { target, route, x, y, force, dry_run, guard })
     }
     if name == "swipe" {
-        let allowed: Vec<str> = ["target", "route", "x1", "y1", "x2", "y2", "duration_ms", "force", "dry_run"]
+        let allowed: Vec<str> = ["target", "route", "x1", "y1", "x2", "y2", "duration_ms", "force", "dry_run", "session", "if_tag"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
@@ -1898,10 +1918,11 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         }
         let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
-        return .Ok(.Swipe { target, route, x1, y1, x2, y2, duration_ms, force, dry_run })
+        let guard = parse_guard_precondition_args(args)?
+        return .Ok(.Swipe { target, route, x1, y1, x2, y2, duration_ms, force, dry_run, guard })
     }
     if name == "type_text" {
-        let allowed: Vec<str> = ["target", "route", "text", "force", "dry_run"]
+        let allowed: Vec<str> = ["target", "route", "text", "force", "dry_run", "session", "if_tag"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
@@ -1911,10 +1932,11 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         }
         let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
-        return .Ok(.TypeText { target, route, text, force, dry_run })
+        let guard = parse_guard_precondition_args(args)?
+        return .Ok(.TypeText { target, route, text, force, dry_run, guard })
     }
     if name == "press_key" {
-        let allowed: Vec<str> = ["target", "route", "key", "force", "dry_run"]
+        let allowed: Vec<str> = ["target", "route", "key", "force", "dry_run", "session", "if_tag"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
@@ -1924,10 +1946,11 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         }
         let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
-        return .Ok(.PressKey { target, route, key, force, dry_run })
+        let guard = parse_guard_precondition_args(args)?
+        return .Ok(.PressKey { target, route, key, force, dry_run, guard })
     }
     if name == "open_url" {
-        let allowed: Vec<str> = ["target", "route", "url", "force", "dry_run"]
+        let allowed: Vec<str> = ["target", "route", "url", "force", "dry_run", "session", "if_tag"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
@@ -1937,10 +1960,11 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         }
         let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
-        return .Ok(.OpenUrl { target, route, url, force, dry_run })
+        let guard = parse_guard_precondition_args(args)?
+        return .Ok(.OpenUrl { target, route, url, force, dry_run, guard })
     }
     if name == "launch_app" {
-        let allowed: Vec<str> = ["target", "route", "package", "force_stop", "force", "dry_run"]
+        let allowed: Vec<str> = ["target", "route", "package", "force_stop", "force", "dry_run", "session", "if_tag"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
@@ -1951,13 +1975,14 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         let force_stop = opt_bool_arg(args, "force_stop", false)?
         let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
-        return .Ok(.LaunchApp { target, route, package_name, force_stop, force, dry_run })
+        let guard = parse_guard_precondition_args(args)?
+        return .Ok(.LaunchApp { target, route, package_name, force_stop, force, dry_run, guard })
     }
     if name == "act" {
         let allowed: Vec<str> = [
             "target", "route", "action", "ref", "snapshot_id", "text", "text_contains",
             "id", "desc", "class", "index", "clickable", "enabled", "value", "no_clear",
-            "max_scrolls", "direction", "duration_ms", "force", "dry_run",
+            "max_scrolls", "direction", "duration_ms", "force", "dry_run", "session", "if_tag",
         ]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
@@ -1986,6 +2011,7 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         let (duration_ms, has_duration_ms) = opt_u32_range(args, "duration_ms", 600u32, 100i64, 5000i64)?
         let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
+        let guard = parse_guard_precondition_args(args)?
         let options = ActOptions {
             action,
             selector,
@@ -2002,7 +2028,10 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
             no_mux: false,
         }
         validate_act_options(options)?
-        return .Ok(.Act { target, route, options })
+        return .Ok(.Act { target, route, options, guard })
+    }
+    if name == "act_and_observe" {
+        return parse_act_and_observe_call(args)
     }
     if name == "wait_for" {
         let allowed: Vec<str> = [
@@ -2046,7 +2075,7 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         return .Ok(.WaitChange { target, route, timeout_ms })
     }
     if name == "run_batch" {
-        let allowed: Vec<str> = ["target", "route", "steps", "capture_on_error", "timeout_ms", "force", "dry_run"]
+        let allowed: Vec<str> = ["target", "route", "steps", "capture_on_error", "timeout_ms", "force", "dry_run", "session", "if_tag"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
@@ -2071,7 +2100,8 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         let (timeout_ms, _) = opt_u32_range(args, "timeout_ms", 30000u32, 1i64, 60000i64)?
         let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
-        return .Ok(.RunBatch { target, route, steps_json, capture_on_error, timeout_ms, force, dry_run })
+        let guard = parse_guard_precondition_args(args)?
+        return .Ok(.RunBatch { target, route, steps_json, capture_on_error, timeout_ms, force, dry_run, guard })
     }
     if name == "get_logs" {
         let allowed: Vec<str> = [
@@ -2129,7 +2159,7 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         return .Ok(.AppState { target, route, options })
     }
     if name == "bundle_failure" {
-        let allowed: Vec<str> = ["target", "route", "out_dir", "package"]
+        let allowed: Vec<str> = ["target", "route", "out_dir", "package", "witness", "to_shelf"]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
         let route = opt_route(args)?
@@ -2146,7 +2176,9 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         if !package_name.is_empty() && !is_valid_app_identifier(package_name) {
             return .Err("argument 'package' must be a valid Android package name or iOS bundle ID")
         }
-        return .Ok(.BundleFailure { target, route, out_dir, package_name })
+        let witness = parse_witness_arg(args)?
+        let to_shelf = opt_bool_arg(args, "to_shelf", false)?
+        return .Ok(.BundleFailure { target, route, out_dir, package_name, witness, to_shelf })
     }
     if name == "replay_flow" {
         let allowed: Vec<str> = [
@@ -2204,7 +2236,7 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         let allowed: Vec<str> = [
             "op", "targets", "all", "concurrency", "compact", "package", "out_dir",
             "lines", "level", "buffer", "flow_file", "flow_json", "capture_on_error",
-            "no_fallback_coords", "timeout_ms", "force", "dry_run",
+            "no_fallback_coords", "timeout_ms", "force", "dry_run", "preflight", "sessions",
         ]
         ensure_allowed_keys(args, allowed.view_of())?
         let op = req_str_arg(args, "op")?
@@ -2266,6 +2298,8 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         }
         let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
+        let preflight = opt_bool_arg(args, "preflight", false)?
+        let sessions = parse_sessions_map_arg(args)?
         return .Ok(.FleetRun {
             op,
             targets,
@@ -2282,6 +2316,8 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
             timeout_ms,
             force,
             dry_run,
+            preflight,
+            sessions,
         })
     }
     .Err("unknown tool '$name'")
@@ -2854,6 +2890,7 @@ pub fn format_managed_mcp_tools_list_result(
                     write_mcp_tool_def(mut w, "swipe", "Swipe between coordinates (requires --allow-control or dry_run)", SwipeSchema.json_schema())
                     write_mcp_tool_def(mut w, "type_text", "Type text on target (requires --allow-control or dry_run)", TypeTextSchema.json_schema())
                     write_mcp_tool_def(mut w, "press_key", "Send a key name or numeric keycode (requires --allow-control or dry_run)", PressKeySchema.json_schema())
+                    write_mcp_tool_def(mut w, "act_and_observe", "Perform one guarded UI action and observe the resulting snapshot/expectation without retrying after dispatch", act_and_observe_input_schema())
                 }
                 if can_open {
                     write_mcp_tool_def(mut w, "open_url", "Open a URL or deep link on target (requires --allow-control or dry_run)", OpenUrlSchema.json_schema())
@@ -2889,6 +2926,7 @@ pub fn format_mcp_tools_list_result(id: JsonRpcId) -> str {
                 write_mcp_tool_def(mut w, "open_url", "Open a URL or deep link on target (requires --allow-control or dry_run)", OpenUrlSchema.json_schema())
                 write_mcp_tool_def(mut w, "launch_app", "Launch an Android package or iOS bundle ID (requires --allow-control or dry_run)", LaunchAppSchema.json_schema())
                 write_mcp_tool_def(mut w, "act", "Perform a semantic UI action (tap, long-press, fill, scroll-to) via hydraulics daemon (requires --allow-control or dry_run)", act_input_schema())
+                write_mcp_tool_def(mut w, "act_and_observe", "Perform one guarded UI action and observe the resulting snapshot/expectation without retrying after dispatch", act_and_observe_input_schema())
                 write_mcp_tool_def(mut w, "wait_for", "Wait for a UI selector condition or foreground activity via hydraulics daemon", wait_for_input_schema())
                 write_mcp_tool_def(mut w, "wait_idle", "Wait for UI hierarchy to settle (quiet period) via hydraulics daemon", WaitIdleSchema.json_schema())
                 write_mcp_tool_def(mut w, "wait_change", "Wait for the UI hierarchy to change via hydraulics daemon", WaitChangeSchema.json_schema())
@@ -3350,6 +3388,7 @@ pub fn mcp_tool_target(call: McpToolCall) -> str {
         .OpenUrl { target, .. } => target.clone()
         .LaunchApp { target, .. } => target.clone()
         .Act { target, .. } => target.clone()
+        .ActAndObserve { target, .. } => target.clone()
         .WaitFor { target, .. } => target.clone()
         .WaitIdle { target, .. } => target.clone()
         .WaitChange { target, .. } => target.clone()
@@ -3362,212 +3401,7 @@ pub fn mcp_tool_target(call: McpToolCall) -> str {
     }
 }
 
-/// Enforces per-step managed-session capabilities and allowlists for `run_batch`.
-/// Capability mapping mirrors top-level tools: `launch` -> `app_lifecycle` + `allowed_packages`,
-/// `open` -> `open_action` + `allowed_open_prefixes`, UI input ops -> `control`, observe ops ->
-/// `observe`. Any mutating op additionally requires `--allow-control` or `dry_run: true`.
-priv fn check_managed_batch_steps_policy(
-    info: ManagedSessionInfo,
-    steps_json: str,
-    capture_on_error: bool,
-    allow_control: bool,
-    dry_run: bool,
-) -> Result<(), (str, str)> {
-    if validate_batch_steps_json(steps_json) is .Err(msg) {
-        return .Err(("PolicyBlocked", msg))
-    }
-    let trimmed = steps_json.trim()
-    let iter = std.json.Cursor.new(trimmed)
-    let needs_control_flag = false
-    let step_idx: u64 = 0u64
-    loop {
-        let elem_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
-            .Ok(iter.next_elem()?)
-        } catch {
-            _ => return .Err(("PolicyBlocked", "malformed batch steps array")),
-        }
-        let .Ok(elem_opt) = elem_res else {
-            return .Err(("PolicyBlocked", "malformed batch steps array"))
-        }
-        let .Some(elem) = elem_opt else { break }
-        let op_opt: Option<std.json.Cursor> = try { elem.get_field("op")? } catch {
-            _ => return .Err(("PolicyBlocked", "invalid 'op' field in batch step $step_idx")),
-        }
-        let .Some(op_c) = op_opt else {
-            return .Err(("PolicyBlocked", "missing 'op' field in batch step $step_idx"))
-        }
-        let .Some(op) = cursor_strict_str(op_c) else {
-            return .Err(("PolicyBlocked", "'op' in batch step $step_idx must be a string"))
-        }
-        if op == "launch" {
-            if !managed_session_has_cap(info, "app_lifecycle") {
-                return .Err(("PolicyBlocked", "batch step $step_idx (launch) requires 'app_lifecycle' capability in managed session"))
-            }
-            let pkg_opt: Option<std.json.Cursor> = try { elem.get_field("package")? } catch {
-                _ => return .Err(("PolicyBlocked", "batch step $step_idx (launch) has invalid 'package' field")),
-            }
-            let .Some(pkg_c) = pkg_opt else {
-                return .Err(("PolicyBlocked", "batch step $step_idx (launch) missing required 'package' field"))
-            }
-            let .Some(pkg) = cursor_strict_str(pkg_c) else {
-                return .Err(("PolicyBlocked", "batch step $step_idx (launch) 'package' must be a string"))
-            }
-            if pkg.is_empty() || has_ascii_ctl_byte(pkg) {
-                return .Err(("PolicyBlocked", "batch step $step_idx (launch) 'package' must be non-empty without control characters"))
-            }
-            if !managed_session_allows_package(info, pkg) {
-                return .Err(("PolicyBlocked", "batch step $step_idx package '$pkg' is not in managed session allowed_packages"))
-            }
-            needs_control_flag = true
-        } else if op == "open" {
-            if !managed_session_has_cap(info, "open_action") {
-                return .Err(("PolicyBlocked", "batch step $step_idx (open) requires 'open_action' capability in managed session"))
-            }
-            let url_opt: Option<std.json.Cursor> = try { elem.get_field("url")? } catch {
-                _ => return .Err(("PolicyBlocked", "batch step $step_idx (open) has invalid 'url' field")),
-            }
-            let .Some(url_c) = url_opt else {
-                return .Err(("PolicyBlocked", "batch step $step_idx (open) missing required 'url' field"))
-            }
-            let .Some(url) = cursor_strict_str(url_c) else {
-                return .Err(("PolicyBlocked", "batch step $step_idx (open) 'url' must be a string"))
-            }
-            if url.is_empty() {
-                return .Err(("PolicyBlocked", "batch step $step_idx (open) 'url' must be non-empty"))
-            }
-            if !managed_session_allows_open_url(info, url) {
-                return .Err(("PolicyBlocked", "batch step $step_idx url '$url' does not match managed session allowed_open_prefixes"))
-            }
-            needs_control_flag = true
-        } else if op == "tap" || op == "swipe" || op == "key" || op == "text" || op == "semantic" {
-            if !managed_session_has_cap(info, "control") {
-                return .Err(("PolicyBlocked", "batch step $step_idx ($op) requires 'control' capability in managed session"))
-            }
-            needs_control_flag = true
-        } else if op == "ui" || op == "shot" || op == "wait" {
-            if !managed_session_has_cap(info, "observe") {
-                return .Err(("PolicyBlocked", "batch step $step_idx ($op) requires 'observe' capability in managed session"))
-            }
-        } else {
-            return .Err(("PolicyBlocked", "batch step $step_idx has unsupported op '$op' in managed session"))
-        }
-        step_idx += 1u64
-    }
-    if capture_on_error && !managed_session_has_cap(info, "observe") {
-        return .Err(("PolicyBlocked", "run_batch with capture_on_error requires 'observe' capability in managed session"))
-    }
-    if needs_control_flag && !allow_control && !dry_run {
-        return .Err(("ControlDisabled", "mutating tool 'run_batch' requires --allow-control (or pass dry_run: true)"))
-    }
-    .Ok(())
-}
-
-/// Enforces per-step managed-session capabilities and allowlists for `replay_flow`.
-/// Capability mapping mirrors top-level tools (`launch` -> `app_lifecycle`, `open` -> `open_action`,
-/// UI input -> `control`, waits/assertions -> `observe`), ignoring precomputed `has_mutations`.
-priv fn check_managed_replay_flow_policy(
-    info: ManagedSessionInfo,
-    flow_json: str,
-    capture_on_error: bool,
-    bundle_on_error: str,
-    allow_control: bool,
-    dry_run: bool,
-) -> Result<(), (str, str)> {
-    if validate_replay_flow_json(flow_json) is .Err(msg) {
-        return .Err(("PolicyBlocked", msg))
-    }
-    let trimmed = flow_json.trim()
-    let root = std.json.Cursor.new(trimmed)
-    let steps_opt: Option<std.json.Cursor> = try { root.get_field("steps")? } catch {
-        _ => return .Err(("PolicyBlocked", "replay flow contains invalid 'steps' field")),
-    }
-    let .Some(sc) = steps_opt else {
-        return .Err(("PolicyBlocked", "replay flow missing required 'steps' array"))
-    }
-    let iter = sc
-    let needs_control_flag = false
-    let step_idx: u64 = 0u64
-    loop {
-        let elem_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
-            .Ok(iter.next_elem()?)
-        } catch {
-            _ => return .Err(("PolicyBlocked", "malformed replay flow 'steps' array")),
-        }
-        let .Ok(elem_opt) = elem_res else {
-            return .Err(("PolicyBlocked", "malformed replay flow 'steps' array"))
-        }
-        let .Some(elem) = elem_opt else { break }
-        let op_opt: Option<std.json.Cursor> = try { elem.get_field("op")? } catch {
-            _ => return .Err(("PolicyBlocked", "invalid 'op' field in replay flow step $step_idx")),
-        }
-        let .Some(op_c) = op_opt else {
-            return .Err(("PolicyBlocked", "missing 'op' field in replay flow step $step_idx"))
-        }
-        let .Some(op) = cursor_strict_str(op_c) else {
-            return .Err(("PolicyBlocked", "'op' in replay flow step $step_idx must be a string"))
-        }
-        if op == "launch" {
-            if !managed_session_has_cap(info, "app_lifecycle") {
-                return .Err(("PolicyBlocked", "flow step $step_idx (launch) requires 'app_lifecycle' capability in managed session"))
-            }
-            let pkg_opt: Option<std.json.Cursor> = try { elem.get_field("package")? } catch {
-                _ => return .Err(("PolicyBlocked", "flow step $step_idx (launch) has invalid 'package' field")),
-            }
-            let .Some(pkg_c) = pkg_opt else {
-                return .Err(("PolicyBlocked", "flow step $step_idx (launch) missing required 'package' field"))
-            }
-            let .Some(pkg) = cursor_strict_str(pkg_c) else {
-                return .Err(("PolicyBlocked", "flow step $step_idx (launch) 'package' must be a string"))
-            }
-            if pkg.is_empty() || has_ascii_ctl_byte(pkg) {
-                return .Err(("PolicyBlocked", "flow step $step_idx (launch) 'package' must be non-empty without control characters"))
-            }
-            if !managed_session_allows_package(info, pkg) {
-                return .Err(("PolicyBlocked", "flow step $step_idx package '$pkg' is not in managed session allowed_packages"))
-            }
-            needs_control_flag = true
-        } else if op == "open" {
-            if !managed_session_has_cap(info, "open_action") {
-                return .Err(("PolicyBlocked", "flow step $step_idx (open) requires 'open_action' capability in managed session"))
-            }
-            let url_opt: Option<std.json.Cursor> = try { elem.get_field("url")? } catch {
-                _ => return .Err(("PolicyBlocked", "flow step $step_idx (open) has invalid 'url' field")),
-            }
-            let .Some(url_c) = url_opt else {
-                return .Err(("PolicyBlocked", "flow step $step_idx (open) missing required 'url' field"))
-            }
-            let .Some(url) = cursor_strict_str(url_c) else {
-                return .Err(("PolicyBlocked", "flow step $step_idx (open) 'url' must be a string"))
-            }
-            if url.is_empty() {
-                return .Err(("PolicyBlocked", "flow step $step_idx (open) 'url' must be non-empty"))
-            }
-            if !managed_session_allows_open_url(info, url) {
-                return .Err(("PolicyBlocked", "flow step $step_idx url '$url' does not match managed session allowed_open_prefixes"))
-            }
-            needs_control_flag = true
-        } else if op == "tap" || op == "long_press" || op == "fill" || op == "scroll_to" || op == "key" {
-            if !managed_session_has_cap(info, "control") {
-                return .Err(("PolicyBlocked", "flow step $step_idx ($op) requires 'control' capability in managed session"))
-            }
-            needs_control_flag = true
-        } else if op == "wait_for" || op == "wait_idle" || op == "wait_change" || op == "assert_present" || op == "assert_gone" {
-            if !managed_session_has_cap(info, "observe") {
-                return .Err(("PolicyBlocked", "flow step $step_idx ($op) requires 'observe' capability in managed session"))
-            }
-        } else {
-            return .Err(("PolicyBlocked", "flow step $step_idx has unsupported op '$op' in managed session"))
-        }
-        step_idx += 1u64
-    }
-    if (capture_on_error || !bundle_on_error.is_empty()) && !managed_session_has_cap(info, "observe") {
-        return .Err(("PolicyBlocked", "replay_flow with capture_on_error/bundle_on_error requires 'observe' capability in managed session"))
-    }
-    if needs_control_flag && !allow_control && !dry_run {
-        return .Err(("ControlDisabled", "mutating tool 'replay_flow' requires --allow-control (or pass dry_run: true)"))
-    }
-    .Ok(())
-}
+// Managed batch/replay policy helpers moved to mcp_policy_helpers.blood.
 
 pub fn check_managed_mcp_policy(
     info: ManagedSessionInfo,
@@ -3623,6 +3457,15 @@ pub fn check_managed_mcp_policy(
             check_managed_batch_steps_policy(info, steps_json, capture_on_error, allow_control, dry_run)
         }
         .Act { options, .. } => {
+            if !managed_session_has_cap(info, "control") {
+                return .Err(("PolicyBlocked", "tool '$tool' requires 'control' capability in managed session"))
+            }
+            if !allow_control && !options.dry_run {
+                return .Err(("ControlDisabled", "mutating tool '$tool' requires --allow-control (or pass dry_run: true)"))
+            }
+            .Ok(())
+        }
+        .ActAndObserve { options, .. } => {
             if !managed_session_has_cap(info, "control") {
                 return .Err(("PolicyBlocked", "tool '$tool' requires 'control' capability in managed session"))
             }
@@ -3816,11 +3659,29 @@ priv fn write_managed_tool_request_body(mut w: std.json.Writer, call: McpToolCal
             w.field_bool("include_notifications", !options.no_notifications)
             w.field_i64("timeout_ms", options.timeout_ms.to_i64())
         }
-        .BundleFailure { target, route, out_dir, package_name } => {
+        .BundleFailure { target, route, out_dir, package_name, .. } => {
             w.field_str("target", target)
             if !route.is_empty() { w.field_str("route", route) }
             if !out_dir.is_empty() { w.field_str("out_dir", out_dir) }
             if !package_name.is_empty() { w.field_str("package", package_name) }
+        }
+        .ActAndObserve { target, route, options, .. } => {
+            w.field_str("target", target)
+            if !route.is_empty() { w.field_str("route", route) }
+            if options.has_coords {
+                w.field_i64("x", options.x.to_i64())
+                w.field_i64("y", options.y.to_i64())
+            } else {
+                w.field_str("action", options.action)
+                write_selector_fields(mut w, options.selector)
+                if options.value is .Some(v) { w.field_str("value", v) }
+                if options.no_clear { w.field_bool("no_clear", true) }
+                if options.has_max_scrolls { w.field_i64("max_scrolls", options.max_scrolls.to_i64()) }
+                if options.has_direction { w.field_str("direction", options.direction) }
+                if options.has_duration_ms { w.field_i64("duration_ms", options.duration_ms.to_i64()) }
+            }
+            w.field_bool("force", options.force)
+            w.field_bool("dry_run", options.dry_run)
         }
         .ReplayFlow { target, route, flow_json, capture_on_error, bundle_on_error, no_fallback_coords, timeout_ms, force, dry_run, .. } => {
             w.field_str("target", target)

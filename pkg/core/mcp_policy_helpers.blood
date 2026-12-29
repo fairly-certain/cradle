@@ -1,0 +1,208 @@
+namespace cradle_core
+
+/// Enforces per-step managed-session capabilities and allowlists for `run_batch`.
+/// Capability mapping mirrors top-level tools: `launch` -> `app_lifecycle` + `allowed_packages`,
+/// `open` -> `open_action` + `allowed_open_prefixes`, UI input ops -> `control`, observe ops ->
+/// `observe`. Any mutating op additionally requires `--allow-control` or `dry_run: true`.
+priv fn check_managed_batch_steps_policy(
+    info: ManagedSessionInfo,
+    steps_json: str,
+    capture_on_error: bool,
+    allow_control: bool,
+    dry_run: bool,
+) -> Result<(), (str, str)> {
+    if validate_batch_steps_json(steps_json) is .Err(msg) {
+        return .Err(("PolicyBlocked", msg))
+    }
+    let trimmed = steps_json.trim()
+    let iter = std.json.Cursor.new(trimmed)
+    let needs_control_flag = false
+    let step_idx: u64 = 0u64
+    loop {
+        let elem_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+            .Ok(iter.next_elem()?)
+        } catch {
+            _ => return .Err(("PolicyBlocked", "malformed batch steps array")),
+        }
+        let .Ok(elem_opt) = elem_res else {
+            return .Err(("PolicyBlocked", "malformed batch steps array"))
+        }
+        let .Some(elem) = elem_opt else { break }
+        let op_opt: Option<std.json.Cursor> = try { elem.get_field("op")? } catch {
+            _ => return .Err(("PolicyBlocked", "invalid 'op' field in batch step $step_idx")),
+        }
+        let .Some(op_c) = op_opt else {
+            return .Err(("PolicyBlocked", "missing 'op' field in batch step $step_idx"))
+        }
+        let .Some(op) = cursor_strict_str(op_c) else {
+            return .Err(("PolicyBlocked", "'op' in batch step $step_idx must be a string"))
+        }
+        if op == "launch" {
+            if !managed_session_has_cap(info, "app_lifecycle") {
+                return .Err(("PolicyBlocked", "batch step $step_idx (launch) requires 'app_lifecycle' capability in managed session"))
+            }
+            let pkg_opt: Option<std.json.Cursor> = try { elem.get_field("package")? } catch {
+                _ => return .Err(("PolicyBlocked", "batch step $step_idx (launch) has invalid 'package' field")),
+            }
+            let .Some(pkg_c) = pkg_opt else {
+                return .Err(("PolicyBlocked", "batch step $step_idx (launch) missing required 'package' field"))
+            }
+            let .Some(pkg) = cursor_strict_str(pkg_c) else {
+                return .Err(("PolicyBlocked", "batch step $step_idx (launch) 'package' must be a string"))
+            }
+            if pkg.is_empty() || has_ascii_ctl_byte(pkg) {
+                return .Err(("PolicyBlocked", "batch step $step_idx (launch) 'package' must be non-empty without control characters"))
+            }
+            if !managed_session_allows_package(info, pkg) {
+                return .Err(("PolicyBlocked", "batch step $step_idx package '$pkg' is not in managed session allowed_packages"))
+            }
+            needs_control_flag = true
+        } else if op == "open" {
+            if !managed_session_has_cap(info, "open_action") {
+                return .Err(("PolicyBlocked", "batch step $step_idx (open) requires 'open_action' capability in managed session"))
+            }
+            let url_opt: Option<std.json.Cursor> = try { elem.get_field("url")? } catch {
+                _ => return .Err(("PolicyBlocked", "batch step $step_idx (open) has invalid 'url' field")),
+            }
+            let .Some(url_c) = url_opt else {
+                return .Err(("PolicyBlocked", "batch step $step_idx (open) missing required 'url' field"))
+            }
+            let .Some(url) = cursor_strict_str(url_c) else {
+                return .Err(("PolicyBlocked", "batch step $step_idx (open) 'url' must be a string"))
+            }
+            if url.is_empty() {
+                return .Err(("PolicyBlocked", "batch step $step_idx (open) 'url' must be non-empty"))
+            }
+            if !managed_session_allows_open_url(info, url) {
+                return .Err(("PolicyBlocked", "batch step $step_idx url '$url' does not match managed session allowed_open_prefixes"))
+            }
+            needs_control_flag = true
+        } else if op == "tap" || op == "swipe" || op == "key" || op == "text" || op == "semantic" {
+            if !managed_session_has_cap(info, "control") {
+                return .Err(("PolicyBlocked", "batch step $step_idx ($op) requires 'control' capability in managed session"))
+            }
+            needs_control_flag = true
+        } else if op == "ui" || op == "shot" || op == "wait" {
+            if !managed_session_has_cap(info, "observe") {
+                return .Err(("PolicyBlocked", "batch step $step_idx ($op) requires 'observe' capability in managed session"))
+            }
+        } else {
+            return .Err(("PolicyBlocked", "batch step $step_idx has unsupported op '$op' in managed session"))
+        }
+        step_idx += 1u64
+    }
+    if capture_on_error && !managed_session_has_cap(info, "observe") {
+        return .Err(("PolicyBlocked", "run_batch with capture_on_error requires 'observe' capability in managed session"))
+    }
+    if needs_control_flag && !allow_control && !dry_run {
+        return .Err(("ControlDisabled", "mutating tool 'run_batch' requires --allow-control (or pass dry_run: true)"))
+    }
+    .Ok(())
+}
+
+/// Enforces per-step managed-session capabilities and allowlists for `replay_flow`.
+/// Capability mapping mirrors top-level tools (`launch` -> `app_lifecycle`, `open` -> `open_action`,
+/// UI input -> `control`, waits/assertions -> `observe`), ignoring precomputed `has_mutations`.
+priv fn check_managed_replay_flow_policy(
+    info: ManagedSessionInfo,
+    flow_json: str,
+    capture_on_error: bool,
+    bundle_on_error: str,
+    allow_control: bool,
+    dry_run: bool,
+) -> Result<(), (str, str)> {
+    if validate_replay_flow_json(flow_json) is .Err(msg) {
+        return .Err(("PolicyBlocked", msg))
+    }
+    let trimmed = flow_json.trim()
+    let root = std.json.Cursor.new(trimmed)
+    let steps_opt: Option<std.json.Cursor> = try { root.get_field("steps")? } catch {
+        _ => return .Err(("PolicyBlocked", "replay flow contains invalid 'steps' field")),
+    }
+    let .Some(sc) = steps_opt else {
+        return .Err(("PolicyBlocked", "replay flow missing required 'steps' array"))
+    }
+    let iter = sc
+    let needs_control_flag = false
+    let step_idx: u64 = 0u64
+    loop {
+        let elem_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+            .Ok(iter.next_elem()?)
+        } catch {
+            _ => return .Err(("PolicyBlocked", "malformed replay flow 'steps' array")),
+        }
+        let .Ok(elem_opt) = elem_res else {
+            return .Err(("PolicyBlocked", "malformed replay flow 'steps' array"))
+        }
+        let .Some(elem) = elem_opt else { break }
+        let op_opt: Option<std.json.Cursor> = try { elem.get_field("op")? } catch {
+            _ => return .Err(("PolicyBlocked", "invalid 'op' field in replay flow step $step_idx")),
+        }
+        let .Some(op_c) = op_opt else {
+            return .Err(("PolicyBlocked", "missing 'op' field in replay flow step $step_idx"))
+        }
+        let .Some(op) = cursor_strict_str(op_c) else {
+            return .Err(("PolicyBlocked", "'op' in replay flow step $step_idx must be a string"))
+        }
+        if op == "launch" {
+            if !managed_session_has_cap(info, "app_lifecycle") {
+                return .Err(("PolicyBlocked", "flow step $step_idx (launch) requires 'app_lifecycle' capability in managed session"))
+            }
+            let pkg_opt: Option<std.json.Cursor> = try { elem.get_field("package")? } catch {
+                _ => return .Err(("PolicyBlocked", "flow step $step_idx (launch) has invalid 'package' field")),
+            }
+            let .Some(pkg_c) = pkg_opt else {
+                return .Err(("PolicyBlocked", "flow step $step_idx (launch) missing required 'package' field"))
+            }
+            let .Some(pkg) = cursor_strict_str(pkg_c) else {
+                return .Err(("PolicyBlocked", "flow step $step_idx (launch) 'package' must be a string"))
+            }
+            if pkg.is_empty() || has_ascii_ctl_byte(pkg) {
+                return .Err(("PolicyBlocked", "flow step $step_idx (launch) 'package' must be non-empty without control characters"))
+            }
+            if !managed_session_allows_package(info, pkg) {
+                return .Err(("PolicyBlocked", "flow step $step_idx package '$pkg' is not in managed session allowed_packages"))
+            }
+            needs_control_flag = true
+        } else if op == "open" {
+            if !managed_session_has_cap(info, "open_action") {
+                return .Err(("PolicyBlocked", "flow step $step_idx (open) requires 'open_action' capability in managed session"))
+            }
+            let url_opt: Option<std.json.Cursor> = try { elem.get_field("url")? } catch {
+                _ => return .Err(("PolicyBlocked", "flow step $step_idx (open) has invalid 'url' field")),
+            }
+            let .Some(url_c) = url_opt else {
+                return .Err(("PolicyBlocked", "flow step $step_idx (open) missing required 'url' field"))
+            }
+            let .Some(url) = cursor_strict_str(url_c) else {
+                return .Err(("PolicyBlocked", "flow step $step_idx (open) 'url' must be a string"))
+            }
+            if url.is_empty() {
+                return .Err(("PolicyBlocked", "flow step $step_idx (open) 'url' must be non-empty"))
+            }
+            if !managed_session_allows_open_url(info, url) {
+                return .Err(("PolicyBlocked", "flow step $step_idx url '$url' does not match managed session allowed_open_prefixes"))
+            }
+            needs_control_flag = true
+        } else if op == "tap" || op == "long_press" || op == "fill" || op == "scroll_to" || op == "key" {
+            if !managed_session_has_cap(info, "control") {
+                return .Err(("PolicyBlocked", "flow step $step_idx ($op) requires 'control' capability in managed session"))
+            }
+            needs_control_flag = true
+        } else if op == "wait_for" || op == "wait_idle" || op == "wait_change" || op == "assert_present" || op == "assert_gone" {
+            if !managed_session_has_cap(info, "observe") {
+                return .Err(("PolicyBlocked", "flow step $step_idx ($op) requires 'observe' capability in managed session"))
+            }
+        } else {
+            return .Err(("PolicyBlocked", "flow step $step_idx has unsupported op '$op' in managed session"))
+        }
+        step_idx += 1u64
+    }
+    if (capture_on_error || !bundle_on_error.is_empty()) && !managed_session_has_cap(info, "observe") {
+        return .Err(("PolicyBlocked", "replay_flow with capture_on_error/bundle_on_error requires 'observe' capability in managed session"))
+    }
+    if needs_control_flag && !allow_control && !dry_run {
+        return .Err(("ControlDisabled", "mutating tool 'replay_flow' requires --allow-control (or pass dry_run: true)"))
+    }
+    .Ok(())
+}

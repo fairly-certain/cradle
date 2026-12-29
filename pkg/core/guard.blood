@@ -1,0 +1,525 @@
+namespace cradle_core
+
+pub const HOLD_DEFAULT_TTL_SEC: u64 = 1800u64
+pub const HOLD_MAX_TTL_SEC: u64 = 86400u64
+pub const HOLD_STORE_VERSION: u32 = 1u32
+pub const HOLD_MAX_REASON_BYTES: u64 = 256u64
+pub const ACT_OBSERVE_DEFAULT_TIMEOUT_MS: u32 = 5000u32
+pub const ACT_OBSERVE_MAX_TIMEOUT_MS: u32 = 30000u32
+pub const WITNESS_MAX_FIELD_BYTES: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+pub enum GuardErrorKind {
+    SessionChanged
+    SnapshotChanged
+    IncompleteSnapshot
+    HumanHoldActive
+}
+
+pub fn GuardErrorKind.code(k: GuardErrorKind) -> str {
+    match k {
+        .SessionChanged => "SessionChanged"
+        .SnapshotChanged => "SnapshotChanged"
+        .IncompleteSnapshot => "IncompleteSnapshot"
+        .HumanHoldActive => "HumanHoldActive"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum McpToolPolicy {
+    HostRead
+    Passive
+    Action
+    CheckedAction
+}
+
+/// Exhaustive classifier returning `.Some(policy)` for every registered Cradle MCP tool
+/// and `.None` for unknown names.
+pub fn mcp_tool_policy_checked(tool_name: str) -> Option<McpToolPolicy> {
+    if tool_name == "list_devices" { return .Some(.HostRead) }
+    if tool_name == "device_info"
+        || tool_name == "ui_tree"
+        || tool_name == "screenshot"
+        || tool_name == "wait_for"
+        || tool_name == "wait_idle"
+        || tool_name == "wait_change"
+        || tool_name == "get_logs"
+        || tool_name == "app_state"
+        || tool_name == "bundle_failure"
+    {
+        return .Some(.Passive)
+    }
+    if tool_name == "tap"
+        || tool_name == "swipe"
+        || tool_name == "type_text"
+        || tool_name == "press_key"
+        || tool_name == "open_url"
+        || tool_name == "launch_app"
+        || tool_name == "act"
+        || tool_name == "run_batch"
+        || tool_name == "replay_flow"
+        || tool_name == "fleet_run"
+    {
+        return .Some(.Action)
+    }
+    if tool_name == "act_and_observe" { return .Some(.CheckedAction) }
+    .None
+}
+
+/// Total policy classifier; unknown tools fail closed to `.Action`.
+pub fn mcp_tool_policy(tool_name: str) -> McpToolPolicy {
+    mcp_tool_policy_checked(tool_name) ?? .Action
+}
+
+@derive(Eq, Show)
+pub struct GuardPrecondition {
+    pub session: u64 = 0u64
+    pub has_session: bool = false
+    pub if_tag: str = ""
+}
+
+pub fn validate_guard_precondition(guard: GuardPrecondition) -> Result<(), str> {
+    if guard.has_session && guard.session == 0u64 {
+        return .Err("argument 'session' must be >= 1")
+    }
+    if !guard.if_tag.is_empty() {
+        if guard.if_tag.len() > 128u64 || has_ascii_ctl_byte(guard.if_tag) {
+            return .Err("argument 'if_tag' must be 1..=128 printable bytes without control characters")
+        }
+    }
+    .Ok(())
+}
+
+@derive(Eq, Show)
+pub struct ExpectCondition {
+    pub text: str = ""
+    pub resource_id: str = ""
+    pub activity: str = ""
+    pub absent_text: str = ""
+}
+
+pub fn expect_is_empty(e: ExpectCondition) -> bool {
+    e.text.is_empty() && e.resource_id.is_empty() && e.activity.is_empty() && e.absent_text.is_empty()
+}
+
+pub fn validate_expect_condition(e: ExpectCondition) -> Result<(), str> {
+    if has_ascii_ctl_byte(e.text) { return .Err("expect 'text' must not contain control characters") }
+    if has_ascii_ctl_byte(e.resource_id) { return .Err("expect 'resource_id' must not contain control characters") }
+    if has_ascii_ctl_byte(e.activity) { return .Err("expect 'activity' must not contain control characters") }
+    if has_ascii_ctl_byte(e.absent_text) { return .Err("expect 'absent_text' must not contain control characters") }
+    .Ok(())
+}
+
+@derive(Eq, Show)
+pub struct ActAndObserveOptions {
+    pub has_coords: bool = false
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub action: str = ""
+    pub selector: SemanticSelector = SemanticSelector {}
+    pub value: Option<str> = .None
+    pub no_clear: bool = false
+    pub max_scrolls: u32 = 5u32
+    pub has_max_scrolls: bool = false
+    pub direction: str = "down"
+    pub has_direction: bool = false
+    pub duration_ms: u32 = 600u32
+    pub has_duration_ms: bool = false
+    pub expect: ExpectCondition = ExpectCondition {}
+    pub timeout_ms: u32 = ACT_OBSERVE_DEFAULT_TIMEOUT_MS
+    pub include_screenshot: bool = false
+    pub force: bool = false
+    pub dry_run: bool = false
+    pub guard: GuardPrecondition = GuardPrecondition {}
+}
+
+pub fn validate_act_and_observe_options(options: ActAndObserveOptions) -> Result<(), str> {
+    validate_guard_precondition(options.guard)?
+    validate_expect_condition(options.expect)?
+    if options.timeout_ms < 1u32 || options.timeout_ms > ACT_OBSERVE_MAX_TIMEOUT_MS {
+        return .Err("argument 'timeout_ms' must be in 1..=$ACT_OBSERVE_MAX_TIMEOUT_MS (got ${options.timeout_ms})")
+    }
+    let has_semantic = !options.action.is_empty() || selector_has_predicate(options.selector)
+    if options.has_coords && has_semantic {
+        return .Err("act_and_observe accepts either coordinate (x, y) or semantic (action + selector), not both")
+    }
+    if !options.has_coords && !has_semantic {
+        return .Err("act_and_observe requires either coordinate (x, y) or semantic (action + selector)")
+    }
+    if options.has_coords {
+        if options.x < 0 || options.y < 0 {
+            return .Err("coordinate arguments x and y must be >= 0")
+        }
+        return .Ok(())
+    }
+    validate_act_options(ActOptions {
+        action: options.action.clone(),
+        selector: options.selector.clone(),
+        value: options.value.clone(),
+        no_clear: options.no_clear,
+        max_scrolls: options.max_scrolls,
+        has_max_scrolls: options.has_max_scrolls,
+        direction: options.direction.clone(),
+        has_direction: options.has_direction,
+        duration_ms: options.duration_ms,
+        has_duration_ms: options.has_duration_ms,
+        force: options.force,
+        dry_run: options.dry_run,
+    })
+}
+
+@derive(Eq, Show)
+pub struct TargetSessionPin {
+    pub target: str
+    pub session: u64
+}
+
+pub fn lookup_session_pin(pins: [TargetSessionPin], key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < pins.len() {
+        if pins[i].target == key {
+            return .Some(pins[i].session)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct WitnessMetadata {
+    pub backend_ref: str = ""
+    pub route_ref: str = ""
+    pub apk_sha256: str = ""
+    pub boot_id: str = ""
+}
+
+pub fn witness_is_empty(w: WitnessMetadata) -> bool {
+    w.backend_ref.is_empty() && w.route_ref.is_empty() && w.apk_sha256.is_empty() && w.boot_id.is_empty()
+}
+
+pub fn is_valid_hex_sha256(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn validate_witness_metadata(w: WitnessMetadata) -> Result<(), str> {
+    if w.backend_ref.len() > WITNESS_MAX_FIELD_BYTES || has_ascii_ctl_byte(w.backend_ref) {
+        return .Err("witness 'backend_ref' must be <= $WITNESS_MAX_FIELD_BYTES printable bytes")
+    }
+    if w.route_ref.len() > WITNESS_MAX_FIELD_BYTES || has_ascii_ctl_byte(w.route_ref) {
+        return .Err("witness 'route_ref' must be <= $WITNESS_MAX_FIELD_BYTES printable bytes")
+    }
+    if !w.apk_sha256.is_empty() && !is_valid_hex_sha256(w.apk_sha256) {
+        return .Err("witness 'apk_sha256' must be a 64-character hex SHA-256 digest")
+    }
+    if w.boot_id.len() > WITNESS_MAX_FIELD_BYTES || has_ascii_ctl_byte(w.boot_id) {
+        return .Err("witness 'boot_id' must be <= $WITNESS_MAX_FIELD_BYTES printable bytes")
+    }
+    .Ok(())
+}
+
+
+// ============================================================================
+// Human hold-fence record, release generation & canonical target key
+// ============================================================================
+
+/// Stable canonical key identifying one logical device across USB/Wi-Fi routes
+/// on the same host scope while isolating equal emulator serials across peers.
+pub fn canonical_hold_key(t: Target) -> str {
+    let scope = if t.peer.is_empty() { "local" } else { t.peer }
+    let unit = if t.transport == "avd"
+        || t.transport == "emulator"
+        || t.transport == "sw-bridge"
+        || t.transport == "ios-sim"
+    {
+        t.serial.clone()
+    } else if !t.hardware_id.is_empty() {
+        t.hardware_id.clone()
+    } else if extract_serial_from_mdns(t.serial) is .Some(hw) {
+        hw
+    } else {
+        t.serial.clone()
+    }
+    "$scope:$unit"
+}
+
+@derive(Eq, Show)
+pub struct HumanHoldRecord {
+    pub target_id: str
+    pub serial: str
+    pub owner: str
+    pub pid: u32 = 0u32
+    pub created_ms: u64 = 0u64
+    pub expires_ms: u64 = 0u64
+    pub reason: str = ""
+    pub generation: u64 = 1u64
+}
+
+@derive(Eq, Show)
+pub struct HoldReleaseEntry {
+    pub target_id: str
+    pub generation: u64
+}
+
+@derive(Eq, Show)
+pub struct HoldStore {
+    pub version: u32 = HOLD_STORE_VERSION
+    pub holds: Vec<HumanHoldRecord> = []
+    pub release_gens: Vec<HoldReleaseEntry> = []
+}
+
+/// Returns `true` when `rec` has not expired and (if PID-scoped via `pid > 0`) its owner PID is alive.
+pub fn hold_is_active(rec: HumanHoldRecord, now_ms: u64, pid_alive: bool) -> bool {
+    if rec.expires_ms > 0u64 && now_ms >= rec.expires_ms {
+        return false
+    }
+    if rec.pid > 0u32 && !pid_alive {
+        return false
+    }
+    true
+}
+
+pub fn lookup_release_gen(store: HoldStore, target_id: str) -> u64 {
+    let i: u64 = 0u64
+    while i < store.release_gens.len() {
+        if store.release_gens[i].target_id == target_id {
+            return store.release_gens[i].generation
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn set_release_gen(mut store: HoldStore, target_id: str, gen: u64) {
+    let i: u64 = 0u64
+    while i < store.release_gens.len() {
+        if store.release_gens[i].target_id == target_id {
+            store.release_gens[i] = HoldReleaseEntry { target_id: target_id.clone(), generation: gen }
+            return ()
+        }
+        i += 1u64
+    }
+    store.release_gens.push(HoldReleaseEntry { target_id: target_id.clone(), generation: gen })
+}
+
+pub fn format_hold_record_json(rec: HumanHoldRecord) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("target_id", rec.target_id)
+        w.field_str("serial", rec.serial)
+        w.field_str("owner", rec.owner)
+        w.field_u64("pid", rec.pid.to_u64())
+        w.field_u64("created_ms", rec.created_ms)
+        w.field_u64("expires_ms", rec.expires_ms)
+        w.field_str("reason", rec.reason)
+        w.field_u64("generation", rec.generation)
+    }
+    w.finish()
+}
+
+pub fn format_hold_store_json(store: HoldStore) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("version", store.version.to_u64())
+        w.field_array("holds") { mut w =>
+            let i: u64 = 0u64
+            while i < store.holds.len() {
+                let r = store.holds[i]
+                w.object { mut w =>
+                    w.field_str("target_id", r.target_id)
+                    w.field_str("serial", r.serial)
+                    w.field_str("owner", r.owner)
+                    w.field_u64("pid", r.pid.to_u64())
+                    w.field_u64("created_ms", r.created_ms)
+                    w.field_u64("expires_ms", r.expires_ms)
+                    w.field_str("reason", r.reason)
+                    w.field_u64("generation", r.generation)
+                }
+                i += 1u64
+            }
+        }
+        w.field_array("release_gens") { mut w =>
+            let j: u64 = 0u64
+            while j < store.release_gens.len() {
+                let rg = store.release_gens[j]
+                w.object { mut w =>
+                    w.field_str("target_id", rg.target_id)
+                    w.field_u64("generation", rg.generation)
+                }
+                j += 1u64
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn parse_hold_record_cursor(c: std.json.Cursor) -> Result<HumanHoldRecord, str> {
+    let target_id = opt_str_arg(c, "target_id", "")?
+    let serial = opt_str_arg(c, "serial", "")?
+    let owner = opt_str_arg(c, "owner", "")?
+    if target_id.is_empty() || has_ascii_ctl_byte(target_id) {
+        return .Err("hold record 'target_id' must be non-empty without control characters")
+    }
+    if has_ascii_ctl_byte(serial) || has_ascii_ctl_byte(owner) {
+        return .Err("hold record contains control characters")
+    }
+    let (pid_u32, _) = opt_u32_range(c, "pid", 0u32, 0i64, std.i32.MAX.to_i64())?
+    let (created_ms, _) = opt_u64_arg(c, "created_ms")?
+    let (expires_ms, _) = opt_u64_arg(c, "expires_ms")?
+    let reason = opt_str_arg(c, "reason", "")?
+    if has_ascii_ctl_byte(reason) || reason.len() > HOLD_MAX_REASON_BYTES {
+        return .Err("hold record 'reason' is invalid")
+    }
+    let (gen, has_gen) = opt_u64_arg(c, "generation")?
+    let generation = if has_gen { gen } else { 1u64 }
+    .Ok(HumanHoldRecord { target_id, serial, owner, pid: pid_u32, created_ms, expires_ms, reason, generation })
+}
+
+pub fn parse_hold_store_json(raw: str) -> Result<HoldStore, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Ok(HoldStore {})
+    }
+    if !is_valid_json_object(trimmed) {
+        return .Err("hold store must be a valid JSON object without duplicate keys")
+    }
+    let root = std.json.Cursor.new(trimmed)
+    let (ver, has_ver) = opt_u32_range(root, "version", HOLD_STORE_VERSION, 1i64, 100i64)?
+    let version = if has_ver { ver } else { HOLD_STORE_VERSION }
+    let holds: Vec<HumanHoldRecord> = Vec.new<HumanHoldRecord>()
+    let holds_opt: Option<std.json.Cursor> = try { root.get_field("holds")? } catch {
+        _ => return .Err("hold store invalid 'holds' field"),
+    }
+    if holds_opt is .Some(hc) {
+        let hk_opt: Option<std.json.Kind> = try { hc.kind()? }
+        if hk_opt != .Some(.Array) {
+            return .Err("hold store 'holds' must be an array")
+        }
+        let it = hc
+        loop {
+            let el_res: Result<Option<std.json.Cursor>, std.json.Bad> = try { .Ok(it.next_elem()?) } catch {
+                _ => return .Err("hold store malformed 'holds' array"),
+            }
+            let .Ok(el_opt) = el_res else { return .Err("hold store malformed 'holds' array") }
+            let .Some(el) = el_opt else { break }
+            holds.push(parse_hold_record_cursor(el)?)
+        }
+    }
+    let release_gens: Vec<HoldReleaseEntry> = Vec.new<HoldReleaseEntry>()
+    let rg_opt: Option<std.json.Cursor> = try { root.get_field("release_gens")? } catch {
+        _ => return .Err("hold store invalid 'release_gens' field"),
+    }
+    if rg_opt is .Some(rgc) {
+        let rk_opt: Option<std.json.Kind> = try { rgc.kind()? }
+        if rk_opt != .Some(.Array) {
+            return .Err("hold store 'release_gens' must be an array")
+        }
+        let it = rgc
+        loop {
+            let el_res: Result<Option<std.json.Cursor>, std.json.Bad> = try { .Ok(it.next_elem()?) } catch {
+                _ => return .Err("hold store malformed 'release_gens' array"),
+            }
+            let .Ok(el_opt) = el_res else { return .Err("hold store malformed 'release_gens' array") }
+            let .Some(el) = el_opt else { break }
+            let tid = opt_str_arg(el, "target_id", "")?
+            if tid.is_empty() || has_ascii_ctl_byte(tid) {
+                return .Err("hold store release_gens entry missing 'target_id'")
+            }
+            let (gen, _) = opt_u64_arg(el, "generation")?
+            release_gens.push(HoldReleaseEntry { target_id: tid, generation: gen })
+        }
+    }
+    .Ok(HoldStore { version, holds, release_gens })
+}
+
+@derive(Eq, Show)
+pub struct ActAndObserveOutput {
+    pub ok: bool
+    pub dispatched: bool
+    pub matched: bool
+    pub changed: bool
+    pub session: u64
+    pub pre_tag: str = ""
+    pub tag: str = ""
+    pub ui_json: str = "null"
+    pub observation_error: str = ""
+    pub screenshot_path: str = ""
+    pub dry_run: bool = false
+}
+
+pub fn format_act_and_observe_json(out: ActAndObserveOutput) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", out.ok)
+        w.field_bool("dispatched", out.dispatched)
+        w.field_bool("matched", out.matched)
+        w.field_bool("changed", out.changed)
+        if out.dry_run {
+            w.field_bool("dry_run", true)
+        }
+        w.field_u64("session", out.session)
+        w.field_str("pre_tag", out.pre_tag)
+        w.field_str("tag", out.tag)
+        let ui_trim = out.ui_json.trim()
+        if ui_trim.is_empty() || ui_trim == "null" {
+            w.field_null("ui")
+        } else if ui_trim.starts_with("{") && is_valid_json_object(ui_trim) {
+            try {
+                w.field_raw("ui", ui_trim)?
+            } catch {
+                std.json.Bad { .. } => w.field_str("ui", ui_trim),
+            }
+        } else {
+            w.field_str("ui", ui_trim)
+        }
+        if !out.screenshot_path.is_empty() {
+            w.field_str("screenshot_path", out.screenshot_path)
+        }
+        if !out.observation_error.is_empty() {
+            w.field_str("observation_error", out.observation_error)
+        } else {
+            w.field_null("observation_error")
+        }
+    }
+    w.finish()
+}
+
+pub fn format_guard_error_json(
+    kind: GuardErrorKind,
+    message: str,
+    session: u64,
+    tag: str = "",
+    human_hold: bool = false,
+    hold_expires_ms: u64 = 0u64,
+) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", false)
+        w.field_str("error_kind", kind.code())
+        w.field_str("message", message)
+        if session > 0u64 {
+            w.field_u64("session", session)
+        }
+        if !tag.is_empty() {
+            w.field_str("tag", tag)
+        }
+        if human_hold {
+            w.field_bool("human_hold", true)
+            if hold_expires_ms > 0u64 {
+                w.field_u64("hold_expires_ms", hold_expires_ms)
+            }
+        }
+    }
+    w.finish()
+}

@@ -1046,7 +1046,7 @@ test "parse_mcp_request enforces strict JSON-RPC 2.0, duplicate keys, and method
             assert props.field("fresh")?.field("type")?.as_str()? == "boolean"
         }
     }
-    assert names.len() == 20
+    assert names.len() == 21
     assert names.contains("list_devices")
     assert names.contains("device_info")
     assert names.contains("ui_tree")
@@ -1799,8 +1799,8 @@ test "MCP Wave 3 tools/list advertises 20 tools and validates all 5 new tools" {
         let .Some(nc) = el.get_field("name")? else { assert false; return }
         tool_names.push(nc.as_str()?)
     }
-    assert tool_names.len() == 20u64
-    assert tool_names.contains("get_logs")
+    assert tool_names.len() == 21u64
+    assert tool_names.contains("act_and_observe") && tool_names.contains("get_logs")
     assert tool_names.contains("app_state")
     assert tool_names.contains("bundle_failure")
     assert tool_names.contains("replay_flow")
