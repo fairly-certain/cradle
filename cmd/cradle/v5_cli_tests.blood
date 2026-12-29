@@ -3,18 +3,33 @@ namespace cradle
 priv struct FakeCliHoldState {
     pub files: Map<str, str> = Map.new<str, str>()
     pub tap_calls: u64 = 0u64
+    pub open_serials: Vec<str> = []
+    pub mux_calls: u64 = 0u64
+    pub last_display_owner: str = ""
+    pub multi_device: bool = false
 }
 
 priv layer FakeCliHoldRunner(st: view std.sync.Shared<std.sync.Mutex<FakeCliHoldState>>): cradle_providers.Runner {
     fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
         if program == "adb" && args.len() >= 2u64 && args[0] == "devices" {
+            let multi = std.sync.Shared.with_mutex(st, |s| s.multi_device)
+            let out = if multi {
+                "List of devices attached\nSERCLIHOLD device usb:1-1 model:Pixel_7 device:panther transport_id:1\nSERCLIOPEN device usb:1-2 model:Pixel_8 device:shiba transport_id:2\n"
+            } else {
+                "List of devices attached\nSERCLIHOLD device usb:1-1 model:Pixel_7 device:panther transport_id:1\n"
+            }
             return cradle_providers.CmdResult {
                 exit_code: 0,
-                stdout: "List of devices attached\nSERCLIHOLD device usb:1-1 model:Pixel_7 device:panther transport_id:1\n",
+                stdout: out,
                 stderr: "",
                 timed_out: false,
                 missing: false,
             }
+        }
+        if program == "adb" && args.len() >= 5u64 && args[2] == "shell" && args[3] == "am" && args[4] == "start" {
+            let ser = args[1].clone()
+            std.sync.Shared.with_mutex(st, |mut s| { s.open_serials.push(ser) })
+            return cradle_providers.CmdResult { exit_code: 0, stdout: "Starting: Intent", stderr: "", timed_out: false, missing: false }
         }
         if program == "adb" && args.len() >= 4u64 && args[2] == "shell" && args[3] == "input" {
             std.sync.Shared.with_mutex(st, |mut s| { s.tap_calls += 1u64 })
@@ -29,6 +44,7 @@ priv layer FakeCliHoldRunner(st: view std.sync.Shared<std.sync.Mutex<FakeCliHold
     }
     fn env_var(key: str) -> Option<str> {
         if key == "XDG_RUNTIME_DIR" { return .Some("/clihold/xdg") }
+        if key == "HYDRAULICS_MUX_SOCKET" { return .Some("/clihold/mux.sock") }
         .None
     }
     fn file_exists(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
@@ -60,7 +76,21 @@ priv layer FakeCliHoldRunner(st: view std.sync.Shared<std.sync.Mutex<FakeCliHold
     fn current_pid() -> u32 { 3001u32 }
     fn unix_roundtrip(_s: str, _p: str, _t: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_s: str, _p: str, _t: u64, _m: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
-    fn unix_roundtrip_private(_s: str, _p: str, _t: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_s: str, payload: str, _t: u64, _m: u64, _r: bool) -> Result<str, str> {
+        let c = std.json.Cursor.new(payload.trim())
+        let op = match try c.opt_str("op") { .Ok(.Some(v)) => v, _ => "" }
+        let owner = match try c.opt_str("owner") { .Ok(.Some(v)) => v, _ => "" }
+        std.sync.Shared.with_mutex(st, |mut s| { s.mux_calls += 1u64; if !owner.is_empty() { s.last_display_owner = owner } })
+        if op == "display_create" {
+            let b64 = std.enc.base64_str(std.bytes.of_str("{\"ok\":true,\"lease_id\":\"vd-cli-1\",\"display_id\":3}").view_of(), .Standard)
+            return .Ok("{\"ok\":true,\"warm\":true,\"payload_b64\":\"$b64\"}\n")
+        }
+        if op == "display_destroy" {
+            let b64 = std.enc.base64_str(std.bytes.of_str("{\"ok\":true,\"destroyed\":true}").view_of(), .Standard)
+            return .Ok("{\"ok\":true,\"warm\":true,\"payload_b64\":\"$b64\"}\n")
+        }
+        .Err("ConnectUnavailable")
+    }
     fn unix_roundtrip_private_until(_s: str, _p: str, _d: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_h: str, _p: u16, _c: str, _t: u64) -> Option<str> { .None }
     fn list_avd_inis(_d: str) -> Option<Vec<str>> { .None }
@@ -100,5 +130,46 @@ test "cradle tap --json fails with HumanHoldActive during hold and succeeds afte
             assert rc == 0u8
         }
         assert std.sync.Shared.with_mutex(st, |s| s.tap_calls) == 1u64
+    }
+}
+
+test "cradle open --all-android skips held device without looping; display --dry-run and stable cradle-cli owner" {
+    let st = std.sync.Shared.new_mutex(FakeCliHoldState { multi_device: true })
+    defer std.sync.Shared.release_mutex(move st)
+    let cfg = cradle_core.default_config()
+
+    provide { FakeCliHoldRunner(st) } {
+        let take_argv: Vec<str> = ["takeover", "SERCLIHOLD", "--ttl-sec", "600", "--json"]
+        provide { std.sys.Stdio.Capture } {
+            assert cmd_takeover(cfg, take_argv.view_of(), "", true, true) == 0u8
+        }
+        let list = cradle_providers.discover_all_with_discovery_options(cfg, cradle_providers.DiscoveryOptions { fresh: true, no_mux: true })
+        provide { std.sys.Stdio.Capture } {
+            let rc = open_all_android_targets(list, "https://example.com", cradle_core.ActionOptions { no_mux: true }, true)
+            assert rc == 0u8
+        }
+        let opened = std.sync.Shared.with_mutex(st, |s| s.open_serials.clone())
+        assert opened.len() == 1u64 && opened[0] == "SERCLIOPEN"
+
+        // --dry-run on display create/destroy returns preview JSON without calling mux.
+        let dr_create: Vec<str> = ["display", "SERCLIOPEN", "create", "--dry-run", "--json"]
+        provide { std.sys.Stdio.Capture } {
+            assert cmd_display(cfg, dr_create.view_of(), "", false, true, true, false) == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"dry_run\":true") && out.contains("\"owner\":\"cradle-cli\"")
+        }
+        assert std.sync.Shared.with_mutex(st, |s| s.mux_calls) == 0u64
+
+        // Real create and destroy share default owner "cradle-cli".
+        let mk_argv: Vec<str> = ["display", "SERCLIOPEN", "create", "--json"]
+        provide { std.sys.Stdio.Capture } {
+            assert cmd_display(cfg, mk_argv.view_of(), "", false, false, true, false) == 0u8
+        }
+        assert std.sync.Shared.with_mutex(st, |s| s.last_display_owner.clone()) == "cradle-cli"
+        let rm_argv: Vec<str> = ["display", "SERCLIOPEN", "destroy", "--lease-id", "vd-cli-1", "--json"]
+        provide { std.sys.Stdio.Capture } {
+            assert cmd_display(cfg, rm_argv.view_of(), "", false, false, true, false) == 0u8
+        }
+        assert std.sync.Shared.with_mutex(st, |s| s.last_display_owner.clone()) == "cradle-cli"
     }
 }

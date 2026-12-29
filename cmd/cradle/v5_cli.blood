@@ -122,13 +122,14 @@ priv fn cmd_display(
     args: [str],
     route_filter: str,
     force: bool,
+    dry_run: bool,
     as_json: bool,
     no_mux: bool,
 ) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
     let skip: Vec<str> = ["--peer", "--route", "--width", "--height", "--dpi", "--ttl-ms", "--lease-id", "--display-id", "--owner"]
     let pos = positional_args(args, skip.view_of())
     if pos.len() < 2 {
-        emit_error("InvalidArgs", "usage: cradle display <target> <create|list|destroy> [--width W] [--height H] [--dpi D] [--ttl-ms MS] [--lease-id ID | --display-id N] [--owner S] [--force] [--no-mux] [--json]", as_json)
+        emit_error("InvalidArgs", "usage: cradle display <target> <create|list|destroy> [--width W] [--height H] [--dpi D] [--ttl-ms MS] [--lease-id ID | --display-id N] [--owner S] [--dry-run] [--force] [--no-mux] [--json]", as_json)
         return 2
     }
     let action = pos[1].clone()
@@ -146,7 +147,7 @@ priv fn cmd_display(
     }
     let lease_id = match flag_value_strict(args, "--lease-id") { .Ok(.Some(v)) => v, .Ok(.None) => "", .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
     let (display_id, _) = match parse_u32_flag(args, "--display-id", 0u32, 0u64, std.i32.MAX.to_u64()) { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
-    let owner = match flag_value_strict(args, "--owner") { .Ok(.Some(v)) => v, .Ok(.None) => "cradle-cli-${cradle_providers.Runner.current_pid()}", .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let owner = match flag_value_strict(args, "--owner") { .Ok(.Some(v)) => v, .Ok(.None) => "cradle-cli", .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
     let opts = cradle_core.VirtualDisplayOptions { action, width, height, dpi, ttl_ms, lease_id, display_id, owner, force, no_mux }
     if cradle_core.validate_virtual_display_options(opts) is .Err(m) {
         emit_error("InvalidArgs", m, as_json)
@@ -156,8 +157,29 @@ priv fn cmd_display(
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
-    if opts.action != "list" && !check_cli_hold_before_mutation(t, force, false, as_json) {
+    if opts.action != "list" && !check_cli_hold_before_mutation(t, force, dry_run, as_json) {
         return 1
+    }
+    if dry_run && opts.action != "list" {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_bool("dry_run", true)
+            w.field_str("target", t.name)
+            w.field_str("action", opts.action)
+            w.field_str("owner", opts.owner)
+            if opts.action == "create" {
+                w.field_u64("width", opts.width.to_u64())
+                w.field_u64("height", opts.height.to_u64())
+                w.field_u64("dpi", opts.dpi.to_u64())
+                w.field_u64("ttl_ms", opts.ttl_ms)
+            } else {
+                if !opts.lease_id.is_empty() { w.field_str("lease_id", opts.lease_id) }
+                if opts.display_id > 0u32 { w.field_u64("display_id", opts.display_id.to_u64()) }
+            }
+        }
+        write_line(w.finish())
+        return 0
     }
     try {
         match opts.action {

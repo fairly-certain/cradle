@@ -530,24 +530,15 @@ priv fn cmd_boot(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str
     }
 }
 
-priv fn cmd_open(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, all_android: bool, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
-    if all_android {
-        let list = cradle_providers.discover_all_parallel(cfg, opts.no_mux)
-        if pos.len() < 1 {
-            emit_error("InvalidArgs", "usage: cradle open --all-android <url>", as_json)
-            return 2
-        }
-        let url = pos[0]
-        let sent: u64 = 0
-        let i: u64 = 0
-        while i < list.devices.len() {
-            let d = list.devices[i]
-            if d.routes.len() > 0 {
-                let t = list.targets[d.routes[0].target]
-                if t.platform == "android" && t.state == "ready" {
-                    if !check_cli_hold_before_mutation(t, opts.force, opts.dry_run, as_json) {
-                        continue
-                    }
+priv fn open_all_android_targets(list: cradle_core.ListOutput, url: str, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let sent: u64 = 0
+    let i: u64 = 0
+    while i < list.devices.len() {
+        let d = list.devices[i]
+        if d.routes.len() > 0 {
+            let t = list.targets[d.routes[0].target]
+            if t.platform == "android" && t.state == "ready" {
+                if check_cli_hold_before_mutation(t, opts.force, opts.dry_run, as_json) {
                     try {
                         let out = cradle_providers.open_deeplink(t, url, opts)?
                         emit_action(out, as_json)
@@ -558,13 +549,24 @@ priv fn cmd_open(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, a
                     }
                 }
             }
-            i += 1
         }
-        if sent == 0 {
-            emit_error("NotFound", "no ready Android targets received the deep link", as_json)
-            return 1
+        i += 1
+    }
+    if sent == 0 {
+        emit_error("NotFound", "no ready Android targets received the deep link", as_json)
+        return 1
+    }
+    0
+}
+
+priv fn cmd_open(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, all_android: bool, opts: cradle_core.ActionOptions, as_json: bool) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, cradle_providers.RenameNoClobberSys } {
+    if all_android {
+        if pos.len() < 1 {
+            emit_error("InvalidArgs", "usage: cradle open --all-android <url>", as_json)
+            return 2
         }
-        return 0
+        let list = cradle_providers.discover_all_parallel(cfg, opts.no_mux)
+        return open_all_android_targets(list, pos[0], opts, as_json)
     }
     if pos.len() < 2 {
         emit_error("InvalidArgs", "usage: cradle open <target> <url>", as_json)
@@ -2028,7 +2030,7 @@ pub fn main() -> u8 {
             return cmd_control(cfg, args.view_of(), route_filter, force, dry_run, as_json, no_mux)
         }
         if sub == "display" {
-            return cmd_display(cfg, args.view_of(), route_filter, force, as_json, no_mux)
+            return cmd_display(cfg, args.view_of(), route_filter, force, dry_run, as_json, no_mux)
         }
         if sub == "trace" {
             return cmd_trace(cfg, args.view_of(), route_filter, as_json, no_mux)
