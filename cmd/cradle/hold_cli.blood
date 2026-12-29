@@ -36,6 +36,9 @@ priv fn cmd_replay(
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
+    if !check_cli_hold_before_mutation(t, opts.force, opts.dry_run, as_json) {
+        return 1
+    }
     try {
         let (raw_json, out) = cradle_providers.replay_flow(t, opts)?
         if as_json {

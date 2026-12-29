@@ -1,0 +1,229 @@
+namespace cradle
+
+/// Fails closed with `HumanHoldActive` (or hold-store error) when a human hold is active on `t`
+/// unless `force` or `dry_run` is explicitly set.
+priv fn check_cli_hold_before_mutation(
+    t: cradle_core.Target,
+    force: bool,
+    dry_run: bool,
+    as_json: bool,
+) -> bool needs { cradle_providers.Runner, std.sys.Stdio } {
+    if force || dry_run {
+        return true
+    }
+    match cradle_providers.active_hold_for_target_checked(t) {
+        .Ok(.None) => true
+        .Ok(.Some(h)) => {
+            emit_error(
+                "HumanHoldActive",
+                "human hold active on '${t.name}' until ${h.expires_ms} (owner: ${h.owner}; pass --force only with user approval)",
+                as_json,
+            )
+            false
+        }
+        .Err(cradle_providers.ProviderError { kind, message }) => {
+            emit_error(kind.code(), message, as_json)
+            false
+        }
+    }
+}
+
+priv fn parse_cli_f64_flag(args: [str], flag: str) -> Result<(f64, bool), str> {
+    match flag_value_strict(args, flag)? {
+        .None => .Ok((0.0, false))
+        .Some(raw) => {
+            let parsed: Option<f64> = try { std.num.parse_f64(raw)? }
+            let .Some(v) = parsed else { return .Err("invalid numeric value '$raw' for $flag") }
+            if v != v { return .Err("non-finite value for $flag") }
+            .Ok((v, true))
+        }
+    }
+}
+
+priv fn parse_cli_opt_bool_flag(args: [str], flag: str) -> Result<(bool, bool), str> {
+    match flag_value_strict(args, flag)? {
+        .None => .Ok((false, false))
+        .Some("true") | .Some("1") | .Some("on") | .Some("yes") => .Ok((true, true))
+        .Some("false") | .Some("0") | .Some("off") | .Some("no") => .Ok((false, true))
+        .Some(other) => .Err("invalid boolean '$other' for $flag (expected true or false)"),
+    }
+}
+
+priv fn cmd_control(
+    cfg: cradle_core.CradleConfig,
+    args: [str],
+    route_filter: str,
+    force: bool,
+    dry_run: bool,
+    as_json: bool,
+    no_mux: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let skip: Vec<str> = [
+        "--peer", "--route", "--mode", "--scale", "--op", "--package", "--permission",
+        "--text", "--tag", "--enabled", "--level", "--ac", "--usb",
+        "--latitude", "--lat", "--longitude", "--lon", "--altitude", "--alt", "--profile",
+    ]
+    let pos = positional_args(args, skip.view_of())
+    if pos.len() < 2 {
+        emit_error("InvalidArgs", "usage: cradle control <target> <list|theme|font_scale|permission|clipboard|locale|stay_awake|battery|gps|network> [flags] [--force] [--dry-run] [--no-mux] [--json]", as_json)
+        return 2
+    }
+    let action = cradle_core.normalize_control_action(pos[1])
+    let mode = match flag_value_strict(args, "--mode") { .Ok(.Some(v)) => v, .Ok(.None) => "", .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (scale, has_scale) = match parse_cli_f64_flag(args, "--scale") { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let op = match flag_value_strict(args, "--op") { .Ok(.Some(v)) => v, .Ok(.None) => "", .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let package_name = match flag_value_strict(args, "--package") { .Ok(.Some(v)) => v, .Ok(.None) => "", .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let permission = match flag_value_strict(args, "--permission") { .Ok(.Some(v)) => v, .Ok(.None) => "", .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (has_text, text) = match flag_value_strict(args, "--text") { .Ok(.Some(v)) => (true, v), .Ok(.None) => (false, ""), .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let tag = match flag_value_strict(args, "--tag") { .Ok(.Some(v)) => v, .Ok(.None) => "", .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (enabled, has_enabled) = match parse_cli_opt_bool_flag(args, "--enabled") { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (level, has_level) = match parse_u32_flag(args, "--level", 0u32, 0u64, 100u64) { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (ac, has_ac) = match parse_cli_opt_bool_flag(args, "--ac") { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (usb, has_usb) = match parse_cli_opt_bool_flag(args, "--usb") { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (lat1, has_lat1) = match parse_cli_f64_flag(args, "--latitude") { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (lat2, has_lat2) = match parse_cli_f64_flag(args, "--lat") { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (lon1, has_lon1) = match parse_cli_f64_flag(args, "--longitude") { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (lon2, has_lon2) = match parse_cli_f64_flag(args, "--lon") { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (alt1, has_alt1) = match parse_cli_f64_flag(args, "--altitude") { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (alt2, has_alt2) = match parse_cli_f64_flag(args, "--alt") { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let profile = match flag_value_strict(args, "--profile") { .Ok(.Some(v)) => v, .Ok(.None) => "", .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let opts = cradle_core.DeviceControlOptions {
+        action, mode, has_scale, scale, op, package_name, permission,
+        has_text, text, tag, has_enabled, enabled, has_level, level,
+        has_ac, ac, has_usb, usb, reset: has_flag(args, "--reset"),
+        has_latitude: has_lat1 || has_lat2, latitude: if has_lat1 { lat1 } else { lat2 },
+        has_longitude: has_lon1 || has_lon2, longitude: if has_lon1 { lon1 } else { lon2 },
+        has_altitude: has_alt1 || has_alt2, altitude: if has_alt1 { alt1 } else { alt2 },
+        profile, dry_run, force, no_mux,
+    }
+    if cradle_core.validate_device_control_options(opts) is .Err(m) {
+        emit_error("InvalidArgs", m, as_json)
+        return 2
+    }
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter, no_mux)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    if !cradle_core.is_readonly_device_control(opts) && !check_cli_hold_before_mutation(t, force, dry_run, as_json) {
+        return 1
+    }
+    try {
+        let (json, ok, _disp) = cradle_providers.device_control(t, opts)?
+        write_line(json)
+        if ok { 0 } else { 1 }
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_display(
+    cfg: cradle_core.CradleConfig,
+    args: [str],
+    route_filter: str,
+    force: bool,
+    as_json: bool,
+    no_mux: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio } {
+    let skip: Vec<str> = ["--peer", "--route", "--width", "--height", "--dpi", "--ttl-ms", "--lease-id", "--display-id", "--owner"]
+    let pos = positional_args(args, skip.view_of())
+    if pos.len() < 2 {
+        emit_error("InvalidArgs", "usage: cradle display <target> <create|list|destroy> [--width W] [--height H] [--dpi D] [--ttl-ms MS] [--lease-id ID | --display-id N] [--owner S] [--force] [--no-mux] [--json]", as_json)
+        return 2
+    }
+    let action = pos[1].clone()
+    let (width, _) = match parse_u32_flag(args, "--width", cradle_core.VDISPLAY_DEFAULT_WIDTH, cradle_core.VDISPLAY_MIN_DIM.to_u64(), cradle_core.VDISPLAY_MAX_DIM.to_u64()) { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (height, _) = match parse_u32_flag(args, "--height", cradle_core.VDISPLAY_DEFAULT_HEIGHT, cradle_core.VDISPLAY_MIN_DIM.to_u64(), cradle_core.VDISPLAY_MAX_DIM.to_u64()) { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (dpi, _) = match parse_u32_flag(args, "--dpi", cradle_core.VDISPLAY_DEFAULT_DPI, cradle_core.VDISPLAY_MIN_DPI.to_u64(), cradle_core.VDISPLAY_MAX_DPI.to_u64()) { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let ttl_ms: u64 = match flag_value_strict(args, "--ttl-ms") {
+        .Ok(.None) => 0u64
+        .Ok(.Some(raw)) => {
+            let parsed: Option<u64> = try { std.num.parse_u64(raw)? }
+            let .Some(v) = parsed else { emit_error("InvalidArgs", "invalid --ttl-ms '$raw'", as_json); return 2 }
+            v
+        }
+        .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 }
+    }
+    let lease_id = match flag_value_strict(args, "--lease-id") { .Ok(.Some(v)) => v, .Ok(.None) => "", .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (display_id, _) = match parse_u32_flag(args, "--display-id", 0u32, 0u64, std.i32.MAX.to_u64()) { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let owner = match flag_value_strict(args, "--owner") { .Ok(.Some(v)) => v, .Ok(.None) => "cradle-cli-${cradle_providers.Runner.current_pid()}", .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let opts = cradle_core.VirtualDisplayOptions { action, width, height, dpi, ttl_ms, lease_id, display_id, owner, force, no_mux }
+    if cradle_core.validate_virtual_display_options(opts) is .Err(m) {
+        emit_error("InvalidArgs", m, as_json)
+        return 2
+    }
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter, no_mux)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    if opts.action != "list" && !check_cli_hold_before_mutation(t, force, false, as_json) {
+        return 1
+    }
+    try {
+        match opts.action {
+            "list" => write_line(cradle_providers.virtual_display_list(t, no_mux)?),
+            "create" => {
+                let (json, _lease) = cradle_providers.virtual_display_create(t, opts.owner, opts.width, opts.height, opts.dpi, opts.ttl_ms, no_mux)?
+                write_line(json)
+            }
+            _ => {
+                let lid = match cradle_providers.resolve_display_lease_id(t, opts.lease_id, opts.display_id, no_mux) {
+                    .Ok(v) => v
+                    .Err(m) => { emit_error("NotFound", m, as_json); return 1 }
+                }
+                write_line(cradle_providers.virtual_display_destroy(t, cradle_providers.V5DisplayDestroyOptions { lease_id: lid, owner: opts.owner, force, no_mux })?)
+            }
+        }
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}
+
+priv fn cmd_trace(
+    cfg: cradle_core.CradleConfig,
+    args: [str],
+    route_filter: str,
+    as_json: bool,
+    no_mux: bool,
+) -> u8 needs { cradle_providers.Runner, std.sys.Stdio, std.sys.FsSys } {
+    let skip: Vec<str> = ["--peer", "--route", "--preset", "--duration-ms", "--buffer-kb", "--out"]
+    let pos = positional_args(args, skip.view_of())
+    if pos.len() < 1 {
+        emit_error("InvalidArgs", "usage: cradle trace <target> --out PATH [--preset ui|full] [--duration-ms MS] [--buffer-kb KB] [--route R] [--peer HOST] [--no-mux] [--json]", as_json)
+        return 2
+    }
+    let preset = match flag_value_strict(args, "--preset") { .Ok(.Some(v)) => v, .Ok(.None) => "ui", .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (dur_u32, _) = match parse_u32_flag(args, "--duration-ms", cradle_core.TRACE_DEFAULT_DURATION_MS.to_u32(), cradle_core.TRACE_MIN_DURATION_MS, cradle_core.TRACE_MAX_DURATION_MS) { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let (buf_u32, _) = match parse_u32_flag(args, "--buffer-kb", cradle_core.TRACE_DEFAULT_BUFFER_KB.to_u32(), cradle_core.TRACE_MIN_BUFFER_KB, cradle_core.TRACE_MAX_BUFFER_KB) { .Ok(p) => p, .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 } }
+    let out_raw = match flag_value_strict(args, "--out") {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => { emit_error("InvalidArgs", "missing required flag --out PATH", as_json); return 2 }
+        .Err(m) => { emit_error("InvalidArgs", m, as_json); return 2 }
+    }
+    let abs_out = if out_raw.starts_with("/") {
+        out_raw
+    } else {
+        match try std.sys.cwd() {
+            .Ok(cwd) => std.path.join(cwd, out_raw)
+            .Err(_) => { emit_error("InvalidArgs", "could not resolve relative --out path", as_json); return 2 }
+        }
+    }
+    let opts = cradle_core.TraceCaptureOptions { preset, duration_ms: dur_u32.to_u64(), buffer_kb: buf_u32.to_u64(), out_path: abs_out.clone(), no_mux }
+    if cradle_core.validate_trace_capture_options(opts) is .Err(m) {
+        emit_error("InvalidArgs", m, as_json)
+        return 2
+    }
+    let t = match try { cradle_providers.resolve_target_local_first(cfg, pos[0], route_filter, no_mux)? } {
+        .Ok { value } => value
+        .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
+    }
+    try {
+        write_line(cradle_providers.capture_trace(t, opts, abs_out)?)
+        0
+    } catch {
+        cradle_core.TargetError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+        cradle_providers.ProviderError { kind, message } => { emit_error(kind.code(), message, as_json); 1 }
+    }
+}

@@ -1,0 +1,104 @@
+namespace cradle
+
+priv struct FakeCliHoldState {
+    pub files: Map<str, str> = Map.new<str, str>()
+    pub tap_calls: u64 = 0u64
+}
+
+priv layer FakeCliHoldRunner(st: view std.sync.Shared<std.sync.Mutex<FakeCliHoldState>>): cradle_providers.Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> cradle_providers.CmdResult {
+        if program == "adb" && args.len() >= 2u64 && args[0] == "devices" {
+            return cradle_providers.CmdResult {
+                exit_code: 0,
+                stdout: "List of devices attached\nSERCLIHOLD device usb:1-1 model:Pixel_7 device:panther transport_id:1\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "adb" && args.len() >= 4u64 && args[2] == "shell" && args[3] == "input" {
+            std.sync.Shared.with_mutex(st, |mut s| { s.tap_calls += 1u64 })
+            return cradle_providers.CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+        }
+        cradle_providers.CmdResult { exit_code: 127, stdout: "", stderr: "missing", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_p: str, move _a: Vec<str>) -> u32 fails { cradle_providers.ProviderError } { 0u32 }
+    fn run_inherit(_p: str, move _a: Vec<str>) -> i32 fails { cradle_providers.ProviderError } { 0 }
+    fn run_to_file(_p: str, move _a: Vec<str>, _o: str, _t: u64) -> cradle_providers.CmdResult {
+        cradle_providers.CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/clihold/xdg") }
+        .None
+    }
+    fn file_exists(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
+    fn read_file(path: str) -> Option<str> { std.sync.Shared.with_mutex(st, |s| s.files.lookup(path)) }
+    fn list_dir(_p: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_p: str) -> bool { true }
+    fn write_file(path: str, content: str) fails { cradle_providers.ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(path.clone(), content.clone()) })
+    }
+    fn write_file_bytes(_p: str, move _d: Vec<u8>) fails { cradle_providers.ProviderError } { () }
+    fn write_private_file_no_clobber(path: str, content: str) fails { cradle_providers.ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(path.clone(), content.clone()) })
+    }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0x11u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn wall_ms() -> u64 { 1_700_000_000_000u64 }
+    fn lstat_exists(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
+    fn lstat_is_regular(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
+    fn canonicalize_dir(path: str) -> Option<str> { .Some(path.clone()) }
+    fn move_file_no_clobber(src: str, dest: str) fails { cradle_providers.ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { if s.files.remove(src) is .Some(v) { s.files.insert(dest.clone(), v) } })
+    }
+    fn rename_file_replace(src: str, dest: str) fails { cradle_providers.ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { if s.files.remove(src) is .Some(v) { s.files.insert(dest.clone(), v) } })
+    }
+    fn remove_file_quiet(path: str) { std.sync.Shared.with_mutex(st, |mut s| { let _ = s.files.remove(path) }) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { false }
+    fn current_pid() -> u32 { 3001u32 }
+    fn unix_roundtrip(_s: str, _p: str, _t: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_s: str, _p: str, _t: u64, _m: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_s: str, _p: str, _t: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_s: str, _p: str, _d: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn adb_tcp_query(_h: str, _p: u16, _c: str, _t: u64) -> Option<str> { .None }
+    fn list_avd_inis(_d: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_p: str) -> Option<str> { .None }
+    fn write_private_cache(_p: str, _c: str) -> bool { false }
+}
+
+test "cradle tap --json fails with HumanHoldActive during hold and succeeds after handback" {
+    let st = std.sync.Shared.new_mutex(FakeCliHoldState {})
+    defer std.sync.Shared.release_mutex(move st)
+    let cfg = cradle_core.default_config()
+
+    provide { FakeCliHoldRunner(st) } {
+        let take_argv: Vec<str> = ["takeover", "SERCLIHOLD", "--ttl-sec", "600", "--json"]
+        provide { std.sys.Stdio.Capture } {
+            let rc = cmd_takeover(cfg, take_argv.view_of(), "", true, true)
+            assert rc == 0u8
+        }
+
+        let tap_pos: Vec<str> = ["SERCLIHOLD", "100", "200"]
+        provide { std.sys.Stdio.Capture } {
+            let rc = cmd_tap(cfg, tap_pos.view_of(), "", cradle_core.ActionOptions { no_mux: true }, true)
+            assert rc == 1u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"error_kind\":\"HumanHoldActive\"")
+        }
+        assert std.sync.Shared.with_mutex(st, |s| s.tap_calls) == 0u64
+
+        let hb_argv: Vec<str> = ["handback", "SERCLIHOLD", "--json"]
+        provide { std.sys.Stdio.Capture } {
+            let rc = cmd_handback(cfg, hb_argv.view_of(), "", true, true)
+            assert rc == 0u8
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let rc = cmd_tap(cfg, tap_pos.view_of(), "", cradle_core.ActionOptions { no_mux: true }, true)
+            assert rc == 0u8
+        }
+        assert std.sync.Shared.with_mutex(st, |s| s.tap_calls) == 1u64
+    }
+}

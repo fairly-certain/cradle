@@ -193,6 +193,12 @@ USAGE:
   cradle handback <device> [--route R] [--peer HOST] [--json]
                                               Release human hold and bump session generation
   cradle holds [--json]                       List active human holds
+  cradle control <target> <action> [flags] [--force] [--dry-run] [--no-mux] [--json]
+                                              Read or set device environment controls (list, theme, font_scale, permission, clipboard, locale, stay_awake, battery, gps, network)
+  cradle display <target> <create|list|destroy> [--width W] [--height H] [--dpi D] [--ttl-ms MS] [--lease-id ID | --display-id N] [--owner S] [--force] [--no-mux] [--json]
+                                              Manage off-screen virtual display leases via hydraulics-mux
+  cradle trace <target> --out PATH [--preset ui|full] [--duration-ms MS] [--buffer-kb KB] [--route R] [--peer HOST] [--no-mux] [--json]
+                                              Capture a bounded Perfetto trace slice
   cradle replay <target> (--file PATH | --flow JSON) [--capture-on-error] [--bundle-on-error DIR] [--no-fallback-coords] [--timeout-ms N] [--route R] [--peer HOST] [--force] [--dry-run] [--no-mux] [--json]
                                               Replay a version 1 semantic flow (1..64 steps) via hydraulics daemon
   cradle fleet <op> [--targets T1,T2 | --all] [--peer HOST ...] [--concurrency N] [--file PATH | --flow JSON] [--package PKG] [--lines N] [--level L] [--buffer B] [--compact] [--out-dir DIR] [--capture-on-error] [--no-fallback-coords] [--timeout-ms N] [--preflight] [--force] [--dry-run] [--no-mux] [--json]
@@ -539,6 +545,9 @@ priv fn cmd_open(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, a
             if d.routes.len() > 0 {
                 let t = list.targets[d.routes[0].target]
                 if t.platform == "android" && t.state == "ready" {
+                    if !check_cli_hold_before_mutation(t, opts.force, opts.dry_run, as_json) {
+                        continue
+                    }
                     try {
                         let out = cradle_providers.open_deeplink(t, url, opts)?
                         emit_action(out, as_json)
@@ -565,6 +574,7 @@ priv fn cmd_open(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, a
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
+    if !check_cli_hold_before_mutation(t, opts.force, opts.dry_run, as_json) { return 1 }
     try {
         let out = cradle_providers.open_deeplink(t, pos[1], opts)?
         emit_action(out, as_json)
@@ -652,6 +662,7 @@ priv fn cmd_debug(cfg: cradle_core.CradleConfig, target_q: str, route_filter: st
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
+    if !check_cli_hold_before_mutation(t, opts.force, opts.dry_run, as_json) { return 1 }
     try {
         let out = cradle_providers.send_debug_menu(t, opts)?
         emit_action(out, as_json)
@@ -1027,6 +1038,7 @@ priv fn run_mcp_stdio_loop_parallel(
         notif_wake.close()
         std.tasks.Task.join_ok(move notif_writer_job)
     }
+    cradle_providers.cleanup_mcp_owned_displays(guard_reg, srv)
     exit_code
 }
 
@@ -1144,6 +1156,7 @@ priv fn cmd_act(cfg: cradle_core.CradleConfig, target_q: str, route_filter: str,
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
+    if !check_cli_hold_before_mutation(t, act_opts.force, act_opts.dry_run, as_json) { return 1 }
     try {
         let (raw_json, out) = cradle_providers.semantic_act(t, act_opts)?
         if as_json {
@@ -1178,6 +1191,7 @@ priv fn cmd_batch(cfg: cradle_core.CradleConfig, target_q: str, route_filter: st
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
+    if !check_cli_hold_before_mutation(t, batch_opts.force, batch_opts.dry_run, as_json) { return 1 }
     try {
         let (raw_json, out) = cradle_providers.run_batch(t, batch_opts)?
         if as_json {
@@ -1205,6 +1219,7 @@ priv fn cmd_tap(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, op
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
+    if !check_cli_hold_before_mutation(t, opts.force, opts.dry_run, as_json) { return 1 }
     try {
         let out = cradle_providers.input_tap(t, x, y, opts)?
         emit_action(out, as_json)
@@ -1254,6 +1269,7 @@ priv fn cmd_swipe(cfg: cradle_core.CradleConfig, pos: [str], route_filter: str, 
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
+    if !check_cli_hold_before_mutation(t, opts.force, opts.dry_run, as_json) { return 1 }
     try {
         let out = cradle_providers.input_swipe(t, x1, y1, x2, y2, duration_ms, opts)?
         emit_action(out, as_json)
@@ -1269,6 +1285,7 @@ priv fn cmd_type(cfg: cradle_core.CradleConfig, target_q: str, text: str, route_
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
+    if !check_cli_hold_before_mutation(t, opts.force, opts.dry_run, as_json) { return 1 }
     try {
         let out = cradle_providers.input_text(t, text, opts)?
         emit_action(out, as_json)
@@ -1284,6 +1301,7 @@ priv fn cmd_key(cfg: cradle_core.CradleConfig, target_q: str, key_spec: str, rou
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
+    if !check_cli_hold_before_mutation(t, opts.force, opts.dry_run, as_json) { return 1 }
     try {
         let out = cradle_providers.input_key(t, key_spec, opts)?
         emit_action(out, as_json)
@@ -1299,6 +1317,7 @@ priv fn cmd_launch(cfg: cradle_core.CradleConfig, target_q: str, package_name: s
         .Ok { value } => value
         .Err { error } => { emit_error(error.kind.code(), error.message, as_json); return 1 }
     }
+    if !check_cli_hold_before_mutation(t, opts.force, opts.dry_run, as_json) { return 1 }
     try {
         let out = cradle_providers.launch_app(t, package_name, force_stop, opts)?
         emit_action(out, as_json)
@@ -2004,6 +2023,15 @@ pub fn main() -> u8 {
         }
         if sub == "holds" {
             return cmd_holds(as_json)
+        }
+        if sub == "control" {
+            return cmd_control(cfg, args.view_of(), route_filter, force, dry_run, as_json, no_mux)
+        }
+        if sub == "display" {
+            return cmd_display(cfg, args.view_of(), route_filter, force, as_json, no_mux)
+        }
+        if sub == "trace" {
+            return cmd_trace(cfg, args.view_of(), route_filter, as_json, no_mux)
         }
         if sub == "replay" {
             let rp_skip: Vec<str> = ["--peer", "--route", "--file", "--flow", "--bundle-on-error", "--timeout-ms"]
