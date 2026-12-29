@@ -19,6 +19,7 @@ pub struct McpGuardTargetState {
 pub struct McpGuardRegistry {
     pub targets: Vec<McpGuardTargetState> = []
     pub locks: Vec<McpTargetLock> = []
+    pub next_session: u64 = 0u64
 }
 
 pub fn new_guard_registry() -> McpGuardRegistry {
@@ -66,7 +67,8 @@ pub fn sync_target_session_checked(
             .Some(idx) => {
                 let cur = reg.targets[idx].clone()
                 if cur.identity != identity || release_gen > cur.last_release_gen {
-                    cur.session = cur.session.saturating_add(1u64)
+                    reg.next_session = reg.next_session.saturating_add(1u64)
+                    cur.session = reg.next_session
                     cur.identity = identity
                     cur.last_release_gen = release_gen
                     cur.last_tag = ""
@@ -75,13 +77,15 @@ pub fn sync_target_session_checked(
                 reg.targets[idx].session
             }
             .None => {
+                reg.next_session = reg.next_session.saturating_add(1u64)
+                let assigned = reg.next_session
                 reg.targets.push(McpGuardTargetState {
                     key,
-                    session: 1u64,
+                    session: assigned,
                     identity,
                     last_release_gen: release_gen,
                 })
-                1u64
+                assigned
             }
         }
     })
@@ -265,7 +269,7 @@ priv fn read_ui_snapshot_for_guard(
     no_mux: bool,
 ) -> Result<str, str> needs { Runner } {
     let ui_res: Result<(str, str), str> = try {
-        .Ok(dump_ui_tree_options(t, cradle_core.UiOptions { compact: true, no_mux })?)
+        .Ok(dump_ui_tree_peek(t, no_mux)?)
     } catch {
         cradle_core.TargetError { message, .. } => .Err(message)
         ProviderError { message, .. } => .Err(message)
@@ -348,6 +352,8 @@ priv fn check_mutation_preconditions(
         }
         pre_tag = fresh_tag
         pre_ui = snap
+        // Re-check hold and session immediately after the UI read so a concurrent human takeover blocks dispatch.
+        recheck_hold_and_session(id, t, boot_id, session, guard_reg)?
     }
     .Ok((session, pre_tag, pre_ui))
 }
@@ -432,7 +438,7 @@ pub fn handle_mcp_message_guarded(
                 .ActAndObserve { target, route, peer, options } => {
                     return .Some(run_act_and_observe_standalone(id, target, route, peer, options, srv, guard_reg))
                 }
-                .FleetRun { op, targets, select_all, flow_file, flow_json, force, preflight, sessions, .. } => {
+                .FleetRun { op, targets, select_all, flow_file, flow_json, force, dry_run, preflight, sessions, .. } => {
                     let sel_res: Result<Vec<cradle_core.Target>, str> = try {
                         .Ok(resolve_fleet_targets_with_options(srv.config, targets.view_of(), FleetResolveOptions { select_all, no_mux })?)
                     } catch {
@@ -443,7 +449,7 @@ pub fn handle_mcp_message_guarded(
                         .Err(e) => return .Some(e),
                     }
                     if preflight {
-                        if validate_fleet_replay_preflight(op, flow_file, flow_json, srv) is .Err((kind, msg)) {
+                        if validate_fleet_replay_preflight(op, flow_file, flow_json, dry_run, force, srv) is .Err((kind, msg)) {
                             return .Some(cradle_core.format_mcp_tool_error(id, kind, msg))
                         }
                         if validate_fleet_caps_for_preflight(selected.view_of(), op, force) is .Err((kind, msg)) {
@@ -546,7 +552,7 @@ pub fn handle_mcp_message_parallel_guarded(
             if !srv.managed_session_socket.is_empty() {
                 return handle_mcp_message_parallel_with_subscriptions(raw_json, srv, sub_reg, wake_ch)
             }
-            let .FleetRun { op, targets, select_all, flow_file, flow_json, force, preflight, sessions, .. } = call else {
+            let .FleetRun { op, targets, select_all, flow_file, flow_json, force, dry_run, preflight, sessions, .. } = call else {
                 return handle_mcp_message_guarded(raw_json, srv, guard_reg)
             }
             let no_mux = !srv.auto_mux
@@ -560,7 +566,7 @@ pub fn handle_mcp_message_parallel_guarded(
                 .Err(e) => return .Some(e),
             }
             if preflight {
-                if validate_fleet_replay_preflight(op, flow_file, flow_json, srv) is .Err((kind, msg)) {
+                if validate_fleet_replay_preflight(op, flow_file, flow_json, dry_run, force, srv) is .Err((kind, msg)) {
                     return .Some(cradle_core.format_mcp_tool_error(id, kind, msg))
                 }
                 if validate_fleet_caps_for_preflight(selected.view_of(), op, force) is .Err((kind, msg)) {

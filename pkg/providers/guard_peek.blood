@@ -1,0 +1,62 @@
+namespace cradle_providers
+
+/// Builds the Hydraulics v5 `HYD1_RPC_UI_TREE` (11) peek body (`peek: true`, `compact: true`)
+/// so guard verification reads do not advance Android's `SnapshotCache`.
+pub fn build_mux_ui_tree_peek_body() -> str {
+    let w = std.json.Writer.with_capacity(160u64)
+    w.begin_object()
+    w.field_u64("display_id", 0u64)
+    w.field_u64("max_depth", cradle_core.MUX_DEFAULT_UI_MAX_DEPTH.to_u64())
+    w.field_u64("max_nodes", cradle_core.MUX_DEFAULT_UI_MAX_NODES.to_u64())
+    w.field_bool("include_invisible", false)
+    w.field_bool("compact", true)
+    w.field_bool("peek", true)
+    w.end_object()
+    w.finish()
+}
+
+/// Reads the live compact UI tree for guard checks using `peek: true` over Hydraulics v5 mux.
+/// Falls back to `dump_ui_tree_options(compact: true)` when mux is unavailable or disabled.
+pub fn dump_ui_tree_peek(
+    t: cradle_core.Target,
+    no_mux: bool,
+) -> (str, str) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    cradle_core.check_capability(t, "ui")?
+    if !is_android_target(t) {
+        fail cradle_core.TargetError {
+            kind: .Unsupported,
+            message: "ui --compact/--diff is only supported on Android targets via hydraulics",
+        }
+    }
+    let ui_body = build_mux_ui_tree_peek_body()
+    match call_hydraulics_mux_rpc(t, cradle_core.HYD1_RPC_UI_TREE, ui_body, 5_000u64, 10_000u64, no_mux) {
+        .Ok { payload, .. } => {
+            let json = match cradle_core.validate_mux_json_object_payload(payload.view_of()) {
+                .Ok(s) => s
+                .Err(msg) => fail err_command_failed("hydraulics", 1, msg)
+            }
+            let ok_check: Option<bool> = try {
+                let c = std.json.Cursor.new(json)
+                match c.get_field("ok")? {
+                    .Some(fc) => if fc.kind()? == .Bool { fc.as_bool()? } else { false }
+                    .None => true
+                }
+            }
+            if ok_check != .Some(true) {
+                let msg = match cradle_core.parse_hydraulics_structured_rpc_reply(json) {
+                    .Some(reply) => err_message_from_reply(reply, "hydraulics ui peek returned ok=false")
+                    .None => "unreadable or ambiguous hydraulics ui peek JSON reply"
+                }
+                fail err_command_failed("hydraulics", 1, msg)
+            }
+            if cradle_core.ui_json_is_compact(json) {
+                return (json, "hydraulics-daemon")
+            }
+        }
+        .FallbackToSubprocess => ()
+        .FallbackToAdb { message, .. } => fail err_command_failed("hydraulics", 1, message)
+        .PreDispatchErr { code, message } => fail mux_pre_dispatch_to_provider_error(code, message)
+        .PostDispatchErr { timed_out, message, .. } => fail mux_outcome_to_provider_error(timed_out, message)
+    }
+    dump_ui_tree_options(t, cradle_core.UiOptions { compact: true, no_mux })?
+}

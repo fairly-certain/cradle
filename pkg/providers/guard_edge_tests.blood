@@ -1,0 +1,202 @@
+namespace cradle_providers
+
+@tag("uncached")
+test "guard edge 1: real OS flock acquire and release succeed on a temp lockfile" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } {
+        provide { std.sys.Env.Snapshot, Runner.Live } {
+            let pid = Runner.current_pid()
+            let ns = Runner.now_ns()
+            let lock_path = "/tmp/cradle-flock-test-$pid-$ns.lock"
+            defer Runner.remove_file_quiet(lock_path)
+            let h = Runner.acquire_file_lock(lock_path)
+            assert h > 0u64
+            Runner.release_file_lock(h)
+        }
+    }
+}
+
+test "guard edge 2: existing 0-byte and whitespace-only holds.json fail closed without overwriting" {
+    let st = std.sync.Shared.new_mutex(FakeGuardState {})
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+    let srv = guard_test_srv()
+    let t = guard_test_target("SERGUARD01", "pixel-9")
+    let holds_path = "/guard/xdg/cradle/holds.json"
+
+    provide { FakeGuardRunner(st) } {
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(holds_path.clone(), "") })
+        assert list_active_holds_checked().is_err()
+        assert take_over_target(t, "cli", 0u32, 600u64, "empty").is_err()
+        let blocked = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tap","arguments":{"target":"SERGUARD01","x":10,"y":20}}}"#, srv, reg)
+        assert blocked is .Some(be) && be.contains("\"isError\":true") && be.contains("empty or whitespace-only")
+        assert std.sync.Shared.with_mutex(st, |s| s.files.lookup(holds_path)) == .Some("")
+
+        let ws = "  \n\t "
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(holds_path.clone(), ws.clone()) })
+        assert list_active_holds_checked().is_err()
+        assert hand_back_target(t).is_err()
+        assert std.sync.Shared.with_mutex(st, |s| s.files.lookup(holds_path)) == .Some(ws)
+    }
+}
+
+test "guard edge 3: standalone hold enforces across managed sw-managed view and vice versa" {
+    let st = std.sync.Shared.new_mutex(FakeGuardState {})
+    defer std.sync.Shared.release_mutex(move st)
+    let standalone = guard_test_target("SHARED01", "pixel-9")
+    let managed = cradle_core.Target {
+        name: "shared-managed",
+        serial: "SHARED01",
+        platform: "android",
+        location: "sw-managed",
+        transport: "sw-bridge",
+        state: "ready",
+        owner: "idle",
+        model: "Pixel 9",
+        peer: "sw-managed",
+        hardware_id: "dev-shared-01",
+        capabilities: ["tap"],
+        limitations: [],
+    }
+
+    provide { FakeGuardRunner(st) } {
+        assert take_over_target(standalone, "cli", 0u32, 600u64, "standalone hold").is_ok()
+        assert active_hold_for_target_checked(managed)? is .Some(h) && h.serial == "SHARED01"
+        assert hand_back_target(managed) is .Ok((true, 2u64))
+        assert active_hold_for_target_checked(standalone)? is .None
+        assert hold_release_gen_for_target_checked(standalone)? == 2u64
+        assert hold_release_gen_for_target_checked(managed)? == 2u64
+    }
+}
+
+test "guard edge 4: takeover landing during pre-action UI read blocks guarded tap, act_and_observe, and fleet replay worker" {
+    let st = std.sync.Shared.new_mutex(FakeGuardState { takeover_on_ui_read: true })
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+    let srv = guard_test_srv()
+
+    provide { FakeGuardRunner(st) } {
+        let ui1 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ui_tree","arguments":{"target":"SERGUARD01","compact":true}}}"#, srv, reg)
+        let .Some(ui1_raw) = ui1 else { assert false; return () }
+        let .Some(ui1_inner) = extract_mcp_result_text(ui1_raw) else { assert false; return () }
+        let tag1 = std.json.Cursor.new(ui1_inner).field("tag")?.as_str()?
+
+        // Guarded tap with if_tag re-checks holds after UI read and blocks dispatch.
+        let r_tap = handle_mcp_message_guarded("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"SERGUARD01\",\"x\":10,\"y\":20,\"session\":1,\"if_tag\":\"$tag1\"}}}", srv, reg)
+        assert r_tap is .Some(te) && te.contains("\"isError\":true") && te.contains("HumanHoldActive")
+        assert std.sync.Shared.with_mutex(st, |s| s.mutate_calls) == 0u64
+
+        // Clear hold, arm takeover during act_and_observe's pre-action UI read -> blocked before dispatch.
+        let t1 = guard_test_target("SERGUARD01", "pixel-9")
+        assert hand_back_target(t1) is .Ok((true, 2u64))
+        std.sync.Shared.with_mutex(st, |mut s| { s.takeover_on_ui_read = true })
+        let r_ao = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"SERGUARD01","action":"tap","text":"Sign in"}}}"#, srv, reg)
+        assert r_ao is .Some(ae) && ae.contains("\"isError\":true") && ae.contains("HumanHoldActive")
+        assert std.sync.Shared.with_mutex(st, |s| s.mutate_calls) == 0u64
+
+        // Mutating fleet replay worker re-checks hold right before running replay_flow.
+        let blocked_rp: Result<(str, cradle_core.ActionOutput), (str, str)> = try {
+            .Ok(replay_flow_with_hold_check(
+                t1,
+                cradle_core.ReplayOptions {
+                    flow_json: r#"{"version":1,"steps":[{"op":"tap","selector":{"text":"Sign in"}}]}"#,
+                    force: true,
+                    no_mux: true,
+                },
+                true,
+            )?)
+        } catch {
+            cradle_core.TargetError { kind, message } => .Err((kind.code(), message))
+            ProviderError { kind, message } => .Err((kind.code(), message)),
+        }
+        assert blocked_rp is .Err(("BusyOwner", _))
+        assert std.sync.Shared.with_mutex(st, |s| s.mutate_calls) == 0u64
+    }
+}
+
+test "guard edge 5 & 6: peek body sets peek:true without altering user body, and sessions are globally monotonic" {
+    let peek = build_mux_ui_tree_peek_body()
+    assert peek.contains("\"peek\":true") && peek.contains("\"compact\":true")
+    assert !cradle_core.build_mux_ui_tree_body(true).contains("\"peek\"")
+
+    let st = std.sync.Shared.new_mutex(FakeGuardState {})
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+
+    provide { FakeGuardRunner(st) } {
+        let t1 = guard_test_target("SERGUARD01", "pixel-9")
+        let t2 = guard_test_target("SERGUARD02", "pixel-8")
+        let s1 = sync_target_session_checked(reg, t1, "")?
+        let s2 = sync_target_session_checked(reg, t2, "")?
+        assert s1 == 1u64
+        assert s2 == 2u64
+        assert hand_back_target(t1) is .Ok((false, 1u64))
+        let s1_after = sync_target_session_checked(reg, t1, "")?
+        assert s1_after == 3u64
+    }
+}
+
+test "guard edge 7: TTL expiry and dead-PID pruning bump release_gens and persist atomically" {
+    let st = std.sync.Shared.new_mutex(FakeGuardState { alive_pid: 4242u32, wall_ms: 1_700_000_000_000u64 })
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+
+    provide { FakeGuardRunner(st) } {
+        let t1 = guard_test_target("SERGUARD01", "pixel-9")
+        let s0 = sync_target_session_checked(reg, t1, "")?
+        assert s0 == 1u64
+        assert take_over_target(t1, "cli", 0u32, 60u64, "short").is_ok()
+        // Advance clock past TTL -> load prunes hold, bumps release_gen, persists, and invalidates session 1.
+        std.sync.Shared.with_mutex(st, |mut s| { s.wall_ms += 61_000u64 })
+        assert active_hold_for_target_checked(t1)? is .None
+        assert hold_release_gen_for_target_checked(t1)? == 2u64
+        let s1 = sync_target_session_checked(reg, t1, "")?
+        assert s1 > s0
+
+        // Dead owner PID hold -> pruned with bumped release_gen and persisted.
+        assert take_over_target(t1, "gui", 999999u32, 600u64, "crashed").is_ok()
+        assert active_hold_for_target_checked(t1)? is .None
+        assert hold_release_gen_for_target_checked(t1)? == 4u64
+        let s2 = sync_target_session_checked(reg, t1, "")?
+        assert s2 > s1
+    }
+}
+
+test "guard edge 8, 9 & 10: ok dispatched:false preserved, all fleet session aliases checked, preflight enforces force/allow-control" {
+    let st = std.sync.Shared.new_mutex(FakeGuardState {
+        act_reply_override: r#"{"ok":true,"dispatched":false}"#,
+    })
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+    let srv = guard_test_srv()
+    let srv_ro = McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control: false,
+        auto_mux: false,
+        shot_dir: "/guard/xdg/cradle/shots",
+    }
+
+    provide { FakeGuardRunner(st) } {
+        // 8: Explicit dispatched:false on ok:true reply is preserved.
+        let r8 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"SERGUARD01","action":"tap","text":"Sign in","expect":{"text":"Welcome"}}}}"#, srv, reg)
+        let .Some(e8) = r8 else { assert false; return () }
+        let .Some(t8) = extract_mcp_result_text(e8) else { assert false; return () }
+        assert e8.contains("\"isError\":false") && t8.contains("\"dispatched\":false")
+
+        // 9: Conflicting distinct alias keys matching the same target (serial + canonical hold key) fail closed.
+        let r9b = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"device-info","targets":["SERGUARD01"],"preflight":true,"sessions":{"SERGUARD01":1,"local:SERGUARD01":99}}}}"#, srv, reg)
+        assert r9b is .Some(e9b) && e9b.contains("\"isError\":true") && e9b.contains("SessionChanged")
+
+        // 10: Mutating replay preflight rejects missing force and missing allow_control.
+        let no_force = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"replay","targets":["SERGUARD01"],"preflight":true,"flow_json":"{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Sign in\"}}]}"}}}"#, srv, reg)
+        assert no_force is .Some(enf) && enf.contains("\"isError\":true") && enf.contains("ControlDisabled")
+        let no_ctrl = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"replay","targets":["SERGUARD01"],"preflight":true,"force":true,"flow_json":"{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Sign in\"}}]}"}}}"#, srv_ro, reg)
+        assert no_ctrl is .Some(enc) && enc.contains("\"isError\":true") && enc.contains("ControlDisabled")
+        let dry_ok = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"replay","targets":["SERGUARD01"],"preflight":true,"dry_run":true,"flow_json":"{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Sign in\"}}]}"}}}"#, srv_ro, reg)
+        assert dry_ok is .Some(edo) && edo.contains("\"isError\":false")
+    }
+}

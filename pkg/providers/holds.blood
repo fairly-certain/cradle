@@ -15,8 +15,12 @@ priv struct McpDevicesOnlyOutput {
     pub warnings: Vec<str>
 }
 
-const HOLDS_LOCK_MAX_ATTEMPTS: u32 = 100u32
-const HOLDS_LOCK_STALE_MS: u64 = 10_000u64
+priv fn is_linux_proc_stat_generic_alive(stat: str) -> bool {
+    let pos: u64 = 0u64; let found = false; let i = stat.len()
+    while i > 0u64 { i -= 1u64; if stat.byte(i) == 41u8 { pos = i; found = true; break } }
+    if !found || pos + 2u64 >= stat.len() { return false }
+    let state = stat.byte(pos + 2u64); state != 90u8 && state != 88u8
+}
 
 /// Resolves the private `holds.json` state file path via `Runner.env_var`.
 /// Precedence: `CRADLE_HOLDS_PATH` > `$XDG_RUNTIME_DIR/cradle/holds.json` > `$HOME/.cache/cradle/holds.json`.
@@ -43,24 +47,7 @@ pub fn resolve_holds_file_path() -> Option<str> needs { Runner } {
     .None
 }
 
-priv fn is_lock_file_stale(raw: str, now_ms: u64) -> bool needs { Runner } {
-    let parts = raw.trim().split(":")
-    if parts.len() != 2u64 {
-        return true
-    }
-    let pid_opt: Option<u64> = try { std.num.parse_u64(parts[0])? }
-    let ts_opt: Option<u64> = try { std.num.parse_u64(parts[1])? }
-    let .Some(pid_u64) = pid_opt else { return true }
-    let .Some(ts_ms) = ts_opt else { return true }
-    if pid_u64 > 0u64 && pid_u64 <= std.i32.MAX.to_u64() {
-        if !Runner.is_process_alive(pid_u64.to_u32()) {
-            return true
-        }
-    }
-    now_ms > ts_ms && (now_ms - ts_ms) > HOLDS_LOCK_STALE_MS
-}
-
-priv fn acquire_holds_lock(holds_path: str) -> Result<str, ProviderError> needs { Runner } {
+priv fn acquire_holds_lock(holds_path: str) -> Result<u64, ProviderError> needs { Runner } {
     let .Some((parent_dir, _)) = cradle_core.split_abs_path(holds_path) else {
         return .Err(err_exec_failed("holds", "invalid holds file path '$holds_path'"))
     }
@@ -68,32 +55,14 @@ priv fn acquire_holds_lock(holds_path: str) -> Result<str, ProviderError> needs 
         return .Err(err_exec_failed("holds", "could not create or verify private directory '$parent_dir' (must be owned 0700)"))
     }
     let lock_path = "$holds_path.lock"
-    let attempt: u32 = 0u32
-    while attempt < HOLDS_LOCK_MAX_ATTEMPTS {
-        let now_ms = Runner.wall_ms()
-        let token = "${Runner.current_pid()}:$now_ms"
-        if Runner.try_create_lock_file(lock_path, token) {
-            return .Ok(lock_path)
-        }
-        if Runner.read_file(lock_path) is .Some(existing) {
-            if is_lock_file_stale(existing, now_ms) {
-                Runner.remove_file_quiet(lock_path)
-                attempt += 1u32
-                continue
-            }
-        }
-        Runner.sleep_ms(5u64)
-        attempt += 1u32
+    let handle = Runner.acquire_file_lock(lock_path)
+    if handle == 0u64 {
+        return .Err(err_exec_failed("holds", "failed to acquire flock on '$lock_path'"))
     }
-    .Err(err_exec_failed("holds", "timed out acquiring interprocess lock '$lock_path'"))
+    .Ok(handle)
 }
 
-/// Loads `holds.json` via `Runner`, distinguishing absent (valid empty store) from
-/// unreadable or corrupt files (fail-closed `Err`), and prunes expired or dead-PID holds.
-pub fn load_hold_store_checked() -> Result<(cradle_core.HoldStore, bool), ProviderError> needs { Runner } {
-    let .Some(path) = resolve_holds_file_path() else {
-        return .Ok((cradle_core.HoldStore {}, false))
-    }
+priv fn load_hold_store_unlocked(path: str) -> Result<(cradle_core.HoldStore, bool), ProviderError> needs { Runner } {
     if !Runner.file_exists(path) {
         return .Ok((cradle_core.HoldStore {}, false))
     }
@@ -106,6 +75,11 @@ pub fn load_hold_store_checked() -> Result<(cradle_core.HoldStore, bool), Provid
     }
     let now_ms = Runner.wall_ms()
     let kept: Vec<cradle_core.HumanHoldRecord> = Vec.with_capacity(store.holds.len())
+    let next_store = cradle_core.HoldStore {
+        version: store.version,
+        holds: [],
+        release_gens: store.release_gens,
+    }
     let pruned = false
     let i: u64 = 0u64
     while i < store.holds.len() {
@@ -114,18 +88,41 @@ pub fn load_hold_store_checked() -> Result<(cradle_core.HoldStore, bool), Provid
         if cradle_core.hold_is_active(rec, now_ms, alive) {
             kept.push(rec.clone())
         } else {
+            let prev_gen = cradle_core.lookup_release_gen_for_key_serial(next_store, rec.target_id, rec.serial)
+            let bumped = (if prev_gen >= rec.generation { prev_gen } else { rec.generation }).saturating_add(1u64)
+            cradle_core.set_release_gen_with_serial(mut next_store, rec.target_id, rec.serial, bumped)
             pruned = true
         }
         i += 1u64
     }
     .Ok((
         cradle_core.HoldStore {
-            version: store.version,
+            version: next_store.version,
             holds: kept,
-            release_gens: store.release_gens,
+            release_gens: next_store.release_gens,
         },
         pruned,
     ))
+}
+
+/// Loads `holds.json` via `Runner`, distinguishing absent (valid empty store) from empty,
+/// unreadable, or corrupt files (fail-closed `Err`). When TTL expiry or a dead owner PID
+/// prunes a hold, re-loads under `flock`, bumps `release_gens`, and persists atomically.
+pub fn load_hold_store_checked() -> Result<(cradle_core.HoldStore, bool), ProviderError> needs { Runner } {
+    let .Some(path) = resolve_holds_file_path() else {
+        return .Ok((cradle_core.HoldStore {}, false))
+    }
+    let (store, pruned) = load_hold_store_unlocked(path)?
+    if !pruned {
+        return .Ok((store, false))
+    }
+    let lock_handle = acquire_holds_lock(path)?
+    defer Runner.release_file_lock(lock_handle)
+    let (locked_store, locked_pruned) = load_hold_store_unlocked(path)?
+    if locked_pruned {
+        save_hold_store_atomic(locked_store)?
+    }
+    .Ok((locked_store, locked_pruned))
 }
 
 /// Compatibility helper returning pruned store or empty store on read failure.
@@ -186,21 +183,21 @@ pub fn take_over_target(
     let .Some(path) = resolve_holds_file_path() else {
         return .Err(err_exec_failed("holds", "neither CRADLE_HOLDS_PATH, XDG_RUNTIME_DIR, nor HOME is set"))
     }
-    let lock_path = acquire_holds_lock(path)?
-    defer Runner.remove_file_quiet(lock_path)
+    let lock_handle = acquire_holds_lock(path)?
+    defer Runner.release_file_lock(lock_handle)
 
-    let (store, _) = load_hold_store_checked()?
+    let (store, _) = load_hold_store_unlocked(path)?
     let key = cradle_core.canonical_hold_key(t)
     let now_ms = Runner.wall_ms()
     let expires_ms = now_ms.saturating_add(bounded_ttl.saturating_mul(1000u64))
-    let prev_gen = cradle_core.lookup_release_gen(store, key)
+    let prev_gen = cradle_core.lookup_release_gen_for_target(store, t)
     let next_gen = prev_gen.saturating_add(1u64)
 
     let kept: Vec<cradle_core.HumanHoldRecord> = Vec.with_capacity(store.holds.len() + 1u64)
     let i: u64 = 0u64
     while i < store.holds.len() {
         let cur = store.holds[i]
-        if cur.target_id == key {
+        if cradle_core.hold_record_matches_target(cur, t) {
             if cur.generation >= next_gen {
                 next_gen = cur.generation.saturating_add(1u64)
             }
@@ -229,23 +226,24 @@ pub fn take_over_target(
     .Ok(rec)
 }
 
-/// Releases any active human hold on `t` under the interprocess lock and bumps `release_gens`.
+/// Releases any active human hold matching `t` (canonical ID or serial) under `flock`
+/// and bumps `release_gens`.
 pub fn hand_back_target(t: cradle_core.Target) -> Result<(bool, u64), ProviderError> needs { Runner } {
     let .Some(path) = resolve_holds_file_path() else {
         return .Err(err_exec_failed("holds", "neither CRADLE_HOLDS_PATH, XDG_RUNTIME_DIR, nor HOME is set"))
     }
-    let lock_path = acquire_holds_lock(path)?
-    defer Runner.remove_file_quiet(lock_path)
+    let lock_handle = acquire_holds_lock(path)?
+    defer Runner.release_file_lock(lock_handle)
 
-    let (store, _) = load_hold_store_checked()?
+    let (store, _) = load_hold_store_unlocked(path)?
     let key = cradle_core.canonical_hold_key(t)
     let kept: Vec<cradle_core.HumanHoldRecord> = Vec.with_capacity(store.holds.len())
     let was_held = false
-    let next_gen = cradle_core.lookup_release_gen(store, key).saturating_add(1u64)
+    let next_gen = cradle_core.lookup_release_gen_for_target(store, t).saturating_add(1u64)
     let i: u64 = 0u64
     while i < store.holds.len() {
         let cur = store.holds[i]
-        if cur.target_id == key {
+        if cradle_core.hold_record_matches_target(cur, t) {
             was_held = true
             if cur.generation >= next_gen {
                 next_gen = cur.generation.saturating_add(1u64)
@@ -260,7 +258,7 @@ pub fn hand_back_target(t: cradle_core.Target) -> Result<(bool, u64), ProviderEr
         holds: kept,
         release_gens: store.release_gens,
     }
-    cradle_core.set_release_gen(mut next_store, key, next_gen)
+    cradle_core.set_release_gen_with_serial(mut next_store, key, t.serial, next_gen)
     save_hold_store_atomic(next_store)?
     .Ok((was_held, next_gen))
 }
@@ -278,11 +276,10 @@ pub fn list_active_holds() -> Vec<cradle_core.HumanHoldRecord> needs { Runner } 
 }
 
 pub fn active_hold_for_target_checked(t: cradle_core.Target) -> Result<Option<cradle_core.HumanHoldRecord>, ProviderError> needs { Runner } {
-    let key = cradle_core.canonical_hold_key(t)
     let (store, _) = load_hold_store_checked()?
     let i: u64 = 0u64
     while i < store.holds.len() {
-        if store.holds[i].target_id == key {
+        if cradle_core.hold_record_matches_target(store.holds[i], t) {
             return .Ok(.Some(store.holds[i].clone()))
         }
         i += 1u64
@@ -298,9 +295,24 @@ pub fn active_hold_for_target(t: cradle_core.Target) -> Option<cradle_core.Human
 }
 
 pub fn hold_release_gen_for_target_checked(t: cradle_core.Target) -> Result<u64, ProviderError> needs { Runner } {
-    let key = cradle_core.canonical_hold_key(t)
     let (store, _) = load_hold_store_checked()?
-    .Ok(cradle_core.lookup_release_gen(store, key))
+    .Ok(cradle_core.lookup_release_gen_for_target(store, t))
+}
+
+priv fn replay_flow_with_hold_check(
+    t: cradle_core.Target,
+    rp_opts: cradle_core.ReplayOptions,
+    check_hold: bool,
+) -> (str, cradle_core.ActionOutput) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    if check_hold && !rp_opts.dry_run {
+        if active_hold_for_target_checked(t)? is .Some(h) {
+            fail cradle_core.TargetError {
+                kind: .BusyOwner,
+                message: "human hold active on '${t.name}' until ${h.expires_ms}",
+            }
+        }
+    }
+    replay_flow(t, rp_opts)?
 }
 
 pub fn hold_release_gen_for_target(t: cradle_core.Target) -> u64 needs { Runner } {

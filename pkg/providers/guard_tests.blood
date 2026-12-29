@@ -22,6 +22,10 @@ priv struct FakeGuardState {
     pub last_manifest_written: str = ""
     pub last_shelf_args: Vec<str> = []
     pub order_log: Vec<str> = []
+    pub lock_acquires: u64 = 0u64
+    pub lock_releases: u64 = 0u64
+    pub fail_lock: bool = false
+    pub takeover_on_ui_read: bool = false
 }
 
 priv fn fake_guard_adb_devices() -> str {
@@ -74,10 +78,29 @@ layer FakeGuardRunner(st: view std.sync.Shared<std.sync.Mutex<FakeGuardState>>):
                 return CmdResult { exit_code: 0, stdout: r#"{"ok":true,"width":100,"height":200,"bytes":12}"#, stderr: "", timed_out: false, missing: false }
             }
             if is_ui {
-                let (mutated, ui, post_ui, fail_post) = std.sync.Shared.with_mutex(st, |mut s| {
+                let (mutated, ui, post_ui, fail_post, inject_hold, now_ms) = std.sync.Shared.with_mutex(st, |mut s| {
                     s.ui_calls += 1u64
-                    (s.mutate_calls > 0u64, s.ui_payload.clone(), s.post_ui_payload.clone(), s.fail_ui_after_mutate)
+                    let do_inject = s.takeover_on_ui_read
+                    if do_inject {
+                        s.takeover_on_ui_read = false
+                    }
+                    (s.mutate_calls > 0u64, s.ui_payload.clone(), s.post_ui_payload.clone(), s.fail_ui_after_mutate, do_inject, s.wall_ms)
                 })
+                if inject_hold {
+                    let injected = cradle_core.format_hold_store_json(cradle_core.HoldStore {
+                        holds: [cradle_core.HumanHoldRecord {
+                            target_id: "local:SERGUARD01",
+                            serial: "SERGUARD01",
+                            owner: "gui",
+                            pid: 0u32,
+                            created_ms: now_ms,
+                            expires_ms: now_ms + 600_000u64,
+                            reason: "mid-read takeover",
+                            generation: 1u64,
+                        }],
+                    })
+                    std.sync.Shared.with_mutex(st, |mut s| { s.files.insert("/guard/xdg/cradle/holds.json", injected) })
+                }
                 if mutated && fail_post {
                     return CmdResult { exit_code: 1, stdout: "", stderr: "ui dump failed", timed_out: true, missing: false }
                 }
@@ -176,15 +199,20 @@ layer FakeGuardRunner(st: view std.sync.Shared<std.sync.Mutex<FakeGuardState>>):
         std.sync.Shared.with_mutex(st, |s| pid == s.alive_pid)
     }
     fn current_pid() -> u32 { 4242u32 }
-    fn try_create_lock_file(path: str, content: str) -> bool {
+    fn acquire_file_lock(_path: str) -> u64 {
         std.sync.Shared.with_mutex(st, |mut s| {
-            if s.files.contains(path) {
-                false
+            if s.fail_lock {
+                0u64
             } else {
-                s.files.insert(path.clone(), content.clone())
-                true
+                s.lock_acquires += 1u64
+                s.lock_acquires
             }
         })
+    }
+    fn release_file_lock(handle: u64) {
+        if handle > 0u64 {
+            std.sync.Shared.with_mutex(st, |mut s| { s.lock_releases += 1u64 })
+        }
     }
     fn unix_roundtrip(_s: str, _p: str, _t: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_s: str, _p: str, _t: u64, _m: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
@@ -274,15 +302,15 @@ test "guard Trial 3 lifecycle: hold blocks mutations while passive reads succeed
         let hb = hand_back_target(t1)
         assert hb is .Ok((true, 2u64))
 
-        // 8. Agent retries with old session 1 -> rejected with SessionChanged (0 mutations!).
+        // 8. Agent retries with old session 1 -> rejected with SessionChanged (global monotonic session is now 3 after SERGUARD01=1, SERGUARD02=2).
         let stale_sess2 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"tap","arguments":{"target":"SERGUARD01","x":10,"y":20,"session":1}}}"#, srv, reg)
         let .Some(ss_env) = stale_sess2 else { assert false; return () }
         let .Some(ss) = extract_mcp_result_text(ss_env) else { assert false; return () }
-        assert ss_env.contains("\"isError\":true") && ss.contains("\"SessionChanged\"") && ss.contains("\"session\":2")
+        assert ss_env.contains("\"isError\":true") && ss.contains("\"SessionChanged\"") && ss.contains("\"session\":3")
         assert std.sync.Shared.with_mutex(st, |s| s.mutate_calls) == 0u64
 
         // 9. Stale if_tag rejected with SnapshotChanged (0 mutations!).
-        let stale_tag = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"tap","arguments":{"target":"SERGUARD01","x":10,"y":20,"session":2,"if_tag":"0000000000000000"}}}"#, srv, reg)
+        let stale_tag = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"tap","arguments":{"target":"SERGUARD01","x":10,"y":20,"session":3,"if_tag":"0000000000000000"}}}"#, srv, reg)
         let .Some(stg_env) = stale_tag else { assert false; return () }
         let .Some(stg) = extract_mcp_result_text(stg_env) else { assert false; return () }
         assert stg_env.contains("\"isError\":true") && stg.contains("\"SnapshotChanged\"")
@@ -290,17 +318,17 @@ test "guard Trial 3 lifecycle: hold blocks mutations while passive reads succeed
 
         // 10. Truncated/empty UI snapshot rejected with IncompleteSnapshot (0 mutations!).
         std.sync.Shared.with_mutex(st, |mut s| { s.ui_payload = r#"{"ok":true,"elements":[]}"# })
-        let inc = handle_mcp_message_guarded("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"SERGUARD01\",\"x\":10,\"y\":20,\"session\":2,\"if_tag\":\"$tag1\"}}}", srv, reg)
+        let inc = handle_mcp_message_guarded("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"SERGUARD01\",\"x\":10,\"y\":20,\"session\":3,\"if_tag\":\"$tag1\"}}}", srv, reg)
         let .Some(ir_env) = inc else { assert false; return () }
         let .Some(ir) = extract_mcp_result_text(ir_env) else { assert false; return () }
         assert ir_env.contains("\"isError\":true") && ir.contains("\"IncompleteSnapshot\"")
         assert std.sync.Shared.with_mutex(st, |s| s.mutate_calls) == 0u64
 
-        // 11. Restored fresh snapshot with matching session 2 + tag1 succeeds and dispatches once!
+        // 11. Restored fresh snapshot with matching session 3 + tag1 succeeds and dispatches once!
         std.sync.Shared.with_mutex(st, |mut s| {
             s.ui_payload = r#"{"ok":true,"display_id":0,"width":1080,"height":2400,"truncated":false,"activity":"MainActivity","elements":[{"class":"android.widget.Button","package":"com.example.app","text":"Sign in","content_desc":"","resource_id":"com.example.app:id/btn_sign_in","bounds":[100,200,500,320],"clickable":true,"scrollable":false,"enabled":true,"focused":false,"selected":false,"checked":false,"editable":false}]}"#
         })
-        let ok_tap = handle_mcp_message_guarded("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"SERGUARD01\",\"x\":10,\"y\":20,\"session\":2,\"if_tag\":\"$tag1\"}}}", srv, reg)
+        let ok_tap = handle_mcp_message_guarded("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"SERGUARD01\",\"x\":10,\"y\":20,\"session\":3,\"if_tag\":\"$tag1\"}}}", srv, reg)
         assert ok_tap is .Some(ot) && ot.contains("\"isError\":false")
         assert std.sync.Shared.with_mutex(st, |s| s.mutate_calls) == 1u64
     }
@@ -349,8 +377,8 @@ test "guard fleet_run preflight rejects holds and stale sessions before executin
     let srv = guard_test_srv()
 
     provide { FakeGuardRunner(st) } {
-        // Passing preflight executes 0 fleet device-info ops.
-        let pf_ok = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"device-info","targets":["SERGUARD01","SERGUARD02"],"preflight":true,"sessions":{"SERGUARD01":1,"SERGUARD02":1}}}}"#, srv, reg)
+        // Passing preflight executes 0 fleet device-info ops (global monotonic sessions: SERGUARD01=1, SERGUARD02=2).
+        let pf_ok = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"device-info","targets":["SERGUARD01","SERGUARD02"],"preflight":true,"sessions":{"SERGUARD01":1,"SERGUARD02":2}}}}"#, srv, reg)
         let .Some(r_ok_env) = pf_ok else { assert false; return () }
         let .Some(r_ok) = extract_mcp_result_text(r_ok_env) else { assert false; return () }
         assert r_ok_env.contains("\"isError\":false") && r_ok.contains("\"preflight\":true")

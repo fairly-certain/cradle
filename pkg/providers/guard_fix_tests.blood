@@ -171,14 +171,16 @@ test "guard fix 4: corrupt holds.json fails closed without clobbering, and dead-
         assert std.sync.Shared.with_mutex(st, |s| s.files.lookup(holds_path)) == .Some(bad)
         assert std.sync.Shared.with_mutex(st, |s| s.mutate_calls) == 0u64
 
-        // Clear corrupt holds.json, plant dead-PID holds.lock -> stale lock is removed and takeover succeeds.
-        let lock_path = "/guard/xdg/cradle/holds.json.lock"
+        // Clear corrupt holds.json, verify flock failure fails closed, then balanced acquire/release succeeds.
         std.sync.Shared.with_mutex(st, |mut s| {
             let _ = s.files.remove(holds_path)
-            s.files.insert(lock_path.clone(), "999999:1700000000000")
+            s.fail_lock = true
         })
-        assert take_over_target(t, "gui", 4242u32, 600u64, "recovered").is_ok()
-        assert std.sync.Shared.with_mutex(st, |s| !s.files.contains(lock_path))
+        assert take_over_target(t, "gui", 4242u32, 600u64, "blocked").is_err()
+        std.sync.Shared.with_mutex(st, |mut s| { s.fail_lock = false })
+        assert take_over_target(t, "gui", 4242u32, 600u64, "locked").is_ok()
+        let (acq, rel) = std.sync.Shared.with_mutex(st, |s| (s.lock_acquires, s.lock_releases))
+        assert acq > 0u64 && acq == rel
     }
 }
 
@@ -204,9 +206,9 @@ test "guard fix 5 & 8a: single discovery pass and first dry_run receives session
         assert tap is .Some(te) && te.contains("\"isError\":false")
         assert std.sync.Shared.with_mutex(st, |s| s.adb_devices_calls) == 1u64
 
-        // Guarded fleet_run performs exactly ONE adb devices discovery call.
+        // Guarded fleet_run performs exactly ONE adb devices discovery call (SERGUARD01=1, SERGUARD02=2).
         std.sync.Shared.with_mutex(st, |mut s| { s.adb_devices_calls = 0u64 })
-        let fl = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"device-info","targets":["SERGUARD01","SERGUARD02"],"sessions":{"SERGUARD01":1,"SERGUARD02":1}}}}"#, srv, reg)
+        let fl = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"device-info","targets":["SERGUARD01","SERGUARD02"],"sessions":{"SERGUARD01":1,"SERGUARD02":2}}}}"#, srv, reg)
         assert fl is .Some(fe) && fe.contains("\"isError\":false")
         assert std.sync.Shared.with_mutex(st, |s| s.adb_devices_calls) == 1u64
     }

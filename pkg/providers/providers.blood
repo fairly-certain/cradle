@@ -7009,7 +7009,7 @@ pub fn execute_fleet_op_one(
                 dry_run: false,
                 no_mux: options.no_mux,
             }
-            let (raw_json, out) = replay_flow(t, rp_opts)?
+            let (raw_json, out) = replay_flow_with_hold_check(t, rp_opts, is_mutating_replay)?
             let dispatched = extract_dispatched_from_json(raw_json, is_mutating_replay)
             if out.ok {
                 .Ok((dispatched, raw_json))

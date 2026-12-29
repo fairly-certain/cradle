@@ -1,9 +1,46 @@
 namespace cradle_providers
 
 priv enum ActDispatchOutcome {
-    Dispatched
+    Dispatched { did_dispatch: bool }
     NotDispatched { message: str }
     DispatchedFailed { message: str, uncertain: bool }
+}
+
+priv fn recheck_hold_and_session(
+    id: cradle_core.JsonRpcId,
+    t: cradle_core.Target,
+    boot_id: str,
+    expected_session: u64,
+    guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+) -> Result<(), str> needs { Runner } {
+    let cur_sess = match sync_target_session_checked(guard_reg, t, boot_id) {
+        .Ok(s) => s
+        .Err(ProviderError { kind, message }) => return .Err(cradle_core.format_mcp_tool_error(id, kind.code(), message)),
+    }
+    let hold_opt = match active_hold_for_target_checked(t) {
+        .Ok(h) => h
+        .Err(ProviderError { kind, message }) => return .Err(cradle_core.format_mcp_tool_error(id, kind.code(), message)),
+    }
+    if hold_opt is .Some(h) {
+        let body = cradle_core.format_guard_error_json(
+            .HumanHoldActive,
+            "human hold active on '${t.name}' until ${h.expires_ms} (owner: ${h.owner})",
+            cur_sess,
+            "",
+            true,
+            h.expires_ms,
+        )
+        return .Err(cradle_core.format_mcp_tool_error_raw(id, body))
+    }
+    if cur_sess != expected_session {
+        let body = cradle_core.format_guard_error_json(
+            .SessionChanged,
+            "session changed for '${t.name}': expected $expected_session, current is $cur_sess",
+            cur_sess,
+        )
+        return .Err(cradle_core.format_mcp_tool_error_raw(id, body))
+    }
+    .Ok(())
 }
 
 priv fn effective_route_filter(route: str, peer: str) -> str {
@@ -39,7 +76,7 @@ priv fn dispatch_tap_for_observe(
                     .Err(_) => return .DispatchedFailed { message: "non-UTF8 hydraulics tap reply (dispatch status uncertain)", uncertain: true },
                 }
                 match cradle_core.parse_hydraulics_action_reply(payload_text) {
-                    .Some(reply) if reply.ok => return .Dispatched
+                    .Some(reply) if reply.ok => return .Dispatched { did_dispatch: reply.dispatched ?? true }
                     .Some(reply) => {
                         let msg = if !reply.error.is_empty() { reply.error } else { "hydraulics tap returned ok=false" }
                         if reply.dispatched == .Some(false) {
@@ -80,7 +117,7 @@ priv fn dispatch_tap_for_observe(
                     }
                 } else {
                     match cradle_core.parse_hydraulics_action_reply(hres.stdout) {
-                        .Some(reply) if reply.ok => return .Dispatched
+                        .Some(reply) if reply.ok => return .Dispatched { did_dispatch: reply.dispatched ?? true }
                         .Some(reply) => {
                             let msg = if !reply.error.is_empty() { reply.error } else { "hydraulics tap returned ok=false" }
                             if reply.dispatched == .Some(false) {
@@ -102,7 +139,7 @@ priv fn dispatch_tap_for_observe(
     if res.missing { return .NotDispatched { message: "adb not found on PATH" } }
     if res.timed_out { return .DispatchedFailed { message: "adb tap timed out (dispatch status uncertain)", uncertain: true } }
     if res.exit_code != 0 { return .DispatchedFailed { message: res.stderr.trim(), uncertain: true } }
-    .Dispatched
+    .Dispatched { did_dispatch: true }
 }
 
 priv fn dispatch_semantic_for_observe(
@@ -153,7 +190,7 @@ priv fn dispatch_semantic_for_observe(
             let .Some(reply) = cradle_core.parse_hydraulics_structured_rpc_reply(payload_text) else {
                 return .DispatchedFailed { message: "unreadable hydraulics act reply (dispatch status uncertain)", uncertain: true }
             }
-            if reply.ok { return .Dispatched }
+            if reply.ok { return .Dispatched { did_dispatch: reply.dispatched ?? true } }
             let msg = err_message_from_reply(reply, "hydraulics act returned ok=false")
             if reply.dispatched == .Some(false) {
                 return .NotDispatched { message: msg }
@@ -208,7 +245,7 @@ priv fn dispatch_semantic_for_observe(
         return .NotDispatched { message: msg }
     }
     match cradle_core.parse_hydraulics_structured_rpc_reply(hres.stdout) {
-        .Some(reply) if reply.ok => .Dispatched
+        .Some(reply) if reply.ok => .Dispatched { did_dispatch: reply.dispatched ?? true }
         .Some(reply) => {
             let msg = err_message_from_reply(reply, "hydraulics act returned ok=false")
             if reply.dispatched == .Some(false) {
@@ -278,6 +315,10 @@ priv fn run_act_and_observe_standalone(
                 pre_tag = resolve_ui_snapshot_tag(snap)
             }
         }
+        // Re-check hold and session immediately after the pre-action UI read and before dispatch.
+        if recheck_hold_and_session(id, t, "", session, guard_reg) is .Err(err_reply) {
+            return err_reply
+        }
     }
 
     // Dispatch single action ONCE while preserving Hydraulics' exact `dispatched` state.
@@ -286,8 +327,8 @@ priv fn run_act_and_observe_standalone(
     } else {
         dispatch_semantic_for_observe(t, options, no_mux)
     }
-    match outcome {
-        .Dispatched => ()
+    let did_dispatch = match outcome {
+        .Dispatched { did_dispatch } => did_dispatch
         .NotDispatched { message } => {
             let body = cradle_core.format_act_and_observe_json(cradle_core.ActAndObserveOutput {
                 ok: false, dispatched: false, matched: false, changed: false, session, pre_tag, error: message,
@@ -370,7 +411,7 @@ priv fn run_act_and_observe_standalone(
     }
     let ok = obs_err.is_empty() && matched
     let body = cradle_core.format_act_and_observe_json(cradle_core.ActAndObserveOutput {
-        ok, dispatched: true, matched, changed, session, pre_tag, tag: post_tag, ui_json: post_ui, observation_error: obs_err, screenshot_path: shot_path,
+        ok, dispatched: did_dispatch, matched, changed, session, pre_tag, tag: post_tag, ui_json: post_ui, observation_error: obs_err, screenshot_path: shot_path,
     })
     if ok { cradle_core.format_mcp_tool_ok(id, body) } else { cradle_core.format_mcp_tool_error_raw(id, body) }
 }
@@ -380,14 +421,19 @@ priv fn managed_info_to_target(info: cradle_core.ManagedSessionInfo) -> cradle_c
     out.targets[0].clone()
 }
 
-pub fn validate_fleet_replay_preflight(
+priv fn validate_fleet_replay_preflight(
     op: str,
     flow_file: str,
     flow_json: str,
+    dry_run: bool,
+    force: bool,
     srv: McpServerConfig,
 ) -> Result<(), (str, str)> needs { Runner } {
+    if cradle_core.is_mutating_fleet_op(op) && !dry_run && !srv.allow_control {
+        return .Err(("ControlDisabled", "mutating tool 'fleet_run' requires --allow-control (or pass dry_run: true)"))
+    }
     if op != "replay" { return .Ok(()) }
-    if !flow_file.is_empty() {
+    let summary = if !flow_file.is_empty() {
         let canonical_root = match try { resolve_mcp_shot_dir(srv)? } {
             .Ok { value } => value
             .Err { error } => return .Err((error.kind.code(), error.message)),
@@ -398,13 +444,23 @@ pub fn validate_fleet_replay_preflight(
         } catch {
             ProviderError { kind, message } => .Err((kind.code(), message)),
         }
-        let _ = load_res?
-        return .Ok(())
+        let (_raw, sum) = load_res?
+        sum
+    } else {
+        match cradle_core.validate_replay_flow_json(flow_json) {
+            .Ok(sum) => sum
+            .Err(msg) => return .Err(("ExecFailed", msg)),
+        }
     }
-    match cradle_core.validate_replay_flow_json(flow_json) {
-        .Ok(_) => .Ok(())
-        .Err(msg) => .Err(("ExecFailed", msg)),
+    if summary.has_mutations && !dry_run {
+        if !srv.allow_control {
+            return .Err(("ControlDisabled", "mutating tool 'fleet_run' requires --allow-control (or pass dry_run: true)"))
+        }
+        if !force {
+            return .Err(("ControlDisabled", "mutating fleet operations require --force"))
+        }
     }
+    .Ok(())
 }
 
 priv fn prepare_fleet_options(
@@ -537,16 +593,18 @@ priv fn check_fleet_sessions_and_holds(
                 return .Err(cradle_core.format_mcp_tool_error_raw(id, body))
             }
         }
-        let pin_opt: Option<u64> = match cradle_core.lookup_session_pin(sessions, t.name) {
-            .Some(v) => .Some(v)
-            .None => match cradle_core.lookup_session_pin(sessions, t.serial) {
-                .Some(v) => .Some(v)
-                .None => cradle_core.lookup_session_pin(sessions, cradle_core.canonical_hold_key(t))
+        // Verify EVERY matching alias pin agrees with this target's live session.
+        let ai: u64 = 0u64
+        while ai < sessions.len() {
+            if target_matches_session_pin_key(t, sessions[ai].target) && sessions[ai].session != cur_sess {
+                let body = cradle_core.format_guard_error_json(
+                    .SessionChanged,
+                    "session changed for '${t.name}' (alias '${sessions[ai].target}'): expected ${sessions[ai].session}, current is $cur_sess",
+                    cur_sess,
+                )
+                return .Err(cradle_core.format_mcp_tool_error_raw(id, body))
             }
-        }
-        if pin_opt is .Some(want_sess) && want_sess != cur_sess {
-            let body = cradle_core.format_guard_error_json(.SessionChanged, "session changed for '${t.name}': expected $want_sess, current is $cur_sess", cur_sess)
-            return .Err(cradle_core.format_mcp_tool_error_raw(id, body))
+            ai += 1u64
         }
         names.push(t.name.clone())
         i += 1u64
