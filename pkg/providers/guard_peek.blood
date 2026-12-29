@@ -16,10 +16,12 @@ pub fn build_mux_ui_tree_peek_body() -> str {
 }
 
 /// Reads the live compact UI tree for guard checks using `peek: true` over Hydraulics v5 mux.
-/// Falls back to `dump_ui_tree_options(compact: true)` when mux is unavailable or disabled.
-pub fn dump_ui_tree_peek(
+/// When `has_snapshot_id` is true and mux is unavailable, fails closed instead of running a
+/// recording UI read that would clobber Hydraulics' `SnapshotCache`.
+priv fn dump_ui_tree_peek_checked(
     t: cradle_core.Target,
     no_mux: bool,
+    has_snapshot_id: bool,
 ) -> (str, str) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
     cradle_core.check_capability(t, "ui")?
     if !is_android_target(t) {
@@ -58,5 +60,21 @@ pub fn dump_ui_tree_peek(
         .PreDispatchErr { code, message } => fail mux_pre_dispatch_to_provider_error(code, message)
         .PostDispatchErr { timed_out, message, .. } => fail mux_outcome_to_provider_error(timed_out, message)
     }
+    if has_snapshot_id {
+        fail err_command_failed(
+            "hydraulics-mux",
+            1,
+            "hydraulics-mux is required to verify if_tag without clobbering snapshot_id (omit --no-mux or start hydraulics-mux)",
+        )
+    }
     dump_ui_tree_options(t, cradle_core.UiOptions { compact: true, no_mux })?
+}
+
+/// Reads the live compact UI tree for guard checks using `peek: true` over Hydraulics v5 mux.
+/// Falls back to `dump_ui_tree_options(compact: true)` when mux is unavailable or disabled.
+pub fn dump_ui_tree_peek(
+    t: cradle_core.Target,
+    no_mux: bool,
+) -> (str, str) needs { Runner } fails { ProviderError, cradle_core.TargetError } {
+    dump_ui_tree_peek_checked(t, no_mux, false)?
 }

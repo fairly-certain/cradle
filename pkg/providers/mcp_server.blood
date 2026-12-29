@@ -371,21 +371,9 @@ priv fn run_mcp_tool_resolved(
                         }
                     }
                 }
-                let ui_res: Result<(str, str), ProviderError> = try {
-                    .Ok(dump_ui_tree_v5(t, V5UiReadOptions { compact: eff_compact, diff_path: safe_diff, previous_tag: previous_tag.clone(), no_mux })?)
-                } catch {
-                    cradle_core.TargetError { kind, message } => {
-                        if !tmp_diff.is_empty() {
-                            Runner.remove_file_quiet(tmp_diff)
-                        }
-                        return cradle_core.format_mcp_tool_error_with_recovery(id, kind.code(), message)
-                    }
-                    e => .Err(e),
-                }
-                if !tmp_diff.is_empty() {
-                    Runner.remove_file_quiet(tmp_diff)
-                }
-                let (payload, source) = ui_res?
+                let cleanup_tmp = tmp_diff.clone()
+                defer { if !cleanup_tmp.is_empty() { Runner.remove_file_quiet(cleanup_tmp) } }
+                let (payload, source) = dump_ui_tree_v5(t, V5UiReadOptions { compact: eff_compact, diff_path: safe_diff, previous_tag: previous_tag.clone(), no_mux })?
                 let text = if source == "hydraulics-daemon" && payload.starts_with("{") {
                     payload
                 } else {
@@ -707,18 +695,7 @@ priv fn run_mcp_tool_resolved(
                 }
             }
             .CaptureTrace { target, route, options } => {
-                let t = resolve_or_use_target(srv.config, target, route, no_mux, pre_resolved)?
-                let root = resolve_mcp_shot_dir(srv)?
-                let abs_out = if options.out_path.is_empty() {
-                    join_canonical_child(root, "cradle-trace-${Runner.now_ns()}-${cradle_core.bytes_to_hex_lower(Runner.random_bytes(4u64).view_of())}.perfetto-trace")
-                } else {
-                    match resolve_confined_mcp_path(options.out_path, "out_path", root) {
-                        .Ok(p) => p
-                        .Err((k, m)) => return cradle_core.format_mcp_tool_error_with_recovery(id, k, m),
-                    }
-                }
-                let eff = cradle_core.TraceCaptureOptions { preset: options.preset.clone(), duration_ms: options.duration_ms, buffer_kb: options.buffer_kb, out_path: abs_out.clone(), no_mux }
-                cradle_core.format_mcp_tool_ok(id, capture_trace(t, eff, abs_out)?)
+                run_mcp_capture_trace_no_clobber(id, target, route, options, srv, pre_resolved)
             }
         }
     } catch {

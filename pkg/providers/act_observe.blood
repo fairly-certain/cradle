@@ -317,12 +317,11 @@ priv fn run_act_and_observe_standalone(
         .Err { error } => return cradle_core.format_mcp_tool_error_with_recovery(id, error.kind.code(), error.message),
     }
     let owner = ensure_mcp_owner_id(guard_reg)
-    record_mcp_activity_from_reg(guard_reg, t, if omit_unchanged_ui { "act" } else { "act_and_observe" })
     let lock_key = cradle_core.target_display_lock_key(t, display_id)
     let ticket = acquire_target_fifo_turn(guard_reg, lock_key)
     defer release_target_fifo_turn(guard_reg, lock_key, ticket)
 
-    let (session, pre_tag, _pre_ui) = match check_mutation_preconditions_v5(id, t, "", options.guard, display_id, owner, no_mux, options.dry_run, guard_reg) {
+    let (session, pre_tag, _pre_ui) = match check_mutation_preconditions_v5(id, t, "", options.guard, display_id, owner, no_mux, options.dry_run, guard_reg, !options.selector.snapshot_id.is_empty()) {
         .Ok(res) => res
         .Err(err_reply) => return err_reply,
     }
@@ -392,11 +391,10 @@ priv fn run_act_and_observe_standalone(
     } else {
         cradle_core.WaitOptions { mode: "idle", timeout_ms: options.timeout_ms, no_mux }
     }
-    let wait_res: Result<str, str> = try { .Ok(wait_target_v5(t, wopts, display_id, owner)?) } catch {
-        cradle_core.TargetError { message, .. } => .Err(message)
-        ProviderError { message, .. } => .Err(message)
+    match wait_for_observe_v5(t, wopts, display_id, owner) {
+        .Settled | .WaitTimeout => ()
+        .WaitErr(wmsg) => obs_err = "wait failed: $wmsg",
     }
-    if wait_res is .Err(wmsg) { obs_err = "wait failed: $wmsg" }
 
     let post_ui = ""
     let post_tag = ""
@@ -452,11 +450,13 @@ priv fn run_act_and_observe_standalone(
         ok, dispatched: did_dispatch, matched, changed, session, pre_tag, tag: post_tag, snapshot_id: post_snap_id, ui_json: post_ui, omit_unchanged_ui, observation_error: obs_err, screenshot_path: shot_path,
     })
     // When dispatched with no observation_error, return isError: false even if expect went unmet so models observe instead of repeating the tap.
-    if ok || (did_dispatch && obs_empty) {
+    let reply = if ok || (did_dispatch && obs_empty) {
         cradle_core.format_mcp_tool_ok(id, body)
     } else {
         cradle_core.format_mcp_tool_error_raw(id, body)
     }
+    record_mcp_activity_if_ok(guard_reg, t, if omit_unchanged_ui { "act" } else { "act_and_observe" }, reply, false)
+    reply
 }
 
 priv fn managed_info_to_target(info: cradle_core.ManagedSessionInfo) -> cradle_core.Target {
@@ -472,6 +472,7 @@ priv fn validate_fleet_replay_preflight_with_pins(
     force: bool,
     has_explicit_session_pins: bool,
     srv: McpServerConfig,
+    preflight: bool = true,
 ) -> Result<(), (str, str)> needs { Runner } {
     if cradle_core.is_mutating_fleet_op(op) && !dry_run && !srv.allow_control {
         return .Err(("ControlDisabled", "mutating tool 'fleet_run' requires --allow-control (or pass dry_run: true)"))
@@ -500,8 +501,8 @@ priv fn validate_fleet_replay_preflight_with_pins(
         if !srv.allow_control {
             return .Err(("ControlDisabled", "mutating tool 'fleet_run' requires --allow-control (or pass dry_run: true)"))
         }
-        if !force && !has_explicit_session_pins {
-            return .Err(("ControlDisabled", "mutating fleet replay requires explicit 'sessions' pins from preflight: true"))
+        if !preflight && !force && !has_explicit_session_pins {
+            return .Err(("ControlDisabled", "mutating fleet replay requires explicit 'sessions' pins for every selected target from preflight: true"))
         }
     }
     .Ok(())
@@ -620,6 +621,7 @@ priv fn check_fleet_sessions_and_holds(
     }
     let check_holds = preflight || cradle_core.is_mutating_fleet_op(op)
     let names: Vec<str> = Vec.with_capacity(targets.len())
+    let sess_vals: Vec<u64> = Vec.with_capacity(targets.len())
     let i: u64 = 0u64
     while i < targets.len() {
         let t = targets[i]
@@ -651,6 +653,7 @@ priv fn check_fleet_sessions_and_holds(
             ai += 1u64
         }
         names.push(t.name.clone())
+        sess_vals.push(cur_sess)
         i += 1u64
     }
     let w = std.json.Writer.new()
@@ -662,6 +665,10 @@ priv fn check_fleet_sessions_and_holds(
         w.field_array("targets") { mut w =>
             let k: u64 = 0u64
             while k < names.len() { w.str(names[k]); k += 1u64 }
+        }
+        w.field_object("sessions") { mut w =>
+            let k: u64 = 0u64
+            while k < names.len() { w.field_u64(names[k], sess_vals[k]); k += 1u64 }
         }
     }
     .Ok(w.finish())

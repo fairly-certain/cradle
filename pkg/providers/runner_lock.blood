@@ -1,0 +1,42 @@
+namespace cradle_providers
+
+priv fn fs_acquire_file_lock(path: str) -> u64 needs { std.sys.Fs, std.os.Libc } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600u32)?)
+    } catch {
+        e => .Err(e)
+    }
+    let .Ok(fd) = move fd_res else { return 0u64 }
+    let raw = std.os.into_raw(move fd)
+    match try std.os.Libc.flock(raw, std.os.LOCK_EX) {
+        .Ok(_) => (raw + 1).to_u64()
+        .Err(_) => {
+            match try std.sys.Fs.close(std.os.from_raw(raw)) { .Ok(()) => (), .Err(_) => () }
+            0u64
+        }
+    }
+}
+
+priv fn fs_try_acquire_file_lock(path: str) -> u64 needs { std.sys.Fs, std.os.Libc } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600u32)?)
+    } catch {
+        e => .Err(e)
+    }
+    let .Ok(fd) = move fd_res else { return 0u64 }
+    let raw = std.os.into_raw(move fd)
+    match try std.os.Libc.flock(raw, std.os.LOCK_EX | std.os.LOCK_NB) {
+        .Ok(_) => (raw + 1).to_u64()
+        .Err(_) => {
+            match try std.sys.Fs.close(std.os.from_raw(raw)) { .Ok(()) => (), .Err(_) => () }
+            0u64
+        }
+    }
+}
+
+priv fn fs_release_file_lock(handle: u64) needs { std.sys.Fs, std.os.Libc } {
+    if handle == 0u64 { return () }
+    let raw = (handle - 1u64).to_i32()
+    match try std.os.Libc.flock(raw, std.os.LOCK_UN) { .Ok(_) => (), .Err(_) => () }
+    match try std.sys.Fs.close(std.os.from_raw(raw)) { .Ok(()) => (), .Err(_) => () }
+}

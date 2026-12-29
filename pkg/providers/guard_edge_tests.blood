@@ -191,9 +191,10 @@ test "guard edge 8, 9 & 10: ok dispatched:false preserved, all fleet session ali
         let r9b = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"device-info","targets":["SERGUARD01"],"preflight":true,"sessions":{"SERGUARD01":1,"local:SERGUARD01":99}}}}"#, srv, reg)
         assert r9b is .Some(e9b) && e9b.contains("\"isError\":true") && e9b.contains("SessionChanged")
 
-        // 10: Mutating replay preflight rejects missing sessions pins and missing allow_control (force is no longer an MCP arg).
+        // 10: Mutating replay preflight returns sessions without requiring pre-supplied pins;
+        // missing allow_control still fails closed on non-dry-run preflight.
         let no_pins = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"replay","targets":["SERGUARD01"],"preflight":true,"flow_json":"{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Sign in\"}}]}"}}}"#, srv, reg)
-        assert no_pins is .Some(enf) && enf.contains("\"isError\":true") && enf.contains("ControlDisabled")
+        assert no_pins is .Some(enf) && enf.contains("\"isError\":false") && enf.contains("\\\"sessions\\\":{\\\"pixel-9\\\":1}")
         let no_ctrl = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"replay","targets":["SERGUARD01"],"preflight":true,"sessions":{"SERGUARD01":1},"flow_json":"{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Sign in\"}}]}"}}}"#, srv_ro, reg)
         assert no_ctrl is .Some(enc) && enc.contains("\"isError\":true") && enc.contains("ControlDisabled")
         let dry_ok = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"replay","targets":["SERGUARD01"],"preflight":true,"dry_run":true,"flow_json":"{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Sign in\"}}]}"}}}"#, srv_ro, reg)

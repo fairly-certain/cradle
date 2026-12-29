@@ -277,6 +277,7 @@ pub service Runner {
     fn is_process_alive(pid: u32) -> bool { Runner.pid_alive(pid) }
     fn current_pid() -> u32 { 1u32 }
     fn acquire_file_lock(_path: str) -> u64 { 1u64 }
+    fn try_acquire_file_lock(path: str) -> u64 { Runner.acquire_file_lock(path) }
     fn release_file_lock(_handle: u64) { () }
     fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str>
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str>
@@ -372,6 +373,7 @@ pub shareable service SharedRunner {
     fn is_process_alive(pid: u32) -> bool { SharedRunner.pid_alive(pid) }
     fn current_pid() -> u32 { 1u32 }
     fn acquire_file_lock(_path: str) -> u64 { 1u64 }
+    fn try_acquire_file_lock(path: str) -> u64 { SharedRunner.acquire_file_lock(path) }
     fn release_file_lock(_handle: u64) { () }
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str>
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
@@ -1197,25 +1199,6 @@ priv fn sys_is_process_alive(pid: u32) -> bool needs { std.sys.Process, std.sys.
         .Err(std.os.Errno { code }) => code == std.os.EPERM,
     }
 }
-priv fn fs_acquire_file_lock(path: str) -> u64 needs { std.sys.Fs, std.os.Libc } {
-    let fd_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600u32)?) } catch { e => .Err(e) }
-    let .Ok(fd) = move fd_res else { return 0u64 }
-    let raw = std.os.into_raw(move fd)
-    match try std.os.Libc.flock(raw, std.os.LOCK_EX) {
-        .Ok(_) => (raw + 1).to_u64()
-        .Err(_) => {
-            match try std.sys.Fs.close(std.os.from_raw(raw)) { .Ok(()) => (), .Err(_) => () }
-            0u64
-        }
-    }
-}
-priv fn fs_release_file_lock(handle: u64) needs { std.sys.Fs, std.os.Libc } {
-    if handle == 0u64 { return () }
-    let raw = (handle - 1u64).to_i32()
-    match try std.os.Libc.flock(raw, std.os.LOCK_UN) { .Ok(_) => (), .Err(_) => () }
-    match try std.sys.Fs.close(std.os.from_raw(raw)) { .Ok(()) => (), .Err(_) => () }
-}
-
 priv fn sys_pid_alive(pid: u32) -> bool needs { std.sys.Process, std.sys.Fs } {
     if pid == 0 {
         return false
@@ -2556,6 +2539,7 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
     fn is_process_alive(pid: u32) -> bool { sys_is_process_alive(pid) }
     fn current_pid() -> u32 { std.os.current_pid() }
     fn acquire_file_lock(path: str) -> u64 { fs_acquire_file_lock(path) }
+    fn try_acquire_file_lock(path: str) -> u64 { fs_try_acquire_file_lock(path) }
     fn release_file_lock(handle: u64) { fs_release_file_lock(handle) }
     fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str> { sys_unix_roundtrip(socket_path, payload, timeout_ms) }
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
@@ -2604,6 +2588,7 @@ pub layer Runner.Worker(env: WorkerEnv): Runner needs { std.sys.Process, std.sys
     fn is_process_alive(pid: u32) -> bool { sys_is_process_alive(pid) }
     fn current_pid() -> u32 { std.os.current_pid() }
     fn acquire_file_lock(path: str) -> u64 { fs_acquire_file_lock(path) }
+    fn try_acquire_file_lock(path: str) -> u64 { fs_try_acquire_file_lock(path) }
     fn release_file_lock(handle: u64) { fs_release_file_lock(handle) }
     fn unix_roundtrip(socket_path: str, payload: str, timeout_ms: u64) -> Option<str> { sys_unix_roundtrip(socket_path, payload, timeout_ms) }
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
@@ -2652,6 +2637,7 @@ pub layer SharedRunner.Worker(env: WorkerEnv): SharedRunner needs { std.sys.Proc
     fn is_process_alive(pid: u32) -> bool { sys_is_process_alive(pid) }
     fn current_pid() -> u32 { std.os.current_pid() }
     fn acquire_file_lock(path: str) -> u64 { fs_acquire_file_lock(path) }
+    fn try_acquire_file_lock(path: str) -> u64 { fs_try_acquire_file_lock(path) }
     fn release_file_lock(handle: u64) { fs_release_file_lock(handle) }
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
@@ -2699,6 +2685,7 @@ pub layer Runner.FromShared: Runner needs { SharedRunner } {
     fn is_process_alive(pid: u32) -> bool { SharedRunner.is_process_alive(pid) }
     fn current_pid() -> u32 { SharedRunner.current_pid() }
     fn acquire_file_lock(path: str) -> u64 { SharedRunner.acquire_file_lock(path) }
+    fn try_acquire_file_lock(path: str) -> u64 { SharedRunner.try_acquire_file_lock(path) }
     fn release_file_lock(handle: u64) { SharedRunner.release_file_lock(handle) }
     fn unix_roundtrip(_socket_path: str, _payload: str, _timeout_ms: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { SharedRunner.unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }

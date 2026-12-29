@@ -313,9 +313,10 @@ priv fn read_ui_snapshot_for_guard_v5(
     display_id: u32,
     owner: str,
     no_mux: bool,
+    has_snapshot_id: bool = false,
 ) -> Result<str, str> needs { Runner } {
     let ui_res: Result<(str, str), str> = try {
-        .Ok(dump_ui_tree_peek_v5(t, display_id, owner, no_mux)?)
+        .Ok(dump_ui_tree_peek_v5(t, display_id, owner, no_mux, has_snapshot_id)?)
     } catch {
         cradle_core.TargetError { message, .. } => .Err(message)
         ProviderError { message, .. } => .Err(message)
@@ -327,7 +328,7 @@ priv fn read_ui_snapshot_for_guard_v5(
 }
 
 priv fn read_ui_snapshot_for_guard(t: cradle_core.Target, no_mux: bool) -> Result<str, str> needs { Runner } {
-    read_ui_snapshot_for_guard_v5(t, 0u32, "", no_mux)
+    read_ui_snapshot_for_guard_v5(t, 0u32, "", no_mux, false)
 }
 
 /// Validates hold store integrity, active human hold, monotonic `session`, and optional `if_tag`
@@ -343,6 +344,7 @@ priv fn check_mutation_preconditions_v5(
     no_mux: bool,
     dry_run: bool,
     guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+    has_snapshot_id: bool = false,
 ) -> Result<(u64, str, str), str> needs { Runner } {
     let session = match sync_target_session_checked(guard_reg, t, boot_id) {
         .Ok(s) => s
@@ -374,7 +376,7 @@ priv fn check_mutation_preconditions_v5(
     let pre_tag = ""
     let pre_ui = ""
     if !guard.if_tag.is_empty() && !dry_run {
-        let snap = match read_ui_snapshot_for_guard_v5(t, display_id, owner, no_mux) {
+        let snap = match read_ui_snapshot_for_guard_v5(t, display_id, owner, no_mux, has_snapshot_id) {
             .Ok(s) => s
             .Err(msg) => {
                 let body = cradle_core.format_guard_error_json_with_recovery(
@@ -403,12 +405,10 @@ priv fn check_mutation_preconditions_v5(
                 cradle_core.TargetError { message, .. } => .Err(message)
                 ProviderError { message, .. } => .Err(message)
             }
-            let attached_ui = match rec_res {
-                .Ok(r) if cradle_core.is_complete_ui_tree(r) => r
-                _ => snap,
+            let (attached_ui, attached_tag, attached_snap_id) = match rec_res {
+                .Ok(r) if cradle_core.is_complete_ui_tree(r) => (r.clone(), resolve_ui_snapshot_tag(r), extract_snapshot_id_field(r))
+                _ => ("", resolve_ui_snapshot_tag(snap), ""),
             }
-            let attached_tag = resolve_ui_snapshot_tag(attached_ui)
-            let attached_snap_id = extract_snapshot_id_field(attached_ui)
             let body = cradle_core.format_guard_error_json_with_recovery(
                 .SnapshotChanged,
                 "UI snapshot changed for '${t.name}': expected tag '${guard.if_tag}', got '$attached_tag'",
@@ -534,11 +534,11 @@ pub fn handle_mcp_message_guarded(
                         .Err(e) => return .Some(e),
                     }
                     let all_pinned = fleet_all_targets_pinned(selected.view_of(), sessions.view_of())
-                    if preflight {
-                        if validate_fleet_replay_preflight_with_pins(op, flow_file, flow_json, dry_run, force, all_pinned, srv) is .Err((kind, msg)) {
+                    if preflight || op == "replay" {
+                        if validate_fleet_replay_preflight_with_pins(op, flow_file, flow_json, dry_run, force, all_pinned, srv, preflight) is .Err((kind, msg)) {
                             return .Some(cradle_core.format_mcp_tool_error_with_recovery(id, kind, msg))
                         }
-                        if validate_fleet_caps_for_preflight(selected.view_of(), op, force) is .Err((kind, msg)) {
+                        if preflight && validate_fleet_caps_for_preflight(selected.view_of(), op, force) is .Err((kind, msg)) {
                             return .Some(cradle_core.format_mcp_tool_error_with_recovery(id, kind, msg))
                         }
                     }
@@ -565,26 +565,29 @@ pub fn handle_mcp_message_guarded(
                             .Err { error } => return .Some(cradle_core.format_mcp_tool_error_with_recovery(id, error.kind.code(), error.message)),
                         }
                         let tool_name = cradle_core.mcp_tool_name(call)
-                        record_mcp_activity_from_reg(guard_reg, t, tool_name)
+                        let is_dry = cradle_core.mcp_tool_dry_run(call)
                         let policy = cradle_core.mcp_tool_policy(tool_name)
-                        if policy is .Action {
+                        let reply = if policy is .Action {
+                            let skip_top_gate = match call { .ReplayFlow { flow_file, dry_run, .. } => !flow_file.is_empty() && !dry_run, _ => false }
+                            if !skip_top_gate && !srv.allow_control && !is_dry {
+                                return .Some(cradle_core.format_mcp_tool_error_with_recovery(id, "ControlDisabled", "mutating tool '$tool_name' requires --allow-control (or pass dry_run: true)"))
+                            }
                             let owner = ensure_mcp_owner_id(guard_reg)
                             let lock_key = cradle_core.target_display_lock_key(t, display_id)
                             let ticket = acquire_target_fifo_turn(guard_reg, lock_key)
                             defer release_target_fifo_turn(guard_reg, lock_key, ticket)
-                            if check_mutation_preconditions_v5(id, t, "", cradle_core.mcp_tool_guard(call), display_id, owner, no_mux, cradle_core.mcp_tool_dry_run(call), guard_reg) is .Err(err_reply) {
+                            if check_mutation_preconditions_v5(id, t, "", cradle_core.mcp_tool_guard(call), display_id, owner, no_mux, is_dry, guard_reg, cradle_core.mcp_tool_has_snapshot_id(call)) is .Err(err_reply) {
                                 return .Some(err_reply)
                             }
-                            if display_id > 0u32 {
-                                return .Some(dispatch_display_aware_call(id, call, t, display_id, owner, srv))
-                            }
-                            return .Some(run_mcp_tool_resolved(id, call, srv, .Some(t)))
+                            if display_id > 0u32 { dispatch_display_aware_call(id, call, t, display_id, owner, srv) }
+                            else { run_mcp_tool_resolved(id, call, srv, .Some(t.clone())) }
+                        } else if display_id > 0u32 {
+                            dispatch_display_aware_call(id, call, t, display_id, ensure_mcp_owner_id(guard_reg), srv)
+                        } else {
+                            run_mcp_tool_resolved(id, call, srv, .Some(t.clone()))
                         }
-                        if display_id > 0u32 {
-                            let owner = ensure_mcp_owner_id(guard_reg)
-                            return .Some(dispatch_display_aware_call(id, call, t, display_id, owner, srv))
-                        }
-                        return .Some(run_mcp_tool_resolved(id, call, srv, .Some(t)))
+                        record_mcp_activity_if_ok(guard_reg, t, tool_name, reply, is_dry)
+                        return .Some(reply)
                     }
                     return .Some(run_mcp_tool_resolved(id, call, srv, .None))
                 }
@@ -664,12 +667,12 @@ pub fn handle_mcp_message_parallel_guarded(
                 .Ok(v) => v
                 .Err(e) => return .Some(e),
             }
-            if preflight {
+            if preflight || op == "replay" {
                 let all_pinned = fleet_all_targets_pinned(selected.view_of(), sessions.view_of())
-                if validate_fleet_replay_preflight_with_pins(op, flow_file, flow_json, dry_run, force, all_pinned, srv) is .Err((kind, msg)) {
+                if validate_fleet_replay_preflight_with_pins(op, flow_file, flow_json, dry_run, force, all_pinned, srv, preflight) is .Err((kind, msg)) {
                     return .Some(cradle_core.format_mcp_tool_error_with_recovery(id, kind, msg))
                 }
-                if validate_fleet_caps_for_preflight(selected.view_of(), op, force) is .Err((kind, msg)) {
+                if preflight && validate_fleet_caps_for_preflight(selected.view_of(), op, force) is .Err((kind, msg)) {
                     return .Some(cradle_core.format_mcp_tool_error_with_recovery(id, kind, msg))
                 }
             }

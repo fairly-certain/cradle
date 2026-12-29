@@ -24,11 +24,16 @@ pub fn resolve_activity_file_path() -> Option<str> needs { Runner } {
     .None
 }
 
+const AGENT_ACTIVITY_MAX_BYTES: u64 = 65_536u64
+
 priv fn load_activity_store_unlocked(path: str, now_ms: u64) -> cradle_core.AgentActivityStore needs { Runner } {
     if !Runner.file_exists(path) {
         return cradle_core.AgentActivityStore {}
     }
-    let .Some(raw) = Runner.read_file(path) else {
+    let .Some(raw) = Runner.read_private_cache(path) else {
+        return cradle_core.AgentActivityStore {}
+    }
+    if raw.len() > AGENT_ACTIVITY_MAX_BYTES {
         return cradle_core.AgentActivityStore {}
     }
     match cradle_core.parse_agent_activity_json(raw) {
@@ -46,6 +51,9 @@ priv fn save_activity_store_atomic(path: str, store: cradle_core.AgentActivitySt
     let rand_hex = cradle_core.bytes_to_hex_lower(Runner.random_bytes(6u64).view_of())
     let tmp_path = "$path.tmp-$ts-$rand_hex"
     let encoded = cradle_core.format_agent_activity_json(store)
+    if encoded.len() > AGENT_ACTIVITY_MAX_BYTES {
+        return
+    }
     let write_res: Result<(), ProviderError> = try {
         Runner.write_private_file_no_clobber(tmp_path, encoded)?
         Runner.rename_file_replace(tmp_path, path)?
@@ -73,7 +81,7 @@ pub fn record_agent_activity(
         return
     }
     let lock_path = "$path.lock"
-    let handle = Runner.acquire_file_lock(lock_path)
+    let handle = Runner.try_acquire_file_lock(lock_path)
     if handle == 0u64 {
         return
     }

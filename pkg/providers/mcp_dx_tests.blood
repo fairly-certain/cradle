@@ -158,7 +158,7 @@ priv layer FakeDxRunner(st: view std.sync.Shared<std.sync.Mutex<FakeDxState>>): 
     fn unix_roundtrip_private_until(_s: str, _p: str, _d: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(_h: str, _p: u16, _c: str, _t: u64) -> Option<str> { .None }
     fn list_avd_inis(_d: str) -> Option<Vec<str>> { .None }
-    fn read_private_cache(_p: str) -> Option<str> { .None }
+    fn read_private_cache(path: str) -> Option<str> { std.sync.Shared.with_mutex(st, |s| s.files.lookup(path)) }
     fn write_private_cache(_p: str, _c: str) -> bool { false }
 }
 

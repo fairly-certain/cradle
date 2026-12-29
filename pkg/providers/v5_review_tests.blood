@@ -1,0 +1,292 @@
+namespace cradle_providers
+
+priv struct FakeRevState {
+    pub files: Map<str, str> = Map.new<str, str>()
+    pub lock_contended: bool = false
+    pub wait_reply_json: str = "{\"ok\":true,\"settled\":true}"
+    pub act_reply_json: str = "{\"ok\":true,\"dispatched\":true}"
+    pub batch_reply_json: str = "{\"ok\":true,\"results\":[]}"
+    pub ui_record_fail: bool = false
+    pub ui_peek_json: str = ""
+    pub ui_record_json: str = ""
+    pub mux_timeout_on_rpc: bool = false
+    pub mux_timeout_on_display_create: bool = false
+    pub mux_timeout_on_trace: bool = false
+    pub hold_on_clip_get: bool = false
+    pub clip_set_calls: u64 = 0u64
+    pub last_hyd_args: Vec<str> = []
+    pub hyd_ui_diff_fail: bool = false
+    pub ui_record_calls: u64 = 0u64
+    pub temp_diff_seen: str = ""
+}
+
+priv fn rev_ok_mux(payload_json: str) -> Result<str, str> {
+    let b64 = std.enc.base64_str(std.bytes.of_str(payload_json).view_of(), .Standard)
+    .Ok("{\"ok\":true,\"warm\":true,\"mux_hit\":true,\"elapsed_ms\":1,\"payload_b64\":\"$b64\"}\n")
+}
+
+priv layer FakeRevRunner(st: view std.sync.Shared<std.sync.Mutex<FakeRevState>>): Runner {
+    fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
+        if program == "adb" && args.len() >= 2u64 && args[0] == "devices" {
+            return CmdResult {
+                exit_code: 0,
+                stdout: "List of devices attached\nSERREV01 device usb:1-1 model:Pixel_7 device:panther transport_id:1\nSERREV02 device usb:1-2 model:Pixel_8 device:shiba transport_id:2\n",
+                stderr: "",
+                timed_out: false,
+                missing: false,
+            }
+        }
+        if program == "hydraulics" {
+            std.sync.Shared.with_mutex(st, |mut s| { s.last_hyd_args = args.clone() })
+            let i: u64 = 0u64
+            while i + 1u64 < args.len() {
+                if args[i] == "--diff" {
+                    let dp = args[i + 1u64].clone()
+                    std.sync.Shared.with_mutex(st, |mut s| { s.temp_diff_seen = dp })
+                }
+                i += 1u64
+            }
+            let fail_ui = std.sync.Shared.with_mutex(st, |s| s.hyd_ui_diff_fail)
+            if fail_ui {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "diff boom", timed_out: false, missing: false }
+            }
+            return CmdResult { exit_code: 0, stdout: "{\"ok\":true,\"diff\":[]}", stderr: "", timed_out: false, missing: false }
+        }
+        CmdResult { exit_code: 127, stdout: "", stderr: "missing", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_p: str, move _a: Vec<str>) -> u32 fails { ProviderError } { 0u32 }
+    fn run_inherit(_p: str, move _a: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_p: str, move _a: Vec<str>, _o: str, _t: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "HYDRAULICS_MUX_SOCKET" { return .Some("/rev/mux.sock") }
+        if key == "XDG_RUNTIME_DIR" { return .Some("/rev/xdg") }
+        if key == "CRADLE_ACTIVITY_PATH" { return .Some("/rev/xdg/cradle/agent-activity.json") }
+        .None
+    }
+    fn file_exists(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
+    fn read_file(path: str) -> Option<str> { std.sync.Shared.with_mutex(st, |s| s.files.lookup(path)) }
+    fn read_private_cache(path: str) -> Option<str> { std.sync.Shared.with_mutex(st, |s| s.files.lookup(path)) }
+    fn write_private_cache(_p: str, _c: str) -> bool { false }
+    fn list_dir(_p: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_p: str) -> bool { true }
+    fn write_file(path: str, content: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(path.clone(), content.clone()) })
+    }
+    fn write_file_bytes(path: str, move data: Vec<u8>) fails { ProviderError } {
+        let s_val = "bytes:${data.len()}"
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(path.clone(), s_val) })
+    }
+    fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(path.clone(), content.clone()) })
+    }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0x33u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn wall_ms() -> u64 { 1_700_000_000_000u64 }
+    fn lstat_exists(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
+    fn lstat_is_regular(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.contains(path)) }
+    fn canonicalize_dir(path: str) -> Option<str> { .Some(path.clone()) }
+    fn move_file_no_clobber(src: str, dest: str) fails { ProviderError } {
+        let exists = std.sync.Shared.with_mutex(st, |s| s.files.contains(dest))
+        if exists { fail err_exec_failed("fs", "AlreadyExists") }
+        std.sync.Shared.with_mutex(st, |mut s| { if s.files.remove(src) is .Some(v) { s.files.insert(dest.clone(), v) } })
+    }
+    fn rename_file_replace(src: str, dest: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { if s.files.remove(src) is .Some(v) { s.files.insert(dest.clone(), v) } })
+    }
+    fn remove_file_quiet(path: str) { std.sync.Shared.with_mutex(st, |mut s| { let _ = s.files.remove(path) }) }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_pid: u32) -> bool { true }
+    fn current_pid() -> u32 { 6160u32 }
+    fn try_acquire_file_lock(_path: str) -> u64 {
+        let contended = std.sync.Shared.with_mutex(st, |s| s.lock_contended)
+        if contended { 0u64 } else { 1u64 }
+    }
+    fn unix_roundtrip(_s: str, _p: str, _t: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_s: str, _p: str, _t: u64, _m: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private(_s: str, payload: str, _t: u64, _m: u64, _r: bool) -> Result<str, str> {
+        let c = std.json.Cursor.new(payload.trim())
+        let op = match try c.opt_str("op") { .Ok(.Some(v)) => v, _ => "" }
+        if op == "ping" { return .Ok("{\"ok\":true}\n") }
+        if op == "display_create" {
+            if std.sync.Shared.with_mutex(st, |s| s.mux_timeout_on_display_create) { return .Err("Timeout") }
+            return rev_ok_mux("{\"ok\":true,\"lease_id\":\"vd-r-1\",\"display_id\":3,\"owner\":\"cradle-mcp-6160\"}")
+        }
+        if op == "trace_capture" {
+            if std.sync.Shared.with_mutex(st, |s| s.mux_timeout_on_trace) { return .Err("Timeout") }
+            let out_p = match try c.opt_str("out_path") { .Ok(.Some(v)) => v, _ => "" }
+            return rev_ok_mux("{\"ok\":true,\"out_path\":\"$out_p\",\"bytes\":10}")
+        }
+        if op == "control" {
+            let rj = match try c.opt_str("request_json") { .Ok(.Some(v)) => v, _ => "{}" }
+            if rj.contains("\"action\":\"list\"") {
+                return rev_ok_mux("{\"ok\":true,\"controls\":[]}")
+            }
+            if rj.contains("\"action\":\"clipboard\"") && rj.contains("\"op\":\"get\"") {
+                let plant = std.sync.Shared.with_mutex(st, |s| s.hold_on_clip_get)
+                if plant {
+                    let h = cradle_core.format_hold_store_json(cradle_core.HoldStore {
+                        holds: [cradle_core.HumanHoldRecord { target_id: "local:SERREV01", serial: "SERREV01", owner: "gui", pid: 0u32, created_ms: 1_700_000_000_000u64, expires_ms: 1_700_000_600_000u64, generation: 1u64 }],
+                    })
+                    std.sync.Shared.with_mutex(st, |mut s| { s.files.insert("/rev/xdg/cradle/holds.json", h) })
+                }
+                return rev_ok_mux("{\"ok\":true,\"text\":\"prev\"}")
+            }
+            if rj.contains("\"action\":\"clipboard\"") && rj.contains("\"op\":\"set\"") {
+                std.sync.Shared.with_mutex(st, |mut s| { s.clip_set_calls += 1u64 })
+                return rev_ok_mux("{\"ok\":true,\"action\":\"clipboard\"}")
+            }
+            return rev_ok_mux("{\"ok\":true}")
+        }
+        if op == "rpc" {
+            let opcode = match try c.opt_u64("opcode") { .Ok(.Some(v)) => v.to_u16(), _ => 0u16 }
+            let body = match try c.opt_str("body_json") { .Ok(.Some(v)) => v, _ => "{}" }
+            if std.sync.Shared.with_mutex(st, |s| s.mux_timeout_on_rpc) { return .Err("Timeout") }
+            if opcode == cradle_core.HYD1_RPC_UI_TREE {
+                let is_peek = body.contains("\"peek\":true")
+                if !is_peek {
+                    std.sync.Shared.with_mutex(st, |mut s| { s.ui_record_calls += 1u64 })
+                    if std.sync.Shared.with_mutex(st, |s| s.ui_record_fail) {
+                        return rev_ok_mux("{\"ok\":false,\"code\":\"failed\",\"error\":\"record boom\"}")
+                    }
+                    let rec = std.sync.Shared.with_mutex(st, |s| s.ui_record_json.clone())
+                    return rev_ok_mux(if !rec.is_empty() { rec } else { dx_ui_json("snap-rec", "After", "@e2") })
+                }
+                let pk = std.sync.Shared.with_mutex(st, |s| s.ui_peek_json.clone())
+                return rev_ok_mux(if !pk.is_empty() { pk } else { dx_ui_json("snap-peek", "Before", "@e1") })
+            }
+            if opcode == cradle_core.HYD1_RPC_WAIT {
+                let wr = std.sync.Shared.with_mutex(st, |s| s.wait_reply_json.clone())
+                return rev_ok_mux(wr)
+            }
+            if opcode == cradle_core.HYD1_RPC_SEMANTIC_ACTION {
+                let ar = std.sync.Shared.with_mutex(st, |s| s.act_reply_json.clone())
+                return rev_ok_mux(ar)
+            }
+            if opcode == cradle_core.HYD1_RPC_BATCH {
+                let br = std.sync.Shared.with_mutex(st, |s| s.batch_reply_json.clone())
+                return rev_ok_mux(br)
+            }
+            if opcode == cradle_core.HYD1_RPC_INPUT {
+                return rev_ok_mux("{\"ok\":true,\"dispatched\":true}")
+            }
+        }
+        .Err("ConnectUnavailable")
+    }
+    fn unix_roundtrip_private_until(_s: str, _p: str, _d: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn adb_tcp_query(_h: str, _p: u16, _c: str, _t: u64) -> Option<str> { .None }
+    fn list_avd_inis(_d: str) -> Option<Vec<str>> { .None }
+}
+
+priv fn rev_srv(allow_control: bool, auto_mux: bool) -> McpServerConfig {
+    McpServerConfig { config: cradle_core.default_config(), allow_control, auto_mux, shot_dir: "/rev/xdg/cradle/shots" }
+}
+
+test "review fixes 1, 2, 4, 5: virtual-display control gate, fleet partial pins, wait timeout, and SnapshotChanged/no-mux peek" {
+    let st = std.sync.Shared.new_mutex(FakeRevState {})
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+
+    provide { FakeRevRunner(st) } {
+        // Fix 1: +d3 mutation fails closed with ControlDisabled when allow_control is false.
+        let .Some(vd_blk) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tap","arguments":{"target":"SERREV01+d3","x":10,"y":20}}}"#, rev_srv(false, true), reg) else { assert false; return () }
+        assert vd_blk.contains("\"isError\":true") && vd_blk.contains("ControlDisabled")
+        assert list_recent_agent_activity().is_empty()
+
+        // Fix 2: partial pins on 2-target mutating fleet replay fail closed.
+        let .Some(fl_pf) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"replay","targets":["SERREV01","SERREV02"],"preflight":true,"flow_json":"{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Go\"}}]}"}}}"#, rev_srv(true, true), reg) else { assert false; return () }
+        assert fl_pf.contains("\"isError\":false") && fl_pf.contains("\\\"sessions\\\":{\\\"pixel-7\\\":1,\\\"pixel-8\\\":2}")
+        let .Some(fl_part) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"replay","targets":["SERREV01","SERREV02"],"sessions":{"SERREV01":1},"flow_json":"{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Go\"}}]}"}}}"#, rev_srv(true, true), reg) else { assert false; return () }
+        assert fl_part.contains("\"isError\":true") && fl_part.contains("ControlDisabled")
+
+        // Fix 4: clean wait timeout reply yields isError: false, ok: false, dispatched: true, matched: false.
+        std.sync.Shared.with_mutex(st, |mut s| { s.wait_reply_json = "{\"ok\":false,\"code\":\"timeout\",\"matched\":false}" })
+        let .Some(wt_env) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"act","arguments":{"target":"SERREV01","action":"tap","text":"Go","expect":{"text":"NeverAppears"}}}}"#, rev_srv(true, true), reg) else { assert false; return () }
+        let .Some(wt_txt) = extract_mcp_result_text(wt_env) else { assert false; return () }
+        assert wt_env.contains("\"isError\":false") && wt_txt.contains("\"ok\":false") && wt_txt.contains("\"dispatched\":true") && wt_txt.contains("\"matched\":false")
+
+        // Fix 5a: SnapshotChanged omits stale peek UI/snapshot_id when recording refresh fails.
+        std.sync.Shared.with_mutex(st, |mut s| { s.ui_record_fail = true; s.ui_record_calls = 0u64 })
+        let .Some(sc_env) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"act","arguments":{"target":"SERREV01","action":"tap","ref":"@e1","if_tag":"0000000000000000"}}}"#, rev_srv(true, true), reg) else { assert false; return () }
+        let .Some(sc_txt) = extract_mcp_result_text(sc_env) else { assert false; return () }
+        assert sc_env.contains("\"isError\":true") && sc_txt.contains("SnapshotChanged")
+        assert !sc_txt.contains("\"snapshot_id\":\"snap-peek\"") && !sc_txt.contains("\"ui\":")
+        assert sc_txt.contains("Call ui_tree to refresh refs before acting.")
+
+        // Fix 5b: --no-mux with if_tag + snapshot_id fails closed instead of running a recording ui_tree read.
+        std.sync.Shared.with_mutex(st, |mut s| { s.ui_record_fail = false; s.last_hyd_args = [] })
+        let .Some(nm_env) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"act","arguments":{"target":"SERREV01","action":"tap","ref":"@e1","snapshot_id":"snap-1","if_tag":"0000000000000000"}}}"#, rev_srv(true, false), reg) else { assert false; return () }
+        assert nm_env.contains("\"isError\":true") && nm_env.contains("IncompleteSnapshot")
+        assert std.sync.Shared.with_mutex(st, |s| s.last_hyd_args.is_empty())
+    }
+}
+
+test "review fixes 6, 9, 10, 11, 12, 13: no-clobber, recheck hold, diff cleanup, ok:false, retry:never, activity hardening" {
+    let st = std.sync.Shared.new_mutex(FakeRevState {})
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+
+    provide { FakeRevRunner(st) } {
+        // Fix 6: capture_trace and +d3 screenshot refuse to overwrite existing files.
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.files.insert("/rev/xdg/cradle/shots/existing.trace", "keep-trace")
+            s.files.insert("/rev/xdg/cradle/shots/existing.png", "keep-png")
+        })
+        let .Some(tr_nc) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"capture_trace","arguments":{"target":"SERREV01","out_path":"/rev/xdg/cradle/shots/existing.trace"}}}"#, rev_srv(false, true), reg) else { assert false; return () }
+        assert tr_nc.contains("\"isError\":true") && tr_nc.contains("AlreadyExists")
+        assert std.sync.Shared.with_mutex(st, |s| s.files.lookup("/rev/xdg/cradle/shots/existing.trace")) == .Some("keep-trace")
+
+        let .Some(sh_nc) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"screenshot","arguments":{"target":"SERREV01+d3","out_path":"/rev/xdg/cradle/shots/existing.png"}}}"#, rev_srv(false, true), reg) else { assert false; return () }
+        assert sh_nc.contains("\"isError\":true") && sh_nc.contains("AlreadyExists")
+        assert std.sync.Shared.with_mutex(st, |s| s.files.lookup("/rev/xdg/cradle/shots/existing.png")) == .Some("keep-png")
+
+        // Fix 11: +d3 screenshot rejects annotate/node/diff_against; +d3 act/batch/wait propagate ok:false as isError:true.
+        let .Some(sh_ann) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"screenshot","arguments":{"target":"SERREV01+d3","annotate":true}}}"#, rev_srv(false, true), reg) else { assert false; return () }
+        assert sh_ann.contains("\"isError\":true") && sh_ann.contains("Unsupported")
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.act_reply_json = "{\"ok\":false,\"code\":\"not_found\",\"error\":\"missing\"}"
+            s.batch_reply_json = "{\"ok\":false,\"code\":\"failed\",\"error\":\"step 0\"}"
+            s.wait_reply_json = "{\"ok\":false,\"code\":\"timeout\",\"matched\":false}"
+        })
+        let .Some(va_err) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"act","arguments":{"target":"SERREV01+d3","action":"tap","text":"X","observe":false}}}"#, rev_srv(true, true), reg) else { assert false; return () }
+        assert va_err.contains("\"isError\":true")
+        let .Some(vb_err) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_batch","arguments":{"target":"SERREV01+d3","steps":[{"op":"tap","x":1,"y":2}]}}}"#, rev_srv(true, true), reg) else { assert false; return () }
+        assert vb_err.contains("\"isError\":true")
+        let .Some(vw_err) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"wait_for","arguments":{"target":"SERREV01+d3","condition":"idle"}}}"#, rev_srv(false, true), reg) else { assert false; return () }
+        assert vw_err.contains("\"isError\":true")
+
+        // Fix 10: display-0 ui_tree with inline diff routes through dump_ui_tree_options and cleans up temp diff file on error.
+        std.sync.Shared.with_mutex(st, |mut s| { s.hyd_ui_diff_fail = true; s.temp_diff_seen = "" })
+        let .Some(ui_df) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ui_tree","arguments":{"target":"SERREV01","diff_against":"{\"elements\":[]}"}}}"#, rev_srv(false, true), reg) else { assert false; return () }
+        assert ui_df.contains("\"isError\":true")
+        let seen_tmp = std.sync.Shared.with_mutex(st, |s| s.temp_diff_seen.clone())
+        assert !seen_tmp.is_empty() && !std.sync.Shared.with_mutex(st, |s| s.files.contains(seen_tmp))
+
+        // Fix 12: post-dispatch timeout on virtual_display create, +d3 tap, and capture_trace yields dispatched:true + retry:never.
+        std.sync.Shared.with_mutex(st, |mut s| { s.mux_timeout_on_display_create = true; s.mux_timeout_on_rpc = true; s.mux_timeout_on_trace = true })
+        let .Some(dc_to) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"virtual_display","arguments":{"target":"SERREV01","action":"create"}}}"#, rev_srv(true, true), reg) else { assert false; return () }
+        assert dc_to.contains("\\\"dispatched\\\":true") && dc_to.contains("\\\"retry\\\":\\\"never\\\"")
+        let .Some(tp_to) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"tap","arguments":{"target":"SERREV01+d3","x":1,"y":2}}}"#, rev_srv(true, true), reg) else { assert false; return () }
+        assert tp_to.contains("\\\"dispatched\\\":true") && tp_to.contains("\\\"retry\\\":\\\"never\\\"")
+        let .Some(tr_to) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"capture_trace","arguments":{"target":"SERREV01","out_path":"/rev/xdg/cradle/shots/to.trace"}}}"#, rev_srv(false, true), reg) else { assert false; return () }
+        assert tr_to.contains("\\\"dispatched\\\":true") && tr_to.contains("\\\"retry\\\":\\\"never\\\"")
+
+        // Fix 9: hold planted during clipboard get blocks clipboard set before dispatch.
+        std.sync.Shared.with_mutex(st, |mut s| { s.mux_timeout_on_rpc = false; s.hold_on_clip_get = true; s.clip_set_calls = 0u64 })
+        let .Some(cs_blk) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"device_control","arguments":{"target":"SERREV01","action":"clipboard","op":"set","text":"hi"}}}"#, rev_srv(true, true), reg) else { assert false; return () }
+        assert cs_blk.contains("HumanHoldActive") && std.sync.Shared.with_mutex(st, |s| s.clip_set_calls) == 0u64
+
+        // Fix 13: dry_run and device_control list do not write agent-activity.json; contended lock skips cleanly.
+        std.sync.Shared.with_mutex(st, |mut s| { let _ = s.files.remove("/rev/xdg/cradle/holds.json"); let _ = s.files.remove("/rev/xdg/cradle/agent-activity.json") })
+        let .Some(list_ok) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"device_control","arguments":{"target":"SERREV01","action":"list"}}}"#, rev_srv(false, true), reg) else { assert false; return () }
+        assert list_ok.contains("\"isError\":false") && list_recent_agent_activity().is_empty()
+        let .Some(dry_ok) = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"tap","arguments":{"target":"SERREV01","x":1,"y":2,"dry_run":true}}}"#, rev_srv(false, true), reg) else { assert false; return () }
+        assert dry_ok.contains("\"isError\":false") && list_recent_agent_activity().is_empty()
+        std.sync.Shared.with_mutex(st, |mut s| { s.lock_contended = true })
+        record_agent_activity("Contended", guard_test_target("SERREV01", "pixel"), "tap")
+        assert list_recent_agent_activity().is_empty()
+    }
+}
