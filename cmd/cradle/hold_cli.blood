@@ -94,9 +94,17 @@ priv fn cmd_fleet(
             } catch {
                 e => .Err(e),
             }
-            if flow_res is .Err(cradle_providers.ProviderError { kind, message }) {
-                emit_error(kind.code(), message, as_json)
-                return 1
+            match flow_res {
+                .Err(cradle_providers.ProviderError { kind, message }) => {
+                    emit_error(kind.code(), message, as_json)
+                    return 1
+                }
+                .Ok((_, summary)) => {
+                    if summary.has_mutations && !opts.dry_run && !opts.force {
+                        emit_error("ControlDisabled", "mutating fleet operations require --force", as_json)
+                        return 1
+                    }
+                }
             }
         }
         if cradle_providers.validate_fleet_caps_for_preflight(targets.view_of(), opts.op, opts.force) is .Err((kind, msg)) {
