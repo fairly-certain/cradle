@@ -1,0 +1,122 @@
+namespace cradle_providers
+
+/// Guard-aware managed custody dispatcher for `handle_mcp_message_guarded`.
+///
+/// Enforces:
+/// - `fleet_run` rejection without touching `swd`.
+/// - `list_devices` enrichment with local `session` and `human_hold` metadata.
+/// - `check_managed_mcp_policy` (including `v5_tools` and `+d<N>` virtual-display target checks).
+/// - Per-`(target, display_id)` FIFO turn + local `holds.json` fencing on mutating calls only
+///   (read-only calls such as `dry_run: true`, `device_control list`, `virtual_display list`, and
+///   read-only `run_batch` / `replay_flow` skip hold blocking).
+/// - Local `session` pin validation when supplied (without touching local `adb`/`hydraulics-mux`;
+///   `if_tag` is forwarded to `swd` for authoritative device-side enforcement).
+pub fn handle_managed_mcp_tool_guarded(
+    id: cradle_core.JsonRpcId,
+    call: cradle_core.McpToolCall,
+    srv: McpServerConfig,
+    guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+) -> str needs { Runner } {
+    if call is .FleetRun { .. } {
+        return cradle_core.format_mcp_tool_error_with_recovery(
+            id,
+            "PolicyBlocked",
+            "fleet_run is disabled in managed session mode; operate only on the single leased device",
+        )
+    }
+    if call is .ListDevices { raw, .. } {
+        let info = match fetch_managed_session_info(srv.managed_session_socket) {
+            .Ok(v) => v
+            .Err((kind, msg)) => return cradle_core.format_mcp_tool_error_with_recovery(id, kind, msg),
+        }
+        let out = cradle_core.managed_session_to_list_output(info)
+        return match enrich_list_devices_body(out, raw, info.boot_id, guard_reg, true) {
+            .Ok(body) => cradle_core.format_mcp_tool_ok(id, body)
+            .Err(ProviderError { kind, message }) => cradle_core.format_mcp_tool_error_with_recovery(id, kind.code(), message),
+        }
+    }
+    let info = match fetch_managed_session_info(srv.managed_session_socket) {
+        .Ok(v) => v
+        .Err((kind, msg)) => return cradle_core.format_mcp_tool_error_with_recovery(id, kind, msg),
+    }
+    if cradle_core.check_managed_mcp_policy(info, call, srv.allow_control) is .Err((kind, msg)) {
+        return cradle_core.format_mcp_tool_error_with_recovery(id, kind, msg)
+    }
+    let t = managed_info_to_target(info)
+    let (_base, display_id) = cradle_core.parse_virtual_display_target(cradle_core.mcp_tool_target(call))
+    let g = cradle_core.mcp_tool_guard(call)
+    // Clear `if_tag` for the local check so managed mode never hits local adb/hydraulics-mux;
+    // `swd` enforces `if_tag` authoritatively on the managed device.
+    let local_guard = cradle_core.GuardPrecondition {
+        session: g.session,
+        has_session: g.has_session,
+        if_tag: "",
+    }
+    if cradle_core.is_managed_mutating_call(call) {
+        let lock_key = cradle_core.target_display_lock_key(t, display_id)
+        let ticket = acquire_target_fifo_turn(guard_reg, lock_key)
+        defer release_target_fifo_turn(guard_reg, lock_key, ticket)
+        if check_mutation_preconditions(id, t, info.boot_id, local_guard, true, false, guard_reg) is .Err(err_reply) {
+            return err_reply
+        }
+    } else if local_guard.has_session {
+        let session = match sync_target_session_checked(guard_reg, t, info.boot_id) {
+            .Ok(s) => s
+            .Err(ProviderError { kind, message }) => return cradle_core.format_mcp_tool_error_with_recovery(id, kind.code(), message),
+        }
+        if local_guard.session != session {
+            let body = cradle_core.format_guard_error_json_with_recovery(
+                .SessionChanged,
+                "session changed for '${t.name}': expected ${local_guard.session}, current is $session",
+                session,
+            )
+            return cradle_core.format_mcp_tool_error_raw(id, body)
+        }
+    }
+    run_managed_mcp_tool_with_info(id, call, srv, info)
+}
+
+/// Formats a managed `virtual_display` `create` reply (injecting `"target": "<device_id>+d<N>"`
+/// when missing) or passes other OK replies through unchanged.
+priv fn format_managed_ok_reply(
+    id: cradle_core.JsonRpcId,
+    call: cradle_core.McpToolCall,
+    info: cradle_core.ManagedSessionInfo,
+    body: str,
+) -> str {
+    let eff = match call {
+        .VirtualDisplay { options, .. } if options.action == "create" => {
+            cradle_core.enrich_managed_virtual_display_create_reply(body, info.device_id)
+        }
+        _ => body
+    }
+    cradle_core.format_mcp_tool_ok(id, eff)
+}
+
+/// Formats a managed socket error during `tool_call`, marking mutations uncertain so agents
+/// observe instead of repeating a potentially dispatched action.
+priv fn format_managed_socket_err(
+    id: cradle_core.JsonRpcId,
+    call: cradle_core.McpToolCall,
+    err: str,
+) -> str {
+    if err == "ReplyTooLarge" {
+        return cradle_core.format_mcp_tool_error_with_recovery(
+            id,
+            "SessionReplyTooLarge",
+            "managed session reply exceeded maximum allowed size",
+        )
+    }
+    if cradle_core.is_managed_mutating_call(call) {
+        return cradle_core.format_mcp_tool_error_uncertain(
+            id,
+            "SessionUnavailable",
+            "managed session socket disconnected during tool_call",
+        )
+    }
+    cradle_core.format_mcp_tool_error_with_recovery(
+        id,
+        "SessionUnavailable",
+        "managed session socket disconnected during tool_call",
+    )
+}

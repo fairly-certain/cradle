@@ -456,40 +456,7 @@ pub fn handle_mcp_message_guarded(
         }
         .ToolsCall { id, call } => {
             if !srv.managed_session_socket.is_empty() {
-                if call is .ActAndObserve { .. } {
-                    return .Some(cradle_core.format_mcp_tool_error_with_recovery(
-                        id,
-                        "Unsupported",
-                        "act_and_observe is not supported in managed custody mode (backend lacks ui_tree and semantic act)",
-                    ))
-                }
-                if call is .ListDevices { raw, .. } {
-                    let info = match fetch_managed_session_info(srv.managed_session_socket) {
-                        .Ok(v) => v
-                        .Err((kind, msg)) => return .Some(cradle_core.format_mcp_tool_error_with_recovery(id, kind, msg)),
-                    }
-                    let out = cradle_core.managed_session_to_list_output(info)
-                    return match enrich_list_devices_body(out, raw, info.boot_id, guard_reg, true) {
-                        .Ok(body) => .Some(cradle_core.format_mcp_tool_ok(id, body))
-                        .Err(ProviderError { kind, message }) => .Some(cradle_core.format_mcp_tool_error_with_recovery(id, kind.code(), message)),
-                    }
-                }
-                let policy = cradle_core.mcp_tool_policy(cradle_core.mcp_tool_name(call))
-                if policy is .Action || policy is .CheckedAction {
-                    let info = match fetch_managed_session_info(srv.managed_session_socket) {
-                        .Ok(v) => v
-                        .Err((kind, msg)) => return .Some(cradle_core.format_mcp_tool_error_with_recovery(id, kind, msg)),
-                    }
-                    let t = managed_info_to_target(info)
-                    let key = cradle_core.canonical_hold_key(t)
-                    let ticket = acquire_target_fifo_turn(guard_reg, key)
-                    defer release_target_fifo_turn(guard_reg, key, ticket)
-                    if check_mutation_preconditions(id, t, info.boot_id, cradle_core.mcp_tool_guard(call), true, cradle_core.mcp_tool_dry_run(call), guard_reg) is .Err(err_reply) {
-                        return .Some(err_reply)
-                    }
-                    return .Some(run_managed_mcp_tool_with_info(id, call, srv, info))
-                }
-                return handle_mcp_message(raw_json, srv)
+                return .Some(handle_managed_mcp_tool_guarded(id, call, srv, guard_reg))
             }
             let no_mux = !srv.auto_mux
             match call {

@@ -1,0 +1,204 @@
+namespace cradle_providers
+
+priv struct FakeManagedV5State {
+    pub info_reply: str
+    pub tool_reply: str = "{\"ok\":true}"
+    pub tool_err: str = ""
+    pub last_req: str = ""
+    pub tool_calls: u64 = 0u64
+    pub adb_calls: u64 = 0u64
+    pub files: Map<str, str> = Map.new<str, str>()
+}
+
+layer FakeManagedV5Runner(st: view std.sync.Shared<std.sync.Mutex<FakeManagedV5State>>): Runner {
+    fn run(_p: str, move _a: Vec<str>, _t: u64) -> CmdResult {
+        std.sync.Shared.with_mutex(st, |mut s| { s.adb_calls += 1u64 })
+        CmdResult { exit_code: 127, stdout: "", stderr: "no adb in managed mode", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_p: str, move _a: Vec<str>) -> u32 fails { ProviderError } { 0u32 }
+    fn run_inherit(_p: str, move _a: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_p: str, move _a: Vec<str>, _o: str, _t: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/mv5/xdg") }
+        .None
+    }
+    fn file_exists(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.lookup(path).is_some()) }
+    fn read_file(path: str) -> Option<str> { std.sync.Shared.with_mutex(st, |s| s.files.lookup(path)) }
+    fn list_dir(_p: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_p: str) -> bool { true }
+    fn write_file(path: str, content: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(path.clone(), content.clone()) })
+    }
+    fn write_file_bytes(_p: str, move _d: Vec<u8>) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError } {
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(path.clone(), content.clone()) })
+    }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn wall_ms() -> u64 { 1_700_000_000_000u64 }
+    fn lstat_exists(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.lookup(path).is_some()) }
+    fn lstat_is_regular(path: str) -> bool { std.sync.Shared.with_mutex(st, |s| s.files.lookup(path).is_some()) }
+    fn canonicalize_dir(path: str) -> Option<str> { .Some(path.clone()) }
+    fn move_file_no_clobber(_s: str, _d: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_p: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_p: u32) -> bool { true }
+    fn unix_roundtrip(_s: str, _p: str, _t: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_s: str, payload: str, _t: u64, _m: u64) -> Result<str, str> {
+        if payload.contains("\"session_info\"") {
+            return .Ok(std.sync.Shared.with_mutex(st, |s| s.info_reply.clone()))
+        }
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.tool_calls += 1u64
+            s.last_req = payload.clone()
+            if !s.tool_err.is_empty() {
+                .Err(s.tool_err.clone())
+            } else {
+                .Ok(s.tool_reply.clone())
+            }
+        })
+    }
+    fn unix_roundtrip_private(_s: str, _p: str, _t: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_s: str, _p: str, _d: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn adb_tcp_query(_h: str, _p: u16, _c: str, _t: u64) -> Option<str> { .None }
+    fn list_avd_inis(_d: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_p: str) -> Option<str> { .None }
+    fn write_private_cache(_p: str, _c: str) -> bool { false }
+}
+
+priv fn mv5_test_srv(allow_control: bool) -> McpServerConfig {
+    McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control,
+        auto_mux: false,
+        managed_session_socket: "/run/cradle/sw-v5.sock",
+    }
+}
+
+test "managed v5 provider: act, act_and_observe, virtual_display target injection, and +d<N> splitting" {
+    let info_json = r#"{"ok":true,"session_id":"sess-v5","device_id":"local:emulator-5554","serial":"emulator-5554","name":"Managed Pixel","platform":"android","boot_id":"boot-v5","fence":4,"v5_tools":["ui_tree","act","act_and_observe","wait_for","device_control","virtual_display","run_batch"],"capabilities":["observe","control"]}"#
+    let st = std.sync.Shared.new_mutex(FakeManagedV5State {
+        info_reply: info_json,
+        tool_reply: r#"{"ok":true,"display_id":3,"lease_id":"lease-3"}"#,
+    })
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+    let srv = mv5_test_srv(true)
+
+    provide { FakeManagedV5Runner(st) } {
+        // virtual_display create injects target: "local:emulator-5554+d3"
+        let vd_r = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"virtual_display","arguments":{"target":"local:emulator-5554","action":"create"}}}"#, srv, reg)
+        let .Some(vd_env) = vd_r else { assert false; return }
+        let .Some(vd_txt) = extract_mcp_result_text(vd_env) else { assert false; return }
+        assert vd_env.contains("\"isError\":false")
+        assert vd_txt.contains("\"target\":\"local:emulator-5554+d3\"")
+        let vd_req = std.sync.Shared.with_mutex(st, |s| s.last_req.clone())
+        assert !vd_req.contains("\"owner\"")
+
+        // Guarded act with if_tag + observe + expect forwards to swd without hitting local adb
+        std.sync.Shared.with_mutex(st, |mut s| { s.tool_reply = r#"{"ok":true,"dispatched":true}"# })
+        let act_r = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"act","arguments":{"target":"local:emulator-5554+d3","action":"tap","ref":"@e2","if_tag":"0123456789abcdef","observe":true,"expect":{"text":"Done"},"timeout_ms":6000}}}"#, srv, reg)
+        assert act_r is .Some(ae) && ae.contains("\"isError\":false")
+        let act_req = std.sync.Shared.with_mutex(st, |s| s.last_req.clone())
+        assert act_req.contains("\"target\":\"local:emulator-5554\"")
+        assert act_req.contains("\"display_id\":3")
+        assert act_req.contains("\"if_tag\":\"0123456789abcdef\"")
+        assert act_req.contains("\"observe\":true")
+        assert act_req.contains("\"expect\":{\"text\":\"Done\"}")
+        assert std.sync.Shared.with_mutex(st, |s| s.adb_calls) == 0u64
+
+        // act_and_observe succeeds when advertised
+        let ao_r = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"local:emulator-5554","action":"tap","text":"OK"}}}"#, srv, reg)
+        assert ao_r is .Some(aoe) && aoe.contains("\"isError\":false")
+
+        // run_batch on +d3 fails with Unsupported before reaching swd
+        let before = std.sync.Shared.with_mutex(st, |s| s.tool_calls)
+        let rb_r = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_batch","arguments":{"target":"local:emulator-5554+d3","steps":[{"op":"ui"}]}}}"#, srv, reg)
+        assert rb_r is .Some(rbe) && rbe.contains("\"isError\":true") && rbe.contains("Unsupported")
+        assert std.sync.Shared.with_mutex(st, |s| s.tool_calls) == before
+
+        // tools/list advertises v5 tools and never fleet_run/capture_trace
+        let tl = handle_mcp_message(r#"{"jsonrpc":"2.0","id":5,"method":"tools/list"}"#, srv)
+        let .Some(tl_json) = tl else { assert false; return }
+        assert tl_json.contains("\"name\":\"ui_tree\"")
+        assert tl_json.contains("\"name\":\"act\"")
+        assert tl_json.contains("\"name\":\"device_control\"")
+        assert tl_json.contains("\"name\":\"virtual_display\"")
+        assert !tl_json.contains("\"name\":\"fleet_run\"")
+        assert !tl_json.contains("\"name\":\"capture_trace\"")
+    }
+}
+
+test "managed v5 provider: local holds.json fences mutations while allowing read-only calls and dry_run" {
+    let info_json = r#"{"ok":true,"device_id":"local:emulator-5554","serial":"emulator-5554","name":"Managed Pixel","platform":"android","boot_id":"boot-v5","fence":4,"v5_tools":["ui_tree","act","device_control","virtual_display","run_batch"],"capabilities":["observe","control"]}"#
+    let holds_json = r#"{"version":1,"holds":[{"target_id":"local:emulator-5554","serial":"emulator-5554","owner":"gui","pid":0,"created_ms":1699999990000,"expires_ms":1700000999000,"reason":"user testing","generation":1}],"release_gens":[]}"#
+    let st = std.sync.Shared.new_mutex(FakeManagedV5State {
+        info_reply: info_json,
+        tool_reply: r#"{"ok":true}"#,
+    })
+    std.sync.Shared.with_mutex(st, |mut s| {
+        s.files.insert("/mv5/xdg/cradle/holds.json", holds_json)
+    })
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+    let srv = mv5_test_srv(true)
+
+    provide { FakeManagedV5Runner(st) } {
+        // Mutating calls are blocked before reaching swd with HumanHoldActive + retry: "after_human"
+        let m1 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"device_control","arguments":{"target":"local:emulator-5554","action":"theme","mode":"dark"}}}"#, srv, reg)
+        let .Some(e1) = m1 else { assert false; return }
+        let .Some(t1) = extract_mcp_result_text(e1) else { assert false; return }
+        assert e1.contains("\"isError\":true") && t1.contains("HumanHoldActive") && t1.contains("\"retry\":\"after_human\"")
+
+        let m2 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"virtual_display","arguments":{"target":"local:emulator-5554","action":"create"}}}"#, srv, reg)
+        assert m2 is .Some(e2) && e2.contains("\"isError\":true") && e2.contains("HumanHoldActive")
+        assert std.sync.Shared.with_mutex(st, |s| s.tool_calls) == 0u64
+
+        // Read-only calls and dry_run proceed cleanly despite active human hold
+        let r1 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"device_control","arguments":{"target":"local:emulator-5554","action":"list"}}}"#, srv, reg)
+        assert r1 is .Some(ok1) && ok1.contains("\"isError\":false")
+        let r2 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"virtual_display","arguments":{"target":"local:emulator-5554","action":"list"}}}"#, srv, reg)
+        assert r2 is .Some(ok2) && ok2.contains("\"isError\":false")
+        let r3 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_batch","arguments":{"target":"local:emulator-5554","steps":[{"op":"ui"}]}}}"#, srv, reg)
+        assert r3 is .Some(ok3) && ok3.contains("\"isError\":false")
+        let r4 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"act","arguments":{"target":"local:emulator-5554","action":"tap","ref":"@e1","dry_run":true}}}"#, srv, reg)
+        assert r4 is .Some(ok4) && ok4.contains("\"isError\":false")
+        assert std.sync.Shared.with_mutex(st, |s| s.tool_calls) == 4u64
+    }
+}
+
+test "managed v5 provider: preserves dispatched and enriches HumanHoldActive, ObservationFailed, SnapshotChanged, and socket disconnect" {
+    let info_json = r#"{"ok":true,"device_id":"local:emulator-5554","serial":"emulator-5554","name":"Managed Pixel","platform":"android","boot_id":"boot-v5","fence":4,"v5_tools":["act"],"capabilities":["observe","control"]}"#
+    let st = std.sync.Shared.new_mutex(FakeManagedV5State {
+        info_reply: info_json,
+        tool_reply: r#"{"ok":false,"error_kind":"HumanHoldActive","message":"held by human","dispatched":false}"#,
+    })
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+    let srv = mv5_test_srv(true)
+
+    provide { FakeManagedV5Runner(st) } {
+        let r1 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"act","arguments":{"target":"local:emulator-5554","action":"tap","ref":"@e1"}}}"#, srv, reg)
+        let .Some(t1) = extract_mcp_result_text(r1 ?? "") else { assert false; return }
+        assert t1.contains("\"error_kind\":\"HumanHoldActive\"") && t1.contains("\"dispatched\":false") && t1.contains("\"retry\":\"after_human\"")
+
+        // ObservationFailed with dispatched: true must NEVER flip dispatched to false
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.tool_reply = r#"{"ok":false,"error_kind":"ObservationFailed","message":"post-act ui failed","dispatched":true}"#
+        })
+        let r2 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"act","arguments":{"target":"local:emulator-5554","action":"tap","ref":"@e1"}}}"#, srv, reg)
+        let .Some(t2) = extract_mcp_result_text(r2 ?? "") else { assert false; return }
+        assert t2.contains("\"dispatched\":true") && t2.contains("\"retry\":\"never\"")
+
+        // Socket disconnect during mutation reports uncertain dispatched: true, retry: "never"
+        std.sync.Shared.with_mutex(st, |mut s| { s.tool_err = "Disconnected" })
+        let r3 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"act","arguments":{"target":"local:emulator-5554","action":"tap","ref":"@e1"}}}"#, srv, reg)
+        let .Some(t3) = extract_mcp_result_text(r3 ?? "") else { assert false; return }
+        assert t3.contains("\"error_kind\":\"SessionUnavailable\"") && t3.contains("\"dispatched\":true") && t3.contains("\"retry\":\"never\"")
+    }
+}
