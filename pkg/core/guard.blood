@@ -270,6 +270,7 @@ pub struct HumanHoldRecord {
 pub struct HoldReleaseEntry {
     pub target_id: str
     pub generation: u64
+    pub serial: str = ""
 }
 
 @derive(Eq, Show)
@@ -277,6 +278,12 @@ pub struct HoldStore {
     pub version: u32 = HOLD_STORE_VERSION
     pub holds: Vec<HumanHoldRecord> = []
     pub release_gens: Vec<HoldReleaseEntry> = []
+}
+
+/// Matches a hold record against `t` across standalone (`local:<id>`) and managed
+/// (`sw-managed:<serial>`) views by canonical `target_id` OR exact non-empty `serial`.
+pub fn hold_record_matches_target(rec: HumanHoldRecord, t: Target) -> bool {
+    rec.target_id == canonical_hold_key(t) || (!t.serial.is_empty() && rec.serial == t.serial)
 }
 
 /// Returns `true` when `rec` has not expired and (if PID-scoped via `pid > 0`) its owner PID is alive.
@@ -291,26 +298,56 @@ pub fn hold_is_active(rec: HumanHoldRecord, now_ms: u64, pid_alive: bool) -> boo
 }
 
 pub fn lookup_release_gen(store: HoldStore, target_id: str) -> u64 {
+    let best: u64 = 0u64
     let i: u64 = 0u64
     while i < store.release_gens.len() {
-        if store.release_gens[i].target_id == target_id {
-            return store.release_gens[i].generation
+        if store.release_gens[i].target_id == target_id && store.release_gens[i].generation > best {
+            best = store.release_gens[i].generation
         }
         i += 1u64
     }
-    0u64
+    best
+}
+
+pub fn lookup_release_gen_for_key_serial(store: HoldStore, target_id: str, serial: str) -> u64 {
+    let best: u64 = 0u64
+    let i: u64 = 0u64
+    while i < store.release_gens.len() {
+        let e = store.release_gens[i]
+        let matches = e.target_id == target_id || (!serial.is_empty() && e.serial == serial)
+        if matches && e.generation > best {
+            best = e.generation
+        }
+        i += 1u64
+    }
+    best
+}
+
+pub fn lookup_release_gen_for_target(store: HoldStore, t: Target) -> u64 {
+    lookup_release_gen_for_key_serial(store, canonical_hold_key(t), t.serial)
 }
 
 pub fn set_release_gen(mut store: HoldStore, target_id: str, gen: u64) {
+    set_release_gen_with_serial(mut store, target_id, "", gen)
+}
+
+pub fn set_release_gen_with_serial(mut store: HoldStore, target_id: str, serial: str, gen: u64) {
+    let updated = false
     let i: u64 = 0u64
     while i < store.release_gens.len() {
-        if store.release_gens[i].target_id == target_id {
-            store.release_gens[i] = HoldReleaseEntry { target_id: target_id.clone(), generation: gen }
-            return ()
+        let e = store.release_gens[i]
+        if e.target_id == target_id {
+            let eff_serial = if !serial.is_empty() { serial.clone() } else { e.serial.clone() }
+            store.release_gens[i] = HoldReleaseEntry { target_id: target_id.clone(), generation: gen, serial: eff_serial }
+            updated = true
+        } else if !serial.is_empty() && e.serial == serial && gen > e.generation {
+            store.release_gens[i] = HoldReleaseEntry { target_id: e.target_id.clone(), generation: gen, serial: e.serial.clone() }
         }
         i += 1u64
     }
-    store.release_gens.push(HoldReleaseEntry { target_id: target_id.clone(), generation: gen })
+    if !updated {
+        store.release_gens.push(HoldReleaseEntry { target_id: target_id.clone(), generation: gen, serial: serial.clone() })
+    }
 }
 
 pub fn format_hold_record_json(rec: HumanHoldRecord) -> str {
@@ -356,6 +393,9 @@ pub fn format_hold_store_json(store: HoldStore) -> str {
                 w.object { mut w =>
                     w.field_str("target_id", rg.target_id)
                     w.field_u64("generation", rg.generation)
+                    if !rg.serial.is_empty() {
+                        w.field_str("serial", rg.serial)
+                    }
                 }
                 j += 1u64
             }
@@ -389,7 +429,7 @@ priv fn parse_hold_record_cursor(c: std.json.Cursor) -> Result<HumanHoldRecord, 
 pub fn parse_hold_store_json(raw: str) -> Result<HoldStore, str> {
     let trimmed = raw.trim()
     if trimmed.is_empty() {
-        return .Ok(HoldStore {})
+        return .Err("hold store file is empty or whitespace-only")
     }
     if !is_valid_json_object(trimmed) {
         return .Err("hold store must be a valid JSON object without duplicate keys")
@@ -437,7 +477,11 @@ pub fn parse_hold_store_json(raw: str) -> Result<HoldStore, str> {
                 return .Err("hold store release_gens entry missing 'target_id'")
             }
             let (gen, _) = opt_u64_arg(el, "generation")?
-            release_gens.push(HoldReleaseEntry { target_id: tid, generation: gen })
+            let serial = opt_str_arg(el, "serial", "")?
+            if has_ascii_ctl_byte(serial) {
+                return .Err("hold store release_gens entry contains control characters")
+            }
+            release_gens.push(HoldReleaseEntry { target_id: tid, generation: gen, serial })
         }
     }
     .Ok(HoldStore { version, holds, release_gens })
