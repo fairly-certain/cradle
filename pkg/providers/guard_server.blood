@@ -1,18 +1,24 @@
 namespace cradle_providers
 
 @derive(Eq, Show)
+pub struct McpTargetLock {
+    pub key: str
+    pub next_ticket: u64 = 0u64
+    pub serving_ticket: u64 = 0u64
+}
+
+@derive(Eq, Show)
 pub struct McpGuardTargetState {
     pub key: str
     pub session: u64 = 1u64
     pub identity: str
     pub last_release_gen: u64 = 0u64
     pub last_tag: str = ""
-    pub next_ticket: u64 = 0u64
-    pub serving_ticket: u64 = 0u64
 }
 
 pub struct McpGuardRegistry {
     pub targets: Vec<McpGuardTargetState> = []
+    pub locks: Vec<McpTargetLock> = []
 }
 
 pub fn new_guard_registry() -> McpGuardRegistry {
@@ -30,22 +36,32 @@ priv fn find_guard_target_idx(reg: McpGuardRegistry, key: str) -> Option<u64> {
     .None
 }
 
+priv fn find_guard_lock_idx(reg: McpGuardRegistry, key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < reg.locks.len() {
+        if reg.locks[i].key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
 priv fn target_identity_string(t: cradle_core.Target, boot_id: str) -> str {
     "${t.peer}|${t.transport}|${t.serial}|$boot_id"
 }
 
-/// Synchronizes per-target monotonic `session` inside `guard_reg`.
-/// Increments `session` on initial registration (`1`), target identity / `boot_id` change,
-/// or persisted hold release (`release_gen > last_release_gen`).
-pub fn sync_target_session(
+/// Synchronizes per-target monotonic `session`, failing closed if `holds.json` is corrupt/unreadable.
+/// Increments `session` on target identity/`boot_id` change or persisted hold release (`release_gen`).
+pub fn sync_target_session_checked(
     guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
     t: cradle_core.Target,
     boot_id: str,
-) -> u64 needs { Runner } {
+) -> Result<u64, ProviderError> needs { Runner } {
     let key = cradle_core.canonical_hold_key(t)
     let identity = target_identity_string(t, boot_id)
-    let release_gen = hold_release_gen_for_target(t)
-    std.sync.Shared.with_mutex(guard_reg, |mut reg| {
+    let release_gen = hold_release_gen_for_target_checked(t)?
+    let sess = std.sync.Shared.with_mutex(guard_reg, |mut reg| {
         match find_guard_target_idx(reg, key) {
             .Some(idx) => {
                 let cur = reg.targets[idx].clone()
@@ -69,27 +85,36 @@ pub fn sync_target_session(
             }
         }
     })
+    .Ok(sess)
 }
 
-/// Acquires a per-target FIFO turn so concurrent MCP mutations on the same target
-/// execute strictly in arrival order while unrelated targets run in parallel.
+pub fn sync_target_session(
+    guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
+    t: cradle_core.Target,
+    boot_id: str,
+) -> u64 needs { Runner } {
+    match sync_target_session_checked(guard_reg, t, boot_id) {
+        .Ok(s) => s
+        .Err(_) => 0u64,
+    }
+}
+
+/// Acquires a per-target FIFO turn using `reg.locks` ONLY — never creates a session record,
+/// so the first `dry_run` or `list_devices` consistently receives `session: 1`.
 pub fn acquire_target_fifo_turn(
     guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
     key: str,
 ) -> u64 needs { Runner } {
     let my_ticket = std.sync.Shared.with_mutex(guard_reg, |mut reg| {
-        match find_guard_target_idx(reg, key) {
+        match find_guard_lock_idx(reg, key) {
             .Some(idx) => {
-                let t = reg.targets[idx].next_ticket
-                reg.targets[idx].next_ticket = t.saturating_add(1u64)
+                let t = reg.locks[idx].next_ticket
+                reg.locks[idx].next_ticket = t.saturating_add(1u64)
                 t
             }
             .None => {
-                reg.targets.push(McpGuardTargetState {
+                reg.locks.push(McpTargetLock {
                     key: key.clone(),
-                    session: 1u64,
-                    identity: "",
-                    last_release_gen: 0u64,
                     next_ticket: 1u64,
                     serving_ticket: 0u64,
                 })
@@ -99,8 +124,8 @@ pub fn acquire_target_fifo_turn(
     })
     loop {
         let ready = std.sync.Shared.with_mutex(guard_reg, |reg| {
-            match find_guard_target_idx(reg, key) {
-                .Some(idx) => reg.targets[idx].serving_ticket == my_ticket
+            match find_guard_lock_idx(reg, key) {
+                .Some(idx) => reg.locks[idx].serving_ticket == my_ticket
                 .None => true
             }
         })
@@ -118,9 +143,9 @@ pub fn release_target_fifo_turn(
     my_ticket: u64,
 ) {
     std.sync.Shared.with_mutex(guard_reg, |mut reg| {
-        if find_guard_target_idx(reg, key) is .Some(idx) {
-            if reg.targets[idx].serving_ticket == my_ticket {
-                reg.targets[idx].serving_ticket = my_ticket.saturating_add(1u64)
+        if find_guard_lock_idx(reg, key) is .Some(idx) {
+            if reg.locks[idx].serving_ticket == my_ticket {
+                reg.locks[idx].serving_ticket = my_ticket.saturating_add(1u64)
             }
         }
     })
@@ -152,8 +177,8 @@ priv fn enrich_ui_tree_body(
     t: cradle_core.Target,
     boot_id: str,
     guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
-) -> (str, u64, str) needs { Runner } {
-    let session = sync_target_session(guard_reg, t, boot_id)
+) -> Result<(str, u64, str), ProviderError> needs { Runner } {
+    let session = sync_target_session_checked(guard_reg, t, boot_id)?
     let existing_tag = extract_existing_tag_field(body_json)
     let tag = if !existing_tag.is_empty() {
         existing_tag.clone()
@@ -173,7 +198,7 @@ priv fn enrich_ui_tree_body(
             w.field_str("tag", tag)
         }
     }
-    (cradle_core.merge_json_object_fields(body_json, extra.finish()), session, tag)
+    .Ok((cradle_core.merge_json_object_fields(body_json, extra.finish()), session, tag))
 }
 
 priv fn enrich_list_devices_body(
@@ -181,39 +206,46 @@ priv fn enrich_list_devices_body(
     raw_mode: bool,
     boot_id: str,
     guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
-) -> str needs { Runner } {
+) -> Result<str, ProviderError> needs { Runner } {
+    let enriched_devices: Vec<str> = Vec.with_capacity(out.devices.len())
+    let i: u64 = 0u64
+    while i < out.devices.len() {
+        let d = out.devices[i]
+        let base = std.json.encode(d)
+        let enriched = if d.routes.len() > 0u64 && d.routes[0].target < out.targets.len() {
+            let t = out.targets[d.routes[0].target]
+            let sess = sync_target_session_checked(guard_reg, t, boot_id)?
+            let hold_opt = active_hold_for_target_checked(t)?
+            let extra = std.json.Writer.new()
+            extra.object { mut w =>
+                w.field_u64("session", sess)
+                match hold_opt {
+                    .Some(h) => {
+                        w.field_bool("human_hold", true)
+                        w.field_u64("hold_expires_ms", h.expires_ms)
+                    }
+                    .None => w.field_bool("human_hold", false),
+                }
+            }
+            cradle_core.merge_json_object_fields(base, extra.finish())
+        } else {
+            base
+        }
+        enriched_devices.push(enriched)
+        i += 1u64
+    }
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_array("devices") { mut w =>
-            let i: u64 = 0u64
-            while i < out.devices.len() {
-                let d = out.devices[i]
-                let base = std.json.encode(d)
-                let enriched = if d.routes.len() > 0u64 && d.routes[0].target < out.targets.len() {
-                    let t = out.targets[d.routes[0].target]
-                    let sess = sync_target_session(guard_reg, t, boot_id)
-                    let hold_opt = active_hold_for_target(t)
-                    let extra = std.json.Writer.new()
-                    extra.object { mut w =>
-                        w.field_u64("session", sess)
-                        match hold_opt {
-                            .Some(h) => {
-                                w.field_bool("human_hold", true)
-                                w.field_u64("hold_expires_ms", h.expires_ms)
-                            }
-                            .None => w.field_bool("human_hold", false),
-                        }
-                    }
-                    cradle_core.merge_json_object_fields(base, extra.finish())
-                } else {
-                    base
-                }
+            let k: u64 = 0u64
+            while k < enriched_devices.len() {
+                let item = enriched_devices[k]
                 try {
-                    w.raw(enriched)?
+                    w.raw(item)?
                 } catch {
-                    std.json.Bad { .. } => w.str(enriched),
+                    std.json.Bad { .. } => w.str(item),
                 }
-                i += 1u64
+                k += 1u64
             }
         }
         if raw_mode {
@@ -225,7 +257,7 @@ priv fn enrich_list_devices_body(
             std.json.Bad { .. } => w.field_array("warnings") { _ => () },
         }
     }
-    w.finish()
+    .Ok(w.finish())
 }
 
 priv fn read_ui_snapshot_for_guard(
@@ -244,8 +276,8 @@ priv fn read_ui_snapshot_for_guard(
     }
 }
 
-/// Validates active human hold, monotonic `session`, and optional `if_tag` strictly BEFORE
-/// injecting any mutation. Caller must hold the target FIFO turn.
+/// Validates hold store integrity, active human hold, monotonic `session`, and optional `if_tag`
+/// strictly BEFORE injecting any mutation. Caller must hold the target FIFO turn.
 priv fn check_mutation_preconditions(
     id: cradle_core.JsonRpcId,
     t: cradle_core.Target,
@@ -255,8 +287,15 @@ priv fn check_mutation_preconditions(
     dry_run: bool,
     guard_reg: view std.sync.Shared<std.sync.Mutex<McpGuardRegistry>>,
 ) -> Result<(u64, str, str), str> needs { Runner } {
-    let session = sync_target_session(guard_reg, t, boot_id)
-    if active_hold_for_target(t) is .Some(h) {
+    let session = match sync_target_session_checked(guard_reg, t, boot_id) {
+        .Ok(s) => s
+        .Err(ProviderError { kind, message }) => return .Err(cradle_core.format_mcp_tool_error(id, kind.code(), message)),
+    }
+    let hold_opt = match active_hold_for_target_checked(t) {
+        .Ok(h) => h
+        .Err(ProviderError { kind, message }) => return .Err(cradle_core.format_mcp_tool_error(id, kind.code(), message)),
+    }
+    if hold_opt is .Some(h) {
         let body = cradle_core.format_guard_error_json(
             .HumanHoldActive,
             "human hold active on '${t.name}' until ${h.expires_ms} (owner: ${h.owner})",
@@ -314,7 +353,8 @@ priv fn check_mutation_preconditions(
 }
 
 /// Guard-aware MCP dispatcher enforcing monotonic `session`, `if_tag`, active human holds,
-/// per-target FIFO serialisation, `act_and_observe`, `fleet_run` `preflight`, and `bundle_failure` witness/shelf.
+/// fail-closed hold-store integrity, per-target FIFO serialisation, single-pass target resolution,
+/// `act_and_observe`, `fleet_run` `preflight`, and `bundle_failure` witness/shelf.
 pub fn handle_mcp_message_guarded(
     raw_json: str,
     srv: McpServerConfig,
@@ -324,12 +364,12 @@ pub fn handle_mcp_message_guarded(
     match req {
         .ToolsCall { id, call } => {
             if !srv.managed_session_socket.is_empty() {
-                if call is .ActAndObserve { target, route, options, .. } {
-                    let info = match fetch_managed_session_info(srv.managed_session_socket) {
-                        .Ok(v) => v
-                        .Err((kind, msg)) => return .Some(cradle_core.format_mcp_tool_error(id, kind, msg)),
-                    }
-                    return .Some(run_act_and_observe_managed(id, info, target, route, options, srv, guard_reg))
+                if call is .ActAndObserve { .. } {
+                    return .Some(cradle_core.format_mcp_tool_error(
+                        id,
+                        "Unsupported",
+                        "act_and_observe is not supported in managed custody mode (backend lacks ui_tree and semantic act)",
+                    ))
                 }
                 if call is .ListDevices { raw, .. } {
                     let info = match fetch_managed_session_info(srv.managed_session_socket) {
@@ -337,7 +377,10 @@ pub fn handle_mcp_message_guarded(
                         .Err((kind, msg)) => return .Some(cradle_core.format_mcp_tool_error(id, kind, msg)),
                     }
                     let out = cradle_core.managed_session_to_list_output(info)
-                    return .Some(cradle_core.format_mcp_tool_ok(id, enrich_list_devices_body(out, raw, info.boot_id, guard_reg)))
+                    return match enrich_list_devices_body(out, raw, info.boot_id, guard_reg) {
+                        .Ok(body) => .Some(cradle_core.format_mcp_tool_ok(id, body))
+                        .Err(ProviderError { kind, message }) => .Some(cradle_core.format_mcp_tool_error(id, kind.code(), message)),
+                    }
                 }
                 let policy = cradle_core.mcp_tool_policy(cradle_core.mcp_tool_name(call))
                 if policy is .Action || policy is .CheckedAction {
@@ -352,7 +395,7 @@ pub fn handle_mcp_message_guarded(
                     if check_mutation_preconditions(id, t, info.boot_id, cradle_core.mcp_tool_guard(call), true, cradle_core.mcp_tool_dry_run(call), guard_reg) is .Err(err_reply) {
                         return .Some(err_reply)
                     }
-                    return .Some(run_managed_mcp_tool(id, call, srv))
+                    return .Some(run_managed_mcp_tool_with_info(id, call, srv, info))
                 }
                 return handle_mcp_message(raw_json, srv)
             }
@@ -360,17 +403,27 @@ pub fn handle_mcp_message_guarded(
             match call {
                 .ListDevices { raw, fresh } => {
                     let out = discover_all_with_discovery_options(srv.config, DiscoveryOptions { fresh, no_mux })
-                    return .Some(cradle_core.format_mcp_tool_ok(id, enrich_list_devices_body(out, raw, "", guard_reg)))
+                    return match enrich_list_devices_body(out, raw, "", guard_reg) {
+                        .Ok(body) => .Some(cradle_core.format_mcp_tool_ok(id, body))
+                        .Err(ProviderError { kind, message }) => .Some(cradle_core.format_mcp_tool_error(id, kind.code(), message)),
+                    }
                 }
                 .UiTree { target, route, .. } => {
-                    let reply_opt = handle_mcp_message(raw_json, srv)
-                    let .Some(reply) = reply_opt else { return .None }
+                    let t_res: Result<cradle_core.Target, str> = try {
+                        .Ok(resolve_target_local_first(srv.config, target, route, no_mux)?)
+                    } catch {
+                        cradle_core.TargetError { kind, message } => .Err(cradle_core.format_mcp_tool_error(id, kind.code(), message)),
+                    }
+                    let t = match t_res {
+                        .Ok(v) => v
+                        .Err(e) => return .Some(e),
+                    }
+                    let reply = run_mcp_tool_resolved(id, call, srv, .Some(t.clone()))
                     if reply.contains("\"isError\":false") {
-                        let t_opt: Option<cradle_core.Target> = try { resolve_target_local_first(srv.config, target, route, no_mux)? }
-                        if t_opt is .Some(t) {
-                            if extract_mcp_result_text(reply) is .Some(inner_text) {
-                                let (enriched, _s, _tag) = enrich_ui_tree_body(inner_text, t, "", guard_reg)
-                                return .Some(cradle_core.format_mcp_tool_ok(id, enriched))
+                        if extract_mcp_result_text(reply) is .Some(inner_text) {
+                            return match enrich_ui_tree_body(inner_text, t, "", guard_reg) {
+                                .Ok((enriched, _s, _tag)) => .Some(cradle_core.format_mcp_tool_ok(id, enriched))
+                                .Err(ProviderError { kind, message }) => .Some(cradle_core.format_mcp_tool_error(id, kind.code(), message)),
                             }
                         }
                     }
@@ -379,7 +432,7 @@ pub fn handle_mcp_message_guarded(
                 .ActAndObserve { target, route, peer, options } => {
                     return .Some(run_act_and_observe_standalone(id, target, route, peer, options, srv, guard_reg))
                 }
-                .FleetRun { op, targets, select_all, force, preflight, sessions, .. } => {
+                .FleetRun { op, targets, select_all, flow_file, flow_json, force, preflight, sessions, .. } => {
                     let sel_res: Result<Vec<cradle_core.Target>, str> = try {
                         .Ok(resolve_fleet_targets_with_options(srv.config, targets.view_of(), FleetResolveOptions { select_all, no_mux })?)
                     } catch {
@@ -390,6 +443,9 @@ pub fn handle_mcp_message_guarded(
                         .Err(e) => return .Some(e),
                     }
                     if preflight {
+                        if validate_fleet_replay_preflight(op, flow_file, flow_json, srv) is .Err((kind, msg)) {
+                            return .Some(cradle_core.format_mcp_tool_error(id, kind, msg))
+                        }
                         if validate_fleet_caps_for_preflight(selected.view_of(), op, force) is .Err((kind, msg)) {
                             return .Some(cradle_core.format_mcp_tool_error(id, kind, msg))
                         }
@@ -402,7 +458,7 @@ pub fn handle_mcp_message_guarded(
                         }
                         .Err(err_reply) => return .Some(err_reply),
                     }
-                    return handle_mcp_message(raw_json, srv)
+                    return .Some(run_mcp_fleet_with_targets(id, call, srv, selected))
                 }
                 _ => {
                     let policy = cradle_core.mcp_tool_policy(cradle_core.mcp_tool_name(call))
@@ -425,10 +481,10 @@ pub fn handle_mcp_message_guarded(
                             if check_mutation_preconditions(id, t, "", cradle_core.mcp_tool_guard(call), no_mux, cradle_core.mcp_tool_dry_run(call), guard_reg) is .Err(err_reply) {
                                 return .Some(err_reply)
                             }
-                            return handle_mcp_message(raw_json, srv)
+                            return .Some(run_mcp_tool_resolved(id, call, srv, .Some(t)))
                         }
                     }
-                    return handle_mcp_message(raw_json, srv)
+                    return .Some(run_mcp_tool_resolved(id, call, srv, .None))
                 }
             }
         }
@@ -481,11 +537,17 @@ pub fn handle_mcp_message_parallel_guarded(
                 .None,
                 ParallelDiscoveryOptions { fresh, emit_mid_batch: false, no_mux: !srv.auto_mux },
             )
-            .Some(cradle_core.format_mcp_tool_ok(id, enrich_list_devices_body(out, raw, "", guard_reg)))
+            match enrich_list_devices_body(out, raw, "", guard_reg) {
+                .Ok(body) => .Some(cradle_core.format_mcp_tool_ok(id, body))
+                .Err(ProviderError { kind, message }) => .Some(cradle_core.format_mcp_tool_error(id, kind.code(), message)),
+            }
         }
-        .ToolsCall { id, call: .FleetRun { op, targets, select_all, force, preflight, sessions, .. } } => {
+        .ToolsCall { id, call } if call is .FleetRun { .. } => {
             if !srv.managed_session_socket.is_empty() {
                 return handle_mcp_message_parallel_with_subscriptions(raw_json, srv, sub_reg, wake_ch)
+            }
+            let .FleetRun { op, targets, select_all, flow_file, flow_json, force, preflight, sessions, .. } = call else {
+                return handle_mcp_message_guarded(raw_json, srv, guard_reg)
             }
             let no_mux = !srv.auto_mux
             let sel_res: Result<Vec<cradle_core.Target>, str> = try {
@@ -498,6 +560,9 @@ pub fn handle_mcp_message_parallel_guarded(
                 .Err(e) => return .Some(e),
             }
             if preflight {
+                if validate_fleet_replay_preflight(op, flow_file, flow_json, srv) is .Err((kind, msg)) {
+                    return .Some(cradle_core.format_mcp_tool_error(id, kind, msg))
+                }
                 if validate_fleet_caps_for_preflight(selected.view_of(), op, force) is .Err((kind, msg)) {
                     return .Some(cradle_core.format_mcp_tool_error(id, kind, msg))
                 }
@@ -510,7 +575,7 @@ pub fn handle_mcp_message_parallel_guarded(
                 }
                 .Err(err_reply) => return .Some(err_reply),
             }
-            handle_mcp_message_parallel_with_subscriptions(raw_json, srv, sub_reg, wake_ch)
+            .Some(run_mcp_fleet_parallel_with_targets(id, call, srv, selected))
         }
         _ => handle_mcp_message_guarded(raw_json, srv, guard_reg),
     }

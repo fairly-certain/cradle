@@ -4,8 +4,8 @@ priv struct FakeGuardState {
     pub files: Map<str, str> = Map.new<str, str>()
     pub wall_ms: u64 = 1_700_000_000_000u64
     pub alive_pid: u32 = 4242u32
-    pub ui_payload: str = r#"{"ok":true,"activity":"MainActivity","nodes":[{"ref":"@e1","text":"Sign in"}]}"#
-    pub post_ui_payload: str = r#"{"ok":true,"activity":"HomeActivity","nodes":[{"ref":"@e1","text":"Welcome"}]}"#
+    pub ui_payload: str = r#"{"ok":true,"display_id":0,"width":1080,"height":2400,"truncated":false,"activity":"MainActivity","elements":[{"class":"android.widget.Button","package":"com.example.app","text":"Sign in","content_desc":"","resource_id":"com.example.app:id/btn_sign_in","bounds":[100,200,500,320],"clickable":true,"scrollable":false,"enabled":true,"focused":false,"selected":false,"checked":false,"editable":false}]}"#
+    pub post_ui_payload: str = r#"{"ok":true,"display_id":0,"width":1080,"height":2400,"truncated":false,"activity":"HomeActivity","elements":[{"class":"android.widget.TextView","package":"com.example.app","text":"Welcome","content_desc":"","resource_id":"com.example.app:id/lbl_welcome","bounds":[40,80,400,160],"clickable":false,"scrollable":false,"enabled":true,"focused":false,"selected":false,"checked":false,"editable":false}]}"#
     pub fail_ui_after_mutate: bool = false
     pub fail_wait_after_mutate: bool = false
     pub shelf_missing: bool = true
@@ -15,7 +15,12 @@ priv struct FakeGuardState {
     pub shelf_calls: u64 = 0u64
     pub rename_calls: u64 = 0u64
     pub fleet_info_calls: u64 = 0u64
+    pub adb_devices_calls: u64 = 0u64
+    pub act_reply_override: str = ""
+    pub act_timed_out: bool = false
+    pub app_state_payload: str = r#"{"ok":true,"activity":"MainActivity"}"#
     pub last_manifest_written: str = ""
+    pub last_shelf_args: Vec<str> = []
     pub order_log: Vec<str> = []
 }
 
@@ -26,6 +31,7 @@ priv fn fake_guard_adb_devices() -> str {
 layer FakeGuardRunner(st: view std.sync.Shared<std.sync.Mutex<FakeGuardState>>): Runner {
     fn run(program: str, move args: Vec<str>, _timeout_ms: u64) -> CmdResult {
         if program == "adb" && args.len() >= 2u64 && args[0] == "devices" {
+            std.sync.Shared.with_mutex(st, |mut s| { s.adb_devices_calls += 1u64 })
             return CmdResult { exit_code: 0, stdout: fake_guard_adb_devices(), stderr: "", timed_out: false, missing: false }
         }
         if program == "adb" && args.len() >= 5u64 && args[2] == "shell" && args[3] == "getprop" && args[4] == "ro.serialno" {
@@ -37,6 +43,7 @@ layer FakeGuardRunner(st: view std.sync.Shared<std.sync.Mutex<FakeGuardState>>):
         if program == "shelf" {
             let missing = std.sync.Shared.with_mutex(st, |mut s| {
                 s.shelf_calls += 1u64
+                s.last_shelf_args = args.clone()
                 s.shelf_missing
             })
             if missing {
@@ -60,7 +67,8 @@ layer FakeGuardRunner(st: view std.sync.Shared<std.sync.Mutex<FakeGuardState>>):
                 return CmdResult { exit_code: 0, stdout: r#"{"ok":true,"entries":[]}"#, stderr: "", timed_out: false, missing: false }
             }
             if is_app_state {
-                return CmdResult { exit_code: 0, stdout: r#"{"ok":true,"activity":"MainActivity"}"#, stderr: "", timed_out: false, missing: false }
+                let body = std.sync.Shared.with_mutex(st, |s| s.app_state_payload.clone())
+                return CmdResult { exit_code: 0, stdout: body, stderr: "", timed_out: false, missing: false }
             }
             if is_shot {
                 return CmdResult { exit_code: 0, stdout: r#"{"ok":true,"width":100,"height":200,"bytes":12}"#, stderr: "", timed_out: false, missing: false }
@@ -77,8 +85,15 @@ layer FakeGuardRunner(st: view std.sync.Shared<std.sync.Mutex<FakeGuardState>>):
                 return CmdResult { exit_code: 0, stdout: body, stderr: "", timed_out: false, missing: false }
             }
             if is_act {
-                std.sync.Shared.with_mutex(st, |mut s| { s.mutate_calls += 1u64 })
-                return CmdResult { exit_code: 0, stdout: r#"{"ok":true,"dispatched":true}"#, stderr: "", timed_out: false, missing: false }
+                let (override_reply, timed_out) = std.sync.Shared.with_mutex(st, |mut s| {
+                    s.mutate_calls += 1u64
+                    (s.act_reply_override.clone(), s.act_timed_out)
+                })
+                if timed_out {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "act timed out", timed_out: true, missing: false }
+                }
+                let reply = if !override_reply.is_empty() { override_reply } else { r#"{"ok":true,"dispatched":true}"# }
+                return CmdResult { exit_code: 0, stdout: reply, stderr: "", timed_out: false, missing: false }
             }
             if is_wait {
                 let fail_w = std.sync.Shared.with_mutex(st, |mut s| {
@@ -161,6 +176,16 @@ layer FakeGuardRunner(st: view std.sync.Shared<std.sync.Mutex<FakeGuardState>>):
         std.sync.Shared.with_mutex(st, |s| pid == s.alive_pid)
     }
     fn current_pid() -> u32 { 4242u32 }
+    fn try_create_lock_file(path: str, content: str) -> bool {
+        std.sync.Shared.with_mutex(st, |mut s| {
+            if s.files.contains(path) {
+                false
+            } else {
+                s.files.insert(path.clone(), content.clone())
+                true
+            }
+        })
+    }
     fn unix_roundtrip(_s: str, _p: str, _t: u64) -> Option<str> { .None }
     fn unix_roundtrip_bounded(_s: str, _p: str, _t: u64, _m: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
     fn unix_roundtrip_private(_s: str, _p: str, _t: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
@@ -264,7 +289,7 @@ test "guard Trial 3 lifecycle: hold blocks mutations while passive reads succeed
         assert std.sync.Shared.with_mutex(st, |s| s.mutate_calls) == 0u64
 
         // 10. Truncated/empty UI snapshot rejected with IncompleteSnapshot (0 mutations!).
-        std.sync.Shared.with_mutex(st, |mut s| { s.ui_payload = r#"{"ok":true,"nodes":[]}"# })
+        std.sync.Shared.with_mutex(st, |mut s| { s.ui_payload = r#"{"ok":true,"elements":[]}"# })
         let inc = handle_mcp_message_guarded("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"SERGUARD01\",\"x\":10,\"y\":20,\"session\":2,\"if_tag\":\"$tag1\"}}}", srv, reg)
         let .Some(ir_env) = inc else { assert false; return () }
         let .Some(ir) = extract_mcp_result_text(ir_env) else { assert false; return () }
@@ -272,7 +297,9 @@ test "guard Trial 3 lifecycle: hold blocks mutations while passive reads succeed
         assert std.sync.Shared.with_mutex(st, |s| s.mutate_calls) == 0u64
 
         // 11. Restored fresh snapshot with matching session 2 + tag1 succeeds and dispatches once!
-        std.sync.Shared.with_mutex(st, |mut s| { s.ui_payload = r#"{"ok":true,"activity":"MainActivity","nodes":[{"ref":"@e1","text":"Sign in"}]}"# })
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.ui_payload = r#"{"ok":true,"display_id":0,"width":1080,"height":2400,"truncated":false,"activity":"MainActivity","elements":[{"class":"android.widget.Button","package":"com.example.app","text":"Sign in","content_desc":"","resource_id":"com.example.app:id/btn_sign_in","bounds":[100,200,500,320],"clickable":true,"scrollable":false,"enabled":true,"focused":false,"selected":false,"checked":false,"editable":false}]}"#
+        })
         let ok_tap = handle_mcp_message_guarded("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"tap\",\"arguments\":{\"target\":\"SERGUARD01\",\"x\":10,\"y\":20,\"session\":2,\"if_tag\":\"$tag1\"}}}", srv, reg)
         assert ok_tap is .Some(ot) && ot.contains("\"isError\":false")
         assert std.sync.Shared.with_mutex(st, |s| s.mutate_calls) == 1u64

@@ -6765,7 +6765,7 @@ priv fn preflight_fleet(
             cradle_core.check_owner_guard(t, opts.force)?
         }
         if opts.preflight || is_mutating_replay {
-            if active_hold_for_target(t) is .Some(h) {
+            if active_hold_for_target_checked(t)? is .Some(h) {
                 fail cradle_core.TargetError {
                     kind: .BusyOwner,
                     message: "human hold active on '${t.name}' until ${h.expires_ms}",

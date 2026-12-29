@@ -1,0 +1,276 @@
+namespace cradle_providers
+
+priv struct FakeManagedGuardState {
+    pub info_reply: str
+    pub tool_calls: u64 = 0u64
+}
+
+layer FakeManagedGuardRunner(st: view std.sync.Shared<std.sync.Mutex<FakeManagedGuardState>>): Runner {
+    fn run(_p: str, move _a: Vec<str>, _t: u64) -> CmdResult {
+        CmdResult { exit_code: 127, stdout: "", stderr: "missing", timed_out: false, missing: true }
+    }
+    fn spawn_detached(_p: str, move _a: Vec<str>) -> u32 fails { ProviderError } { 0u32 }
+    fn run_inherit(_p: str, move _a: Vec<str>) -> i32 fails { ProviderError } { 0 }
+    fn run_to_file(_p: str, move _a: Vec<str>, _o: str, _t: u64) -> CmdResult {
+        CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+    }
+    fn env_var(key: str) -> Option<str> {
+        if key == "XDG_RUNTIME_DIR" { return .Some("/mguard/xdg") }
+        .None
+    }
+    fn file_exists(_p: str) -> bool { false }
+    fn read_file(_p: str) -> Option<str> { .None }
+    fn list_dir(_p: str) -> Vec<str> { Vec.new<str>() }
+    fn ensure_private_dir(_p: str) -> bool { true }
+    fn write_file(_p: str, _c: str) fails { ProviderError } { () }
+    fn write_file_bytes(_p: str, move _d: Vec<u8>) fails { ProviderError } { () }
+    fn write_private_file_no_clobber(_p: str, _c: str) fails { ProviderError } { () }
+    fn random_bytes(count: u64) -> Vec<u8> { Vec.filled(count, 0u8) }
+    fn now_ns() -> u64 { 1_700_000_000_000_000_000u64 }
+    fn wall_ms() -> u64 { 1_700_000_000_000u64 }
+    fn lstat_exists(_p: str) -> bool { false }
+    fn lstat_is_regular(_p: str) -> bool { false }
+    fn canonicalize_dir(path: str) -> Option<str> { .Some(path.clone()) }
+    fn move_file_no_clobber(_s: str, _d: str) fails { ProviderError } { () }
+    fn remove_file_quiet(_p: str) { () }
+    fn sleep_ms(_ms: u64) { () }
+    fn pid_alive(_p: u32) -> bool { false }
+    fn unix_roundtrip(_s: str, _p: str, _t: u64) -> Option<str> { .None }
+    fn unix_roundtrip_bounded(_s: str, payload: str, _t: u64, _m: u64) -> Result<str, str> {
+        if payload.contains("\"session_info\"") {
+            return .Ok(std.sync.Shared.with_mutex(st, |s| s.info_reply.clone()))
+        }
+        std.sync.Shared.with_mutex(st, |mut s| { s.tool_calls += 1u64 })
+        .Ok(r#"{"ok":true,"result":{"ok":true,"action":"tap","target":"sw-managed:MGD01","message":"dry run"}}"#)
+    }
+    fn unix_roundtrip_private(_s: str, _p: str, _t: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_roundtrip_private_until(_s: str, _p: str, _d: u64, _m: u64, _r: bool) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn adb_tcp_query(_h: str, _p: u16, _c: str, _t: u64) -> Option<str> { .None }
+    fn list_avd_inis(_d: str) -> Option<Vec<str>> { .None }
+    fn read_private_cache(_p: str) -> Option<str> { .None }
+    fn write_private_cache(_p: str, _c: str) -> bool { false }
+}
+
+test "guard fix 1: generic Linux proc stat liveness accepts non-hydraulics comms and rejects Z/X" {
+    assert is_linux_proc_stat_generic_alive("7777 (cradle-gui) S 1 7777 7777 0 -1 4194304")
+    assert is_linux_proc_stat_generic_alive("8888 (app (v2)) R 1 8888 8888 0 -1 4194304")
+    assert !is_linux_proc_stat_generic_alive("9999 (cradle-gui) Z 1 9999 9999 0 -1 4194304")
+    assert !is_linux_proc_stat_generic_alive("9999 (cradle-gui) X 1 9999 9999 0 -1 4194304")
+    assert !is_linux_proc_stat_generic_alive("bad-stat")
+}
+
+@tag("uncached")
+test "guard fix 1: Runner.Live is_process_alive reports current process alive without filtering comm" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, RenameNoClobberSys } {
+        provide { std.sys.Env.Snapshot, Runner.Live } {
+            let pid = Runner.current_pid()
+            assert pid > 0u32
+            assert Runner.is_process_alive(pid)
+        }
+    }
+}
+
+test "guard fix 2: act_and_observe preserves dispatched true/false and uncertain timeout without retrying" {
+    let st = std.sync.Shared.new_mutex(FakeGuardState {
+        act_reply_override: r#"{"ok":false,"code":"action_failed","dispatched":true,"error":"post-tap crash"}"#,
+    })
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+    let srv = guard_test_srv()
+
+    provide { FakeGuardRunner(st) } {
+        // Post-dispatch Hydraulics failure keeps dispatched: true, ok: false, error set, mutate_calls == 1.
+        let r1 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"SERGUARD01","action":"tap","text":"Sign in"}}}"#, srv, reg)
+        let .Some(e1) = r1 else { assert false; return () }
+        let .Some(t1) = extract_mcp_result_text(e1) else { assert false; return () }
+        assert e1.contains("\"isError\":true") && t1.contains("\"dispatched\":true") && t1.contains("post-tap crash")
+        assert t1.contains("\"observation_error\":null")
+        assert std.sync.Shared.with_mutex(st, |s| s.mutate_calls) == 1u64
+
+        // Pre-dispatch Hydraulics failure keeps dispatched: false, ok: false, error set.
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.mutate_calls = 0u64
+            s.act_reply_override = r#"{"ok":false,"code":"not_found","dispatched":false,"error":"element gone"}"#
+        })
+        let r2 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"SERGUARD01","action":"tap","text":"Sign in"}}}"#, srv, reg)
+        let .Some(e2) = r2 else { assert false; return () }
+        let .Some(t2) = extract_mcp_result_text(e2) else { assert false; return () }
+        assert e2.contains("\"isError\":true") && t2.contains("\"dispatched\":false") && t2.contains("element gone")
+        assert std.sync.Shared.with_mutex(st, |s| s.mutate_calls) == 1u64
+
+        // Timeout reports uncertain dispatched: true + non-null observation_error and never retries.
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.mutate_calls = 0u64
+            s.act_reply_override = ""
+            s.act_timed_out = true
+        })
+        let r3 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"SERGUARD01","action":"tap","text":"Sign in"}}}"#, srv, reg)
+        let .Some(e3) = r3 else { assert false; return () }
+        let .Some(t3) = extract_mcp_result_text(e3) else { assert false; return () }
+        assert e3.contains("\"isError\":true") && t3.contains("\"dispatched\":true") && t3.contains("act timed out")
+        assert !t3.contains("\"observation_error\":null")
+        assert std.sync.Shared.with_mutex(st, |s| s.mutate_calls) == 1u64
+    }
+}
+
+test "guard fix 3 & 6: managed mode shares sw-managed target key across list_devices and mutations, and rejects act_and_observe" {
+    let info_json = r#"{"ok":true,"session_id":"sess-1","device_id":"dev-1","platform":"android","serial":"MGD01","model":"Pixel 9","boot_id":"boot-9","fence":1,"capabilities":["observe","control"]}"#
+    let st = std.sync.Shared.new_mutex(FakeManagedGuardState { info_reply: info_json })
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+    let srv = McpServerConfig {
+        config: cradle_core.default_config(),
+        allow_control: true,
+        auto_mux: false,
+        managed_session_socket: "/run/cradle/sw-session.sock",
+    }
+
+    provide { FakeManagedGuardRunner(st) } {
+        let l1 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_devices","arguments":{}}}"#, srv, reg)
+        let .Some(le) = l1 else { assert false; return () }
+        let .Some(lt) = extract_mcp_result_text(le) else { assert false; return () }
+        assert le.contains("\"isError\":false") && lt.contains("\"session\":1")
+
+        // Guarded dry_run tap using session 1 must NOT trigger spurious SessionChanged.
+        let t1 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tap","arguments":{"target":"MGD01","x":10,"y":20,"session":1,"dry_run":true}}}"#, srv, reg)
+        let .Some(te) = t1 else { assert false; return () }
+        assert te.contains("\"isError\":false") && !te.contains("SessionChanged")
+        assert std.sync.Shared.with_mutex(st, |s| s.tool_calls) == 1u64
+
+        // Managed act_and_observe must fail closed with Unsupported before any socket tool_call.
+        let ao = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"MGD01","action":"tap","text":"Sign in"}}}"#, srv, reg)
+        let .Some(ae) = ao else { assert false; return () }
+        assert ae.contains("\"isError\":true") && ae.contains("Unsupported")
+        assert std.sync.Shared.with_mutex(st, |s| s.tool_calls) == 1u64
+    }
+}
+
+test "guard fix 4: corrupt holds.json fails closed without clobbering, and dead-PID holds.lock is recovered" {
+    let st = std.sync.Shared.new_mutex(FakeGuardState { alive_pid: 4242u32 })
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+    let srv = guard_test_srv()
+    let t = guard_test_target("SERGUARD01", "pixel-9")
+
+    provide { FakeGuardRunner(st) } {
+        // Absent holds.json is a valid empty store.
+        assert list_active_holds_checked().is_ok()
+
+        // Corrupt holds.json fails closed on list, takeover, handback, and guarded tap without overwriting.
+        let holds_path = "/guard/xdg/cradle/holds.json"
+        let bad = "{not-valid-json"
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.insert(holds_path.clone(), bad.clone()) })
+        assert list_active_holds_checked().is_err()
+        assert take_over_target(t, "cli", 0u32, 600u64, "test").is_err()
+        assert hand_back_target(t).is_err()
+        let blocked = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tap","arguments":{"target":"SERGUARD01","x":10,"y":20}}}"#, srv, reg)
+        assert blocked is .Some(be) && be.contains("\"isError\":true") && be.contains("corrupt holds file")
+        assert std.sync.Shared.with_mutex(st, |s| s.files.lookup(holds_path)) == .Some(bad)
+        assert std.sync.Shared.with_mutex(st, |s| s.mutate_calls) == 0u64
+
+        // Clear corrupt holds.json, plant dead-PID holds.lock -> stale lock is removed and takeover succeeds.
+        let lock_path = "/guard/xdg/cradle/holds.json.lock"
+        std.sync.Shared.with_mutex(st, |mut s| {
+            let _ = s.files.remove(holds_path)
+            s.files.insert(lock_path.clone(), "999999:1700000000000")
+        })
+        assert take_over_target(t, "gui", 4242u32, 600u64, "recovered").is_ok()
+        assert std.sync.Shared.with_mutex(st, |s| !s.files.contains(lock_path))
+    }
+}
+
+test "guard fix 5 & 8a: single discovery pass and first dry_run receives session 1" {
+    let st = std.sync.Shared.new_mutex(FakeGuardState {})
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+    let srv = guard_test_srv()
+
+    provide { FakeGuardRunner(st) } {
+        // First dry_run must create session 1 (not 2) because FIFO lock does not pre-register session.
+        let dry = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tap","arguments":{"target":"SERGUARD01","x":10,"y":20,"dry_run":true}}}"#, srv, reg)
+        assert dry is .Some(de) && de.contains("\"isError\":false")
+        let l1 = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_devices","arguments":{}}}"#, srv, reg)
+        let .Some(le) = l1 else { assert false; return () }
+        let .Some(lt) = extract_mcp_result_text(le) else { assert false; return () }
+        assert lt.contains("\"session\":1")
+
+        // Guarded tap performs exactly ONE adb devices discovery call.
+        std.sync.Shared.with_mutex(st, |mut s| { s.adb_devices_calls = 0u64 })
+        let tap = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tap","arguments":{"target":"SERGUARD01","x":10,"y":20,"session":1}}}"#, srv, reg)
+        assert tap is .Some(te) && te.contains("\"isError\":false")
+        assert std.sync.Shared.with_mutex(st, |s| s.adb_devices_calls) == 1u64
+
+        // Guarded fleet_run performs exactly ONE adb devices discovery call.
+        std.sync.Shared.with_mutex(st, |mut s| { s.adb_devices_calls = 0u64 })
+        let fl = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"device-info","targets":["SERGUARD01","SERGUARD02"],"sessions":{"SERGUARD01":1,"SERGUARD02":1}}}}"#, srv, reg)
+        assert fl is .Some(fe) && fe.contains("\"isError\":false")
+        assert std.sync.Shared.with_mutex(st, |s| s.adb_devices_calls) == 1u64
+    }
+}
+
+test "guard fix 8b/8c/8e/8f: typed expect, replay preflight + unknown session pin, replay_flow guards, and shelf --file argv" {
+    let st = std.sync.Shared.new_mutex(FakeGuardState {
+        shelf_missing: false,
+        app_state_payload: r#"{"ok":true,"foreground_activity":"HomeActivity"}"#,
+        post_ui_payload: r#"{"ok":true,"display_id":0,"width":1080,"height":2400,"truncated":false,"elements":[{"class":"android.widget.TextView","package":"com.example.app","text":"Dashboard","content_desc":"","resource_id":"com.example.app:id/btn_secret","bounds":[40,80,400,160],"clickable":false,"scrollable":false,"enabled":true,"focused":false,"selected":false,"checked":false,"editable":false}]}"#,
+    })
+    let reg = std.sync.Shared.new_mutex(new_guard_registry())
+    defer std.sync.Shared.release_mutex(move st)
+    defer std.sync.Shared.release_mutex(move reg)
+    let srv = guard_test_srv()
+
+    provide { FakeGuardRunner(st) } {
+        // 8b: expect.text must NOT match resource_id ("btn_secret"), while expect.activity falls back to get_app_state.
+        let miss = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"SERGUARD01","action":"tap","text":"Sign in","expect":{"text":"btn_secret"}}}}"#, srv, reg)
+        let .Some(me) = miss else { assert false; return () }
+        let .Some(mt) = extract_mcp_result_text(me) else { assert false; return () }
+        assert me.contains("\"isError\":true") && mt.contains("\"matched\":false")
+
+        let hit = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"SERGUARD01","action":"tap","text":"Sign in","expect":{"text":"Dashboard","activity":"HomeActivity"}}}}"#, srv, reg)
+        let .Some(he) = hit else { assert false; return () }
+        let .Some(ht) = extract_mcp_result_text(he) else { assert false; return () }
+        assert he.contains("\"isError\":false") && ht.contains("\"matched\":true")
+
+        // 8c: fleet_run preflight rejects invalid replay flow JSON (-32602 at parse) and unknown sessions keys with NotFound.
+        let bad_flow = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"replay","targets":["SERGUARD01"],"preflight":true,"flow_json":"{bad"}}}"#, srv, reg)
+        assert bad_flow is .Some(bfe) && bfe.contains("\"error\"") && bfe.contains("-32602")
+        let missing_file = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"replay","targets":["SERGUARD01"],"preflight":true,"flow_file":"/guard/xdg/cradle/shots/nope.json"}}}"#, srv, reg)
+        assert missing_file is .Some(mfe) && mfe.contains("\"isError\":true")
+        let unk_sess = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fleet_run","arguments":{"op":"device-info","targets":["SERGUARD01"],"preflight":true,"sessions":{"UNKNOWN99":1}}}}"#, srv, reg)
+        assert unk_sess is .Some(use) && use.contains("\"isError\":true") && use.contains("NotFound")
+
+        // 8f: replay_flow enforces session, if_tag, and active human hold before dispatching.
+        std.sync.Shared.with_mutex(st, |mut s| { s.mutate_calls = 0u64 })
+        let rf_sess = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"replay_flow","arguments":{"target":"SERGUARD01","flow_json":"{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Sign in\"}}]}","session":99}}}"#, srv, reg)
+        assert rf_sess is .Some(rse) && rse.contains("\"isError\":true") && rse.contains("SessionChanged")
+        let rf_tag = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"replay_flow","arguments":{"target":"SERGUARD01","flow_json":"{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Sign in\"}}]}","session":1,"if_tag":"0000000000000000"}}}"#, srv, reg)
+        assert rf_tag is .Some(rte) && rte.contains("\"isError\":true") && rte.contains("SnapshotChanged")
+        let t1 = guard_test_target("SERGUARD01", "pixel-9")
+        assert take_over_target(t1, "cli", 0u32, 600u64, "manual").is_ok()
+        let rf_hold = handle_mcp_message_guarded(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"replay_flow","arguments":{"target":"SERGUARD01","flow_json":"{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"Sign in\"}}]}"}}}"#, srv, reg)
+        assert rf_hold is .Some(rhe) && rhe.contains("\"isError\":true") && rhe.contains("HumanHoldActive")
+        assert std.sync.Shared.with_mutex(st, |s| s.mutate_calls) == 0u64
+
+        // 8e: bundle_failure shelf handoff uses `put --file <manifest.json> --type application/json --title <label> --json`.
+        let out = bundle_failure(t1, cradle_core.BundleFailureOptions {
+            out_dir: "/guard/xdg/cradle/shots/bundle-shelf-1",
+            package_name: "com.example.app",
+            no_mux: true,
+            to_shelf: true,
+        })?
+        assert out.contains("\"shelf_status\":\"ok\"")
+        let sargs = std.sync.Shared.with_mutex(st, |s| s.last_shelf_args.clone())
+        assert sargs.len() == 8u64
+        assert sargs[0] == "put"
+        assert sargs[1] == "--file"
+        assert sargs[2] == "/guard/xdg/cradle/shots/bundle-shelf-1/manifest.json"
+        assert sargs[3] == "--type"
+        assert sargs[4] == "application/json"
+        assert sargs[5] == "--title"
+        assert sargs[7] == "--json"
+    }
+}
