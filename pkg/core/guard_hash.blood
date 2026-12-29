@@ -1,34 +1,40 @@
 namespace cradle_core
 
-// ============================================================================
-// Shared FNV-1a 64-bit hashing, PNG dimension helper & UI snapshot tagging
-// ============================================================================
+pub const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+pub const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3
 
-priv fn hash_json_bytes_canonical(start: u64, vb: [u8], prime: u64) -> u64 {
-    let acc = start
-    let in_string = false
-    let escaped = false
-    let vi: u64 = 0u64
-    while vi < vb.len() {
-        let b = vb[vi]
-        if in_string {
-            acc = (acc ^ b.to_u64()).wrapping_mul(prime)
-            if escaped {
-                escaped = false
-            } else if b == '\\' {
-                escaped = true
-            } else if b == '"' {
-                in_string = false
-            }
-        } else if b == '"' {
-            in_string = true
-            acc = (acc ^ b.to_u64()).wrapping_mul(prime)
-        } else if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
-            acc = (acc ^ b.to_u64()).wrapping_mul(prime)
-        }
-        vi += 1u64
-    }
-    acc
+const MAX_UI_TAG_DEPTH: u64 = 64u64
+const MAX_UI_TAG_NODES: u64 = 20_000u64
+const MAX_UI_TAG_KEYS_PER_OBJ: u64 = 64u64
+
+@derive(Eq, Show)
+pub struct UiTagElement {
+    pub class_name: str = ""
+    pub package_name: str = ""
+    pub text: str = ""
+    pub content_desc: str = ""
+    pub resource_id: str = ""
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+    pub clickable: bool = false
+    pub scrollable: bool = false
+    pub enabled: bool = true
+    pub focused: bool = false
+    pub selected: bool = false
+    pub checked: bool = false
+    pub editable: bool = false
+}
+
+@derive(Eq, Show)
+pub struct UiTagTree {
+    pub display_id: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub truncated: bool = false
+    pub activity: str = ""
+    pub elements: Vec<UiTagElement> = []
 }
 
 priv fn u64_to_hex16(v: u64) -> str {
@@ -41,13 +47,12 @@ priv fn u64_to_hex16(v: u64) -> str {
     out.into_str_lossy()
 }
 
-/// Computes a 64-bit FNV-1a lowercase hex digest over raw bytes.
+/// Computes a 64-bit FNV-1a lowercase hex digest over raw bytes (identical to Hydraulics v5).
 pub fn fnv1a_64_bytes_hex(bytes: [u8]) -> str {
-    let h: u64 = 0xcbf2_9ce4_8422_2325
-    let prime: u64 = 0x0000_0100_0000_01b3
+    let h: u64 = FNV1A_64_OFFSET
     let i: u64 = 0u64
     while i < bytes.len() {
-        h = (h ^ bytes[i].to_u64()).wrapping_mul(prime)
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(FNV1A_64_PRIME)
         i += 1u64
     }
     u64_to_hex16(h)
@@ -80,256 +85,496 @@ pub fn parse_png_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
     .Some((w, h))
 }
 
-priv fn is_volatile_ui_tag_key(key: str) -> bool {
-    key == "elapsed_ms"
-        || key == "timestamp_ms"
-        || key == "snapshot_id"
-        || key == "captured_at_ms"
-        || key == "session"
-        || key == "tag"
-        || key == "human_hold"
-        || key == "hold_expires_ms"
+priv fn hash_json_bytes_canonical(start: u64, vb: [u8], prime: u64) -> u64 {
+    let acc = start
+    let in_string = false
+    let escaped = false
+    let vi: u64 = 0u64
+    while vi < vb.len() {
+        let b = vb[vi]
+        if in_string {
+            acc = (acc ^ b.to_u64()).wrapping_mul(prime)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+        } else if b == '"' {
+            in_string = true
+            acc = (acc ^ b.to_u64()).wrapping_mul(prime)
+        } else if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            acc = (acc ^ b.to_u64()).wrapping_mul(prime)
+        }
+        vi += 1u64
+    }
+    acc
 }
 
-/// Returns `true` when `tree_json` represents a complete, non-empty UI hierarchy
-/// (either a complete `<hierarchy>...</hierarchy>` XML dump or a valid non-truncated
-/// JSON object with non-empty `nodes`, `elements`, `tree`, or `xml`).
+/// Deterministic meaningful-node filter matching Hydraulics v5 / Android `ShimLogic.isMeaningfulUiNode`.
+pub fn is_meaningful_ui_tag_node(el: UiTagElement) -> bool {
+    if el.right <= el.left || el.bottom <= el.top {
+        return false
+    }
+    el.clickable
+        || el.scrollable
+        || el.editable
+        || el.focused
+        || el.selected
+        || el.checked
+        || !el.text.trim().is_empty()
+        || !el.content_desc.trim().is_empty()
+        || !el.resource_id.trim().is_empty()
+}
+
+priv fn push_unique_tag_key(mut seen: Vec<str>, move key: str, ctx: str) -> Result<(), str> {
+    let i: u64 = 0u64
+    while i < seen.len() {
+        if seen[i] == key {
+            return .Err("duplicate JSON key '$key' in $ctx")
+        }
+        i += 1u64
+    }
+    if seen.len() >= MAX_UI_TAG_KEYS_PER_OBJ {
+        return .Err("too many JSON keys in $ctx")
+    }
+    seen.push(key)
+    .Ok(())
+}
+
+priv fn parse_tag_bounds_array(mut c: std.json.Cursor) -> Result<(i32, i32, i32, i32), str> {
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed bounds array"),
+    }
+    if !(k is .Array) {
+        return .Err("bounds must be a JSON array")
+    }
+    let vals: Vec<i32> = []
+    loop {
+        let elem_opt = c.next_elem() catch {
+            std.json.Bad { .. } => return .Err("malformed bounds array"),
+        }
+        let .Some(ec) = elem_opt else { break }
+        if vals.len() >= 4u64 {
+            return .Err("bounds array must have exactly 4 integers")
+        }
+        let v = ec.as_i64() catch {
+            std.json.Bad { .. } => return .Err("bounds elements must be integers"),
+        }
+        if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
+            return .Err("bounds element out of i32 range")
+        }
+        vals.push(v.to_i32())
+    }
+    if vals.len() != 4u64 {
+        return .Err("bounds array must have exactly 4 integers")
+    }
+    .Ok((vals[0], vals[1], vals[2], vals[3]))
+}
+
+priv fn parse_tag_u32(mut v: std.json.Cursor, label: str) -> Result<u32, str> {
+    let n = v.as_u64() catch {
+        std.json.Bad { .. } => return .Err("$label must be a non-negative integer"),
+    }
+    if n > 0xFFFF_FFFFu64 {
+        return .Err("$label out of u32 range")
+    }
+    .Ok(n.to_u32())
+}
+
+priv fn parse_tag_str(mut v: std.json.Cursor, label: str) -> Result<str, str> {
+    let s = v.as_str() catch {
+        std.json.Bad { .. } => return .Err("$label must be a string"),
+    }
+    .Ok(s)
+}
+
+priv fn parse_tag_bool(mut v: std.json.Cursor, label: str) -> Result<bool, str> {
+    let b = v.as_bool() catch {
+        std.json.Bad { .. } => return .Err("$label must be a boolean"),
+    }
+    .Ok(b)
+}
+
+priv fn parse_ui_tag_node_dfs(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut visited: u64,
+    mut out: Vec<UiTagElement>,
+    allow_children: bool,
+) -> Result<(), str> {
+    if depth > MAX_UI_TAG_DEPTH {
+        return .Err("UI tree nesting exceeds $MAX_UI_TAG_DEPTH")
+    }
+    if visited >= MAX_UI_TAG_NODES {
+        return .Err("UI tree exceeds $MAX_UI_TAG_NODES nodes")
+    }
+    visited += 1u64
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed UI node"),
+    }
+    if !(kind is .Object) {
+        return .Err("UI node must be a JSON object")
+    }
+    let seen: Vec<str> = []
+    let el = UiTagElement {}
+    let has_bounds = false
+    let children_raw_opt: Option<Vec<u8>> = .None
+
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed UI node field"),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed UI node key"),
+        }
+        push_unique_tag_key(mut seen, key.clone(), "UI node")?
+        match key {
+            "class" => el.class_name = parse_tag_str(mut f.value, "class")?,
+            "package" => el.package_name = parse_tag_str(mut f.value, "package")?,
+            "text" => el.text = parse_tag_str(mut f.value, "text")?,
+            "content_desc" => el.content_desc = parse_tag_str(mut f.value, "content_desc")?,
+            "resource_id" => el.resource_id = parse_tag_str(mut f.value, "resource_id")?,
+            "bounds" => {
+                let (l, t, r, b) = parse_tag_bounds_array(mut f.value)?
+                el.left = l
+                el.top = t
+                el.right = r
+                el.bottom = b
+                has_bounds = true
+            }
+            "clickable" => el.clickable = parse_tag_bool(mut f.value, "clickable")?,
+            "scrollable" => el.scrollable = parse_tag_bool(mut f.value, "scrollable")?,
+            "enabled" => el.enabled = parse_tag_bool(mut f.value, "enabled")?,
+            "focused" => el.focused = parse_tag_bool(mut f.value, "focused")?,
+            "selected" => el.selected = parse_tag_bool(mut f.value, "selected")?,
+            "checked" => el.checked = parse_tag_bool(mut f.value, "checked")?,
+            "editable" => el.editable = parse_tag_bool(mut f.value, "editable")?,
+            "children" => {
+                if allow_children {
+                    let raw_ch = f.value.raw() catch {
+                        std.json.Bad { .. } => return .Err("malformed UI node children"),
+                    }
+                    let copy_buf = std.bytes.Bytes.with_capacity(raw_ch.len())
+                    copy_buf.push_bytes(raw_ch)
+                    children_raw_opt = .Some(std.bytes.Bytes.into_vec(move copy_buf))
+                }
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed UI node children"),
+                }
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed UI node field value"),
+                }
+            }
+        }
+    }
+
+    if has_bounds && is_meaningful_ui_tag_node(el) {
+        out.push(move el)
+    }
+
+    if move children_raw_opt is .Some(ch_bytes) {
+        let cc = std.json.Cursor.new(ch_bytes.view_of())
+        let ck = cc.kind() catch {
+            std.json.Bad { .. } => return .Err("UI node children must be an array"),
+        }
+        if !(ck is .Array) {
+            return .Err("UI node children must be a JSON array")
+        }
+        loop {
+            let child_opt = cc.next_elem() catch {
+                std.json.Bad { .. } => return .Err("malformed UI node children array"),
+            }
+            let .Some(child_c) = child_opt else { break }
+            parse_ui_tag_node_dfs(mut child_c, depth + 1u64, mut visited, mut out, true)?
+        }
+    }
+    .Ok(())
+}
+
+/// Parses a Hydraulics v5 compact (`"elements"`) or full (`"roots"`) UI tree JSON payload
+/// into flattened meaningful elements, rejecting duplicate keys and error envelopes.
+pub fn parse_ui_tree_for_tag(raw_json: str) -> Result<UiTagTree, str> {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return .Err("UI tree JSON is empty")
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let root_kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed UI tree JSON"),
+    }
+    if !(root_kind is .Object) {
+        return .Err("UI tree JSON must be an object")
+    }
+
+    let seen: Vec<str> = []
+    let tree = UiTagTree {}
+    let roots_raw_opt: Option<Vec<u8>> = .None
+    let elems_raw_opt: Option<Vec<u8>> = .None
+    let has_roots = false
+    let has_elements = false
+
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed UI tree JSON field"),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed UI tree JSON key"),
+        }
+        push_unique_tag_key(mut seen, key.clone(), "UI tree root")?
+        match key {
+            "ok" => {
+                if !parse_tag_bool(mut f.value, "ok")? {
+                    return .Err("UI tree returned ok=false")
+                }
+            }
+            "error" => return .Err("UI tree contains error field"),
+            "display_id" => tree.display_id = parse_tag_u32(mut f.value, "display_id")?,
+            "width" => tree.width = parse_tag_u32(mut f.value, "width")?,
+            "height" => tree.height = parse_tag_u32(mut f.value, "height")?,
+            "truncated" => tree.truncated = parse_tag_bool(mut f.value, "truncated")?,
+            "activity" => {
+                let a = parse_tag_str(mut f.value, "activity")?
+                if !a.is_empty() { tree.activity = a }
+            }
+            "foreground_activity" => {
+                let a = parse_tag_str(mut f.value, "foreground_activity")?
+                if tree.activity.is_empty() && !a.is_empty() { tree.activity = a }
+            }
+            "roots" => {
+                has_roots = true
+                let raw_r = f.value.raw() catch {
+                    std.json.Bad { .. } => return .Err("malformed roots array"),
+                }
+                let copy_buf = std.bytes.Bytes.with_capacity(raw_r.len())
+                copy_buf.push_bytes(raw_r)
+                roots_raw_opt = .Some(std.bytes.Bytes.into_vec(move copy_buf))
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed roots array"),
+                }
+            }
+            "elements" => {
+                has_elements = true
+                let raw_e = f.value.raw() catch {
+                    std.json.Bad { .. } => return .Err("malformed elements array"),
+                }
+                let copy_buf = std.bytes.Bytes.with_capacity(raw_e.len())
+                copy_buf.push_bytes(raw_e)
+                elems_raw_opt = .Some(std.bytes.Bytes.into_vec(move copy_buf))
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed elements array"),
+                }
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed UI tree field value"),
+                }
+            }
+        }
+    }
+    if !c.at_end() {
+        return .Err("trailing data after UI tree JSON object")
+    }
+    if !has_roots && !has_elements {
+        return .Err("UI tree JSON must contain 'roots' or 'elements'")
+    }
+
+    let visited: u64 = 0u64
+    let elements: Vec<UiTagElement> = []
+    if has_elements {
+        let .Some(elems_bytes) = move elems_raw_opt else { return .Err("missing elements array") }
+        let ec_arr = std.json.Cursor.new(elems_bytes.view_of())
+        let ek = ec_arr.kind() catch {
+            std.json.Bad { .. } => return .Err("elements must be a JSON array"),
+        }
+        if !(ek is .Array) {
+            return .Err("elements must be a JSON array")
+        }
+        loop {
+            let elem_opt = ec_arr.next_elem() catch {
+                std.json.Bad { .. } => return .Err("malformed elements array"),
+            }
+            let .Some(ec) = elem_opt else { break }
+            parse_ui_tag_node_dfs(mut ec, 0u64, mut visited, mut elements, false)?
+        }
+    } else {
+        let .Some(roots_bytes) = move roots_raw_opt else { return .Err("missing roots array") }
+        let rc_arr = std.json.Cursor.new(roots_bytes.view_of())
+        let rk = rc_arr.kind() catch {
+            std.json.Bad { .. } => return .Err("roots must be a JSON array"),
+        }
+        if !(rk is .Array) {
+            return .Err("roots must be a JSON array")
+        }
+        loop {
+            let elem_opt = rc_arr.next_elem() catch {
+                std.json.Bad { .. } => return .Err("malformed roots array"),
+            }
+            let .Some(rc) = elem_opt else { break }
+            parse_ui_tag_node_dfs(mut rc, 0u64, mut visited, mut elements, true)?
+        }
+    }
+    tree.elements = move elements
+    .Ok(move tree)
+}
+
+/// Produces the exact canonical JSON projection used by Hydraulics v5 `ui_tag.blood`.
+pub fn canonicalize_ui_tree_for_tag(tree_json: str) -> Result<str, str> {
+    let tree = parse_ui_tree_for_tag(tree_json)?
+    let w = std.json.Writer.with_capacity(128u64 + tree.elements.len() * 96u64)
+    w.begin_object()
+    w.field_u64("display_id", tree.display_id.to_u64())
+    w.field_u64("width", tree.width.to_u64())
+    w.field_u64("height", tree.height.to_u64())
+    w.field_bool("truncated", tree.truncated)
+    w.key("elements")
+    w.begin_array()
+    for el in tree.elements {
+        w.begin_object()
+        w.field_str("class", el.class_name)
+        w.field_str("package", el.package_name)
+        w.field_str("text", el.text)
+        w.field_str("content_desc", el.content_desc)
+        w.field_str("resource_id", el.resource_id)
+        w.key("bounds")
+        w.begin_array()
+        w.i64(el.left.to_i64())
+        w.i64(el.top.to_i64())
+        w.i64(el.right.to_i64())
+        w.i64(el.bottom.to_i64())
+        w.end_array()
+        w.field_bool("clickable", el.clickable)
+        w.field_bool("scrollable", el.scrollable)
+        w.field_bool("enabled", el.enabled)
+        w.field_bool("focused", el.focused)
+        w.field_bool("selected", el.selected)
+        w.field_bool("checked", el.checked)
+        w.field_bool("editable", el.editable)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Computes the lowercase 16-hex FNV-1a 64-bit UI tree tag matching Hydraulics v5 byte-for-byte.
+pub fn compute_ui_tree_tag(tree_json: str) -> str {
+    let payload = match canonicalize_ui_tree_for_tag(tree_json) {
+        .Ok(canon) => canon
+        .Err(_) => tree_json.trim()
+    }
+    let raw: [u8] = payload
+    fnv1a_64_bytes_hex(raw)
+}
+
+/// Reports whether `tree_json` is a non-empty, error-free, non-truncated UI tree dump
+/// containing at least one meaningful element (or complete XML `<hierarchy>...<node...</hierarchy>`).
 pub fn is_complete_ui_tree(tree_json: str) -> bool {
     let trimmed = tree_json.trim()
     if trimmed.is_empty() {
         return false
     }
     if trimmed.starts_with("<") {
-        return trimmed.contains("<hierarchy") && trimmed.ends_with("</hierarchy>")
+        return trimmed.contains("<hierarchy") && trimmed.contains("<node") && trimmed.ends_with("</hierarchy>")
     }
-    if !is_valid_json_object(trimmed) {
-        return false
+    let tree = match parse_ui_tree_for_tag(trimmed) {
+        .Ok(t) => t
+        .Err(_) => return false,
     }
-    let ok_opt: Option<bool> = try {
-        let c = std.json.Cursor.new(trimmed)
-        if c.get_field("ok")? is .Some(ok_c) {
-            if ok_c.kind()? != .Bool || !ok_c.as_bool()? {
-                return false
-            }
-        }
-        if c.get_field("truncated")? is .Some(tr_c) {
-            if tr_c.kind()? == .Bool && tr_c.as_bool()? {
-                return false
-            }
-        }
-        let has_content = false
-        if c.get_field("nodes")? is .Some(nodes_c) {
-            if nodes_c.kind()? == .Array {
-                let it = nodes_c
-                if it.next_elem()?.is_some() {
-                    has_content = true
-                }
-            }
-        }
-        if !has_content {
-            if c.get_field("elements")? is .Some(el_c) {
-                if el_c.kind()? == .Array {
-                    let it = el_c
-                    if it.next_elem()?.is_some() {
-                        has_content = true
-                    }
-                }
-            }
-        }
-        if !has_content {
-            if c.get_field("xml")? is .Some(xml_c) {
-                if xml_c.kind()? == .Str {
-                    let x = xml_c.as_str()?.trim()
-                    if x.contains("<hierarchy") && x.ends_with("</hierarchy>") {
-                        has_content = true
-                    }
-                }
-            }
-        }
-        if !has_content {
-            if c.get_field("tree")? is .Some(tree_c) {
-                if tree_c.kind()? == .Object {
-                    let it = tree_c
-                    if it.next_field()?.is_some() {
-                        has_content = true
-                    }
-                }
-            }
-        }
-        has_content
-    }
-    ok_opt ?? false
+    !tree.truncated && !tree.elements.is_empty()
 }
 
-priv fn fnv_push_str(start: u64, s: str, prime: u64) -> u64 {
-    let acc = start
-    let bs: [u8] = s
-    let i: u64 = 0u64
-    while i < bs.len() {
-        acc = (acc ^ bs[i].to_u64()).wrapping_mul(prime)
-        i += 1u64
-    }
-    acc
-}
-
-priv fn canonical_json_hash(start: u64, c: std.json.Cursor, depth: u64, top_level: bool, prime: u64) -> u64 {
-    if depth > 32u64 {
-        let raw_opt: Option<[u8]> = try { c.raw()? }
-        return match raw_opt {
-            .Some(rb) => hash_json_bytes_canonical(start, rb, prime)
-            .None => start
+priv fn xml_attr_values_contain(xml: str, attr_name: str, needle: str) -> bool {
+    let pat = "$attr_name=\""
+    let pos: u64 = 0u64
+    loop {
+        let idx_opt: Option<u64> = try { xml.find_from(pat, pos)? }
+        let .Some(idx) = idx_opt else { break false }
+        let val_start = idx + pat.len()
+        let end_opt: Option<u64> = try { xml.find_from("\"", val_start)? }
+        let .Some(end_idx) = end_opt else { break false }
+        if xml[val_start..end_idx].contains(needle) {
+            return true
         }
-    }
-    let kind_opt: Option<std.json.Kind> = try { c.kind()? }
-    match kind_opt {
-        .Some(.Object) => {
-            let keys: Vec<str> = Vec.new<str>()
-            let raws: Vec<str> = Vec.new<str>()
-            let collect_ok: Option<bool> = try {
-                let iter = c
-                loop {
-                    let .Some(f) = iter.next_field()? else { break }
-                    let k = f.key_str()?
-                    if top_level && is_volatile_ui_tag_key(k) {
-                        continue
-                    }
-                    let rb = f.value.raw()?
-                    let rs = std.text.from_utf8_slice(rb)?
-                    keys.push(k)
-                    raws.push(rs)
-                }
-                true
-            }
-            if collect_ok != .Some(true) {
-                let raw_opt: Option<[u8]> = try { c.raw()? }
-                return match raw_opt {
-                    .Some(rb) => hash_json_bytes_canonical(start, rb, prime)
-                    .None => start
-                }
-            }
-            let order: Vec<u64> = Vec.with_capacity(keys.len())
-            let i: u64 = 0u64
-            while i < keys.len() {
-                order.push(i)
-                i += 1u64
-            }
-            let a: u64 = 0u64
-            while a < order.len() {
-                let b = a + 1u64
-                while b < order.len() {
-                    if keys[order[b]] < keys[order[a]] {
-                        let tmp = order[a]
-                        order[a] = order[b]
-                        order[b] = tmp
-                    }
-                    b += 1u64
-                }
-                a += 1u64
-            }
-            let acc = fnv_push_str(start, "{", prime)
-            let oi: u64 = 0u64
-            while oi < order.len() {
-                let idx = order[oi]
-                if oi > 0u64 {
-                    acc = fnv_push_str(acc, ",", prime)
-                }
-                acc = fnv_push_str(acc, std.json.encode(keys[idx]), prime)
-                acc = fnv_push_str(acc, ":", prime)
-                let val_c = std.json.Cursor.new(raws[idx])
-                acc = canonical_json_hash(acc, val_c, depth + 1u64, false, prime)
-                oi += 1u64
-            }
-            fnv_push_str(acc, "}", prime)
-        }
-        .Some(.Array) => {
-            let acc = fnv_push_str(start, "[", prime)
-            let first = true
-            let arr_ok: Option<bool> = try {
-                let iter = c
-                loop {
-                    let .Some(el) = iter.next_elem()? else { break }
-                    if !first {
-                        acc = fnv_push_str(acc, ",", prime)
-                    }
-                    first = false
-                    let rb = el.raw()?
-                    let rs = std.text.from_utf8_slice(rb)?
-                    let el_c = std.json.Cursor.new(rs)
-                    acc = canonical_json_hash(acc, el_c, depth + 1u64, false, prime)
-                }
-                true
-            }
-            if arr_ok != .Some(true) {
-                let raw_opt: Option<[u8]> = try { c.raw()? }
-                return match raw_opt {
-                    .Some(rb) => hash_json_bytes_canonical(start, rb, prime)
-                    .None => start
-                }
-            }
-            fnv_push_str(acc, "]", prime)
-        }
-        _ => {
-            let raw_opt: Option<[u8]> = try { c.raw()? }
-            match raw_opt {
-                .Some(rb) => hash_json_bytes_canonical(start, rb, prime)
-                .None => start
-            }
-        }
+        pos = end_idx + 1u64
     }
 }
 
-/// Computes a deterministic 64-bit FNV-1a lowercase 16-hex UI snapshot tag.
-/// Canonicalises JSON object key ordering, ignores whitespace outside strings, and excludes
-/// volatile top-level metadata (`elapsed_ms`, `timestamp_ms`, `snapshot_id`, `captured_at_ms`,
-/// `session`, `tag`, `human_hold`, `hold_expires_ms`).
-pub fn compute_ui_tree_tag(tree_json: str) -> str {
-    let trimmed = tree_json.trim()
-    let h: u64 = 0xcbf2_9ce4_8422_2325
-    let prime: u64 = 0x0000_0100_0000_01b3
-    if trimmed.starts_with("{") && is_valid_json_object(trimmed) {
-        let c = std.json.Cursor.new(trimmed)
-        let digest = canonical_json_hash(h, c, 0u64, true, prime)
-        return u64_to_hex16(digest)
-    }
-    let bs: [u8] = trimmed
-    fnv1a_64_bytes_hex(bs)
-}
-
-/// Checks whether a UI snapshot JSON (or XML dump) satisfies `expect`.
-pub fn ui_matches_expect(ui_json: str, expect: ExpectCondition) -> bool {
+/// Evaluates `expect` against parsed UI element fields (never raw JSON substrings).
+/// `activity_fallback` supplies the foreground activity from `app_state` when the UI tree omits `activity`.
+pub fn ui_matches_expect(ui_json: str, expect: ExpectCondition, activity_fallback: str = "") -> bool {
     if expect_is_empty(expect) {
         return true
     }
-    if !expect.text.is_empty() && !ui_json.contains(expect.text) {
-        return false
-    }
-    if !expect.resource_id.is_empty() && !ui_json.contains(expect.resource_id) {
-        return false
-    }
-    if !expect.absent_text.is_empty() && ui_json.contains(expect.absent_text) {
-        return false
-    }
-    if !expect.activity.is_empty() {
-        let trimmed = ui_json.trim()
-        if trimmed.starts_with("{") && is_valid_json_object(trimmed) {
-            let act_opt: Option<str> = try {
-                let c = std.json.Cursor.new(trimmed)
-                let a1 = c.opt_str("activity")? ?? ""
-                if !a1.is_empty() {
-                    a1
-                } else {
-                    c.opt_str("foreground_activity")? ?? ""
-                }
-            }
-            let act = act_opt ?? ""
-            if !act.is_empty() {
-                if !act.contains(expect.activity) {
-                    return false
-                }
-            } else if !ui_json.contains(expect.activity) {
+    let trimmed = ui_json.trim()
+    if trimmed.starts_with("<") {
+        if !expect.text.is_empty() {
+            let hit = xml_attr_values_contain(trimmed, "text", expect.text)
+                || xml_attr_values_contain(trimmed, "content-desc", expect.text)
+            if !hit { return false }
+        }
+        if !expect.resource_id.is_empty() && !xml_attr_values_contain(trimmed, "resource-id", expect.resource_id) {
+            return false
+        }
+        if !expect.absent_text.is_empty() {
+            let hit = xml_attr_values_contain(trimmed, "text", expect.absent_text)
+                || xml_attr_values_contain(trimmed, "content-desc", expect.absent_text)
+            if hit { return false }
+        }
+        if !expect.activity.is_empty() {
+            if activity_fallback.is_empty() || !activity_fallback.contains(expect.activity) {
                 return false
             }
-        } else if !ui_json.contains(expect.activity) {
+        }
+        return true
+    }
+    let tree = match parse_ui_tree_for_tag(trimmed) {
+        .Ok(t) => t
+        .Err(_) => return false,
+    }
+    if !expect.text.is_empty() {
+        let found = false
+        let i: u64 = 0u64
+        while i < tree.elements.len() {
+            let el = tree.elements[i]
+            if el.text.contains(expect.text) || el.content_desc.contains(expect.text) {
+                found = true
+                break
+            }
+            i += 1u64
+        }
+        if !found { return false }
+    }
+    if !expect.resource_id.is_empty() {
+        let found = false
+        let i: u64 = 0u64
+        while i < tree.elements.len() {
+            if tree.elements[i].resource_id.contains(expect.resource_id) {
+                found = true
+                break
+            }
+            i += 1u64
+        }
+        if !found { return false }
+    }
+    if !expect.absent_text.is_empty() {
+        let i: u64 = 0u64
+        while i < tree.elements.len() {
+            let el = tree.elements[i]
+            if el.text.contains(expect.absent_text) || el.content_desc.contains(expect.absent_text) {
+                return false
+            }
+            i += 1u64
+        }
+    }
+    if !expect.activity.is_empty() {
+        let act = if !tree.activity.is_empty() { tree.activity } else { activity_fallback }
+        if act.is_empty() || !act.contains(expect.activity) {
             return false
         }
     }

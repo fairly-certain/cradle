@@ -672,6 +672,10 @@ pub struct ReplayFlowSchema {
     pub force: bool = false
     /// Preview the command without executing on device (default false)
     pub dry_run: bool = false
+    /// Optional monotonic session pin returned by list_devices or ui_tree
+    pub session: SessionIdSchema = SessionIdSchema {}
+    /// Optional 16-hex UI snapshot tag precondition
+    pub if_tag: str = ""
 }
 
 @derive(std.JsonSchema)

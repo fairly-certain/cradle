@@ -201,7 +201,7 @@ test "phase3 managed tools/list preserves filtering with std.JsonSchema" {
     }
     let want_rw: Vec<str> = [
         "list_devices", "device_info", "tap", "swipe", "type_text",
-        "press_key", "act_and_observe", "open_url", "launch_app", "get_logs", "app_state",
+        "press_key", "open_url", "launch_app", "get_logs", "app_state",
     ]
     p3_assert_str_vec_eq(rw_names.view_of(), want_rw.view_of())
 

@@ -1145,7 +1145,7 @@ pub enum McpToolCall {
     GetLogs { target: str, route: str, options: LogcatOptions }
     AppState { target: str, route: str, options: AppStateOptions }
     BundleFailure { target: str, route: str, out_dir: str, package_name: str, witness: WitnessMetadata = WitnessMetadata {}, to_shelf: bool = false }
-    ReplayFlow { target: str, route: str, flow_file: str, flow_json: str, has_mutations: bool, capture_on_error: bool, bundle_on_error: str, no_fallback_coords: bool, timeout_ms: u32, force: bool, dry_run: bool }
+    ReplayFlow { target: str, route: str, flow_file: str, flow_json: str, has_mutations: bool, capture_on_error: bool, bundle_on_error: str, no_fallback_coords: bool, timeout_ms: u32, force: bool, dry_run: bool, guard: GuardPrecondition = GuardPrecondition {} }
     FleetRun { op: str, targets: Vec<str>, select_all: bool, concurrency: u32, compact: bool, package_name: str, out_dir: str, flow_file: str, flow_json: str, logcat: LogcatOptions, capture_on_error: bool, no_fallback_coords: bool, timeout_ms: u32, force: bool, dry_run: bool, preflight: bool = false, sessions: Vec<TargetSessionPin> = [] }
 }
 
@@ -1160,6 +1160,7 @@ pub fn mcp_tool_guard(call: McpToolCall) -> GuardPrecondition {
         .Act { guard, .. } => guard.clone()
         .ActAndObserve { options, .. } => options.guard.clone()
         .RunBatch { guard, .. } => guard.clone()
+        .ReplayFlow { guard, .. } => guard.clone()
         _ => GuardPrecondition {}
     }
 }
@@ -2184,6 +2185,7 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         let allowed: Vec<str> = [
             "target", "route", "flow_file", "flow_json", "capture_on_error",
             "bundle_on_error", "no_fallback_coords", "timeout_ms", "force", "dry_run",
+            "session", "if_tag",
         ]
         ensure_allowed_keys(args, allowed.view_of())?
         let target = req_nonempty_target(args)?
@@ -2218,6 +2220,7 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
         let (timeout_ms, _) = opt_u32_range(args, "timeout_ms", REPLAY_DEFAULT_TIMEOUT_MS, 1i64, 60_000i64)?
         let force = opt_bool_arg(args, "force", false)?
         let dry_run = opt_bool_arg(args, "dry_run", false)?
+        let guard = parse_guard_precondition_args(args)?
         return .Ok(.ReplayFlow {
             target,
             route,
@@ -2230,6 +2233,7 @@ priv fn parse_tool_call(name: str, args: std.json.Cursor) -> Result<McpToolCall,
             timeout_ms,
             force,
             dry_run,
+            guard,
         })
     }
     if name == "fleet_run" {
@@ -2890,7 +2894,6 @@ pub fn format_managed_mcp_tools_list_result(
                     write_mcp_tool_def(mut w, "swipe", "Swipe between coordinates (requires --allow-control or dry_run)", SwipeSchema.json_schema())
                     write_mcp_tool_def(mut w, "type_text", "Type text on target (requires --allow-control or dry_run)", TypeTextSchema.json_schema())
                     write_mcp_tool_def(mut w, "press_key", "Send a key name or numeric keycode (requires --allow-control or dry_run)", PressKeySchema.json_schema())
-                    write_mcp_tool_def(mut w, "act_and_observe", "Perform one guarded UI action and observe the resulting snapshot/expectation without retrying after dispatch", act_and_observe_input_schema())
                 }
                 if can_open {
                     write_mcp_tool_def(mut w, "open_url", "Open a URL or deep link on target (requires --allow-control or dry_run)", OpenUrlSchema.json_schema())
@@ -3465,14 +3468,8 @@ pub fn check_managed_mcp_policy(
             }
             .Ok(())
         }
-        .ActAndObserve { options, .. } => {
-            if !managed_session_has_cap(info, "control") {
-                return .Err(("PolicyBlocked", "tool '$tool' requires 'control' capability in managed session"))
-            }
-            if !allow_control && !options.dry_run {
-                return .Err(("ControlDisabled", "mutating tool '$tool' requires --allow-control (or pass dry_run: true)"))
-            }
-            .Ok(())
+        .ActAndObserve { .. } => {
+            return .Err(("Unsupported", "act_and_observe is not supported in managed custody mode (backend lacks ui_tree and semantic act)"))
         }
         .ReplayFlow { flow_file, flow_json, capture_on_error, bundle_on_error, dry_run, .. } => {
             if !flow_file.is_empty() {

@@ -1,25 +1,18 @@
 namespace cradle_core
 
-test "guard compute_ui_tree_tag is deterministic 16-hex, key-order invariant, and ignores volatile fields" {
-    let t1 = r#"{"ok":true,"elapsed_ms":12,"timestamp_ms":100,"snapshot_id":"s1","session":1,"tag":"deadbeefdeadbeef","nodes":[{"ref":"@e1","text":"Sign in"}]}"#
-    let t2 = r#"{  "nodes" : [ { "text" : "Sign in" , "ref" : "@e1" } ] , "ok" : true , "elapsed_ms" : 999 , "snapshot_id" : "s99" , "session" : 7 , "human_hold" : true , "hold_expires_ms" : 555 }"#
-    let t3 = r#"{"ok":true,"nodes":[{"ref":"@e1","text":"Sign out"}]}"#
+test "guard compute_ui_tree_tag matches Hydraulics v5 golden vector across compact and full roots" {
+    let compact1 = r#"{"ok":true,"snapshot_id":"s1","frame_ts_ns":100,"tag":"deadbeefdeadbeef","unchanged":false,"display_id":0,"width":1080,"height":2400,"truncated":false,"elements":[{"ref":"@e1","class":"android.widget.Button","package":"com.example.app","text":"Sign in","content_desc":"Sign in button","resource_id":"com.example.app:id/btn_sign_in","bounds":[100,200,500,320],"clickable":true,"scrollable":false,"enabled":true,"focused":false,"selected":false,"checked":false,"editable":false}]}"#
+    let full_roots = r#"{"snapshot_id":"s99","frame_ts_ns":999999,"display_id":0,"width":1080,"height":2400,"truncated":false,"roots":[{"class":"android.widget.FrameLayout","bounds":[0,0,1080,2400],"children":[{"ref":"@e9","class":"android.widget.Button","package":"com.example.app","text":"Sign in","content_desc":"Sign in button","resource_id":"com.example.app:id/btn_sign_in","bounds":[100,200,500,320],"clickable":true,"enabled":true}]}]}"#
+    let changed = r#"{"display_id":0,"width":1080,"height":2400,"truncated":false,"elements":[{"ref":"@e1","class":"android.widget.Button","package":"com.example.app","text":"Sign out","content_desc":"Sign in button","resource_id":"com.example.app:id/btn_sign_in","bounds":[100,200,500,320],"clickable":true,"enabled":true}]}"#
 
-    let tag1 = compute_ui_tree_tag(t1)
-    let tag2 = compute_ui_tree_tag(t2)
-    let tag3 = compute_ui_tree_tag(t3)
+    let tag1 = compute_ui_tree_tag(compact1)
+    let tag2 = compute_ui_tree_tag(full_roots)
+    let tag3 = compute_ui_tree_tag(changed)
 
-    assert tag1.len() == 16u64
-    assert tag1 == tag2
+    // Exact golden FNV-1a 64-bit digest computed from Hydraulics v5 canonical JSON projection.
+    assert tag1 == "74763e53c3e0c224"
+    assert tag2 == "74763e53c3e0c224"
     assert tag1 != tag3
-
-    // Verify strictly lowercase hex digits.
-    let i: u64 = 0u64
-    while i < tag1.len() {
-        let b = tag1.byte(i)
-        assert (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
-        i += 1u64
-    }
 
     // XML fallback is also deterministic 16-hex.
     let xml = "<hierarchy rotation=\"0\"><node text=\"OK\"/></hierarchy>"
@@ -28,21 +21,21 @@ test "guard compute_ui_tree_tag is deterministic 16-hex, key-order invariant, an
     assert xtag == compute_ui_tree_tag("  $xml  ")
 }
 
-test "guard is_complete_ui_tree accepts valid JSON/XML and rejects empty, malformed, or truncated snapshots" {
-    assert is_complete_ui_tree(r#"{"ok":true,"nodes":[{"ref":"@e1","text":"OK"}]}"#)
-    assert is_complete_ui_tree(r#"{"ok":true,"elements":[{"text":"Hello"}]}"#)
-    assert is_complete_ui_tree(r#"{"ok":true,"tree":{"class":"FrameLayout"}}"#)
-    assert is_complete_ui_tree(r#"{"ok":true,"xml":"<hierarchy><node text=\"A\"/></hierarchy>"}"#)
+test "guard is_complete_ui_tree accepts valid Hydraulics JSON/XML and rejects empty, malformed, error, or truncated snapshots" {
+    assert is_complete_ui_tree(r#"{"display_id":0,"width":1080,"height":2400,"truncated":false,"elements":[{"text":"Hello","bounds":[0,0,100,50]}]}"#)
+    assert is_complete_ui_tree(r#"{"roots":[{"class":"FrameLayout","bounds":[0,0,1080,2400],"children":[{"text":"OK","bounds":[10,10,50,50]}]}]}"#)
     assert is_complete_ui_tree("<hierarchy rotation=\"0\"><node text=\"A\"/></hierarchy>")
 
     assert !is_complete_ui_tree("")
     assert !is_complete_ui_tree("   ")
     assert !is_complete_ui_tree("{")
     assert !is_complete_ui_tree(r#"{"ok":true}"#)
-    assert !is_complete_ui_tree(r#"{"ok":true,"nodes":[]}"#)
-    assert !is_complete_ui_tree(r#"{"ok":false,"nodes":[{"text":"OK"}]}"#)
-    assert !is_complete_ui_tree(r#"{"ok":true,"truncated":true,"nodes":[{"text":"OK"}]}"#)
-    assert !is_complete_ui_tree(r#"{"ok":true,"ok":true,"nodes":[{"text":"OK"}]}"#)
+    assert !is_complete_ui_tree(r#"{"elements":[]}"#)
+    assert !is_complete_ui_tree(r#"{"ok":false,"elements":[{"text":"OK","bounds":[0,0,10,10]}]}"#)
+    assert !is_complete_ui_tree(r#"{"error":"boom","elements":[{"text":"OK","bounds":[0,0,10,10]}]}"#)
+    assert !is_complete_ui_tree(r#"{"truncated":true,"elements":[{"text":"OK","bounds":[0,0,10,10]}]}"#)
+    assert !is_complete_ui_tree(r#"{"ok":true,"ok":true,"elements":[{"text":"OK","bounds":[0,0,10,10]}]}"#)
+    assert !is_complete_ui_tree("<hierarchy rotation=\"0\"></hierarchy>")
     assert !is_complete_ui_tree("<hierarchy><node text=\"cut off")
 }
 
@@ -213,12 +206,29 @@ test "guard parses session and if_tag preconditions on all mutating MCP tools an
     assert parse_mcp_request(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"pixel","x":1}}}"#) is .Error { code: -32602, .. }
     assert parse_mcp_request(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"act_and_observe","arguments":{"target":"pixel","x":1,"y":2,"timeout_ms":30001}}}"#) is .Error { code: -32602, .. }
 
-    // ui_matches_expect checks text, resource_id, activity, and absent_text.
-    let ui = r#"{"ok":true,"activity":"com.example.HomeActivity","nodes":[{"resource_id":"btn_home","text":"Welcome"}]}"#
+    // replay_flow accepts optional session and if_tag guard preconditions.
+    let rp_req = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"replay_flow","arguments":{"target":"pixel","session":4,"if_tag":"0123456789abcdef","flow_json":{"version":1,"steps":[{"op":"wait_idle"}]}}}}"#
+    match parse_mcp_request(rp_req) {
+        .ToolsCall { call, .. } => {
+            let g = mcp_tool_guard(call)
+            assert g.has_session && g.session == 4u64
+            assert g.if_tag == "0123456789abcdef"
+        }
+        _ => assert false,
+    }
+
+    // Typed ui_matches_expect checks parsed element fields (resource_id never satisfies expect.text).
+    let ui = r#"{"activity":"com.example.HomeActivity","elements":[{"resource_id":"btn_home","text":"Welcome","content_desc":"Greet","bounds":[0,0,100,40]}]}"#
     assert ui_matches_expect(ui, ExpectCondition { text: "Welcome", resource_id: "btn_home", activity: "HomeActivity", absent_text: "Error" })
-    assert !ui_matches_expect(ui, ExpectCondition { text: "Missing" })
+    assert ui_matches_expect(ui, ExpectCondition { text: "Greet" })
+    assert !ui_matches_expect(ui, ExpectCondition { text: "btn_home" })
+    assert !ui_matches_expect(ui, ExpectCondition { resource_id: "Welcome" })
     assert !ui_matches_expect(ui, ExpectCondition { absent_text: "Welcome" })
     assert !ui_matches_expect(ui, ExpectCondition { activity: "LoginActivity" })
+    // Activity fallback used when UI tree omits top-level activity.
+    let ui_no_act = r#"{"elements":[{"text":"Welcome","bounds":[0,0,100,40]}]}"#
+    assert ui_matches_expect(ui_no_act, ExpectCondition { text: "Welcome", activity: "HomeActivity" }, "com.example.HomeActivity")
+    assert !ui_matches_expect(ui_no_act, ExpectCondition { text: "Welcome", activity: "HomeActivity" }, "")
 }
 
 test "guard parses fleet_run preflight/sessions and bundle_failure witness/to_shelf" {

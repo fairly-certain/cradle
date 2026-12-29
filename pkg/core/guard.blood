@@ -453,6 +453,7 @@ pub struct ActAndObserveOutput {
     pub pre_tag: str = ""
     pub tag: str = ""
     pub ui_json: str = "null"
+    pub error: str = ""
     pub observation_error: str = ""
     pub screenshot_path: str = ""
     pub dry_run: bool = false
@@ -482,6 +483,9 @@ pub fn format_act_and_observe_json(out: ActAndObserveOutput) -> str {
             }
         } else {
             w.field_str("ui", ui_trim)
+        }
+        if !out.error.is_empty() {
+            w.field_str("error", out.error)
         }
         if !out.screenshot_path.is_empty() {
             w.field_str("screenshot_path", out.screenshot_path)
