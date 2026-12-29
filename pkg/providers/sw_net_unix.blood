@@ -214,7 +214,7 @@ priv fn sys_unix_http_roundtrip_sw_net(
     request: str,
     timeout_ms: u64,
     max_bytes: u64,
-) -> Result<str, str> needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+) -> Result<Vec<u8>, str> needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     if timeout_ms == 0u64 {
         return .Err("Timeout")
     }
@@ -327,9 +327,12 @@ priv fn sys_unix_http_roundtrip_sw_net(
             }
         }
     }
-    let decoded: Result<str, ()> = try { .Ok(reply.to_str()?) } catch { std.Malformed { .. } => .Err(()) }
-    match decoded {
-        .Ok(s) => .Ok(s)
-        .Err(_) => .Err("MalformedResponse"),
+    let raw = reply.view_of()
+    let out = Vec.with_capacity<u8>(raw.len())
+    let bi: u64 = 0u64
+    while bi < raw.len() {
+        out.push(raw[bi])
+        bi += 1u64
     }
+    .Ok(out)
 }

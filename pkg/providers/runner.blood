@@ -259,7 +259,7 @@ pub service Runner {
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str>
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
-    fn unix_http_roundtrip_sw_net(_socket_path: str, _request: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_http_roundtrip_sw_net(_socket_path: str, _request: str, _timeout_ms: u64, _max_bytes: u64) -> Result<Vec<u8>, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str>
     fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> {
         Runner.adb_tcp_query(host, port, service_cmd, timeout_ms)
@@ -355,7 +355,7 @@ pub shareable service SharedRunner {
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str>
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str>
-    fn unix_http_roundtrip_sw_net(_socket_path: str, _request: str, _timeout_ms: u64, _max_bytes: u64) -> Result<str, str> { .Err("ConnectUnavailable") }
+    fn unix_http_roundtrip_sw_net(_socket_path: str, _request: str, _timeout_ms: u64, _max_bytes: u64) -> Result<Vec<u8>, str> { .Err("ConnectUnavailable") }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str>
     fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> {
         SharedRunner.adb_tcp_query(host, port, service_cmd, timeout_ms)
@@ -2523,7 +2523,7 @@ pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, 
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
-    fn unix_http_roundtrip_sw_net(socket_path: str, request: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_http_roundtrip_sw_net(socket_path, request, timeout_ms, max_bytes) }
+    fn unix_http_roundtrip_sw_net(socket_path: str, request: str, timeout_ms: u64, max_bytes: u64) -> Result<Vec<u8>, str> { sys_unix_http_roundtrip_sw_net(socket_path, request, timeout_ms, max_bytes) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { sys_adb_tcp_query(host, port, service_cmd, timeout_ms) }
     fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> { sys_adb_tcp_query_cancel(host, port, service_cmd, timeout_ms, stop) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
@@ -2573,7 +2573,7 @@ pub layer Runner.Worker(env: WorkerEnv): Runner needs { std.sys.Process, std.sys
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
-    fn unix_http_roundtrip_sw_net(socket_path: str, request: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_http_roundtrip_sw_net(socket_path, request, timeout_ms, max_bytes) }
+    fn unix_http_roundtrip_sw_net(socket_path: str, request: str, timeout_ms: u64, max_bytes: u64) -> Result<Vec<u8>, str> { sys_unix_http_roundtrip_sw_net(socket_path, request, timeout_ms, max_bytes) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { sys_adb_tcp_query(host, port, service_cmd, timeout_ms) }
     fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> { sys_adb_tcp_query_cancel(host, port, service_cmd, timeout_ms, stop) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
@@ -2622,7 +2622,7 @@ pub layer SharedRunner.Worker(env: WorkerEnv): SharedRunner needs { std.sys.Proc
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { sys_unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
-    fn unix_http_roundtrip_sw_net(socket_path: str, request: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { sys_unix_http_roundtrip_sw_net(socket_path, request, timeout_ms, max_bytes) }
+    fn unix_http_roundtrip_sw_net(socket_path: str, request: str, timeout_ms: u64, max_bytes: u64) -> Result<Vec<u8>, str> { sys_unix_http_roundtrip_sw_net(socket_path, request, timeout_ms, max_bytes) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { sys_adb_tcp_query(host, port, service_cmd, timeout_ms) }
     fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> { sys_adb_tcp_query_cancel(host, port, service_cmd, timeout_ms, stop) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { fs_list_avd_inis(dir_path) }
@@ -2672,7 +2672,7 @@ pub layer Runner.FromShared: Runner needs { SharedRunner } {
     fn unix_roundtrip_bounded(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { SharedRunner.unix_roundtrip_bounded(socket_path, payload, timeout_ms, max_bytes) }
     fn unix_roundtrip_private(socket_path: str, payload: str, timeout_ms: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { SharedRunner.unix_roundtrip_private(socket_path, payload, timeout_ms, max_bytes, require_parent_0700) }
     fn unix_roundtrip_private_until(socket_path: str, payload: str, deadline_ns: u64, max_bytes: u64, require_parent_0700: bool) -> Result<str, str> { SharedRunner.unix_roundtrip_private_until(socket_path, payload, deadline_ns, max_bytes, require_parent_0700) }
-    fn unix_http_roundtrip_sw_net(socket_path: str, request: str, timeout_ms: u64, max_bytes: u64) -> Result<str, str> { SharedRunner.unix_http_roundtrip_sw_net(socket_path, request, timeout_ms, max_bytes) }
+    fn unix_http_roundtrip_sw_net(socket_path: str, request: str, timeout_ms: u64, max_bytes: u64) -> Result<Vec<u8>, str> { SharedRunner.unix_http_roundtrip_sw_net(socket_path, request, timeout_ms, max_bytes) }
     fn adb_tcp_query(host: str, port: u16, service_cmd: str, timeout_ms: u64) -> Option<str> { SharedRunner.adb_tcp_query(host, port, service_cmd, timeout_ms) }
     fn adb_tcp_query_cancel(host: str, port: u16, service_cmd: str, timeout_ms: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> { SharedRunner.adb_tcp_query_cancel(host, port, service_cmd, timeout_ms, stop) }
     fn list_avd_inis(dir_path: str) -> Option<Vec<str>> { SharedRunner.list_avd_inis(dir_path) }

@@ -6364,12 +6364,10 @@ priv fn collect_replay_error_bundle(
     t: cradle_core.Target,
     bundle_dir: str,
     no_mux: bool,
+    no_sw_net: bool,
 ) -> (bool, str, str) needs { Runner } {
     let bundle_res: Result<str, str> = try {
-        let b_opts = cradle_core.BundleFailureOptions {
-            out_dir: bundle_dir.clone(),
-            no_mux,
-        }
+        let b_opts = cradle_core.BundleFailureOptions { out_dir: bundle_dir.clone(), no_mux, no_sw_net }
         .Ok(bundle_failure(t, b_opts)?)
     } catch {
         cradle_core.TargetError { message, .. } => .Err(message)
@@ -6387,13 +6385,14 @@ priv fn finalize_replay_provider_error(
     no_mux: bool,
     err: ProviderError,
     uncertain: bool,
+    no_sw_net: bool = false,
 ) -> ProviderError needs { Runner } {
     let final_msg = err.message.clone()
     if uncertain {
         final_msg = "$final_msg (dispatched=true, uncertain)"
     }
     if !bundle_on_error.is_empty() {
-        let (bundle_ok, _manifest_json, bundle_err) = collect_replay_error_bundle(t, bundle_on_error, no_mux)
+        let (bundle_ok, _manifest_json, bundle_err) = collect_replay_error_bundle(t, bundle_on_error, no_mux, no_sw_net)
         if bundle_ok {
             final_msg = "$final_msg (bundle_dir=$bundle_on_error, bundle_ok=true)"
         } else {
@@ -6476,12 +6475,13 @@ pub fn replay_flow(
                                         options.no_mux,
                                         err_command_failed("hydraulics", 1, cradle_core.redact_url_for_log(msg)),
                                         summary.has_mutations,
+                                        options.no_sw_net,
                                     )
                                 }
                                 .Ok((ok_flag, err_msg, replay_json)) => {
                                     if !ok_flag {
                                         let final_json = if !options.bundle_on_error.is_empty() {
-                                            let (bundle_ok, manifest_json, bundle_err) = collect_replay_error_bundle(t, options.bundle_on_error, options.no_mux)
+                                            let (bundle_ok, manifest_json, bundle_err) = collect_replay_error_bundle(t, options.bundle_on_error, options.no_mux, options.no_sw_net)
                                             cradle_core.attach_bundle_to_json(replay_json, options.bundle_on_error, bundle_ok, manifest_json, bundle_err)
                                         } else {
                                             replay_json
@@ -6513,6 +6513,7 @@ pub fn replay_flow(
                                 options.no_mux,
                                 err_command_failed("hydraulics", 1, cradle_core.redact_url_for_log(message)),
                                 false,
+                                options.no_sw_net,
                             )
                         }
                         .PreDispatchErr { code, message } => {
@@ -6522,6 +6523,7 @@ pub fn replay_flow(
                                 options.no_mux,
                                 mux_pre_dispatch_to_provider_error(code, cradle_core.redact_url_for_log(message)),
                                 false,
+                                options.no_sw_net,
                             )
                         }
                         .PostDispatchErr { timed_out, message, .. } => {
@@ -6531,6 +6533,7 @@ pub fn replay_flow(
                                 options.no_mux,
                                 mux_outcome_to_provider_error(timed_out, cradle_core.redact_url_for_log(message)),
                                 summary.has_mutations,
+                                options.no_sw_net,
                             )
                         }
                     }
@@ -6551,13 +6554,14 @@ pub fn replay_flow(
                 options.no_mux,
                 ProviderError { kind, message },
                 uncertain,
+                options.no_sw_net,
             )
         }
     }
     if !reply.ok {
         let msg = err_message_from_reply(reply, "hydraulics replay failed")
         let final_json = if !options.bundle_on_error.is_empty() {
-            let (bundle_ok, manifest_json, err_msg) = collect_replay_error_bundle(t, options.bundle_on_error, options.no_mux)
+            let (bundle_ok, manifest_json, err_msg) = collect_replay_error_bundle(t, options.bundle_on_error, options.no_mux, options.no_sw_net)
             cradle_core.attach_bundle_to_json(reply.raw_json, options.bundle_on_error, bundle_ok, manifest_json, err_msg)
         } else {
             reply.raw_json

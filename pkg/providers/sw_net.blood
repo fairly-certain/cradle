@@ -106,8 +106,8 @@ priv fn sw_net_http_call(
             continue
         }
         match Runner.unix_http_roundtrip_sw_net(sock, req, timeout_ms, cradle_core.SW_NET_MAX_HTTP_BYTES) {
-            .Ok(raw_resp) => {
-                match cradle_core.decode_sw_net_http_response(raw_resp, cradle_core.SW_NET_MAX_HTTP_BYTES) {
+            .Ok(raw_bytes) => {
+                match cradle_core.decode_sw_net_http_response_bytes(raw_bytes.view_of(), cradle_core.SW_NET_MAX_HTTP_BYTES) {
                     .Ok(resp) => return .Ok((sock.clone(), resp))
                     .Err(msg) => return .Err(SwNetCallError { kind: "MalformedResponse", message: msg }),
                 }
@@ -160,6 +160,7 @@ pub fn sw_net_get_status(
     }
 }
 
+/// Calls `POST /v1/dns/resolve` WITHOUT pinning `profile_id` when verifying Split-DNS route selection.
 pub fn sw_net_dns_resolve(
     qname: str,
     profile_id: str,
@@ -293,28 +294,33 @@ pub fn list_net_bindings() -> Vec<cradle_core.SwNetBinding> needs { Runner } {
     }
 }
 
-pub fn find_net_binding_for_target(t: cradle_core.Target) -> Option<cradle_core.SwNetBinding> needs { Runner } {
+priv fn find_binding_in_store(store: cradle_core.SwNetBindingStore, t: cradle_core.Target) -> Option<cradle_core.SwNetBinding> {
     if !t.peer.is_empty() {
         return .None
     }
-    let bindings = list_net_bindings()
     let i: u64 = 0u64
-    while i < bindings.len() {
-        if cradle_core.sw_net_binding_matches_target(bindings[i], t) {
-            return .Some(bindings[i].clone())
+    while i < store.bindings.len() {
+        if cradle_core.sw_net_binding_matches_target(store.bindings[i], t) {
+            return .Some(store.bindings[i].clone())
         }
         i += 1u64
     }
     .None
 }
 
-priv fn upsert_net_binding(b: cradle_core.SwNetBinding, t: cradle_core.Target) -> Result<(), ProviderError> needs { Runner } {
-    let .Some(path) = resolve_net_bindings_path() else {
-        return .Err(err_exec_failed("net-bindings", "no state directory configured for net-bindings.json"))
+pub fn find_net_binding_for_target(t: cradle_core.Target) -> Option<cradle_core.SwNetBinding> needs { Runner } {
+    match load_net_bindings_checked() {
+        .Ok(store) => find_binding_in_store(store, t)
+        .Err(_) => .None,
     }
-    let h = acquire_net_bindings_lock(path)?
-    defer Runner.release_file_lock(h)
-    let store = load_net_bindings_unlocked(path)?
+}
+
+priv fn replace_binding_in_store_unlocked(
+    path: str,
+    store: cradle_core.SwNetBindingStore,
+    t: cradle_core.Target,
+    replacement: Option<cradle_core.SwNetBinding>,
+) -> Result<(), ProviderError> needs { Runner } {
     let next = Vec.with_capacity<cradle_core.SwNetBinding>(store.bindings.len() + 1u64)
     let i: u64 = 0u64
     while i < store.bindings.len() {
@@ -323,24 +329,8 @@ priv fn upsert_net_binding(b: cradle_core.SwNetBinding, t: cradle_core.Target) -
         }
         i += 1u64
     }
-    next.push(b.clone())
-    save_net_bindings_atomic(path, cradle_core.SwNetBindingStore { version: cradle_core.SW_NET_BINDINGS_VERSION, bindings: next })
-}
-
-priv fn remove_net_binding(t: cradle_core.Target) -> Result<(), ProviderError> needs { Runner } {
-    let .Some(path) = resolve_net_bindings_path() else {
-        return .Ok(())
-    }
-    let h = acquire_net_bindings_lock(path)?
-    defer Runner.release_file_lock(h)
-    let store = load_net_bindings_unlocked(path)?
-    let next = Vec.with_capacity<cradle_core.SwNetBinding>(store.bindings.len())
-    let i: u64 = 0u64
-    while i < store.bindings.len() {
-        if !cradle_core.sw_net_binding_matches_target(store.bindings[i], t) {
-            next.push(store.bindings[i].clone())
-        }
-        i += 1u64
+    if replacement is .Some(b) {
+        next.push(b.clone())
     }
     save_net_bindings_atomic(path, cradle_core.SwNetBindingStore { version: cradle_core.SW_NET_BINDINGS_VERSION, bindings: next })
 }
@@ -349,25 +339,25 @@ priv fn remove_net_binding(t: cradle_core.Target) -> Result<(), ProviderError> n
 // Device Enrichment & Bundle Network Witness
 // ============================================================================
 
-/// Returns compact `"network"` JSON object when `sw-netd` is reachable and active OR `t` has a binding.
-/// Returns `.None` when disabled, absent, or idle with no binding.
+/// Returns compact `"network"` JSON object ONLY when `sw-netd` is reachable and reports
+/// active profiles/uplinks/gateway OR a live reconciled binding for `t`.
+/// Returns `.None` when disabled, absent, or idle with no live binding.
 pub fn probe_network_json_for_target(t: cradle_core.Target, no_sw_net: bool) -> Option<str> needs { Runner } {
     if is_sw_net_disabled(no_sw_net) {
         return .None
     }
-    let binding_opt = find_net_binding_for_target(t)
-    let status_opt: Option<cradle_core.SwNetStatusResponse> = match sw_net_get_status(false, cradle_core.SW_NET_PASSIVE_TIMEOUT_MS) {
-        .Ok((_, st)) => .Some(st)
-        .Err(_) => .None,
-    }
-    let has_activity = match status_opt {
-        .Some(st) => cradle_core.sw_net_status_has_activity(st)
-        .None => false,
-    }
-    if !has_activity && binding_opt.is_none() {
+    let .Ok((_, st)) = sw_net_get_status(false, cradle_core.SW_NET_PASSIVE_TIMEOUT_MS) else {
         return .None
     }
-    .Some(cradle_core.format_device_network_json(status_opt, binding_opt))
+    let now_ms = Runner.wall_ms()
+    let live_binding: Option<cradle_core.SwNetBinding> = match find_net_binding_for_target(t) {
+        .Some(b) => if cradle_core.sw_net_binding_is_live(b, st, now_ms) { .Some(b) } else { .None }
+        .None => .None,
+    }
+    if !cradle_core.sw_net_status_has_activity(st) && live_binding.is_none() {
+        return .None
+    }
+    .Some(cradle_core.format_device_network_json(.Some(st), live_binding))
 }
 
 pub fn enrich_device_info_with_network(
@@ -396,11 +386,15 @@ pub fn collect_bundle_network_witness(
             witness.clone(),
         )
     }
-    let binding_opt = find_net_binding_for_target(t)
     let status_res = sw_net_get_status(false, cradle_core.SW_NET_PASSIVE_TIMEOUT_MS)
     let status_opt: Option<cradle_core.SwNetStatusResponse> = match status_res {
         .Ok((_, st)) => .Some(st.clone())
         .Err(_) => .None,
+    }
+    let now_ms = Runner.wall_ms()
+    let live_binding: Option<cradle_core.SwNetBinding> = match (status_opt, find_net_binding_for_target(t)) {
+        (.Some(st), .Some(b)) => if cradle_core.sw_net_binding_is_live(b, st, now_ms) { .Some(b) } else { .None }
+        _ => .None,
     }
     let routes = Vec.new<cradle_core.PortRoute>()
     let has_routes = false
@@ -414,7 +408,7 @@ pub fn collect_bundle_network_witness(
 
     let updated_witness = witness.clone()
     if updated_witness.route_ref.is_empty() {
-        if binding_opt is .Some(b) {
+        if live_binding is .Some(b) {
             updated_witness.route_ref = "sw-net:${b.profile_id}:${b.uplink_id}"
         }
     }
@@ -427,15 +421,14 @@ pub fn collect_bundle_network_witness(
     } else {
         cradle_core.extract_host_from_ref(witness.backend_ref) ?? ""
     }
+    // Always omit profile_id so sw-netd uses real Split-DNS routing!
     let dns_res: Option<Result<cradle_core.SwNetDnsResolveResponse, SwNetCallError>> = if !query_host.is_empty() && status_opt.is_some() {
-        let prof = match binding_opt { .Some(b) => b.profile_id, .None => "" }
-        .Some(sw_net_dns_resolve(query_host, prof, false, cradle_core.SW_NET_PASSIVE_TIMEOUT_MS))
+        .Some(sw_net_dns_resolve(query_host, "", false, cradle_core.SW_NET_PASSIVE_TIMEOUT_MS))
     } else {
         .None
     }
 
-    let has_any_source = status_opt.is_some() || binding_opt.is_some() || has_routes
-    if !has_any_source {
+    if status_opt.is_none() && live_binding.is_none() && routes.is_empty() {
         let err_msg = match status_res {
             .Err(e) => e.message
             .Ok(_) => "no network witness sources available"
@@ -446,6 +439,7 @@ pub fn collect_bundle_network_witness(
         )
     }
 
+    let dns_status = if query_host.is_empty() { "skipped" } else { "unknown" }
     let mismatch = false
     let mismatch_reason = ""
     let w = std.json.Writer.new()
@@ -454,10 +448,11 @@ pub fn collect_bundle_network_witness(
         w.field_str("target", t.name)
         w.field_str("serial", t.serial)
         w.field_bool("sw_net_reachable", status_opt.is_some())
+        w.field_bool("routes_inspected", has_routes)
         if status_opt is .Some(st) {
             w.field_object("sw_net") { mut w => cradle_core.write_device_network_fields(mut w, .Some(st), .None) }
         }
-        if binding_opt is .Some(b) {
+        if live_binding is .Some(b) {
             w.field_object("binding") { mut w => cradle_core.write_sw_net_binding_fields(mut w, b) }
         }
         w.field_array("adb_reverse_routes") { mut w =>
@@ -477,15 +472,25 @@ pub fn collect_bundle_network_witness(
         if dns_res is .Some(dr) {
             match dr {
                 .Ok(ans) => {
-                    if !ans.rcode.is_empty() && ans.rcode != "NOERROR" {
+                    let has_answer = !ans.addrs.is_empty() || !ans.synthetic_ip.is_empty()
+                    if ans.rcode != "NOERROR" || !has_answer {
+                        dns_status = "failed"
                         mismatch = true
-                        mismatch_reason = "DNS resolve for '$query_host' returned rcode '${ans.rcode}'"
-                    } else if binding_opt is .Some(b) && !ans.profile_id.is_empty() && ans.profile_id != b.profile_id {
+                        mismatch_reason = if ans.rcode != "NOERROR" {
+                            "DNS resolve for '$query_host' returned rcode '${ans.rcode}'"
+                        } else {
+                            "DNS resolve for '$query_host' returned no addresses"
+                        }
+                    } else if live_binding is .Some(b) && ans.profile_id != b.profile_id {
+                        dns_status = "mismatch"
                         mismatch = true
                         mismatch_reason = "expected_host '$query_host' resolved via profile '${ans.profile_id}' but device is bound to '${b.profile_id}'"
+                    } else {
+                        dns_status = "verified"
                     }
                     w.field_object("dns_verification") { mut w =>
-                        w.field_bool("ok", !mismatch)
+                        w.field_bool("ok", dns_status == "verified")
+                        w.field_str("status", dns_status)
                         w.field_str("canonical_qname", ans.canonical_qname)
                         w.field_str("profile_id", ans.profile_id)
                         w.field_str("rcode", ans.rcode)
@@ -497,13 +502,16 @@ pub fn collect_bundle_network_witness(
                     }
                 }
                 .Err(e) => {
+                    dns_status = "failed"
                     w.field_object("dns_verification") { mut w =>
                         w.field_bool("ok", false)
+                        w.field_str("status", dns_status)
                         w.field_str("error", e.message)
                     }
                 }
             }
         }
+        w.field_str("dns_verification_status", dns_status)
         w.field_bool("mismatch", mismatch)
         if !mismatch_reason.is_empty() {
             w.field_str("mismatch_reason", mismatch_reason)

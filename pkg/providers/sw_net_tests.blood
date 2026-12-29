@@ -1,6 +1,6 @@
 namespace cradle_providers
 
-priv fn make_sw_net_test_target(peer: str = "", platform: str = "android") -> cradle_core.Target {
+priv fn make_sw_net_test_target(peer: str = "", platform: str = "android", owner: str = "idle") -> cradle_core.Target {
     cradle_core.Target {
         name: "pixel-9",
         serial: "SERNET01",
@@ -8,7 +8,7 @@ priv fn make_sw_net_test_target(peer: str = "", platform: str = "android") -> cr
         location: if peer.is_empty() { "local" } else { peer.clone() },
         transport: if platform == "android" { "usb" } else { "ios-sim" },
         state: "ready",
-        owner: "idle",
+        owner: owner.clone(),
         model: "Pixel 9",
         peer: peer.clone(),
         capabilities: ["describe", "routes", "bundle-failure", "bundle_failure"],
@@ -16,8 +16,16 @@ priv fn make_sw_net_test_target(peer: str = "", platform: str = "android") -> cr
     }
 }
 
-priv fn fake_http_ok_cl(body: str) -> str {
-    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+priv fn str_to_bytes_vec(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out = Vec.with_capacity<u8>(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() { out.push(raw[i]); i += 1u64 }
+    out
+}
+
+priv fn fake_http_ok_cl(body: str) -> Vec<u8> {
+    str_to_bytes_vec("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
 }
 
 priv fn sw_net_to_hex(n: u64) -> str {
@@ -31,22 +39,19 @@ priv fn sw_net_to_hex(n: u64) -> str {
     }
     let out = std.bytes.Bytes.with_capacity(rev.len())
     let i = rev.len()
-    while i > 0u64 {
-        i -= 1u64
-        out.push_byte(rev.view_of()[i])
-    }
+    while i > 0u64 { i -= 1u64; out.push_byte(rev.view_of()[i]) }
     let res: Result<str, ()> = try { .Ok(out.to_str()?) } catch { std.Malformed { .. } => .Err(()) }
     match res { .Ok(s) => s, .Err(_) => "0" }
 }
 
-priv fn fake_http_ok_chunked(body: str) -> str {
+priv fn fake_http_ok_chunked(body: str) -> Vec<u8> {
     let hex_len = sw_net_to_hex(body.len())
-    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n$hex_len\r\n$body\r\n0\r\n\r\n"
+    str_to_bytes_vec("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n$hex_len\r\n$body\r\n0\r\n\r\n")
 }
 
-priv fn sw_net_status_body(profile_state: str, gw_enabled: bool) -> str {
+priv fn sw_net_status_body(profile_state: str, gw_enabled: bool, uplinks_json: str = "[]") -> str {
     let gw = if gw_enabled { "true" } else { "false" }
-    "{\"daemon_instance_id\":\"inst-test\",\"seq\":1,\"policy_rev\":3,\"dns_revision\":1,\"profiles\":[{\"meta\":{\"id\":\"vsware-qa\",\"driver\":\"wireguard\",\"revision\":1},\"state\":\"$profile_state\",\"stats\":{\"rx_bytes\":0,\"tx_bytes\":0,\"rx_packets\":0,\"tx_packets\":0,\"inner_mtu\":1420}}],\"dns_rules\":[],\"uplinks\":[],\"challenges\":[],\"gateway\":{\"enabled\":$gw,\"state\":\"idle\",\"verification\":\"unverified\"}}"
+    "{\"daemon_instance_id\":\"inst-test\",\"seq\":1,\"policy_rev\":3,\"dns_revision\":1,\"profiles\":[{\"meta\":{\"id\":\"vsware-qa\",\"driver\":\"wireguard\",\"revision\":1},\"state\":\"$profile_state\",\"stats\":{\"rx_bytes\":0,\"tx_bytes\":0,\"rx_packets\":0,\"tx_packets\":0,\"inner_mtu\":1420}}],\"dns_rules\":[],\"uplinks\":$uplinks_json,\"challenges\":[],\"gateway\":{\"enabled\":$gw,\"state\":\"idle\",\"verification\":\"unverified\"}}"
 }
 
 priv layer SwNetEnvOverrideRunner: Runner {
@@ -88,29 +93,43 @@ priv layer SwNetEnvOverrideRunner: Runner {
 
 priv struct NetInfoMockState {
     pub disabled: bool = true
+    pub daemon_down: bool = false
     pub profile_state: str = "connected"
     pub chunked: bool = false
+    pub bindings_raw: str = ""
+    pub wall_ms: u64 = 2000u64
+    pub uplinks_json: str = "[]"
 }
 
 priv layer SwNetInfoRunner(st: view std.sync.Shared<std.sync.Mutex<NetInfoMockState>>): Runner {
     fn env_var(key: str) -> Option<str> {
-        let is_dis = std.sync.Shared.with_mutex(st, |mut s| s.disabled)
+        let is_dis = std.sync.Shared.with_mutex(st, |s| s.disabled)
         if key == "CRADLE_NO_SW_NET" && is_dis { return .Some("1") }
         if key == "SW_NET_SOCKET" { return .Some("/run/somewhere/netd/control.sock") }
+        if key == "CRADLE_NET_BINDINGS_PATH" { return .Some("/tmp/info/net-bindings.json") }
         .None
     }
-    fn unix_http_roundtrip_sw_net(_s: str, req: str, _t: u64, _m: u64) -> Result<str, str> {
+    fn unix_http_roundtrip_sw_net(_s: str, req: str, _t: u64, _m: u64) -> Result<Vec<u8>, str> {
         if !req.starts_with("GET /v1/status ") { return .Err("ConnectUnavailable") }
-        let (pstate, ch) = std.sync.Shared.with_mutex(st, |mut s| (s.profile_state.clone(), s.chunked))
-        let body = sw_net_status_body(pstate, false)
+        let (down, pstate, ch, uj) = std.sync.Shared.with_mutex(st, |s| (s.daemon_down, s.profile_state.clone(), s.chunked, s.uplinks_json.clone()))
+        if down { return .Err("ConnectUnavailable") }
+        let body = sw_net_status_body(pstate, false, uj)
         .Ok(if ch { fake_http_ok_chunked(body) } else { fake_http_ok_cl(body) })
     }
+    fn file_exists(path: str) -> bool {
+        path.ends_with("net-bindings.json") && std.sync.Shared.with_mutex(st, |s| !s.bindings_raw.is_empty())
+    }
+    fn read_file(path: str) -> Option<str> {
+        if path.ends_with("net-bindings.json") {
+            return std.sync.Shared.with_mutex(st, |s| if s.bindings_raw.is_empty() { .None } else { .Some(s.bindings_raw.clone()) })
+        }
+        .None
+    }
+    fn wall_ms() -> u64 { std.sync.Shared.with_mutex(st, |s| s.wall_ms) }
     fn run(_p: str, move _a: Vec<str>, _t: u64) -> CmdResult { CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false } }
     fn spawn_detached(_p: str, move _a: Vec<str>) -> u32 fails { ProviderError } { 1u32 }
     fn run_inherit(_p: str, move _a: Vec<str>) -> i32 fails { ProviderError } { 0 }
     fn run_to_file(_p: str, move _a: Vec<str>, _o: str, _t: u64) -> CmdResult { CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false } }
-    fn file_exists(_p: str) -> bool { false }
-    fn read_file(_p: str) -> Option<str> { .None }
     fn list_dir(_p: str) -> Vec<str> { [] }
     fn ensure_private_dir(_p: str) -> bool { true }
     fn write_file(_p: str, _c: str) fails { ProviderError } { () }
@@ -139,11 +158,38 @@ priv struct NetAttachState {
     pub files: Vec<(str, str)> = []
     pub calls: Vec<str> = []
     pub cur_proxy: str = ":0"
+    pub reverse_list: str = ""
     pub fail_reverse: bool = false
+    pub fail_remove_reverse: bool = false
     pub fail_set_proxy: bool = false
     pub delete_not_found: bool = false
+    pub delete_fail: bool = false
     pub hold_active: bool = false
+    pub daemon_down: bool = false
     pub dns_profile: str = "other-vpn"
+    pub dns_rcode: str = "NOERROR"
+    pub last_dns_req: str = ""
+    pub lock_events: Vec<str> = []
+    pub next_uplink_id: str = "up-42"
+    pub live_uplinks_json: str = "[]"
+}
+
+priv fn net_set_file(mut files: Vec<(str, str)>, path: str, content: str) {
+    let i: u64 = 0u64
+    while i < files.len() {
+        if files[i].0 == path { files[i] = (path.clone(), content.clone()); return () }
+        i += 1u64
+    }
+    files.push((path.clone(), content.clone()))
+}
+
+priv fn net_get_file(files: [(str, str)], path: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < files.len() {
+        if files[i].0 == path { return .Some(files[i].1.clone()) }
+        i += 1u64
+    }
+    .None
 }
 
 priv layer SwNetAttachRunner(st: view std.sync.Shared<std.sync.Mutex<NetAttachState>>): Runner {
@@ -153,27 +199,40 @@ priv layer SwNetAttachRunner(st: view std.sync.Shared<std.sync.Mutex<NetAttachSt
         if key == "CRADLE_HOLDS_PATH" { return .Some("/tmp/cradle-net-test/holds.json") }
         .None
     }
-    fn unix_http_roundtrip_sw_net(_s: str, req: str, _t: u64, _m: u64) -> Result<str, str> {
+    fn acquire_file_lock(path: str) -> u64 {
+        std.sync.Shared.with_mutex(st, |mut s| { s.lock_events.push("lock:$path") })
+        1u64
+    }
+    fn release_file_lock(_h: u64) {
+        std.sync.Shared.with_mutex(st, |mut s| { s.lock_events.push("unlock") })
+    }
+    fn unix_http_roundtrip_sw_net(_s: str, req: str, _t: u64, _m: u64) -> Result<Vec<u8>, str> {
+        let is_down = std.sync.Shared.with_mutex(st, |s| s.daemon_down)
+        if is_down { return .Err("ConnectUnavailable") }
         if req.starts_with("POST /v1/uplinks ") {
-            std.sync.Shared.with_mutex(st, |mut s| { s.calls.push("POST /v1/uplinks") })
-            let b = "{\"uplink_id\":\"up-42\",\"profile_id\":\"vsware-qa\",\"socket_path\":\"/run/somewhere/netd/up-42.sock\",\"allow_hosts\":[\"api.qa.example.test\"],\"allow_cidrs\":[],\"reject_quic\":false,\"created_at\":\"2026-01-01T00:00:00Z\"}"
+            let uid = std.sync.Shared.with_mutex(st, |mut s| { s.calls.push("POST /v1/uplinks"); s.next_uplink_id.clone() })
+            let b = "{\"uplink_id\":\"$uid\",\"profile_id\":\"vsware-qa\",\"socket_path\":\"/run/somewhere/netd/$uid.sock\",\"allow_hosts\":[\"api.qa.example.test\"],\"allow_cidrs\":[],\"reject_quic\":false,\"created_at\":\"2026-01-01T00:00:00Z\"}"
             return .Ok(fake_http_ok_cl(b))
         }
-        if req.starts_with("DELETE /v1/uplinks/up-42 ") {
-            let nf = std.sync.Shared.with_mutex(st, |mut s| { s.calls.push("DELETE /v1/uplinks/up-42"); s.delete_not_found })
+        if req.starts_with("DELETE /v1/uplinks/") {
+            let (nf, df) = std.sync.Shared.with_mutex(st, |mut s| { s.calls.push("DELETE"); (s.delete_not_found, s.delete_fail) })
+            if df {
+                let b = "{\"error\":{\"code\":\"SW_NET_TUNNEL_DOWN\",\"message\":\"daemon error\"}}"
+                return .Ok(str_to_bytes_vec("HTTP/1.1 500 Err\r\nContent-Length: ${b.len()}\r\n\r\n$b"))
+            }
             if nf {
                 let b = "{\"error\":{\"code\":\"SW_NET_NOT_FOUND\",\"message\":\"gone\"}}"
-                return .Ok("HTTP/1.1 404 Not Found\r\nContent-Length: ${b.len()}\r\n\r\n$b")
+                return .Ok(str_to_bytes_vec("HTTP/1.1 404 Not Found\r\nContent-Length: ${b.len()}\r\n\r\n$b"))
             }
-            let b = "{\"revoked\":true,\"uplink_id\":\"up-42\"}"
-            return .Ok(fake_http_ok_cl(b))
+            return .Ok(fake_http_ok_cl("{\"revoked\":true,\"uplink_id\":\"up-42\"}"))
         }
         if req.starts_with("GET /v1/status ") {
-            return .Ok(fake_http_ok_cl(sw_net_status_body("connected", false)))
+            let uj = std.sync.Shared.with_mutex(st, |s| s.live_uplinks_json.clone())
+            return .Ok(fake_http_ok_cl(sw_net_status_body("connected", false, uj)))
         }
         if req.starts_with("POST /v1/dns/resolve ") {
-            let prof = std.sync.Shared.with_mutex(st, |mut s| s.dns_profile.clone())
-            let b = "{\"canonical_qname\":\"api.qa.example.test.\",\"qtype\":\"A\",\"profile_id\":\"$prof\",\"session_id\":\"s1\",\"rcode\":\"NOERROR\",\"addrs\":[\"10.0.0.5\"],\"effective_ttl_seconds\":60,\"used_tcp\":false,\"from_cache\":false,\"token\":{\"id\":\"t1\",\"profile_id\":\"$prof\",\"session_id\":\"s1\",\"policy_rev\":1,\"canonical_qname\":\"api.qa.example.test.\",\"single_use\":false,\"cached\":false,\"expires_at\":\"2026-01-01T01:00:00Z\"}}"
+            let (prof, rcode) = std.sync.Shared.with_mutex(st, |mut s| { s.last_dns_req = req.clone(); (s.dns_profile.clone(), s.dns_rcode.clone()) })
+            let b = "{\"canonical_qname\":\"api.qa.example.test.\",\"qtype\":\"A\",\"profile_id\":\"$prof\",\"session_id\":\"s1\",\"rcode\":\"$rcode\",\"addrs\":[\"10.0.0.5\"],\"effective_ttl_seconds\":60,\"used_tcp\":false,\"from_cache\":false,\"token\":{\"id\":\"t1\",\"profile_id\":\"$prof\",\"session_id\":\"s1\",\"policy_rev\":1,\"canonical_qname\":\"api.qa.example.test.\",\"single_use\":false,\"cached\":false,\"expires_at\":\"2026-01-01T01:00:00Z\"}}"
             return .Ok(fake_http_ok_cl(b))
         }
         .Err("ConnectUnavailable")
@@ -181,26 +240,43 @@ priv layer SwNetAttachRunner(st: view std.sync.Shared<std.sync.Mutex<NetAttachSt
     fn run(program: str, move args: Vec<str>, _t: u64) -> CmdResult {
         let joined = std.text.join(args, " ")
         std.sync.Shared.with_mutex(st, |mut s| { s.calls.push("$program $joined") })
-        if program == "adb" && joined.contains("reverse tcp:") {
-            let fail_r = std.sync.Shared.with_mutex(st, |mut s| s.fail_reverse)
+        if program == "adb" && joined.contains("reverse --list") {
+            let rl = std.sync.Shared.with_mutex(st, |s| s.reverse_list.clone())
+            return CmdResult { exit_code: 0, stdout: rl, stderr: "", timed_out: false, missing: false }
+        }
+        if program == "adb" && joined.contains("reverse --remove") {
+            let fr = std.sync.Shared.with_mutex(st, |mut s| {
+                if !s.fail_remove_reverse { s.reverse_list = "" }
+                s.fail_remove_reverse
+            })
+            return if fr {
+                CmdResult { exit_code: 1, stdout: "", stderr: "remove denied", timed_out: false, missing: false }
+            } else {
+                CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
+            }
+        }
+        if program == "adb" && joined.contains("reverse ") {
+            let fail_r = std.sync.Shared.with_mutex(st, |mut s| {
+                if !s.fail_reverse && args.len() >= 2u64 {
+                    let local = args[args.len() - 1u64].clone()
+                    let remote = args[args.len() - 2u64].clone()
+                    s.reverse_list = "UsbFfs $remote $local\n"
+                }
+                s.fail_reverse
+            })
             return if fail_r {
                 CmdResult { exit_code: 1, stdout: "", stderr: "cannot bind", timed_out: false, missing: false }
             } else {
                 CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
             }
         }
-        if program == "adb" && joined.contains("reverse --list") {
-            return CmdResult { exit_code: 0, stdout: "UsbFfs tcp:18080 localfilesystem:/run/somewhere/netd/up-42.sock\n", stderr: "", timed_out: false, missing: false }
-        }
         if program == "adb" && joined.contains("settings get global http_proxy") {
-            let cur = std.sync.Shared.with_mutex(st, |mut s| s.cur_proxy.clone())
+            let cur = std.sync.Shared.with_mutex(st, |s| s.cur_proxy.clone())
             return CmdResult { exit_code: 0, stdout: "$cur\n", stderr: "", timed_out: false, missing: false }
         }
         if program == "adb" && joined.contains("settings put global http_proxy") {
             let fail_p = std.sync.Shared.with_mutex(st, |mut s| {
-                if !s.fail_set_proxy && args.len() >= 7u64 {
-                    s.cur_proxy = args[6u64].clone()
-                }
+                if !s.fail_set_proxy && args.len() >= 7u64 { s.cur_proxy = args[6u64].clone() }
                 s.fail_set_proxy
             })
             return if fail_p {
@@ -212,63 +288,25 @@ priv layer SwNetAttachRunner(st: view std.sync.Shared<std.sync.Mutex<NetAttachSt
         CmdResult { exit_code: 0, stdout: "", stderr: "", timed_out: false, missing: false }
     }
     fn file_exists(path: str) -> bool {
-        std.sync.Shared.with_mutex(st, |mut s| {
+        std.sync.Shared.with_mutex(st, |s| {
             if path.ends_with("holds.json") { return s.hold_active }
-            let i: u64 = 0u64
-            while i < s.files.len() {
-                if s.files[i].0 == path { return true }
-                i += 1u64
-            }
-            false
+            net_get_file(s.files.view_of(), path).is_some()
         })
     }
     fn read_file(path: str) -> Option<str> {
-        std.sync.Shared.with_mutex(st, |mut s| {
+        std.sync.Shared.with_mutex(st, |s| {
             if path.ends_with("holds.json") && s.hold_active {
                 return .Some("{\"version\":1,\"holds\":[{\"target_id\":\"local:SERNET01\",\"serial\":\"SERNET01\",\"owner\":\"cli\",\"pid\":0,\"created_ms\":1,\"expires_ms\":9999999999999,\"reason\":\"manual\",\"generation\":1}],\"release_gens\":[]}")
             }
-            let i: u64 = 0u64
-            while i < s.files.len() {
-                if s.files[i].0 == path { return .Some(s.files[i].1.clone()) }
-                i += 1u64
-            }
-            .None
+            net_get_file(s.files.view_of(), path)
         })
     }
     fn write_private_file_no_clobber(path: str, content: str) fails { ProviderError } {
-        std.sync.Shared.with_mutex(st, |mut s| {
-            let i: u64 = 0u64
-            let replaced = false
-            while i < s.files.len() {
-                if s.files[i].0 == path {
-                    s.files[i] = (path.clone(), content.clone())
-                    replaced = true
-                    break
-                }
-                i += 1u64
-            }
-            if !replaced { s.files.push((path.clone(), content.clone())) }
-        })
+        std.sync.Shared.with_mutex(st, |mut s| { net_set_file(mut s.files, path, content) })
     }
     fn rename_file_replace(src: str, dest: str) fails { ProviderError } {
         std.sync.Shared.with_mutex(st, |mut s| {
-            let body = ""
-            let i: u64 = 0u64
-            while i < s.files.len() {
-                if s.files[i].0 == src { body = s.files[i].1.clone(); break }
-                i += 1u64
-            }
-            let j: u64 = 0u64
-            let replaced = false
-            while j < s.files.len() {
-                if s.files[j].0 == dest {
-                    s.files[j] = (dest.clone(), body.clone())
-                    replaced = true
-                    break
-                }
-                j += 1u64
-            }
-            if !replaced { s.files.push((dest.clone(), body.clone())) }
+            if net_get_file(s.files.view_of(), src) is .Some(body) { net_set_file(mut s.files, dest, body) }
         })
     }
     fn wall_ms() -> u64 { 1000u64 }
@@ -304,11 +342,9 @@ test "sw_net discovery precedence, disable env, and peer-UID rules" {
     assert sw_net_check_peer_uid(0u32, SwNetVerifiedSocket { my_uid: 1000u32, sock_uid: 0u32, in_root_run_dir: true }) is .Ok(())
     assert sw_net_check_peer_uid(0u32, SwNetVerifiedSocket { my_uid: 1000u32, sock_uid: 1000u32, in_root_run_dir: false }) is .Err("SecurityRejected")
     assert sw_net_check_peer_uid(999u32, SwNetVerifiedSocket { my_uid: 1000u32, sock_uid: 1000u32, in_root_run_dir: true }) is .Err("SecurityRejected")
-
     provide { SwNetEnvOverrideRunner } {
         let cands = resolve_sw_net_socket_candidates(false)
-        assert cands.len() == 1u64
-        assert cands[0u64] == "/run/somewhere/netd/custom.sock"
+        assert cands.len() == 1u64 && cands[0u64] == "/run/somewhere/netd/custom.sock"
         assert resolve_sw_net_socket_candidates(true).is_empty()
     }
 }
@@ -323,113 +359,132 @@ test "sw_net verify_sw_net_socket_path rejects traversal and missing/regular fil
     }
 }
 
-test "sw_net device_info enrichment omits network when disabled or idle and attaches when active" {
+test "sw_net passive enrichment omits stale bindings when daemon absent or expired" {
     let t = make_sw_net_test_target()
     let base = "{\"model\":\"Pixel 9\"}"
-    let st = std.sync.Shared.new_mutex(NetInfoMockState {})
+    let b_json = "{\"version\":1,\"bindings\":[{\"target_id\":\"local:SERNET01\",\"serial\":\"SERNET01\",\"uplink_id\":\"up-1\",\"profile_id\":\"vsware-qa\",\"socket_path\":\"/run/somewhere/netd/up-1.sock\",\"device_port\":18080,\"allow_hosts\":[\"api.qa.example.test\"],\"allow_cidrs\":[],\"proxy_applied\":false,\"previous_http_proxy\":\"\",\"created_ms\":100,\"expires_ms\":5000}]}"
+    let st = std.sync.Shared.new_mutex(NetInfoMockState { bindings_raw: b_json })
     defer std.sync.Shared.release_mutex(move st)
 
     provide { SwNetInfoRunner(st) } {
         assert enrich_device_info_with_network(t, base, false) == base
+        std.sync.Shared.with_mutex(st, |mut s| { s.disabled = false; s.daemon_down = true })
+        assert enrich_device_info_with_network(t, base, false) == base
+        assert probe_sw_net_gui_summary(false) is .None
 
-        std.sync.Shared.with_mutex(st, |mut s| { s.disabled = false })
+        // Live daemon, idle profile, uplink NOT in status.uplinks -> omitted
+        std.sync.Shared.with_mutex(st, |mut s| { s.daemon_down = false; s.profile_state = "disconnected" })
+        assert enrich_device_info_with_network(t, base, false) == base
+
+        // Live daemon with matching uplink -> included
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.uplinks_json = "[{\"uplink_id\":\"up-1\",\"profile_id\":\"vsware-qa\",\"socket_path\":\"/run/somewhere/netd/up-1.sock\",\"created_at\":\"2026-01-01T00:00:00Z\"}]"
+        })
         let out_cl = enrich_device_info_with_network(t, base, false)
-        assert out_cl.contains("\"network\":")
-        assert out_cl.contains("\"vsware-qa\"")
+        assert out_cl.contains("\"network\":") && out_cl.contains("\"up-1\"")
 
+        // Chunked response works too
         std.sync.Shared.with_mutex(st, |mut s| { s.chunked = true })
-        let out_ch = enrich_device_info_with_network(t, base, false)
-        assert out_ch.contains("\"network\":")
-        assert out_ch.contains("\"daemon_instance_id\":\"inst-test\"")
+        assert enrich_device_info_with_network(t, base, false).contains("\"daemon_instance_id\":\"inst-test\"")
 
-        std.sync.Shared.with_mutex(st, |mut s| { s.profile_state = "disconnected" })
+        // Expired binding -> binding omitted from network object; when daemon also idle, network omitted completely
+        std.sync.Shared.with_mutex(st, |mut s| { s.wall_ms = 9000u64 })
+        assert !enrich_device_info_with_network(t, base, false).contains("\"binding\":")
+        std.sync.Shared.with_mutex(st, |mut s| { s.uplinks_json = "[]" })
         assert enrich_device_info_with_network(t, base, false) == base
     }
 }
 
-test "sw_net attach compensation, hold enforcement, detach proxy guard, and bundle wrong-backend witness" {
+test "sw_net review fixes: locks, corrupt fail-closed, reverse conflict, safe force replace, cleanup retention, unpinned witness" {
     let t = make_sw_net_test_target()
-    let remote_t = make_sw_net_test_target("mac", "android")
-    let ios_t = make_sw_net_test_target("", "ios-sim")
+    let agent_t = make_sw_net_test_target("", "android", "agent")
     let st = std.sync.Shared.new_mutex(NetAttachState {})
     defer std.sync.Shared.release_mutex(move st)
 
     provide { SwNetAttachRunner(st) } {
         let opts = SwNetAttachOptions { profile_id: "vsware-qa", allow_hosts: ["api.qa.example.test"] }
 
-        assert attach_device_uplink(remote_t, opts) is .Err(SwNetCallError { kind: "Unsupported", .. })
-        assert attach_device_uplink(ios_t, opts) is .Err(SwNetCallError { kind: "Unsupported", .. })
-
-        let dr = attach_device_uplink(t, SwNetAttachOptions { profile_id: "vsware-qa", allow_hosts: ["api.qa.example.test"], dry_run: true })
-        assert dr is .Ok(SwNetAttachResult { dry_run: true, .. })
-        assert std.sync.Shared.with_mutex(st, |mut s| s.calls.is_empty())
-
+        // 1. Guards: remote peer, iOS, agent owner, human hold
+        assert attach_device_uplink(make_sw_net_test_target("mac", "android"), opts) is .Err(SwNetCallError { kind: "Unsupported", .. })
+        assert attach_device_uplink(make_sw_net_test_target("", "ios-sim"), opts) is .Err(SwNetCallError { kind: "Unsupported", .. })
+        assert attach_device_uplink(agent_t, opts) is .Err(SwNetCallError { kind: "BusyOwner", .. })
         std.sync.Shared.with_mutex(st, |mut s| { s.hold_active = true })
         assert attach_device_uplink(t, opts) is .Err(SwNetCallError { kind: "HumanHoldActive", .. })
         std.sync.Shared.with_mutex(st, |mut s| { s.hold_active = false })
 
-        std.sync.Shared.with_mutex(st, |mut s| { s.fail_reverse = true; s.calls.clear() })
+        // 2. Corrupt net-bindings.json fails closed!
+        std.sync.Shared.with_mutex(st, |mut s| { net_set_file(mut s.files, "/tmp/cradle-net-test/net-bindings.json", "{corrupt") })
+        assert attach_device_uplink(t, opts) is .Err(SwNetCallError { kind: "ExecFailed", .. })
+        assert detach_device_uplink(t, SwNetDetachOptions {}) is .Err(SwNetCallError { kind: "ExecFailed", .. })
+        std.sync.Shared.with_mutex(st, |mut s| { s.files.clear(); s.lock_events.clear() })
+
+        // 3. Unrelated ADB reverse port conflict rejected BEFORE creating uplink!
+        std.sync.Shared.with_mutex(st, |mut s| { s.reverse_list = "UsbFfs tcp:18080 tcp:9999\n"; s.calls.clear() })
+        assert attach_device_uplink(t, opts) is .Err(SwNetCallError { kind: "RouteConflict", .. })
+        assert !std.sync.Shared.with_mutex(st, |s| s.calls.contains("POST /v1/uplinks"))
+        std.sync.Shared.with_mutex(st, |mut s| { s.reverse_list = ""; s.calls.clear() })
+
+        // 4. Reverse failure & proxy failure compensate explicitly
+        std.sync.Shared.with_mutex(st, |mut s| { s.fail_reverse = true })
         assert attach_device_uplink(t, opts) is .Err(_)
-        let saw_rev_comp = std.sync.Shared.with_mutex(st, |mut s| {
-            let ok = s.calls.contains("DELETE /v1/uplinks/up-42")
-            s.fail_reverse = false
-            s.calls.clear()
-            ok
-        })
-        assert saw_rev_comp
+        assert std.sync.Shared.with_mutex(st, |mut s| { let ok = s.calls.contains("DELETE"); s.fail_reverse = false; s.calls.clear(); ok })
 
         std.sync.Shared.with_mutex(st, |mut s| { s.fail_set_proxy = true })
         assert attach_device_uplink(t, opts) is .Err(_)
-        let saw_proxy_comp = std.sync.Shared.with_mutex(st, |mut s| {
-            let saw_rm = false
-            let saw_del = false
-            let ci: u64 = 0u64
-            while ci < s.calls.len() {
-                if s.calls[ci].contains("reverse --remove") { saw_rm = true }
-                if s.calls[ci] == "DELETE /v1/uplinks/up-42" { saw_del = true }
-                ci += 1u64
+        assert std.sync.Shared.with_mutex(st, |mut s| {
+            let rm = false; let del = false; let i: u64 = 0u64
+            while i < s.calls.len() {
+                if s.calls[i].contains("reverse --remove") { rm = true }
+                if s.calls[i] == "DELETE" { del = true }
+                i += 1u64
             }
-            s.fail_set_proxy = false
-            s.calls.clear()
-            saw_rm && saw_del
+            s.fail_set_proxy = false; s.calls.clear(); s.lock_events.clear(); rm && del
         })
-        assert saw_proxy_comp
 
+        // 5. Happy attach uses flock and --no-rebind
         assert attach_device_uplink(t, opts) is .Ok(_)
-        assert attach_device_uplink(t, opts) is .Err(SwNetCallError { kind: "RouteConflict", .. })
-
-        let files: Vec<str> = []
-        let (nw_st, uw) = collect_bundle_network_witness(
-            t,
-            "/tmp/stage",
-            mut files,
-            cradle_core.WitnessMetadata { expected_host: "api.qa.example.test" },
-            false,
-        )
-        assert nw_st.ok && nw_st.status == "ok" && nw_st.file == "network_witness.json"
-        assert uw.route_ref == "sw-net:vsware-qa:up-42"
-        let witness_body = std.sync.Shared.with_mutex(st, |mut s| {
-            let out = ""
-            let fi: u64 = 0u64
-            while fi < s.files.len() {
-                if s.files[fi].0 == "/tmp/stage/network_witness.json" { out = s.files[fi].1.clone() }
-                fi += 1u64
-            }
-            out
+        assert std.sync.Shared.with_mutex(st, |s| {
+            s.lock_events.len() == 2u64 && s.lock_events[0u64].starts_with("lock:") && s.lock_events[1u64] == "unlock"
         })
-        assert witness_body.contains("\"mismatch\":true")
-        assert witness_body.contains("other-vpn")
+        assert std.sync.Shared.with_mutex(st, |s| {
+            let ok = false; let i: u64 = 0u64
+            while i < s.calls.len() { if s.calls[i].contains("reverse --no-rebind") { ok = true }; i += 1u64 }
+            ok
+        })
 
+        // 6. --force --no-sw-net leaves existing binding 100% untouched!
+        let f_dis = SwNetAttachOptions { profile_id: "vsware-qa", allow_hosts: ["api.qa.example.test"], force: true, no_sw_net: true }
+        assert attach_device_uplink(t, f_dis) is .Err(SwNetCallError { kind: "Disabled", .. })
+        assert find_net_binding_for_target(t) is .Some(_)
+
+        // 7. Bundle witness: unpinned Split-DNS resolve detects mismatch & only auto-fills live binding
+        std.sync.Shared.with_mutex(st, |mut s| {
+            s.live_uplinks_json = "[{\"uplink_id\":\"up-42\",\"profile_id\":\"vsware-qa\",\"socket_path\":\"/run/somewhere/netd/up-42.sock\",\"created_at\":\"2026-01-01T00:00:00Z\"}]"
+        })
+        let files: Vec<str> = []
+        let (nw_st, uw) = collect_bundle_network_witness(t, "/tmp/stage", mut files, cradle_core.WitnessMetadata { expected_host: "api.qa.example.test" }, false)
+        assert nw_st.ok && uw.route_ref == "sw-net:vsware-qa:up-42"
+        let (dns_req, witness_body) = std.sync.Shared.with_mutex(st, |s| (s.last_dns_req.clone(), net_get_file(s.files.view_of(), "/tmp/stage/network_witness.json") ?? ""))
+        assert !dns_req.contains("profile_id")
+        assert witness_body.contains("\"dns_verification_status\":\"mismatch\"") && witness_body.contains("other-vpn")
+
+        // 8. Bundle witness when daemon disabled & no routes -> skipped (ok: false)
         let sk_files: Vec<str> = []
         let (sk_st, _) = collect_bundle_network_witness(t, "/tmp/stage2", mut sk_files, cradle_core.WitnessMetadata {}, true)
         assert !sk_st.ok && sk_st.status == "skipped"
 
+        // 9. Detach refuses to remove reverse pointing elsewhere & retains binding on failure!
+        std.sync.Shared.with_mutex(st, |mut s| { s.reverse_list = "UsbFfs tcp:18080 tcp:7777\n"; s.delete_fail = true })
+        assert detach_device_uplink(t, SwNetDetachOptions {}) is .Err(SwNetCallError { kind: "CommandFailed", .. })
+        assert find_net_binding_for_target(t) is .Some(_)
+
+        // 10. Clean detach succeeds (handling SW_NET_NOT_FOUND + leaving modified proxy unchanged)
         std.sync.Shared.with_mutex(st, |mut s| {
-            s.cur_proxy = "192.0.2.1:8888"
-            s.delete_not_found = true
+            s.reverse_list = "UsbFfs tcp:18080 localfilesystem:/run/somewhere/netd/up-42.sock\n"
+            s.delete_fail = false; s.delete_not_found = true; s.cur_proxy = "192.0.2.1:8888"
         })
         let .Ok(det_ok) = detach_device_uplink(t, SwNetDetachOptions {}) else { assert false; return () }
         assert det_ok.detached && det_ok.uplink_already_revoked && !det_ok.proxy_restored
-        assert det_ok.warning.contains("left http_proxy unchanged")
+        assert find_net_binding_for_target(t) is .None
     }
 }

@@ -6,6 +6,7 @@ pub struct McpServerConfig {
     pub auto_mux: bool = true
     pub shot_dir: str = ""
     pub managed_session_socket: str = ""
+    pub no_sw_net: bool = false
 }
 
 pub fn ensure_hydraulics_mux_warm() -> Option<str> needs { Runner } {
@@ -350,7 +351,7 @@ priv fn run_mcp_tool_resolved(
                 let t = resolve_target_local_first(srv.config, target, route, no_mux)?
                 let (payload, _source) = get_device_info_with(t, no_mux)?
                 let enriched = enrich_device_info_with_controls(t, payload, no_mux)
-                cradle_core.format_mcp_tool_ok(id, enrich_device_info_with_network(t, enriched, false))
+                cradle_core.format_mcp_tool_ok(id, enrich_device_info_with_network(t, enriched, srv.no_sw_net))
             }
             .UiTree { target, route, compact, diff_against, previous_tag, explicit_compact } => {
                 let t = resolve_or_use_target(srv.config, target, route, no_mux, pre_resolved)?
@@ -601,7 +602,7 @@ priv fn run_mcp_tool_resolved(
                         .Err((kind, msg)) => return cradle_core.format_mcp_tool_error(id, kind, msg)
                     }
                 }
-                let manifest_json = bundle_failure(t, cradle_core.BundleFailureOptions { out_dir: safe_dir, package_name: package_name.clone(), no_mux, witness: witness.clone(), to_shelf })?
+                let manifest_json = bundle_failure(t, cradle_core.BundleFailureOptions { out_dir: safe_dir, package_name: package_name.clone(), no_mux, no_sw_net: srv.no_sw_net, witness: witness.clone(), to_shelf })?
                 cradle_core.format_mcp_tool_ok(id, manifest_json)
             }
             .ActAndObserve { target, route, peer, options } => {
@@ -650,6 +651,7 @@ priv fn run_mcp_tool_resolved(
                     force,
                     dry_run,
                     no_mux,
+                    no_sw_net: srv.no_sw_net,
                 }
                 let (raw_json, out) = replay_flow(t, rp_opts)?
                 if out.ok {
