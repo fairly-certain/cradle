@@ -455,14 +455,10 @@ pub fn collect_bundle_network_witness(
         w.field_str("serial", t.serial)
         w.field_bool("sw_net_reachable", status_opt.is_some())
         if status_opt is .Some(st) {
-            try {
-                w.field_raw("sw_net", cradle_core.format_device_network_json(.Some(st), .None))?
-            } catch { std.json.Bad { .. } => () }
+            w.field_object("sw_net") { mut w => cradle_core.write_device_network_fields(mut w, .Some(st), .None) }
         }
         if binding_opt is .Some(b) {
-            try {
-                w.field_raw("binding", cradle_core.format_sw_net_binding_json(b))?
-            } catch { std.json.Bad { .. } => () }
+            w.field_object("binding") { mut w => cradle_core.write_sw_net_binding_fields(mut w, b) }
         }
         w.field_array("adb_reverse_routes") { mut w =>
             let i: u64 = 0u64

@@ -268,7 +268,14 @@ priv fn sys_unix_http_roundtrip_sw_net(
                     let now_ns = std.sys.Clock.now()
                     if now_ns >= deadline_ns { return .Err("Timeout") }
                     events.clear()
-                    let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns)))
+                    let wait_res: Result<u64, std.sys.IoError> = try {
+                        .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns)))?)
+                    } catch { e => .Err(e) }
+                    if wait_res is .Err(std.sys.IoError { kind: wkind, .. }) {
+                        if !(wkind is .Other { code: wcode } && wcode == std.os.EINTR) {
+                            return .Err("IoError")
+                        }
+                    }
                 } else {
                     return .Err("Disconnected")
                 }
@@ -306,7 +313,14 @@ priv fn sys_unix_http_roundtrip_sw_net(
                     let now_ns = std.sys.Clock.now()
                     if now_ns >= deadline_ns { return .Err("Timeout") }
                     events.clear()
-                    let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns)))
+                    let wait_res: Result<u64, std.sys.IoError> = try {
+                        .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns)))?)
+                    } catch { e => .Err(e) }
+                    if wait_res is .Err(std.sys.IoError { kind: wkind, .. }) {
+                        if !(wkind is .Other { code: wcode } && wcode == std.os.EINTR) {
+                            return .Err("IoError")
+                        }
+                    }
                 } else {
                     return .Err("IoError")
                 }

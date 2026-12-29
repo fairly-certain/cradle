@@ -118,9 +118,7 @@ priv fn format_net_status_json(
         w.field_array("bindings") { mut w =>
             let i: u64 = 0u64
             while i < bindings.len() {
-                try {
-                    w.raw(cradle_core.format_sw_net_binding_json(bindings[i]))?
-                } catch { std.json.Bad { .. } => () }
+                w.object { mut w => cradle_core.write_sw_net_binding_fields(mut w, bindings[i]) }
                 i += 1u64
             }
         }
@@ -284,9 +282,7 @@ priv fn cmd_net_attach(
                     w.field_bool("ok", true)
                     w.field_bool("dry_run", res.dry_run)
                     w.field_str("target", t.name)
-                    try {
-                        w.field_raw("binding", cradle_core.format_sw_net_binding_json(res.binding))?
-                    } catch { std.json.Bad { .. } => () }
+                    w.field_object("binding") { mut w => cradle_core.write_sw_net_binding_fields(mut w, res.binding) }
                     if !res.planned_actions.is_empty() {
                         w.field_array("planned_actions") { mut w =>
                             let i: u64 = 0u64

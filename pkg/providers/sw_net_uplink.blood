@@ -13,7 +13,7 @@ pub struct SwNetAttachOptions {
     pub no_sw_net: bool = false
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct SwNetDetachOptions {
     pub force: bool = false
     pub dry_run: bool = false
@@ -105,75 +105,75 @@ priv fn check_net_hold(t: cradle_core.Target, force: bool, dry_run: bool) -> Res
 
 pub fn attach_device_uplink(
     t: cradle_core.Target,
-    opts: SwNetAttachOptions,
+    options: SwNetAttachOptions,
 ) -> Result<SwNetAttachResult, SwNetCallError> needs { Runner } {
     validate_local_android_net_target(t)?
-    if !cradle_core.is_valid_sw_net_id(opts.profile_id) {
-        return .Err(SwNetCallError { kind: "InvalidArgs", message: "invalid --profile '${opts.profile_id}'" })
+    if !cradle_core.is_valid_sw_net_id(options.profile_id) {
+        return .Err(SwNetCallError { kind: "InvalidArgs", message: "invalid --profile '${options.profile_id}'" })
     }
-    if opts.allow_hosts.is_empty() && opts.allow_cidrs.is_empty() {
+    if options.allow_hosts.is_empty() && options.allow_cidrs.is_empty() {
         return .Err(SwNetCallError { kind: "InvalidArgs", message: "specify at least one --allow-host or --allow-cidr" })
     }
-    if opts.device_port == 0u32 || opts.device_port > 65535u32 {
+    if options.device_port == 0u32 || options.device_port > 65535u32 {
         return .Err(SwNetCallError { kind: "InvalidArgs", message: "--port must be in 1..=65535" })
     }
-    check_net_hold(t, opts.force, opts.dry_run)?
+    check_net_hold(t, options.force, options.dry_run)?
 
     let existing = find_net_binding_for_target(t)
-    if existing.is_some() && !opts.force && !opts.dry_run {
+    if existing.is_some() && !options.force && !options.dry_run {
         return .Err(SwNetCallError { kind: "RouteConflict", message: "device '${t.name}' already has an active uplink binding (pass --force to replace)" })
     }
-    if opts.dry_run {
+    if options.dry_run {
         let acts: Vec<str> = [
-            "POST /v1/uplinks profile=${opts.profile_id} ttl_seconds=${opts.ttl_sec}",
-            "adb -s ${t.serial} reverse tcp:${opts.device_port} localfilesystem:<uplink.socket_path>",
+            "POST /v1/uplinks profile=${options.profile_id} ttl_seconds=${options.ttl_sec}",
+            "adb -s ${t.serial} reverse tcp:${options.device_port} localfilesystem:<uplink.socket_path>",
         ]
-        if !opts.no_proxy {
-            acts.push("adb -s ${t.serial} shell settings put global http_proxy 127.0.0.1:${opts.device_port}")
+        if !options.no_proxy {
+            acts.push("adb -s ${t.serial} shell settings put global http_proxy 127.0.0.1:${options.device_port}")
         }
         let dummy = cradle_core.SwNetBinding {
             target_id: cradle_core.canonical_hold_key(t),
             serial: t.serial.clone(),
             uplink_id: "<pending>",
-            profile_id: opts.profile_id.clone(),
+            profile_id: options.profile_id.clone(),
             socket_path: "<pending>",
-            device_port: opts.device_port,
-            allow_hosts: opts.allow_hosts.clone(),
-            allow_cidrs: opts.allow_cidrs.clone(),
-            proxy_applied: !opts.no_proxy,
+            device_port: options.device_port,
+            allow_hosts: options.allow_hosts.clone(),
+            allow_cidrs: options.allow_cidrs.clone(),
+            proxy_applied: !options.no_proxy,
         }
         return .Ok(SwNetAttachResult { binding: dummy, dry_run: true, planned_actions: acts })
     }
 
-    if existing.is_some() && opts.force {
-        let _ = detach_device_uplink(t, SwNetDetachOptions { force: true, no_sw_net: opts.no_sw_net })
+    if existing.is_some() && options.force {
+        let _ = detach_device_uplink(t, SwNetDetachOptions { force: true, no_sw_net: options.no_sw_net })
     }
 
-    let grant = sw_net_create_uplink(opts.profile_id, opts.allow_hosts.view_of(), opts.allow_cidrs.view_of(), opts.ttl_sec, opts.no_sw_net)?
+    let grant = sw_net_create_uplink(options.profile_id, options.allow_hosts.view_of(), options.allow_cidrs.view_of(), options.ttl_sec, options.no_sw_net)?
     if !cradle_core.is_valid_sw_net_socket_path(grant.socket_path) {
-        let _ = sw_net_revoke_uplink(grant.uplink_id, opts.no_sw_net)
+        let _ = sw_net_revoke_uplink(grant.uplink_id, options.no_sw_net)
         return .Err(SwNetCallError { kind: "SecurityRejected", message: "sw-netd returned invalid uplink socket_path '${grant.socket_path}'" })
     }
 
-    if adb_add_reverse_unix(t, opts.device_port, grant.socket_path) is .Err(ProviderError { message, .. }) {
-        let _ = sw_net_revoke_uplink(grant.uplink_id, opts.no_sw_net)
+    if adb_add_reverse_unix(t, options.device_port, grant.socket_path) is .Err(ProviderError { message, .. }) {
+        let _ = sw_net_revoke_uplink(grant.uplink_id, options.no_sw_net)
         return .Err(SwNetCallError { kind: "CommandFailed", message: "adb reverse failed (uplink revoked): $message" })
     }
 
     let prev_proxy = ""
     let proxy_applied = false
-    if !opts.no_proxy {
+    if !options.no_proxy {
         match adb_get_http_proxy(t) {
             .Ok(pv) => prev_proxy = pv
             .Err(ProviderError { message, .. }) => {
-                let _ = adb_remove_reverse_port(t, opts.device_port)
-                let _ = sw_net_revoke_uplink(grant.uplink_id, opts.no_sw_net)
+                let _ = adb_remove_reverse_port(t, options.device_port)
+                let _ = sw_net_revoke_uplink(grant.uplink_id, options.no_sw_net)
                 return .Err(SwNetCallError { kind: "CommandFailed", message: "failed to read previous http_proxy (rolled back): $message" })
             }
         }
-        if adb_set_http_proxy(t, "127.0.0.1:${opts.device_port}") is .Err(ProviderError { message, .. }) {
-            let _ = adb_remove_reverse_port(t, opts.device_port)
-            let _ = sw_net_revoke_uplink(grant.uplink_id, opts.no_sw_net)
+        if adb_set_http_proxy(t, "127.0.0.1:${options.device_port}") is .Err(ProviderError { message, .. }) {
+            let _ = adb_remove_reverse_port(t, options.device_port)
+            let _ = sw_net_revoke_uplink(grant.uplink_id, options.no_sw_net)
             return .Err(SwNetCallError { kind: "CommandFailed", message: "failed to set http_proxy (rolled back): $message" })
         }
         proxy_applied = true
@@ -186,20 +186,20 @@ pub fn attach_device_uplink(
         uplink_id: grant.uplink_id.clone(),
         profile_id: grant.profile_id.clone(),
         socket_path: grant.socket_path.clone(),
-        device_port: opts.device_port,
-        allow_hosts: opts.allow_hosts.clone(),
-        allow_cidrs: opts.allow_cidrs.clone(),
+        device_port: options.device_port,
+        allow_hosts: options.allow_hosts.clone(),
+        allow_cidrs: options.allow_cidrs.clone(),
         proxy_applied,
         previous_http_proxy: prev_proxy.clone(),
         created_ms: now_ms,
-        expires_ms: now_ms.saturating_add(opts.ttl_sec.saturating_mul(1000u64)),
+        expires_ms: now_ms.saturating_add(options.ttl_sec.saturating_mul(1000u64)),
     }
-    if upsert_net_binding(binding.clone(), t) is .Err(ProviderError { message, .. }) {
+    if upsert_net_binding(binding, t) is .Err(ProviderError { message, .. }) {
         if proxy_applied {
             let _ = adb_set_http_proxy(t, prev_proxy)
         }
-        let _ = adb_remove_reverse_port(t, opts.device_port)
-        let _ = sw_net_revoke_uplink(grant.uplink_id, opts.no_sw_net)
+        let _ = adb_remove_reverse_port(t, options.device_port)
+        let _ = sw_net_revoke_uplink(grant.uplink_id, options.no_sw_net)
         return .Err(SwNetCallError { kind: "ExecFailed", message: "failed to persist binding (rolled back): $message" })
     }
     .Ok(SwNetAttachResult { binding })
@@ -207,14 +207,14 @@ pub fn attach_device_uplink(
 
 pub fn detach_device_uplink(
     t: cradle_core.Target,
-    opts: SwNetDetachOptions,
+    options: SwNetDetachOptions,
 ) -> Result<SwNetDetachResult, SwNetCallError> needs { Runner } {
     validate_local_android_net_target(t)?
-    check_net_hold(t, opts.force, opts.dry_run)?
+    check_net_hold(t, options.force, options.dry_run)?
     let .Some(b) = find_net_binding_for_target(t) else {
         return .Ok(SwNetDetachResult { detached: false, warning: "no active uplink binding for '${t.name}'" })
     }
-    if opts.dry_run {
+    if options.dry_run {
         let acts: Vec<str> = [
             "adb -s ${t.serial} reverse --remove tcp:${b.device_port}",
         ]
@@ -252,7 +252,7 @@ pub fn detach_device_uplink(
         }
     }
     let already_revoked = false
-    match sw_net_revoke_uplink(b.uplink_id, opts.no_sw_net) {
+    match sw_net_revoke_uplink(b.uplink_id, options.no_sw_net) {
         .Ok(revoked) => already_revoked = !revoked
         .Err(e) => {
             let note = "uplink revoke failed: ${e.message}"

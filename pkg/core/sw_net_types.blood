@@ -338,28 +338,30 @@ pub fn sw_net_binding_matches_target(b: SwNetBinding, t: Target) -> bool {
     b.target_id == canonical_hold_key(t) || (!t.serial.is_empty() && b.serial == t.serial)
 }
 
+pub fn write_sw_net_binding_fields(mut w: std.json.Writer, b: SwNetBinding) {
+    w.field_str("target_id", b.target_id)
+    w.field_str("serial", b.serial)
+    w.field_str("uplink_id", b.uplink_id)
+    w.field_str("profile_id", b.profile_id)
+    w.field_str("socket_path", b.socket_path)
+    w.field_u64("device_port", b.device_port.to_u64())
+    w.field_array("allow_hosts") { mut w =>
+        let i: u64 = 0u64
+        while i < b.allow_hosts.len() { w.str(b.allow_hosts[i]); i += 1u64 }
+    }
+    w.field_array("allow_cidrs") { mut w =>
+        let i: u64 = 0u64
+        while i < b.allow_cidrs.len() { w.str(b.allow_cidrs[i]); i += 1u64 }
+    }
+    w.field_bool("proxy_applied", b.proxy_applied)
+    w.field_str("previous_http_proxy", b.previous_http_proxy)
+    w.field_u64("created_ms", b.created_ms)
+    w.field_u64("expires_ms", b.expires_ms)
+}
+
 pub fn format_sw_net_binding_json(b: SwNetBinding) -> str {
     let w = std.json.Writer.new()
-    w.object { mut w =>
-        w.field_str("target_id", b.target_id)
-        w.field_str("serial", b.serial)
-        w.field_str("uplink_id", b.uplink_id)
-        w.field_str("profile_id", b.profile_id)
-        w.field_str("socket_path", b.socket_path)
-        w.field_u64("device_port", b.device_port.to_u64())
-        w.field_array("allow_hosts") { mut w =>
-            let i: u64 = 0u64
-            while i < b.allow_hosts.len() { w.str(b.allow_hosts[i]); i += 1u64 }
-        }
-        w.field_array("allow_cidrs") { mut w =>
-            let i: u64 = 0u64
-            while i < b.allow_cidrs.len() { w.str(b.allow_cidrs[i]); i += 1u64 }
-        }
-        w.field_bool("proxy_applied", b.proxy_applied)
-        w.field_str("previous_http_proxy", b.previous_http_proxy)
-        w.field_u64("created_ms", b.created_ms)
-        w.field_u64("expires_ms", b.expires_ms)
-    }
+    w.object { mut w => write_sw_net_binding_fields(mut w, b) }
     w.finish()
 }
 
@@ -370,11 +372,7 @@ pub fn format_sw_net_binding_store_json(store: SwNetBindingStore) -> str {
         w.field_array("bindings") { mut w =>
             let i: u64 = 0u64
             while i < store.bindings.len() {
-                try {
-                    w.raw(format_sw_net_binding_json(store.bindings[i]))?
-                } catch {
-                    std.json.Bad { .. } => ()
-                }
+                w.object { mut w => write_sw_net_binding_fields(mut w, store.bindings[i]) }
                 i += 1u64
             }
         }
@@ -457,38 +455,40 @@ pub fn sw_net_status_has_activity(status: SwNetStatusResponse) -> bool {
         || status.gateway.enabled
 }
 
+pub fn write_device_network_fields(
+    mut w: std.json.Writer,
+    status_opt: Option<SwNetStatusResponse>,
+    binding_opt: Option<SwNetBinding>,
+) {
+    if status_opt is .Some(st) {
+        w.field_str("daemon_instance_id", st.daemon_instance_id)
+        w.field_u64("policy_rev", st.policy_rev)
+        let connected = sw_net_connected_profile_ids(st)
+        w.field_array("connected_profiles") { mut w =>
+            let i: u64 = 0u64
+            while i < connected.len() { w.str(connected[i]); i += 1u64 }
+        }
+        w.field_u64("uplinks", st.uplinks.len())
+        w.field_object("gateway") { mut w =>
+            w.field_bool("enabled", st.gateway.enabled)
+            w.field_str("state", st.gateway.state)
+            if !st.gateway.verification.is_empty() {
+                w.field_str("verification", st.gateway.verification)
+            }
+        }
+    }
+    if binding_opt is .Some(b) {
+        w.field_object("binding") { mut w => write_sw_net_binding_fields(mut w, b) }
+    }
+}
+
 /// Formats the compact `"network"` JSON object attached to `device_info` and `cradle describe`.
 pub fn format_device_network_json(
     status_opt: Option<SwNetStatusResponse>,
     binding_opt: Option<SwNetBinding>,
 ) -> str {
     let w = std.json.Writer.new()
-    w.object { mut w =>
-        if status_opt is .Some(st) {
-            w.field_str("daemon_instance_id", st.daemon_instance_id)
-            w.field_u64("policy_rev", st.policy_rev)
-            let connected = sw_net_connected_profile_ids(st)
-            w.field_array("connected_profiles") { mut w =>
-                let i: u64 = 0u64
-                while i < connected.len() { w.str(connected[i]); i += 1u64 }
-            }
-            w.field_u64("uplinks", st.uplinks.len())
-            w.field_object("gateway") { mut w =>
-                w.field_bool("enabled", st.gateway.enabled)
-                w.field_str("state", st.gateway.state)
-                if !st.gateway.verification.is_empty() {
-                    w.field_str("verification", st.gateway.verification)
-                }
-            }
-        }
-        if binding_opt is .Some(b) {
-            try {
-                w.field_raw("binding", format_sw_net_binding_json(b))?
-            } catch {
-                std.json.Bad { .. } => ()
-            }
-        }
-    }
+    w.object { mut w => write_device_network_fields(mut w, status_opt, binding_opt) }
     w.finish()
 }
 
