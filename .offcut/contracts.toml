@@ -33,6 +33,7 @@ severity = 2
 knowledge_class = "private-org"
 fact = "Tag every (seed: u64) test with @tag(\"fuzz\") and every test using extern service, std.os.Libc, std.sys.Host, std.perf.now_ns, or fork { with @tag(\"uncached\")."
 fix = "Add @tag(\"fuzz\") or @tag(\"uncached\") as required and run make hygiene."
+error_needle = "tag-uncacheable-tests"
 path_globs = ["pkg/**", "cmd/**"]
 trust = "human-authored"
 
@@ -43,5 +44,17 @@ severity = 2
 knowledge_class = "private-org"
 fact = "Keep blood-lint.json allow empty and Blood files under 750 lines (or their shrinking ceiling in scripts/file-size-owed.json)."
 fix = "Run make hygiene and make check before committing."
+error_regex = "(no-lint-allowlist-regressions|file-size-ratchet)"
 path_globs = ["pkg/**", "cmd/**", "scripts/file-size-owed.json", "blood-lint.json"]
 trust = "human-authored"
+
+[[notes]]
+target = "repo:cradle@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Blood enum variant patterns require a leading dot (.Some(x) / .None), not bare Rust Some(x) or None."
+fix = "Prefix enum variant patterns with a dot (e.g. match opt { .Some(x) => ..., .None => ... })."
+error_needle = "unsupported_pattern"
+path_globs = ["pkg/**/*.blood", "cmd/**/*.blood"]
+trust = "observed-verified"
