@@ -13,7 +13,7 @@
   <a href="https://github.com/fairly-certain/cradle/actions/workflows/ci.yml"><img src="https://github.com/fairly-certain/cradle/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2B2E33.svg" alt="License: Apache-2.0"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-2B2E33.svg" alt="Platform: macOS | Linux">
-  <img src="https://img.shields.io/badge/blood-0.0.23-2B2E33.svg" alt="Blood 0.0.23">
+  <img src="https://img.shields.io/badge/blood-0.0.28-2B2E33.svg" alt="Blood 0.0.28">
 </p>
 
 <p align="center">
@@ -154,7 +154,7 @@ cradle holds [--json]
 
 ### Requirements
 
-- [Blood](https://github.com/anomalyco/blood) `0.0.23` (`~/.blood/bin/blood`)
+- [Blood](https://github.com/anomalyco/blood) `0.0.28` (`~/.blood/bin/blood`)
 - Standard platform tools as needed: `adb`, [`hydraulics`](https://github.com/fairly-certain/hydraulics), Android `emulator`, Xcode `xcrun` (macOS)
 - Linux desktop GUI builds also need `libfreetype-dev`, `libharfbuzz-dev`, `libfontconfig-dev`, `libxcb1-dev`, `libxcb-randr0-dev`, `libwayland-dev`, `libxkbcommon-dev`, and `wgpu-native` v29 in `/usr/local`. macOS links only against built-in Apple frameworks.
 

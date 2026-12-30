@@ -9,7 +9,7 @@ PREFIX ?= $(HOME)/.local/bin
 XDG_DATA_HOME ?= $(HOME)/.local/share
 UNAME_S := $(shell uname -s)
 
-.PHONY: check pre-push fast smoke hygiene typecheck lint test test-dev test-vm test-release test-scripts daemon-start daemon-stop daemon-status build-dev build-gui-dev build-all-dev build build-gui build-all build-dist build-gui-dist build-all-dist install clean
+.PHONY: check pre-push fast smoke hygiene typecheck lint test test-dev test-vm test-release test-scripts build-dev build-gui-dev build-all-dev build build-gui build-all build-dist build-gui-dist build-all-dist install clean
 
 hygiene:
 	python3 scripts/check-dev-hygiene.py
@@ -25,15 +25,6 @@ typecheck:
 
 lint:
 	"$(BLOOD)" lint
-
-daemon-start:
-	"$(BLOOD)" daemon start
-
-daemon-stop:
-	"$(BLOOD)" daemon stop
-
-daemon-status:
-	"$(BLOOD)" daemon status
 
 test-dev:
 	"$(BLOOD)" test
@@ -86,7 +77,7 @@ install: build-all-dist
 ifeq ($(UNAME_S),Linux)
 	mkdir -p "$(XDG_DATA_HOME)/icons/hicolor/scalable/apps" "$(XDG_DATA_HOME)/applications"
 	install -m 644 docs/assets/icon.svg "$(XDG_DATA_HOME)/icons/hicolor/scalable/apps/cradle-gui.svg"
-	# Blood 0.0.25 pkg/ui uses zxdg_decoration_manager_v1 (SSD) on native Wayland and lacks
+	# Blood 0.0.28 pkg/ui uses zxdg_decoration_manager_v1 (SSD) on native Wayland and lacks
 	# libdecor / xdg_toplevel_{move,resize,set_minimized,set_maximized} CSD primitives.
 	# Run natively on Wayland on compositors with xdg-decoration (KDE, Sway, Hyprland, etc.);
 	# fall back to XWayland on GNOME/Mutter unless CRADLE_WAYLAND=1 so window controls,

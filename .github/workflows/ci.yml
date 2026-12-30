@@ -31,7 +31,7 @@ jobs:
   check:
     uses: fairly-certain/.github/.github/workflows/reusable-check-blood.yml@main
     with:
-      blood-version: v0.0.25
+      blood-version: v0.0.28
       macos-size: small
       # Coreload Linux runs `make hygiene`, `blood check --all-errors`, `blood lint`, and
       # `make test-scripts` across the entire workspace (including `cradle_gui`), while

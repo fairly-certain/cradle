@@ -1,12 +1,9 @@
 Workspace {
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
     members: [
         "pkg/core",
         "pkg/providers",
         "cmd/cradle",
         "cmd/cradle-gui",
-    ]
-    grants: [
-        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
     ]
 }

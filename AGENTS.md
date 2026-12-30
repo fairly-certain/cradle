@@ -18,7 +18,6 @@
 - `make build-dev` / `make build-gui-dev` / `make build-all-dev` build `--dev` binaries for fast iteration. `make build` / `make build-gui` / `make build-all` build `--release --opt $(BLOOD_OPT) --lto $(BLOOD_LTO)` (defaults `BLOOD_OPT=2`, `BLOOD_LTO=off`). `make build-dist` / `make build-gui-dist` / `make build-all-dist` build `--release --opt 3 --lto thin` (used by `make install` and `make pre-push`).
 - `make test-release` runs `blood test --release`; `make test-vm` runs `blood test --engine vm`.
 - `make pre-push` runs `hygiene`, `typecheck`, `lint`, `test-scripts`, `test-release`, and `build-all-dist`.
-- Set `BLOOD_DAEMON=1` to reuse the persistent Blood daemon, managed with `make daemon-start`, `make daemon-status`, and `make daemon-stop`.
 
 ## Agent CLI contracts
 

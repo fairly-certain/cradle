@@ -281,7 +281,7 @@ plan: python3 scripts/check-dev-hygiene.py" ""
 
 # 6. Workspace triggers: workspace.blood, package.lock, outside-package *.blood
 make_repo ws; repo="$REPO"
-printf 'Workspace { toolchain: "0.0.25" }\n' > "$repo/workspace.blood"
+printf 'Workspace { toolchain: "0.0.28" }\n' > "$repo/workspace.blood"
 
 run_check_tier_env "$repo" "origin/main" "1" "0" fast
 assert_case "workspace.blood fast" 0 \
