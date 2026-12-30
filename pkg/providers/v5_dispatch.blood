@@ -11,13 +11,13 @@ priv fn mux_json_reply_ok(json: str) -> bool {
     ok_val == .Some(true)
 }
 
-priv fn validate_display_mux_ok_bytes(payload: [u8]) -> Result<(), V5CallErr> {
+priv fn validate_display_mux_ok_bytes(payload: [u8]) -> Result<(), V5CallError> {
     if payload.is_empty() {
         return .Ok(())
     }
     let json = match cradle_core.validate_mux_json_object_payload(payload) {
         .Ok(s) => s
-        .Err(msg) => return .Err(V5CallErr { code: "io_error", message: msg, dispatched: true, uncertain: true }),
+        .Err(msg) => return .Err(V5CallError { code: "io_error", message: msg, dispatched: true, uncertain: true }),
     }
     if !mux_json_reply_ok(json) {
         let (code, msg, disp) = match cradle_core.parse_hydraulics_structured_rpc_reply(json) {
@@ -27,7 +27,7 @@ priv fn validate_display_mux_ok_bytes(payload: [u8]) -> Result<(), V5CallErr> {
             }
             .None => ("CommandFailed", "hydraulics RPC returned ok=false", true),
         }
-        return .Err(V5CallErr { code, message: msg, dispatched: disp, uncertain: false })
+        return .Err(V5CallError { code, message: msg, dispatched: disp, uncertain: false })
     }
     .Ok(())
 }

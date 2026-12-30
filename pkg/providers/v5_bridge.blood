@@ -397,17 +397,17 @@ pub fn call_display_mux_rpc_v5(
     warm_ms: u64,
     cold_ms: u64,
     no_mux: bool,
-) -> Result<Vec<u8>, V5CallErr> needs { Runner } {
+) -> Result<Vec<u8>, V5CallError> needs { Runner } {
     let body = cradle_core.inject_v5_rpc_fields(body_json, display_id, owner, "")
     match call_hydraulics_mux_rpc(t, opcode, body, warm_ms, cold_ms, no_mux) {
         .Ok { payload, .. } => .Ok(payload)
-        .FallbackToSubprocess | .FallbackToAdb { .. } => .Err(V5CallErr {
+        .FallbackToSubprocess | .FallbackToAdb { .. } => .Err(V5CallError {
             code: "daemon_unavailable",
             message: "hydraulics-mux is required for virtual display $display_id (refusing fallback to display 0)",
             dispatched: false,
         })
-        .PreDispatchErr { code, message } => .Err(V5CallErr { code, message, dispatched: false })
-        .PostDispatchErr { timed_out, message, .. } => .Err(V5CallErr {
+        .PreDispatchErr { code, message } => .Err(V5CallError { code, message, dispatched: false })
+        .PostDispatchErr { timed_out, message, .. } => .Err(V5CallError {
             code: if timed_out { "timeout" } else { "io_error" },
             message,
             dispatched: true,

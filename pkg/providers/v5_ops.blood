@@ -2,14 +2,14 @@ namespace cradle_providers
 
 /// Error from a Hydraulics v5 call preserving exact `dispatched` and `uncertain` flags.
 @derive(Eq, Show)
-pub struct V5CallErr {
+pub struct V5CallError {
     pub code: str
     pub message: str
     pub dispatched: bool = false
     pub uncertain: bool = false
 }
 
-pub fn format_v5_call_err_mcp(id: cradle_core.JsonRpcId, err: V5CallErr) -> str {
+pub fn format_v5_call_err_mcp(id: cradle_core.JsonRpcId, err: V5CallError) -> str {
     let eff_kind = if err.code == "timeout" { "TimedOut" }
         else if err.code == "invalid_config" || err.code == "invalid_args" || err.code == "InvalidArgs" { "InvalidArgs" }
         else if err.code == "Unsupported" { "Unsupported" }
@@ -24,7 +24,7 @@ pub fn format_v5_call_err_mcp(id: cradle_core.JsonRpcId, err: V5CallErr) -> str 
     }
 }
 
-priv fn v5_call_err_to_provider_error(err: V5CallErr) -> ProviderError {
+priv fn v5_call_err_to_provider_error(err: V5CallError) -> ProviderError {
     mux_pre_dispatch_to_provider_error(err.code, err.message)
 }
 
@@ -37,7 +37,7 @@ pub struct V5DisplayDestroyOptions {
     pub no_mux: bool = false
 }
 
-/// Calls Hydraulics v5 `display_create`, returning `V5CallErr` so `dispatched`/`uncertain` is preserved.
+/// Calls Hydraulics v5 `display_create`, returning `V5CallError` so `dispatched`/`uncertain` is preserved.
 pub fn virtual_display_create_checked(
     t: cradle_core.Target,
     owner: str,
@@ -46,9 +46,9 @@ pub fn virtual_display_create_checked(
     dpi: u32,
     ttl_ms: u64,
     no_mux: bool,
-) -> Result<(str, Option<OwnedDisplayLease>), V5CallErr> needs { Runner } {
+) -> Result<(str, Option<OwnedDisplayLease>), V5CallError> needs { Runner } {
     if !is_android_target(t) {
-        return .Err(V5CallErr {
+        return .Err(V5CallError {
             code: "Unsupported",
             message: "virtual_display is only supported on Android targets via hydraulics-mux",
             dispatched: false,
@@ -77,9 +77,9 @@ pub fn virtual_display_create_checked(
         }
         .Err { code, dispatched, message } => {
             let unc = dispatched && (code == "timeout" || code == "io_error")
-            .Err(V5CallErr { code, message, dispatched, uncertain: unc })
+            .Err(V5CallError { code, message, dispatched, uncertain: unc })
         }
-        .NotRunning => .Err(V5CallErr {
+        .NotRunning => .Err(V5CallError {
             code: "daemon_unavailable",
             message: "hydraulics-mux is not running; start it with 'hydraulics mux start' to create virtual displays",
             dispatched: false,
@@ -127,9 +127,9 @@ pub fn virtual_display_list(
 pub fn virtual_display_destroy_checked(
     t: cradle_core.Target,
     options: V5DisplayDestroyOptions,
-) -> Result<str, V5CallErr> needs { Runner } {
+) -> Result<str, V5CallError> needs { Runner } {
     if !is_android_target(t) {
-        return .Err(V5CallErr {
+        return .Err(V5CallError {
             code: "Unsupported",
             message: "virtual_display is only supported on Android targets via hydraulics-mux",
             dispatched: false,
@@ -140,9 +140,9 @@ pub fn virtual_display_destroy_checked(
         .Ok(json) => .Ok(json)
         .Err { code, dispatched, message } => {
             let unc = dispatched && (code == "timeout" || code == "io_error")
-            .Err(V5CallErr { code, message, dispatched, uncertain: unc })
+            .Err(V5CallError { code, message, dispatched, uncertain: unc })
         }
-        .NotRunning => .Err(V5CallErr {
+        .NotRunning => .Err(V5CallError {
             code: "daemon_unavailable",
             message: "hydraulics-mux is not running; cannot destroy virtual display lease '${options.lease_id}'",
             dispatched: false,
@@ -167,16 +167,16 @@ pub fn capture_trace_checked(
     t: cradle_core.Target,
     options: cradle_core.TraceCaptureOptions,
     abs_out_path: str,
-) -> Result<str, V5CallErr> needs { Runner } {
+) -> Result<str, V5CallError> needs { Runner } {
     if !is_android_target(t) {
-        return .Err(V5CallErr {
+        return .Err(V5CallError {
             code: "Unsupported",
             message: "capture_trace is only supported on Android targets via hydraulics",
             dispatched: false,
         })
     }
     if cradle_core.validate_trace_capture_options(options) is .Err(msg) {
-        return .Err(V5CallErr { code: "InvalidArgs", message: msg, dispatched: false })
+        return .Err(V5CallError { code: "InvalidArgs", message: msg, dispatched: false })
     }
     let wire = cradle_core.encode_v5_mux_trace_capture(mux_target_for(t), options, abs_out_path)
     let wait_ms = options.duration_ms.saturating_add(15_000u64)
@@ -184,7 +184,7 @@ pub fn capture_trace_checked(
         .Ok(json) => return .Ok(json)
         .Err { code, dispatched, message } => {
             let unc = dispatched && (code == "timeout" || code == "io_error")
-            return .Err(V5CallErr { code, message, dispatched, uncertain: unc })
+            return .Err(V5CallError { code, message, dispatched, uncertain: unc })
         }
         .NotRunning => ()
     }
@@ -197,19 +197,19 @@ pub fn capture_trace_checked(
     ]
     let hres = match try { run_hydraulics_rpc(t, move argv, wait_ms, options.no_mux)? } {
         .Ok { value } => value
-        .Err { error } => return .Err(V5CallErr { code: error.kind.code(), message: error.message, dispatched: false }),
+        .Err { error } => return .Err(V5CallError { code: error.kind.code(), message: error.message, dispatched: false }),
     }
-    if hres.missing { return .Err(V5CallErr { code: "NotInstalled", message: "'hydraulics' not found on PATH", dispatched: false }) }
-    if hres.timed_out { return .Err(V5CallErr { code: "timeout", message: "hydraulics trace capture timed out", dispatched: true, uncertain: true }) }
+    if hres.missing { return .Err(V5CallError { code: "NotInstalled", message: "'hydraulics' not found on PATH", dispatched: false }) }
+    if hres.timed_out { return .Err(V5CallError { code: "timeout", message: "hydraulics trace capture timed out", dispatched: true, uncertain: true }) }
     let trimmed = hres.stdout.trim()
     if hres.exit_code == 0 && !trimmed.is_empty() {
         return .Ok(trimmed)
     }
     if find_hydraulics_rpc_error(hres) is .Some(rpc_err) {
-        return .Err(V5CallErr { code: rpc_err.code, message: rpc_error_message(rpc_err), dispatched: rpc_err.dispatched })
+        return .Err(V5CallError { code: rpc_err.code, message: rpc_error_message(rpc_err), dispatched: rpc_err.dispatched })
     }
     let detail = if !hres.stderr.trim().is_empty() { hres.stderr.trim() } else { trimmed }
-    .Err(V5CallErr { code: "CommandFailed", message: detail, dispatched: true, uncertain: true })
+    .Err(V5CallError { code: "CommandFailed", message: detail, dispatched: true, uncertain: true })
 }
 
 /// Captures a bounded Perfetto trace via Hydraulics v5 mux `"trace_capture"` (with subprocess fallback).
