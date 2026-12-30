@@ -11,7 +11,7 @@ target = "repo:cradle@local"
 kind = "repo_override"
 severity = 3
 knowledge_class = "private-org"
-fact = "pkg/core (cradle_core) must stay pure (needs {} only; zero filesystem, process, network, or clock calls). Route all host I/O through service Runner in pkg/providers and keep Runner.Live and worker-safe Runner.Worker (no std.sys.Env) in sync."
+fact = "pkg/core (cradle_core) must stay pure (needs {} only; zero fs, process, network, or clock calls). Route host I/O through service Runner in pkg/providers; keep Runner.Live and worker-safe Runner.Worker (no std.sys.Env) in sync."
 fix = "Place pure models/parsing/guards in pkg/core and host execution behind service Runner."
 path_globs = ["pkg/core/**", "pkg/providers/**"]
 trust = "human-authored"
@@ -31,7 +31,17 @@ target = "repo:cradle@local"
 kind = "repo_override"
 severity = 2
 knowledge_class = "private-org"
-fact = "Tag every (seed: u64) test with @tag(\"fuzz\") and every test using extern service, std.os.Libc, std.sys.Host, std.perf.now_ns, or fork { with @tag(\"uncached\"). Keep blood-lint.json allow empty and Blood files under 750 lines (or their shrinking ceiling in scripts/file-size-owed.json)."
+fact = "Tag every (seed: u64) test with @tag(\"fuzz\") and every test using extern service, std.os.Libc, std.sys.Host, std.perf.now_ns, or fork { with @tag(\"uncached\")."
+fix = "Add @tag(\"fuzz\") or @tag(\"uncached\") as required and run make hygiene."
+path_globs = ["pkg/**", "cmd/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:cradle@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Keep blood-lint.json allow empty and Blood files under 750 lines (or their shrinking ceiling in scripts/file-size-owed.json)."
 fix = "Run make hygiene and make check before committing."
 path_globs = ["pkg/**", "cmd/**", "scripts/file-size-owed.json", "blood-lint.json"]
 trust = "human-authored"
